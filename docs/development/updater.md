@@ -25,6 +25,21 @@ export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""
 yarn tauri build
 ```
 
+### macOS：Developer ID 签名与 Apple 公证
+
+Intel 和 Apple Silicon 发布任务还需要以下 Actions Secrets。这些凭据用于 Gatekeeper 验证，不能替代更新器的 `TAURI_SIGNING_PRIVATE_KEY`。组织级 Secret 建议只授权发布仓库。
+
+| Secret | 内容 |
+| --- | --- |
+| `APPLE_CERTIFICATE` | 从钥匙串导出的 Developer ID Application 证书和私钥（`.p12`）的 Base64 |
+| `APPLE_CERTIFICATE_PASSWORD` | 导出 `.p12` 时设置的密码 |
+| `APPLE_SIGNING_IDENTITY` | `security find-identity -v -p codesigning` 中完整的 `Developer ID Application: 名称 (TEAMID)` |
+| `APPLE_ID` | 用于公证的 Apple 账号邮箱 |
+| `APPLE_PASSWORD` | 该账号的 App 专用密码，不是登录密码 |
+| `APPLE_TEAM_ID` | 证书所属开发团队的 Team ID |
+
+发布时 runner 将证书导入临时钥匙串，使用同一身份签署内置动态库和应用。Tauri 提交应用公证并装订票据后，工作流会检查应用签名、票据和 Gatekeeper 评估结果。本地未指定发布身份时仍使用临时签名。
+
 ## 发布流程
 
 Release workflow 为五个平台生成签名安装包和独立 manifest，再统一合并 `latest.json` 上传到 Release 草稿。所有平台成功后才会生成完整更新索引，避免并发覆盖或将 CPU 用户升级为 CUDA 包。检查草稿中的安装包、`.sig` 与 `latest.json` 后发布正式 Release，客户端即可检测。

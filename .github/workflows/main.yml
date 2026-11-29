@@ -61,6 +61,28 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Check macOS release credentials
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing macOS release secret: $name"
+              exit 1
+            fi
+          done
+          if [[ "$APPLE_SIGNING_IDENTITY" != "Developer ID Application: "*" ($APPLE_TEAM_ID)" ]]; then
+            echo "::error::APPLE_SIGNING_IDENTITY must be the full Developer ID Application identity for APPLE_TEAM_ID."
+            exit 1
+          fi
+
       - name: Setup FFmpeg 9.0.2 and dependencies (Linux only)
         if: runner.os == 'Linux'
         uses: ./.github/actions/setup-ffmpeg
@@ -228,6 +250,14 @@ jobs:
         if: runner.os == 'macOS'
         run: node --test scripts/ffmpeg-bundle.test.mjs
 
+      # The beforeBundleCommand signs embedded dylibs before Tauri signs the app.
+      - name: Import Developer ID certificate into a temporary keychain
+        if: runner.os == 'macOS'
+        uses: apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
+        with:
+          p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
+          p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+
       - uses: tauri-apps/tauri-action@1ddc7b49b13c3038297360482fcb3e058764d7c9 # v0.6.2
         id: tauri
         env:
@@ -241,6 +271,10 @@ jobs:
           SENTRY_ENDPOINT: ${{ secrets.SENTRY_ENDPOINT }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ runner.os == 'macOS' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
         with:
           tagName: ${{ steps.release_info.outputs.tag }}
           releaseName: "BiliBili ShadowReplay v__VERSION__"
@@ -255,14 +289,16 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/verify-linux-packages.sh
 
-      - name: Verify macOS application signature
+      - name: Verify macOS application signature and notarization
         if: runner.os == 'macOS'
         env:
           RUST_TARGET: ${{ matrix.target }}
         run: |
-          node scripts/bundle-macos-ffmpeg.mjs --verify "src-tauri/target/$RUST_TARGET/release/bundle/macos/bili-shadowreplay.app"
-          codesign --verify --deep --strict --verbose=2 \
-            "src-tauri/target/$RUST_TARGET/release/bundle/macos/bili-shadowreplay.app"
+          app="src-tauri/target/$RUST_TARGET/release/bundle/macos/bili-shadowreplay.app"
+          node scripts/bundle-macos-ffmpeg.mjs --verify "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          spctl --assess --type execute --verbose=4 "$app"
 
       - name: Create platform updater manifest
         env:
