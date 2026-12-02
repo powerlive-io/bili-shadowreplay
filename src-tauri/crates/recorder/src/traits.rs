@@ -10,7 +10,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use tokio::{
-    sync::{Mutex, RwLock},
+    sync::{Mutex, Notify, RwLock},
     task::JoinHandle,
 };
 
@@ -31,6 +31,7 @@ pub trait RecorderBasicTrait {
     }
     fn quit(&self) -> Arc<atomic::AtomicBool>;
     fn enabled(&self) -> Arc<atomic::AtomicBool>;
+    fn poll_on_enable(&self) -> &Notify;
     fn is_recording(&self) -> Arc<atomic::AtomicBool>;
     fn room_info(&self) -> Arc<RwLock<RoomInfo>>;
     fn user_info(&self) -> Arc<RwLock<UserInfo>>;
@@ -131,7 +132,9 @@ pub trait RecorderTrait: RecorderBasicTrait {
         }
     }
     async fn enable(&self) {
-        self.enabled().store(true, atomic::Ordering::Relaxed);
+        if !self.enabled().swap(true, atomic::Ordering::Relaxed) {
+            self.poll_on_enable().notify_waiters();
+        }
     }
     async fn disable(&self) {
         self.enabled().store(false, atomic::Ordering::Relaxed);

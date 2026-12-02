@@ -22,7 +22,7 @@ use std::{
     sync::{atomic, Arc},
 };
 use tokio::{
-    sync::{Mutex, RwLock},
+    sync::{Mutex, Notify, RwLock},
     task::JoinHandle,
 };
 
@@ -152,6 +152,7 @@ where
     quit: Arc<atomic::AtomicBool>,
     /// Whether the recorder is enabled
     enabled: Arc<atomic::AtomicBool>,
+    poll_on_enable: Arc<Notify>,
     /// Whether the recorder is recording
     is_recording: Arc<atomic::AtomicBool>,
     /// The room info for the recorder
@@ -211,6 +212,7 @@ impl<T: Send + Sync> Recorder<T> {
             storage: storage.into(),
             quit: Arc::new(atomic::AtomicBool::new(false)),
             enabled: Arc::new(atomic::AtomicBool::new(enabled)),
+            poll_on_enable: Default::default(),
             is_recording: Arc::new(atomic::AtomicBool::new(false)),
             room_info: Arc::new(RwLock::new(RoomInfo::default())),
             user_info: Arc::new(RwLock::new(UserInfo::default())),
@@ -279,6 +281,10 @@ impl<T: Send + Sync> traits::RecorderBasicTrait for Recorder<T> {
 
     fn enabled(&self) -> Arc<atomic::AtomicBool> {
         self.enabled.clone()
+    }
+
+    fn poll_on_enable(&self) -> &Notify {
+        &self.poll_on_enable
     }
 
     fn is_recording(&self) -> Arc<atomic::AtomicBool> {

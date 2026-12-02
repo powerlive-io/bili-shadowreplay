@@ -384,9 +384,7 @@ async fn handler_update_status_check_interval(
     state: axum::extract::State<State>,
     Json(request): Json<UpdateStatusCheckIntervalRequest>,
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
-    update_status_check_interval(state.0, request.interval)
-        .await
-        .map_err(|_| ApiError::from("Failed to update status check interval"))?;
+    update_status_check_interval(state.0, request.interval).await?;
     Ok(Json(ApiResponse::success(())))
 }
 
