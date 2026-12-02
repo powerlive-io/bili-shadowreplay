@@ -16,7 +16,9 @@ use danmu_stream::provider::ProviderType;
 use danmu_stream::{DanmuMessageType, LiveEvent};
 
 use crate::core::flv_recorder::FlvRecorder;
-use crate::core::hls_recorder::{construct_stream_from_variant, HlsRecorder, HlsVariantSelection};
+use crate::core::hls_recorder::{
+    construct_stream_from_variant, HlsRecorder, HlsStartup, HlsVariantSelection,
+};
 use crate::core::{Codec, Format, HlsStream};
 use crate::danmu::DanmuWriter;
 use crate::errors::RecorderError;
@@ -90,8 +92,7 @@ pub struct DanmuConfig {
 pub enum StreamPull {
     Hls {
         stream: Arc<HlsStream>,
-        /// Ordered mirrors of the same rendition, used only to open the first playlist.
-        fallbacks: Vec<Arc<HlsStream>>,
+        startup: HlsStartup,
         cookies: Option<String>,
         variant_selection: HlsVariantSelection,
     },
@@ -163,7 +164,7 @@ impl StreamPull {
             .with_expire(expire);
         Ok(Self::Hls {
             stream: Arc::new(stream),
-            fallbacks: Vec::new(),
+            startup: HlsStartup::Direct,
             cookies,
             variant_selection,
         })
@@ -245,6 +246,12 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
     /// Whether a resolution change should start a new recording segment
     /// without the normal between-recordings delay.
     fn retry_immediately_after_resolution_change(&self) -> bool {
+        false
+    }
+
+    /// Called only when every initial CDN playlist GET failed, before any
+    /// usable media playlist. Return true to request a fast reconnect.
+    async fn on_startup_playlist_unavailable(&self, _format: &Format) -> bool {
         false
     }
 
@@ -497,7 +504,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
         match pull {
             StreamPull::Hls {
                 stream,
-                fallbacks,
+                startup,
                 cookies,
                 variant_selection,
             } => {
@@ -519,7 +526,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                     .await?;
 
                 trace
-                    .stage("media_pull", hls_recorder.start_with_fallbacks(fallbacks))
+                    .stage("media_pull", hls_recorder.start_with_policy(startup))
                     .await
             }
             StreamPull::Flv {
@@ -708,7 +715,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
 
 /// Finish a pull and publish its final state before retrying. Some normal
 /// transitions request an immediate reconnect, possibly to the same archive.
-async fn record_and_finalize(
+pub(super) async fn record_and_finalize(
     recorder: &impl PlatformApi,
     live_id: &str,
     trace: &RecordingTrace,
@@ -716,6 +723,14 @@ async fn record_and_finalize(
     let mut immediate = false;
     if let Err(error) = recorder.start_recording(live_id, trace).await {
         match &error {
+            RecorderError::StartupPlaylistUnavailable { format, .. } => {
+                // Disabling a recording while the final GET is in flight is not
+                // evidence to change format the next time it is enabled.
+                if recorder.should_record().await {
+                    log::warn!("{trace} {error}");
+                    immediate = recorder.on_startup_playlist_unavailable(format).await;
+                }
+            }
             RecorderError::StreamExpired { expire } => {
                 recorder.should_continue().store(true, Ordering::Relaxed);
                 log::info!("{trace} Stream renewal requested: expires_at_unix={expire} remaining_seconds={}", expire - Utc::now().timestamp());
@@ -948,7 +963,7 @@ mod tests {
         async fn open_pull(&self, _: &str) -> Result<StreamPull, RecorderError> {
             Ok(StreamPull::Hls {
                 stream: self.extra.0.clone(),
-                fallbacks: Vec::new(),
+                startup: HlsStartup::Direct,
                 cookies: None,
                 variant_selection: HlsVariantSelection::First,
             })

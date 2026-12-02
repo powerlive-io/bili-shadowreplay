@@ -960,9 +960,11 @@ pub fn parse_stream_info_response(
         }
     };
 
-    Ok(BiliStream::new(
-        format, codec, base_url, url_info, drm, master_url,
-    ))
+    let stream = BiliStream::new(format, codec, base_url, url_info, drm, master_url);
+    if stream.url_info.is_empty() {
+        return Err(RecorderError::NoStreamAvailable);
+    }
+    Ok(stream)
 }
 
 // Method from js code
@@ -1431,6 +1433,21 @@ mod cdn_head_tests {
             .iter()
             .map(|info| info.extra.trim_start_matches("node="))
             .collect()
+    }
+
+    #[test]
+    fn format_with_no_usable_cdn_is_unavailable_for_discovery() {
+        let response = json!({"data": {"playurl_info": {"playurl": {"stream": [{
+            "protocol_name": "http_hls",
+            "format": [{"format_name": "ts", "codec": [{
+                "codec_name": "avc", "base_url": "/live.m3u8",
+                "url_info": [{"host": "", "extra": ""}]
+            }]}]
+        }]}}}});
+        assert!(matches!(
+            parse_stream_info_response(&response, Protocol::HttpHls, Format::TS, &[Codec::Avc]),
+            Err(RecorderError::NoStreamAvailable)
+        ));
     }
 
     #[test]

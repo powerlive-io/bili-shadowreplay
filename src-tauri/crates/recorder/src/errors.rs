@@ -18,6 +18,11 @@ pub enum RecorderError {
     EmptyCache,
     #[error("Parse m3u8 content failed: {content}")]
     M3u8ParseFailed { content: String },
+    #[error("Could not open the first {format} playlist on any CDN: {source}")]
+    StartupPlaylistUnavailable {
+        format: crate::core::Format,
+        source: Box<RecorderError>,
+    },
     #[error("No available stream provided")]
     NoStreamAvailable,
     #[error("Stream is freezed: {stream:#?}")]
