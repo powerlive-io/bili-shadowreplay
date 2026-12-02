@@ -14,7 +14,7 @@ use danmu_stream::provider::ProviderType;
 use tokio::sync::RwLock;
 
 use crate::account::Account;
-use crate::core::hls_recorder::HlsVariantSelection;
+use crate::core::hls_recorder::{HlsStartup, HlsVariantSelection};
 use crate::core::{Codec, Format, HlsStream};
 use crate::errors::RecorderError;
 use crate::platforms::bilibili::api::{BiliStream, Protocol, Qn, UserInfoCache};
@@ -36,6 +36,8 @@ pub struct BiliExtra {
     live_stream: Arc<RwLock<Option<BiliStream>>>,
     // Retained across reset_recording so an expired stream can resume safely.
     previous_pull_format: Arc<RwLock<Option<Format>>>,
+    // An alternate format is for one broadcast, not a permanent room preference.
+    fmp4_session: Arc<RwLock<Option<String>>>,
     user_info_cache: Arc<dyn UserInfoCache>,
 }
 
@@ -60,6 +62,7 @@ impl BiliRecorder {
             BiliExtra {
                 live_stream: Arc::new(RwLock::new(None)),
                 previous_pull_format: Arc::new(RwLock::new(None)),
+                fmp4_session: Arc::new(RwLock::new(None)),
                 user_info_cache,
             },
         );
@@ -71,6 +74,58 @@ impl BiliRecorder {
 
     fn log_error(&self, message: &str) {
         log::error!("[{}]{}", self.room_id, message);
+    }
+
+    async fn poll_stream_with<F>(&self, mut fetch: impl FnMut(Format) -> F) -> bool
+    where
+        F: std::future::Future<Output = Result<BiliStream, RecorderError>>,
+    {
+        let session = self.platform_live_id.read().await.clone();
+        let fmp4_only = self.extra.fmp4_session.read().await.as_ref() == Some(&session);
+        let new_stream = if fmp4_only {
+            fetch(Format::FMP4).await
+        } else {
+            match fetch(Format::TS).await {
+                Ok(stream) => Ok(stream),
+                Err(error) => {
+                    log::warn!(
+                        "[{}]Fetch TS stream failed: {error}; trying fMP4",
+                        self.room_id
+                    );
+                    fetch(Format::FMP4).await
+                }
+            }
+        };
+
+        match new_stream {
+            Ok(stream) => {
+                *self.extra.fmp4_session.write().await =
+                    (stream.format == Format::FMP4).then_some(session);
+                self.split_archive_if_format_changed(&stream.format).await;
+                log::info!(
+                    "[{}]Selected {} / {} with {} CDN node(s)",
+                    self.room_id,
+                    stream.format,
+                    stream.codec,
+                    stream.url_info.len()
+                );
+                *self.extra.live_stream.write().await = Some(stream);
+                self.last_update
+                    .store(Utc::now().timestamp(), atomic::Ordering::Relaxed);
+                true
+            }
+            Err(error) => {
+                self.log_error(&format!("Fetch fMP4 stream failed: {error}"));
+                if fmp4_only {
+                    // Both formats have had their turn. Do not retry TS in the
+                    // same poll or resurrect its rejected cached URLs.
+                    *self.extra.fmp4_session.write().await = None;
+                    self.clear_stream().await;
+                    return false;
+                }
+                self.extra.live_stream.read().await.is_some()
+            }
+        }
     }
 
     async fn split_archive_if_format_changed(&self, next_format: &Format) {
@@ -134,6 +189,7 @@ impl PlatformApi for BiliRecorder {
     }
 
     async fn on_live_start(&self) {
+        *self.extra.fmp4_session.write().await = None;
         // Maintain the legacy room-cover endpoint separately from archive assets.
         let room_storage = match self
             .storage
@@ -151,64 +207,40 @@ impl PlatformApi for BiliRecorder {
     }
 
     async fn poll_stream(&self) -> bool {
-        let ts_stream = api::get_stream_info(
-            &self.client,
-            &self.account,
-            &self.room_id,
-            Protocol::HttpHls,
-            Format::TS,
-            &[Codec::Avc, Codec::Hevc],
-            Qn::Q25000,
-        )
-        .await;
-        let new_stream = match ts_stream {
-            Ok(stream) => Ok(stream),
-            Err(error) => {
-                log::warn!(
-                    "[{}]Fetch TS stream failed: {}; trying fMP4",
-                    self.room_id,
-                    error
-                );
-                api::get_stream_info(
-                    &self.client,
-                    &self.account,
-                    &self.room_id,
-                    Protocol::HttpHls,
-                    Format::FMP4,
-                    &[Codec::Avc, Codec::Hevc],
-                    Qn::Q25000,
-                )
-                .await
-            }
-        };
+        self.poll_stream_with(|format| {
+            api::get_stream_info(
+                &self.client,
+                &self.account,
+                &self.room_id,
+                Protocol::HttpHls,
+                format,
+                &[Codec::Avc, Codec::Hevc],
+                Qn::Q25000,
+            )
+        })
+        .await
+    }
 
-        match new_stream {
-            Ok(stream) => {
-                self.split_archive_if_format_changed(&stream.format).await;
-                let pre_live_stream = self.extra.live_stream.read().await.clone();
-                *self.extra.live_stream.write().await = Some(stream.clone());
-                self.last_update
-                    .store(Utc::now().timestamp(), atomic::Ordering::Relaxed);
-
+    async fn on_startup_playlist_unavailable(&self, format: &Format) -> bool {
+        match format {
+            Format::TS => {
+                let session = self.platform_live_id.read().await.clone();
+                *self.extra.fmp4_session.write().await = Some(session);
                 log::info!(
-                    "[{}]Update to a new stream: {:#?} => {:#?}",
-                    self.room_id,
-                    pre_live_stream,
-                    stream
+                    "[{}]TS playlists exhausted; trying fMP4 on reconnect",
+                    self.room_id
                 );
-
                 true
             }
-            Err(e) => {
-                if let RecorderError::FormatNotFound { format } = e {
-                    log::error!("[{}]Format {} not found", self.room_id, format);
-                } else {
-                    log::error!("[{}]Fetch stream failed: {}", self.room_id, e);
-                }
-
-                // Keep recording with the cached stream until it expires.
-                self.extra.live_stream.read().await.is_some()
+            Format::FMP4 => {
+                *self.extra.fmp4_session.write().await = None;
+                log::info!(
+                    "[{}]fMP4 playlists exhausted; backing off before retrying TS",
+                    self.room_id
+                );
+                false
             }
+            Format::Flv => false,
         }
     }
 
@@ -234,7 +266,7 @@ impl PlatformApi for BiliRecorder {
         *self.extra.previous_pull_format.write().await = Some(current_stream.format);
         Ok(StreamPull::Hls {
             stream,
-            fallbacks,
+            startup: HlsStartup::RankedCdns { fallbacks },
             cookies: None,
             variant_selection: HlsVariantSelection::First,
         })
@@ -285,6 +317,7 @@ impl RecorderTrait for BiliRecorder {
 
 #[cfg(test)]
 mod tests {
+    mod format_fallback;
     use super::*;
     use crate::danmu::DanmuWriter;
     use crate::events::RecorderEvent;
@@ -411,11 +444,10 @@ mod tests {
         server
     }
 
-    async fn record_from_cdns(
+    async fn cdn_recorder(
         directory: &tempfile::TempDir,
-        nodes: &[(&MockServer, &str)],
-    ) -> Result<(), RecorderError> {
-        let (tx, _rx) = broadcast::channel(10);
+    ) -> (BiliRecorder, broadcast::Receiver<RecorderEvent>) {
+        let (tx, rx) = broadcast::channel(10);
         let recorder = BiliRecorder::new(
             "room",
             &Account::default(),
@@ -424,9 +456,23 @@ mod tests {
             Arc::new(AtomicU64::new(30)),
             true,
             Arc::new(UnusedUserInfoCache),
-        )?;
-        *recorder.extra.live_stream.write().await = Some(BiliStream::new(
-            Format::TS,
+        )
+        .unwrap();
+        *recorder.platform_live_id.write().await = "broadcast-1".into();
+        recorder
+            .storage
+            .resolve_room("bilibili", "room")
+            .await
+            .unwrap()
+            .write("cover.jpg", b"cover")
+            .await
+            .unwrap();
+        (recorder, rx)
+    }
+
+    fn cdn_stream(format: Format, nodes: &[(&MockServer, &str)]) -> BiliStream {
+        BiliStream::new(
+            format,
             Codec::Avc,
             "/live.m3u8?",
             nodes
@@ -438,12 +484,15 @@ mod tests {
                 .collect(),
             false,
             None,
-        ));
-        recorder
-            .recording_storage("live")
-            .await?
-            .write("cover.jpg", b"cover")
-            .await?;
+        )
+    }
+
+    async fn record_from_cdns(
+        directory: &tempfile::TempDir,
+        nodes: &[(&MockServer, &str)],
+    ) -> Result<(), RecorderError> {
+        let (recorder, _rx) = cdn_recorder(directory).await;
+        *recorder.extra.live_stream.write().await = Some(cdn_stream(Format::TS, nodes));
         let trace = crate::startup::RecordingTrace::new("bilibili", "room", "live");
         recorder.start_recording("live", &trace).await
     }
@@ -522,9 +571,10 @@ mod tests {
         .await
         .expect("a stalled CDN must not block the remaining nodes");
 
-        assert!(
-            matches!(result, Err(RecorderError::InvalidResponseStatus { status }) if status.as_u16() == 403)
-        );
+        assert!(matches!(result,
+            Err(RecorderError::StartupPlaylistUnavailable { format: Format::TS, source })
+            if matches!(*source, RecorderError::InvalidResponseStatus { status } if status.as_u16() == 403)
+        ));
         assert_eq!(
             *requests.lock().unwrap(),
             ["A /live.m3u8?n=1", "B /live.m3u8?n=2", "C /live.m3u8?n=4"]

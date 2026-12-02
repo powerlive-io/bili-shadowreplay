@@ -43,6 +43,17 @@ pub enum HlsVariantSelection {
     HighestBandwidth,
 }
 
+/// Direct URLs retain their platform's normal pull behavior. For a ranked
+/// rendition, distinguish exhausting its CDNs from a later recording failure.
+pub enum HlsStartup {
+    Direct,
+    /// The primary CDN may have no mirrors; its initial GET still has the
+    /// same deadline and exhaustion semantics as a multi-node pull.
+    RankedCdns {
+        fallbacks: Vec<Arc<HlsStream>>,
+    },
+}
+
 /// A recorder for HLS streams
 ///
 /// This recorder fetches, caches and serves TS entries, currently supporting `StreamType::FMP4, StreamType::TS`.
@@ -514,13 +525,13 @@ impl HlsRecorder {
         self.record(None).await
     }
 
-    pub(crate) async fn start_with_fallbacks(
+    pub(crate) async fn start_with_policy(
         mut self,
-        fallbacks: Vec<Arc<HlsStream>>,
+        startup: HlsStartup,
     ) -> Result<(), RecorderError> {
-        if fallbacks.is_empty() {
+        let HlsStartup::RankedCdns { fallbacks } = startup else {
             return self.start().await;
-        }
+        };
 
         let mut remaining = fallbacks.into_iter();
         while self.enabled.load(Ordering::Relaxed) {
@@ -554,7 +565,10 @@ impl HlsRecorder {
                 self.stream.host
             );
             let Some(next) = remaining.next() else {
-                return Err(error);
+                return Err(RecorderError::StartupPlaylistUnavailable {
+                    format: self.stream.format.clone(),
+                    source: Box::new(error),
+                });
             };
             self.stream = next;
         }
