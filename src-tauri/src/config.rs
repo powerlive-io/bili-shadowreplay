@@ -666,11 +666,42 @@ impl Config {
         Path::new(&output).join(&sanitized)
     }
 
-    pub fn set_status_check_interval(&mut self, interval: u64) {
-        self.status_check_interval = interval;
-        self.update_interval
+    pub fn set_status_check_interval(&mut self, interval: u64) -> Result<(), String> {
+        let interval = interval.max(10);
+        let mut next = self.clone();
+        next.status_check_interval = interval;
+        next.try_save()?;
+        // Existing recorders share this atomic. Publish only after persistence.
+        next.update_interval
             .store(interval, atomic::Ordering::Relaxed);
-        self.save();
+        *self = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod status_check_interval_tests {
+    use super::*;
+
+    #[test]
+    fn only_persisted_intervals_reach_existing_recorders() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let load = || Config::load(&path, directory.path(), directory.path()).unwrap();
+        let mut config = load();
+        let recorder_interval = config.update_interval.clone();
+        for (requested, expected) in [(1, 10), (60, 60)] {
+            config.set_status_check_interval(requested).unwrap();
+            assert_eq!(config.status_check_interval, expected);
+            assert_eq!(recorder_interval.load(atomic::Ordering::Relaxed), expected);
+            assert_eq!(load().status_check_interval, expected);
+        }
+
+        config.config_path = path.join("not-a-directory").to_string_lossy().into_owned();
+        assert!(config.set_status_check_interval(90).is_err());
+        assert_eq!(config.status_check_interval, 60);
+        assert_eq!(recorder_interval.load(atomic::Ordering::Relaxed), 60);
+        assert_eq!(load().status_check_interval, 60);
     }
 }
 

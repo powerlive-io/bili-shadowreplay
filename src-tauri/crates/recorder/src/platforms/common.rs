@@ -21,7 +21,7 @@ use crate::core::{Codec, Format, HlsStream};
 use crate::danmu::DanmuWriter;
 use crate::errors::RecorderError;
 use crate::events::RecorderEvent;
-use crate::startup::RecordingTrace;
+pub use crate::startup::RecordingTrace;
 use crate::traits::RecorderTrait;
 use crate::{RoomInfo, UserInfo};
 use recording_storage::RecordingStorage;
@@ -36,6 +36,38 @@ pub struct RoomPoll {
     pub user: Option<UserInfo>,
     /// Refreshes `platform_live_id` while live, e.g. the platform-side live id.
     pub platform_live_id: Option<String>,
+}
+
+/// A failed status check must not turn a previously live room into an
+/// offline one, or authorize a recording attempt without a fresh stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomAvailability {
+    Idle,
+    PreviouslyLive,
+    Live,
+}
+
+/// Count consecutive recovery attempts without new media, not successful
+/// metadata requests or RecordStart events (both can precede a failed pull).
+#[derive(Default)]
+struct ReconnectBackoff {
+    failures: u8,
+}
+
+impl ReconnectBackoff {
+    fn next_delay(&mut self, has_media: bool, immediate: bool) -> Duration {
+        const FAST_RETRIES: u8 = 2;
+        self.failures = if has_media {
+            0
+        } else {
+            self.failures.saturating_add(1)
+        };
+        match self.failures.saturating_sub(FAST_RETRIES) {
+            0 if immediate => Duration::ZERO,
+            0 => Duration::from_secs(rand::random::<u64>() % 4 + 2),
+            step => Duration::from_secs((u64::from(step) * 5).min(30)),
+        }
+    }
 }
 
 /// How a platform's danmu task is spawned and torn down.
@@ -216,8 +248,8 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
     // ----- shared lifecycle -------------------------------------------------
 
     /// One poll of the room status: store metadata, emit live start/end
-    /// events, and report whether a recording attempt should be made.
-    async fn check_live(&self) -> bool {
+    /// events, and distinguish routine monitoring from live recovery.
+    async fn check_live(&self) -> RoomAvailability {
         let platform = self.platform().as_str();
         let room_id = self.room_id();
         let previous_room = self.room_info().read().await.clone();
@@ -286,14 +318,9 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
 
                 if !poll.live {
                     self.reset_live().await;
-                    return false;
+                    return RoomAvailability::Idle;
                 }
-
-                if !self.should_record().await {
-                    return true;
-                }
-
-                self.poll_stream().await
+                RoomAvailability::Live
             }
             Err(error) => {
                 self.check_status()
@@ -302,12 +329,16 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                     .finish(check_started, Some(error.to_string()));
                 if self.is_throttled(&error) {
                     log::info!("[{platform}][{room_id}] Throttled, backing off");
-                    return false;
+                    return RoomAvailability::Idle;
                 }
                 // The poll failed: the live may have started or ended, keep
                 // the previous status until the next poll.
                 log::warn!("[{platform}][{room_id}] Update room status failed: {error}");
-                pre_live_status
+                if pre_live_status {
+                    RoomAvailability::PreviouslyLive
+                } else {
+                    RoomAvailability::Idle
+                }
             }
         }
     }
@@ -399,11 +430,11 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
     }
 
     /// Set up and run one recording attempt for `live_id` until it ends.
-    async fn start_recording(&self, live_id: &str) -> Result<(), RecorderError> {
-        let platform = self.platform().as_str();
-        let room_id = self.room_id();
-        let trace = RecordingTrace::new(platform, &room_id, live_id);
-
+    async fn start_recording(
+        &self,
+        live_id: &str,
+        trace: &RecordingTrace,
+    ) -> Result<(), RecorderError> {
         // Fail before any setup when there is no stream to record.
         let pull = trace.stage("stream_open", self.open_pull(live_id)).await?;
 
@@ -617,88 +648,106 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
             let room_id = recorder.room_id();
             log::info!("[{platform}][{room_id}] Start running recorder");
 
+            let mut backoff = ReconnectBackoff::default();
             while !recorder.quit().load(Ordering::Relaxed) {
-                if recorder.check_live().await {
-                    // Live status is ok, start recording
-                    let mut restart_immediately = false;
-                    let mut ended_recording = None;
-                    if recorder.should_record().await {
-                        let live_id = recorder.next_live_id().await;
-                        if let Err(error) = recorder.start_recording(&live_id).await {
-                            match &error {
-                                RecorderError::StreamExpired { expire } => {
-                                    // Resume the same recording with a fresh stream.
-                                    recorder.should_continue().store(true, Ordering::Relaxed);
-                                    log::info!(
-                                        "[{platform}][{room_id}][{live_id}] Stream renewal requested: expires_at_unix={expire} remaining_seconds={}",
-                                        expire - Utc::now().timestamp()
-                                    );
+                let availability = recorder.check_live().await;
+                // The in-flight status check covers earlier enables. Subscribe
+                // before reading the flag so an enable cannot race the wait.
+                let mut on_enable = recorder.poll_on_enable().notified();
+                let recovering =
+                    availability != RoomAvailability::Idle && recorder.should_record().await;
+                let (has_media, immediate) = if recovering
+                    && availability == RoomAvailability::Live
+                    && recorder.poll_stream().await
+                    && recorder.should_record().await
+                {
+                    // This attempt already serves any enable during stream discovery.
+                    on_enable = recorder.poll_on_enable().notified();
+                    let live_id = recorder.next_live_id().await;
+                    let trace = RecordingTrace::new(platform, &room_id, &live_id);
+                    let immediate = record_and_finalize(&recorder, &live_id, &trace).await;
+                    (trace.has_media(), immediate)
+                } else {
+                    (false, false)
+                };
+
+                let delay = if recovering && recorder.should_record().await {
+                    backoff.next_delay(has_media, immediate)
+                } else {
+                    backoff = ReconnectBackoff::default();
+                    status_poll_delay(recorder.update_interval().load(Ordering::Relaxed))
+                };
+                if !delay.is_zero() {
+                    let sleep = tokio::time::sleep(delay);
+                    tokio::pin!(sleep);
+                    loop {
+                        tokio::select! {
+                            _ = &mut sleep => break,
+                            _ = on_enable => {
+                                on_enable = recorder.poll_on_enable().notified();
+                                if recorder.should_record().await {
+                                    backoff = ReconnectBackoff::default();
+                                    break;
                                 }
-                                RecorderError::UpdateTimeout
-                                    if recorder.resume_on_update_timeout() =>
-                                {
-                                    // Some platforms briefly stop advancing their HLS
-                                    // playlists (e.g. during ad transitions). Refresh
-                                    // the source but keep the same archive/session.
-                                    recorder.should_continue().store(true, Ordering::Relaxed);
-                                    log::warn!(
-                                        "[{platform}][{room_id}] HLS playlist stalled; resuming the same recording"
-                                    );
-                                }
-                                RecorderError::ResolutionChanged { .. }
-                                    if recorder.retry_immediately_after_resolution_change() =>
-                                {
-                                    // Close this segment and begin another at
-                                    // the new resolution without idle polling.
-                                    restart_immediately = true;
-                                }
-                                _ => {
-                                    log::error!(
-                                        "[{platform}][{room_id}] Update entries error: {error}"
-                                    );
-                                }
+                                // Already disabled again: keep the original deadline.
                             }
                         }
-
-                        // Close the session only when it actually started:
-                        // `live_id` is set right before `RecordStart` and
-                        // cleared again by `reset_recording`, so a failed
-                        // setup emits no `RecordEnd` without its `RecordStart`.
-                        if !recorder.live_id().read().await.is_empty() {
-                            ended_recording = Some(recorder.info().await);
-                        }
                     }
-
-                    recorder.reset_recording().await;
-                    if let Some(mut ended) = ended_recording {
-                        // Keep the ended archive's ID in the event, but publish
-                        // only after the queryable recorder state is reset.
-                        ended.recording = false;
-                        let _ = recorder
-                            .event_channel()
-                            .send(RecorderEvent::RecordEnd { recorder: ended })
-                            .await;
-                    }
-
-                    // An expired stream resumes immediately with a fresh one.
-                    if recorder.should_continue().load(Ordering::Relaxed) || restart_immediately {
-                        continue;
-                    }
-                    // Check status again after a short random delay.
-                    let secs = rand::random::<u64>() % 4 + 2;
-                    tokio::time::sleep(Duration::from_secs(secs)).await;
-                    continue;
                 }
-
-                let interval = recorder.update_interval().load(Ordering::Relaxed);
-                tokio::time::sleep(status_poll_delay(interval)).await;
             }
             log::info!("[{platform}][{room_id}] Recording thread quit.");
         }));
     }
 }
 
-/// Delay before the next poll while the room is not live.
+/// Finish a pull and publish its final state before retrying. Some normal
+/// transitions request an immediate reconnect, possibly to the same archive.
+async fn record_and_finalize(
+    recorder: &impl PlatformApi,
+    live_id: &str,
+    trace: &RecordingTrace,
+) -> bool {
+    let mut immediate = false;
+    if let Err(error) = recorder.start_recording(live_id, trace).await {
+        match &error {
+            RecorderError::StreamExpired { expire } => {
+                recorder.should_continue().store(true, Ordering::Relaxed);
+                log::info!("{trace} Stream renewal requested: expires_at_unix={expire} remaining_seconds={}", expire - Utc::now().timestamp());
+            }
+            RecorderError::UpdateTimeout if recorder.resume_on_update_timeout() => {
+                recorder.should_continue().store(true, Ordering::Relaxed);
+                log::warn!("{trace} HLS playlist stalled; resuming the same recording");
+            }
+            RecorderError::ResolutionChanged { .. }
+                if recorder.retry_immediately_after_resolution_change() =>
+            {
+                immediate = true;
+            }
+            _ => log::error!("{trace} Update entries error: {error}"),
+        }
+    }
+
+    // A failed setup emits no RecordEnd without its RecordStart. Snapshot the
+    // ended archive's ID, but let consumers see the reset state before dispatch.
+    let ended = if recorder.live_id().read().await.is_empty() {
+        None
+    } else {
+        Some(recorder.info().await)
+    };
+    recorder.reset_recording().await;
+    if let Some(mut recorder_info) = ended {
+        recorder_info.recording = false;
+        let _ = recorder
+            .event_channel()
+            .send(RecorderEvent::RecordEnd {
+                recorder: recorder_info,
+            })
+            .await;
+    }
+    immediate || recorder.should_continue().load(Ordering::Relaxed)
+}
+
+/// Delay before the next routine status poll (not an active recovery).
 ///
 /// Room polling hits each platform's public API, so keep a floor even for
 /// small configured intervals to stay under rate limits, and jitter larger
@@ -735,14 +784,22 @@ mod tests {
     use crate::{
         account::Account, events::recorder_event_channel, platforms::PlatformType, Recorder,
     };
-    use std::{path::PathBuf, sync::atomic::AtomicU64};
-    use tokio::sync::RwLock;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicBool, AtomicU64},
+    };
+    use tokio::{
+        sync::{mpsc, RwLock},
+        time::Instant,
+    };
 
-    #[derive(Clone)]
-    struct Metadata(
-        Arc<RwLock<(String, String, Option<UserInfo>)>>,
-        Arc<std::sync::atomic::AtomicBool>,
-    );
+    #[derive(Clone, Default)]
+    struct Metadata {
+        room: Arc<RwLock<(String, String, Option<UserInfo>)>>,
+        fail_status: Arc<AtomicBool>,
+        stream_available: bool,
+        polls: Option<mpsc::UnboundedSender<Instant>>,
+    }
 
     #[async_trait]
     impl RecorderTrait for Recorder<Metadata> {
@@ -752,10 +809,13 @@ mod tests {
     #[async_trait]
     impl PlatformApi for Recorder<Metadata> {
         async fn poll_room(&self) -> Result<RoomPoll, RecorderError> {
-            if self.extra.1.load(Ordering::Relaxed) {
+            if let Some(polls) = &self.extra.polls {
+                polls.send(Instant::now()).unwrap();
+            }
+            if self.extra.fail_status.load(Ordering::Relaxed) {
                 return Err(RecorderError::NoStreamAvailable);
             }
-            let (title, cover, user) = self.extra.0.read().await.clone();
+            let (title, cover, user) = self.extra.room.read().await.clone();
             Ok(RoomPoll {
                 live: true,
                 room_title: title,
@@ -765,7 +825,7 @@ mod tests {
             })
         }
         async fn poll_stream(&self) -> bool {
-            false
+            self.extra.stream_available
         }
         async fn open_pull(&self, _: &str) -> Result<StreamPull, RecorderError> {
             Err(RecorderError::NoStreamAvailable)
@@ -788,10 +848,7 @@ mod tests {
                 tx,
                 Arc::new(AtomicU64::new(30)),
                 true,
-                Metadata(
-                    Arc::new(RwLock::new((String::new(), String::new(), None))),
-                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                ),
+                Metadata::default(),
             );
             let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counter = delivered.clone();
@@ -938,7 +995,11 @@ mod tests {
             ))),
         );
         let enabled: Arc<AtomicBool> = recorder.enabled.clone();
-        let worker = tokio::spawn(async move { recorder.start_recording("live").await });
+        let worker = tokio::spawn(async move {
+            recorder
+                .start_recording("live", &RecordingTrace::new("bilibili", "room", "live"))
+                .await
+        });
         let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
@@ -1002,13 +1063,167 @@ mod tests {
         assert!(!directory.path().join("unused").exists());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn live_room_with_recording_disabled_uses_configured_poll_interval() {
+        let (tx, mut rx) = recorder_event_channel(4);
+        let recorder = Recorder::with_extra(
+            PlatformType::Twitch,
+            "room",
+            &Account::default(),
+            PathBuf::new(),
+            tx,
+            Arc::new(AtomicU64::new(60)),
+            false,
+            Metadata::default(),
+        );
+
+        recorder.run_recording_loop().await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(RecorderEvent::LiveStart { .. })
+        ));
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        assert_eq!(recorder.check_status.read().await.history.len(), 1);
+        // The configured 60 seconds plus at most 4 seconds of jitter.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(recorder.check_status.read().await.history.len(), 2);
+        recorder.stop().await;
+    }
+
+    fn monitored_room(
+        id: &str,
+        enabled: bool,
+        metadata: Metadata,
+    ) -> (Recorder<Metadata>, mpsc::UnboundedReceiver<Instant>) {
+        let (polls, times) = mpsc::unbounded_channel();
+        let recorder = Recorder::with_extra(
+            PlatformType::Twitch,
+            id,
+            &Account::default(),
+            PathBuf::new(),
+            recorder_event_channel(4).0,
+            Arc::new(AtomicU64::new(60)),
+            enabled,
+            Metadata {
+                polls: Some(polls),
+                ..metadata
+            },
+        );
+        (recorder, times)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enabling_only_wakes_the_target_room_once() {
+        let (target, mut polls) = monitored_room(
+            "target",
+            false,
+            Metadata {
+                stream_available: true,
+                ..Default::default()
+            },
+        );
+        let (other, mut other_polls) = monitored_room("other", false, Metadata::default());
+        target.run_recording_loop().await;
+        other.run_recording_loop().await;
+        polls.recv().await.unwrap();
+        other_polls.recv().await.unwrap();
+        // A cancelled enable must neither poll early nor lose the next edge.
+        target.enable().await;
+        target.disable().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(polls.try_recv().is_err());
+        let enabled_at = Instant::now();
+        target.enable().await;
+        assert_eq!(polls.recv().await.unwrap(), enabled_at);
+        assert!(
+            target.pre_live_id.read().await.is_some(),
+            "pull was attempted"
+        );
+        target.enable().await; // Already enabled; not another request.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(polls.try_recv().is_err());
+        assert!(other_polls.try_recv().is_err());
+        target.stop().await;
+        other.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enable_during_the_first_poll_uses_its_result_without_polling_twice() {
+        let metadata = Metadata {
+            stream_available: true,
+            ..Default::default()
+        };
+        let in_flight = metadata.room.write().await;
+        let (recorder, mut polls) = monitored_room("new-room", false, metadata.clone());
+        recorder.run_recording_loop().await;
+        polls.recv().await.unwrap();
+        recorder.enable().await;
+        drop(in_flight);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(
+            recorder.pre_live_id.read().await.is_some(),
+            "pull was attempted"
+        );
+        assert!(polls.try_recv().is_err());
+        recorder.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn known_live_failures_back_off_even_when_room_metadata_requests_succeed() {
+        // Failure in poll_room, poll_stream, or open_pull must use the same policy.
+        for (status_error, stream_available) in [(true, false), (false, false), (false, true)] {
+            let (recorder, mut polls) = monitored_room(
+                "room",
+                true,
+                Metadata {
+                    fail_status: Arc::new(AtomicBool::new(status_error)),
+                    stream_available,
+                    ..Default::default()
+                },
+            );
+            recorder.room_info.write().await.status = true;
+            recorder.run_recording_loop().await;
+            let mut previous = polls.recv().await.unwrap();
+            let ramp = [5, 10, 15, 20, 25, 30, 30];
+            for expected in [2..=5, 2..=5].into_iter().chain(ramp.map(|s| s..=s)) {
+                let next = polls.recv().await.unwrap();
+                let seconds = (next - previous).as_secs();
+                assert!(
+                    expected.contains(&seconds),
+                    "waited {seconds}s, expected {expected:?}"
+                );
+                previous = next;
+            }
+            // A fresh user request need not wait out the previous failure streak.
+            let now = Instant::now();
+            recorder.disable().await;
+            recorder.enable().await;
+            assert_eq!(polls.recv().await.unwrap(), now);
+            assert!((2..=5).contains(&(polls.recv().await.unwrap() - now).as_secs()));
+            recorder.stop().await;
+        }
+    }
+
+    #[test]
+    fn renewal_is_immediate_unless_repeated_attempts_make_no_media_progress() {
+        let mut backoff = ReconnectBackoff::default();
+        for seconds in [0, 0, 5, 10] {
+            assert_eq!(
+                backoff.next_delay(false, true),
+                Duration::from_secs(seconds)
+            );
+        }
+        assert_eq!(backoff.next_delay(true, true), Duration::ZERO);
+        assert!((2..=5).contains(&backoff.next_delay(false, false).as_secs()));
+    }
+
     #[tokio::test]
     async fn metadata_changes_notify_after_state_is_queryable_without_live_transition() {
         let (tx, mut rx) = recorder_event_channel(4);
-        let metadata = Metadata(
-            Arc::new(RwLock::new(("title".into(), "cover".into(), None))),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
+        let metadata = Metadata {
+            room: Arc::new(RwLock::new(("title".into(), "cover".into(), None))),
+            ..Default::default()
+        };
         let recorder = Recorder::with_extra(
             PlatformType::Twitch,
             "room",
@@ -1029,7 +1244,7 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(20), rx.recv())
             .await
             .is_err());
-        *metadata.0.write().await = ("new title".into(), "new cover".into(), None);
+        *metadata.room.write().await = ("new title".into(), "new cover".into(), None);
         recorder.check_live().await;
         assert!(matches!(
             rx.recv().await,
@@ -1039,7 +1254,7 @@ mod tests {
         assert!(info.room_info.status);
         assert_eq!(info.room_info.room_title, "new title");
         assert_eq!(info.room_info.room_cover, "new cover");
-        metadata.0.write().await.2 = Some(UserInfo {
+        metadata.room.write().await.2 = Some(UserInfo {
             user_id: "user".into(),
             user_name: "new name".into(),
             user_avatar: "new avatar".into(),
@@ -1056,7 +1271,7 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(20), rx.recv())
             .await
             .is_err());
-        metadata.0.write().await.2 = None;
+        metadata.room.write().await.2 = None;
         recorder.check_live().await;
         assert!(tokio::time::timeout(Duration::from_millis(20), rx.recv())
             .await
@@ -1067,10 +1282,10 @@ mod tests {
     #[tokio::test]
     async fn room_checks_report_failures_keep_cached_metadata_and_recover() {
         let (tx, _rx) = recorder_event_channel(4);
-        let metadata = Metadata(
-            Arc::new(RwLock::new(("latest title".into(), "cover".into(), None))),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
+        let metadata = Metadata {
+            room: Arc::new(RwLock::new(("latest title".into(), "cover".into(), None))),
+            ..Default::default()
+        };
         let recorder = Recorder::with_extra(
             PlatformType::Twitch,
             "room",
@@ -1082,7 +1297,7 @@ mod tests {
             metadata.clone(),
         );
         assert!(recorder.check_status.read().await.checked_at.is_none());
-        assert!(recorder.check_live().await);
+        assert_eq!(recorder.check_live().await, RoomAvailability::Live);
         let success = recorder.check_status.read().await.clone();
         assert!(success.checked_at.is_some());
         assert_eq!(success.last_success_at, success.checked_at);
@@ -1091,9 +1306,12 @@ mod tests {
         assert!(success.error.is_none());
         assert_eq!(success.history.len(), 1);
 
-        metadata.1.store(true, Ordering::Relaxed);
-        metadata.0.write().await.0 = "unavailable title".into();
-        assert!(recorder.check_live().await);
+        metadata.fail_status.store(true, Ordering::Relaxed);
+        metadata.room.write().await.0 = "unavailable title".into();
+        assert_eq!(
+            recorder.check_live().await,
+            RoomAvailability::PreviouslyLive
+        );
         let failed = recorder.check_status.read().await.clone();
         assert!(failed.error.is_some());
         assert!(!failed.checking);
@@ -1102,8 +1320,8 @@ mod tests {
         assert!(failed.history.back().unwrap().error.is_some());
         assert_eq!(recorder.info().await.room_info.room_title, "latest title");
 
-        metadata.1.store(false, Ordering::Relaxed);
-        assert!(recorder.check_live().await);
+        metadata.fail_status.store(false, Ordering::Relaxed);
+        assert_eq!(recorder.check_live().await, RoomAvailability::Live);
         let recovered = recorder.check_status.read().await.clone();
         assert!(recovered.error.is_none());
         assert_eq!(recovered.last_success_at, recovered.checked_at);

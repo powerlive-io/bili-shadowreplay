@@ -10,7 +10,7 @@ use std::{
 };
 
 #[derive(Clone)]
-pub(crate) struct RecordingTrace(Arc<Attempt>);
+pub struct RecordingTrace(Arc<Attempt>);
 
 struct Attempt {
     platform: String,
@@ -32,7 +32,7 @@ impl fmt::Display for RecordingTrace {
 }
 
 impl RecordingTrace {
-    pub(crate) fn new(platform: &str, room: &str, live: &str) -> Self {
+    pub fn new(platform: &str, room: &str, live: &str) -> Self {
         let trace = Self(Arc::new(Attempt {
             platform: platform.into(),
             room: room.into(),

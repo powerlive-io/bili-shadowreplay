@@ -213,6 +213,9 @@
 
   let setting_model = $state<Config | null>(null);
   let configError = $state("");
+  let intervalDraft = $derived(setting_model?.status_check_interval);
+  let intervalSaving = $state(false);
+  let intervalError = $state("");
   let show_clip_name_help = $state(false);
   let whisperModelDraft = $derived(setting_model?.whisper_model ?? "");
   let whisperModelSaving = $state(false);
@@ -411,12 +414,27 @@
   }
 
   async function update_status_check_interval() {
-    if (setting_model.status_check_interval < 10) {
-      setting_model.status_check_interval = 10; // 最小值为10秒
+    const config = setting_model;
+    if (!config || intervalSaving) return;
+    intervalError = "";
+    if (intervalDraft == null || !Number.isSafeInteger(intervalDraft)) {
+      intervalDraft = config.status_check_interval;
+      intervalError = "检查间隔未保存：请输入整数秒数。";
+      return;
     }
-    await invoke("update_status_check_interval", {
-      interval: setting_model.status_check_interval,
-    });
+    const interval = Math.max(10, intervalDraft);
+    intervalDraft = interval;
+    if (interval === config.status_check_interval) return;
+    intervalSaving = true;
+    try {
+      await invoke("update_status_check_interval", { interval });
+      config.status_check_interval = interval;
+    } catch (error) {
+      intervalDraft = config.status_check_interval;
+      intervalError = `检查间隔未保存：${error}`;
+    } finally {
+      intervalSaving = false;
+    }
   }
 
   async function update_webhook_url() {
@@ -642,18 +660,23 @@
                       直播间状态检查间隔
                     </h3>
                     <p class="ui-hint mt-0.5">
-                      设置直播间状态检查的时间间隔，单位为秒，过于频繁可能会触发风控
+                      未开播或关闭自动录制时，两次检查之间的等待秒数。录制中断时会先快速重试。
                     </p>
                   </div>
                   <div class="flex items-center space-x-2">
                     <input
                       type="number"
                       class="ui-input w-24"
-                      bind:value={setting_model.status_check_interval}
+                      aria-label="直播间状态检查间隔（秒）"
+                      min="10"
+                      step="1"
+                      disabled={intervalSaving}
+                      bind:value={intervalDraft}
                       onblur={update_status_check_interval}
                     />
                   </div>
                 </div>
+                {#if intervalError}<p role="alert" class="mt-1 text-xs text-danger-fg">{intervalError}</p>{/if}
               </div>
               <div class="px-4 py-3" data-setting="webhook">
                 <div class="flex items-center justify-between gap-6">

@@ -67,6 +67,7 @@ async function page(t, { endpoint, desktop = false, offline = false } = {}) {
       return config;
     }
     if (name === "get_mcp_server_status") return { enabled: false, running: false, port: 23456, url: "http://127.0.0.1:23456/mcp" };
+    if (name === "update_status_check_interval") config.status_check_interval = args.interval;
     if (name === "update_whisper_model") config.whisper_model = args.whisperModel;
     if (name === "get_powerlive_status") return { logged_in: false, pending: false };
   }
@@ -154,6 +155,31 @@ for (const endpoint of ["http://localhost:4321", "https://bsr.example/base/"]) {
     assert.equal(config.whisper_model, "/models/test.bin");
   });
 }
+
+test("a failed poll interval save shows the error and restores the last saved value", async t => {
+  const { w, config, row } = await page(t, { endpoint: "http://localhost:4321" });
+  const setting = row("status-check-interval");
+  const input = setting.querySelector("input");
+  const edit = async value => {
+    input.value = value;
+    input.dispatchEvent(new w.Event("input", { bubbles: true }));
+    input.dispatchEvent(new w.Event("blur"));
+    await settle();
+  };
+  await edit("60");
+  assert.equal(config.status_check_interval, 60);
+  const fetch = w.fetch;
+  w.fetch = async () => ({ ok: true, json: async () => ({ code: 1, message: "disk full", data: null }) });
+  await edit("90");
+  assert.match(setting.querySelector('[role="alert"]').textContent, /未保存.*disk full/s);
+  assert.equal(input.value, "60");
+  assert.equal(input.disabled, false);
+  w.fetch = fetch;
+  await edit("2");
+  assert.equal(config.status_check_interval, 10);
+  assert.equal(input.value, "10");
+  assert.equal(setting.querySelector('[role="alert"]'), null);
+});
 
 test("an unreachable API leaves connection settings available without editable server defaults", async t => {
   const endpoint = "http://localhost:4321";

@@ -207,7 +207,7 @@ impl PlatformApi for BiliRecorder {
                 }
 
                 // Keep recording with the cached stream until it expires.
-                true
+                self.extra.live_stream.read().await.is_some()
             }
         }
     }
@@ -485,8 +485,10 @@ mod tests {
         recorder.reset_recording().await;
 
         // A failed restart must not expose the previous segment as the current recording.
+        let live_id = "failed-segment";
+        let trace = crate::startup::RecordingTrace::new("bilibili", &recorder.room_id, live_id);
         assert!(matches!(
-            recorder.start_recording("failed-segment").await,
+            recorder.start_recording(live_id, &trace).await,
             Err(RecorderError::NoStreamAvailable)
         ));
         assert!(recorder.info().await.live_id.is_empty());
