@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
@@ -176,10 +176,17 @@ impl BiliStream {
         format: Format,
         codec: Codec,
         base_url: &str,
-        url_info: Vec<UrlInfo>,
+        mut url_info: Vec<UrlInfo>,
         drm: bool,
         master_url: Option<String>,
     ) -> BiliStream {
+        // Keep the first signed URL for each CDN, before either HEAD ranking or GET.
+        let mut hosts = HashSet::new();
+        url_info.retain(|info| {
+            Url::parse(&info.host).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https") && hosts.insert(url.origin())
+            })
+        });
         BiliStream {
             format,
             codec,
@@ -940,7 +947,7 @@ pub fn parse_stream_info_response(
         .collect::<Vec<UrlInfo>>();
 
     let drm = codec_info["drm"].as_bool().unwrap_or(false);
-    let base_url = codec_info["base_url"].as_str().unwrap_or("").to_string();
+    let base_url = codec_info["base_url"].as_str().unwrap_or("");
     let master_url = format_info["master_url"].as_str().map(|s| s.to_string());
     let codec = codec_info["codec_name"].as_str().unwrap_or("");
     let codec = match codec {
@@ -953,14 +960,9 @@ pub fn parse_stream_info_response(
         }
     };
 
-    Ok(BiliStream {
-        format,
-        codec,
-        base_url,
-        url_info,
-        drm,
-        master_url,
-    })
+    Ok(BiliStream::new(
+        format, codec, base_url, url_info, drm, master_url,
+    ))
 }
 
 // Method from js code
@@ -1429,6 +1431,24 @@ mod cdn_head_tests {
             .iter()
             .map(|info| info.extra.trim_start_matches("node="))
             .collect()
+    }
+
+    #[test]
+    fn keeps_first_signed_url_per_cdn_origin_before_ranking() {
+        let stream = BiliStream::new(
+            Format::TS,
+            Codec::Avc,
+            "/live.m3u8?",
+            vec![
+                info("https://a.example:443", "a"),
+                info("https://b.example", "b"),
+                info("https://A.example/", "duplicate"),
+                info("https://a.example:8443", "other-port"),
+            ],
+            false,
+            None,
+        );
+        assert_eq!(nodes(&stream.url_info), ["a", "b", "other-port"]);
     }
 
     #[tokio::test]

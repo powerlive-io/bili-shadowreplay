@@ -90,6 +90,8 @@ pub struct DanmuConfig {
 pub enum StreamPull {
     Hls {
         stream: Arc<HlsStream>,
+        /// Ordered mirrors of the same rendition, used only to open the first playlist.
+        fallbacks: Vec<Arc<HlsStream>>,
         cookies: Option<String>,
         variant_selection: HlsVariantSelection,
     },
@@ -161,6 +163,7 @@ impl StreamPull {
             .with_expire(expire);
         Ok(Self::Hls {
             stream: Arc::new(stream),
+            fallbacks: Vec::new(),
             cookies,
             variant_selection,
         })
@@ -494,6 +497,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
         match pull {
             StreamPull::Hls {
                 stream,
+                fallbacks,
                 cookies,
                 variant_selection,
             } => {
@@ -514,7 +518,9 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                     )
                     .await?;
 
-                trace.stage("media_pull", hls_recorder.start()).await
+                trace
+                    .stage("media_pull", hls_recorder.start_with_fallbacks(fallbacks))
+                    .await
             }
             StreamPull::Flv {
                 url,
@@ -942,6 +948,7 @@ mod tests {
         async fn open_pull(&self, _: &str) -> Result<StreamPull, RecorderError> {
             Ok(StreamPull::Hls {
                 stream: self.extra.0.clone(),
+                fallbacks: Vec::new(),
                 cookies: None,
                 variant_selection: HlsVariantSelection::First,
             })

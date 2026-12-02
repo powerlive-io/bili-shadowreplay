@@ -27,6 +27,7 @@ use ffmpeg_utils::{
 
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(20);
 const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+const CDN_OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const PLAYLIST_FILE_NAME: &str = "playlist.m3u8";
 const DOWNLOAD_RETRY: u32 = 3;
 /// Upper bound on the ad windows remembered across playlist reloads.
@@ -510,8 +511,62 @@ impl HlsRecorder {
     ///
     /// This will start the recorder and update the entries periodically.
     pub async fn start(&self) -> Result<(), RecorderError> {
+        self.record(None).await
+    }
+
+    pub(crate) async fn start_with_fallbacks(
+        mut self,
+        fallbacks: Vec<Arc<HlsStream>>,
+    ) -> Result<(), RecorderError> {
+        if fallbacks.is_empty() {
+            return self.start().await;
+        }
+
+        let mut remaining = fallbacks.into_iter();
         while self.enabled.load(Ordering::Relaxed) {
-            let result = self.update_entries().await;
+            let error = match tokio::time::timeout(CDN_OPEN_TIMEOUT, self.query_media_playlist())
+                .await
+            {
+                Ok(Ok(playlist)) => {
+                    // Time spent opening rejected mirrors is not a stall on the winner.
+                    self.updated_at
+                        .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+                    log::info!("{} Opened HLS playlist on {}", self.trace, self.stream.host);
+                    return self.record(Some(playlist)).await;
+                }
+                Ok(Err(
+                    error @ (RecorderError::InvalidResponseStatus { .. }
+                    | RecorderError::ClientError(_)),
+                )) => error,
+                Ok(Err(RecorderError::M3u8ParseFailed { .. })) => RecorderError::M3u8ParseFailed {
+                    // An error page can echo the signed URL; don't log its body here.
+                    content: "CDN did not return a usable HLS playlist".into(),
+                },
+                Ok(Err(other)) => return Err(other),
+                Err(_) => {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "CDN playlist timed out")
+                        .into()
+                }
+            };
+            log::warn!(
+                "{} Cannot open HLS playlist on {}: {error}",
+                self.trace,
+                self.stream.host
+            );
+            let Some(next) = remaining.next() else {
+                return Err(error);
+            };
+            self.stream = next;
+        }
+        Ok(())
+    }
+
+    async fn record(&self, mut first_playlist: Option<MediaPlaylist>) -> Result<(), RecorderError> {
+        while self.enabled.load(Ordering::Relaxed) {
+            let result = match first_playlist.take() {
+                Some(playlist) => self.record_media_playlist(playlist).await,
+                None => self.update_entries().await,
+            };
             if let Err(e) = result {
                 match e {
                     RecorderError::ResolutionChanged { .. } => {
@@ -559,8 +614,16 @@ impl HlsRecorder {
             .get(url)
             .headers(self.headers.clone())
             .send()
-            .await?;
-        let bytes = response.bytes().await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(RecorderError::InvalidResponseStatus { status });
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         self.observe_ad_ranges(&bytes).await?;
         let (_, playlist) =
             m3u8_rs::parse_playlist(&bytes).map_err(|_| RecorderError::M3u8ParseFailed {
@@ -1057,11 +1120,16 @@ impl HlsRecorder {
     }
 
     async fn update_entries(&self) -> Result<(), RecorderError> {
+        let playlist = self.query_media_playlist().await?;
+        self.record_media_playlist(playlist).await
+    }
+
+    async fn record_media_playlist(&self, playlist: MediaPlaylist) -> Result<(), RecorderError> {
         let mut duration_delta = 0.0;
         let mut size_delta = 0;
         let mut updated = false;
         let result = self
-            .update_entries_pass(&mut duration_delta, &mut size_delta, &mut updated)
+            .update_entries_pass(playlist, &mut duration_delta, &mut size_delta, &mut updated)
             .await;
         // Segments are already in the playlist before a later download, probe,
         // or resolution change can fail the pass. RecordEnd removes an archive
@@ -1081,11 +1149,11 @@ impl HlsRecorder {
 
     async fn update_entries_pass(
         &self,
+        media_playlist: MediaPlaylist,
         duration_delta: &mut f64,
         size_delta: &mut u64,
         updated: &mut bool,
     ) -> Result<(), RecorderError> {
-        let media_playlist = self.query_media_playlist().await?;
         let selected_stream = self
             .selected_stream
             .read()

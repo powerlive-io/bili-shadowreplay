@@ -216,24 +216,25 @@ impl PlatformApi for BiliRecorder {
         let Some(current_stream) = self.extra.live_stream.read().await.clone() else {
             return Err(RecorderError::NoStreamAvailable);
         };
-        let Some(first_url_info) = current_stream.url_info.first() else {
-            return Err(RecorderError::NoStreamAvailable);
-        };
+        let mut nodes = current_stream.url_info.into_iter().map(|info| {
+            let expire = info.get_expire();
+            Arc::new(HlsStream::new(
+                live_id.to_string(),
+                info.host,
+                current_stream.base_url.clone(),
+                info.extra,
+                current_stream.format.clone(),
+                current_stream.codec.clone(),
+                expire,
+            ))
+        });
+        let stream = nodes.next().ok_or(RecorderError::NoStreamAvailable)?;
+        let fallbacks = nodes.collect();
 
-        let format = current_stream.format.clone();
-        let stream = Arc::new(HlsStream::new(
-            live_id.to_string(),
-            first_url_info.host.clone(),
-            current_stream.base_url.clone(),
-            first_url_info.extra.clone(),
-            format.clone(),
-            current_stream.codec,
-            first_url_info.get_expire(),
-        ));
-
-        *self.extra.previous_pull_format.write().await = Some(format);
+        *self.extra.previous_pull_format.write().await = Some(current_stream.format);
         Ok(StreamPull::Hls {
             stream,
+            fallbacks,
             cookies: None,
             variant_selection: HlsVariantSelection::First,
         })
@@ -288,6 +289,8 @@ mod tests {
     use crate::danmu::DanmuWriter;
     use crate::events::RecorderEvent;
     use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
+    use wiremock::{matchers::method, Mock, MockServer, Request, ResponseTemplate};
 
     struct UnusedUserInfoCache;
 
@@ -385,6 +388,147 @@ mod tests {
             Some(format)
         );
         recorder
+    }
+
+    async fn cdn(
+        name: &'static str,
+        requests: &Arc<Mutex<Vec<String>>>,
+        respond: impl Fn(&Request) -> ResponseTemplate + Send + Sync + 'static,
+    ) -> MockServer {
+        let server = MockServer::start().await;
+        let requests = requests.clone();
+        Mock::given(method("GET"))
+            .respond_with(move |req: &Request| {
+                requests.lock().unwrap().push(format!(
+                    "{name} {}?{}",
+                    req.url.path(),
+                    req.url.query().unwrap_or_default()
+                ));
+                respond(req)
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn record_from_cdns(
+        directory: &tempfile::TempDir,
+        nodes: &[(&MockServer, &str)],
+    ) -> Result<(), RecorderError> {
+        let (tx, _rx) = broadcast::channel(10);
+        let recorder = BiliRecorder::new(
+            "room",
+            &Account::default(),
+            recording_storage::RecordingStore::local(directory.path()),
+            tx,
+            Arc::new(AtomicU64::new(30)),
+            true,
+            Arc::new(UnusedUserInfoCache),
+        )?;
+        *recorder.extra.live_stream.write().await = Some(BiliStream::new(
+            Format::TS,
+            Codec::Avc,
+            "/live.m3u8?",
+            nodes
+                .iter()
+                .map(|(server, extra)| api::UrlInfo {
+                    host: server.uri(),
+                    extra: extra.to_string(),
+                })
+                .collect(),
+            false,
+            None,
+        ));
+        recorder
+            .recording_storage("live")
+            .await?
+            .write("cover.jpg", b"cover")
+            .await?;
+        let trace = crate::startup::RecordingTrace::new("bilibili", "room", "live");
+        recorder.start_recording("live", &trace).await
+    }
+
+    #[tokio::test]
+    async fn cdn_retry_records_first_valid_playlist_and_stays_on_its_node() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n\
+                        #EXTINF:0.4,\nfirst.ts\n";
+        // Even a parseable body is not a successful GET if the CDN returns 403.
+        let a = cdn("A", &requests, move |_| {
+            ResponseTemplate::new(403).set_body_string(playlist)
+        })
+        .await;
+        let opened = std::sync::atomic::AtomicBool::new(false);
+        let b = cdn("B", &requests, move |req| match req.url.path() {
+            "/live.m3u8" if !opened.swap(true, Ordering::Relaxed) => {
+                ResponseTemplate::new(200).set_body_string(playlist)
+            }
+            "/first.ts" => ResponseTemplate::new(200)
+                .set_body_bytes(include_bytes!("../../tests/fixtures/probe-h264.ts").as_slice()),
+            _ => ResponseTemplate::new(410),
+        })
+        .await;
+        let c = cdn("C", &requests, |_| ResponseTemplate::new(503)).await;
+        let directory = tempfile::tempdir().unwrap();
+
+        let result = record_from_cdns(
+            &directory,
+            &[(&a, "n=1"), (&a, "n=2"), (&b, "n=3"), (&c, "n=4")],
+        )
+        .await;
+
+        // The later 410 is a normal recording failure, not a reason to restart
+        // selection. The winning playlist was consumed without another GET.
+        assert!(
+            matches!(result, Err(RecorderError::InvalidResponseStatus { status }) if status.as_u16() == 410)
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                "A /live.m3u8?n=1",
+                "B /live.m3u8?n=3",
+                "B /first.ts?n=3",
+                "B /live.m3u8?n=3"
+            ]
+        );
+        assert_eq!(
+            std::fs::read(directory.path().join("bilibili/room/live/segment-1.ts")).unwrap(),
+            include_bytes!("../../tests/fixtures/probe-h264.ts").as_slice(),
+        );
+    }
+
+    #[tokio::test]
+    async fn cdn_retry_exhausts_distinct_nodes_in_order() {
+        use std::time::Duration;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let a = cdn("A", &requests, |_| {
+            ResponseTemplate::new(200).set_body_string("not HLS")
+        })
+        .await;
+        let b = cdn("B", &requests, |_| {
+            ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
+        })
+        .await;
+        let c = cdn("C", &requests, |_| ResponseTemplate::new(403)).await;
+        let directory = tempfile::tempdir().unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            record_from_cdns(
+                &directory,
+                &[(&a, "n=1"), (&b, "n=2"), (&a, "n=3"), (&c, "n=4")],
+            ),
+        )
+        .await
+        .expect("a stalled CDN must not block the remaining nodes");
+
+        assert!(
+            matches!(result, Err(RecorderError::InvalidResponseStatus { status }) if status.as_u16() == 403)
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            ["A /live.m3u8?n=1", "B /live.m3u8?n=2", "C /live.m3u8?n=4"]
+        );
     }
 
     #[tokio::test]
