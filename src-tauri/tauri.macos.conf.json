@@ -3,7 +3,7 @@
     "macOS": {
       "minimumSystemVersion": "15.8.1",
       "signingIdentity": "-",
-      "entitlements": "Entitlements.plist",
+      "entitlements": "target/ffmpeg-runtime.entitlements.plist",
       "files": {
         "Frameworks": "./target/ffmpeg-runtime"
       }

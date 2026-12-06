@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { prepareMacosBundleSigning } from "./macos-bundle-signing.mjs";
 import { assertMacosDeployment } from "./macos-deployment.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -82,7 +83,7 @@ if (process.argv[2] === "--verify") {
   };
   assertArchitecture(executable);
   assertMacosDeployment(run("otool", ["-l", executable]), minimum, executable);
-  const destination = runtimeFlag >= 0 ? path.resolve(process.argv[runtimeFlag + 1]) : path.join(nativeRoot, "target/ffmpeg-runtime");
+  const destination = runtimeFlag >= 0 ? path.resolve(process.argv[runtimeFlag + 1]) : path.resolve(nativeRoot, config.bundle.macOS.files.Frameworks);
   const temporary = fs.mkdtempSync(destination + ".");
   const libraries = new Map();
   const names = new Map();
@@ -142,6 +143,8 @@ if (process.argv[2] === "--verify") {
     if (!run("nm", ["-gU", moltenSource]).includes("_vkExportMetalObjectsEXT")) throw new Error("MoltenVK must export VK_EXT_metal_objects");
     if (names.has("libvulkan.dylib")) throw new Error("Executable already links a competing Vulkan loader");
     libraries.set(moltenSource, { name: "libvulkan.dylib", links: collect(moltenSource) });
+    const entitlements = path.join(temporary, "Entitlements.plist");
+    const identity = prepareMacosBundleSigning(config.bundle.macOS, entitlements);
     for (const [source, { name: libraryName, links }] of libraries) {
       const copy = path.join(temporary, libraryName);
       fs.copyFileSync(source, copy);
@@ -151,9 +154,10 @@ if (process.argv[2] === "--verify") {
       const changes = ["-id", `${libraryName === "libvulkan.dylib" ? "@rpath" : "@loader_path"}/${libraryName}`];
       for (const { dependency, name } of links) changes.push("-change", dependency, `@loader_path/${name}`);
       run("install_name_tool", [...changes, copy]);
-      const identity = process.env.APPLE_SIGNING_IDENTITY || config.bundle.macOS.signingIdentity || "-";
       run("codesign", ["--force", "--sign", identity, copy]);
     }
+    // The plist is an input to Tauri's app signer, not a library in Frameworks.
+    fs.renameSync(entitlements, `${destination}.entitlements.plist`);
     fs.rmSync(destination, { recursive: true, force: true });
     fs.renameSync(temporary, destination);
     for (const { dependency, name } of executableLinks) run("install_name_tool", ["-change", dependency, `@executable_path/../Frameworks/${name}`, executable]);

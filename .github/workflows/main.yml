@@ -293,10 +293,14 @@ jobs:
         if: runner.os == 'macOS'
         env:
           RUST_TARGET: ${{ matrix.target }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           app="src-tauri/target/$RUST_TARGET/release/bundle/macos/bili-shadowreplay.app"
           node scripts/bundle-macos-ffmpeg.mjs --verify "$app"
-          codesign --verify --deep --strict --verbose=2 "$app"
+          # A valid seal alone does not mean dyld can load the signed libraries.
+          requirement="anchor apple generic and certificate leaf[subject.OU] = \"$APPLE_TEAM_ID\""
+          requirement+=' and ! (entitlement["com.apple.security.cs.disable-library-validation"] exists)'
+          codesign --verify --deep --strict --verbose=2 -R="$requirement" "$app" "$app"/Contents/Frameworks/*.dylib
           xcrun stapler validate "$app"
           spctl --assess --type execute --verbose=4 "$app"
 
