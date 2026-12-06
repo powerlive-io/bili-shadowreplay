@@ -49,6 +49,8 @@
     setDanmuOffset(offset: number): void;
     sendDanmaku(message: string): Promise<void>;
     exportDanmu(ass: boolean): Promise<void>;
+    canSaveScreenshot(): boolean;
+    saveScreenshot(): Promise<void>;
     seekLive(): void;
   }
 
@@ -774,6 +776,7 @@
         onAddRange={addRangeAtCurrentTime}
         onAddMarker={addMarkerAtCurrentTime}
         onTogglePlayback={() => player?.togglePlayback()}
+        onSaveScreenshot={player?.canSaveScreenshot() ? player.saveScreenshot : undefined}
         onSeekLive={() => player?.seekLive()}
         onVolumeChange={(value) => player?.setVolume(value)}
         onToggleMute={() => player?.toggleMute()}

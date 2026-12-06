@@ -309,15 +309,20 @@
         }
       }
     } catch (error) {
+      if (token !== backgroundToken) return;
       if (restoring) {
         alert("封面工程的背景损坏，未更改草稿");
         close();
         return;
       }
       log.error("Failed to load the cover background:", String(error));
+      if (kind === "upload") alert("无法读取这张图片，请重新选择 PNG 或 JPEG 图片");
       if (src === originalCover) originalFailed = true;
       // Fall back to a frame; a video still loading picks one when ready.
-      if (token === backgroundToken && !hasBackground && videoReady) seekFrame(defaultFrameTime());
+      if (!hasBackground) {
+        backgroundChosen = false;
+        if (videoReady) seekFrame(defaultFrameTime());
+      }
     }
   }
 
@@ -337,8 +342,8 @@
   function handleVideoLoaded() {
     videoReady = true;
     duration = videoElement.duration;
-    // Not while the cover is still loading: it would cancel that load.
-    if (!hasBackground && (!originalCover || originalFailed)) seekFrame(defaultFrameTime());
+    // A late video must not replace a screenshot the user is still loading.
+    if (!backgroundChosen && !hasBackground && (!originalCover || originalFailed)) seekFrame(defaultFrameTime());
   }
 
   // Resolves the seek a save may be waiting for.
@@ -1147,6 +1152,7 @@
             <button
               type="button"
               class="ui-btn ui-btn-sm {backgroundKind === 'upload' ? 'ui-btn-active' : ''}"
+              title="上传录播截图或其他图片作为封面背景"
               onclick={() => fileInput.click()}
             >
               <ImageUp class="h-3.5 w-3.5" />
