@@ -38,7 +38,9 @@ Intel 和 Apple Silicon 发布任务还需要以下 Actions Secrets。这些凭�
 | `APPLE_PASSWORD` | 该账号的 App 专用密码，不是登录密码 |
 | `APPLE_TEAM_ID` | 证书所属开发团队的 Team ID |
 
-发布时 runner 将证书导入临时钥匙串，使用同一身份签署内置动态库和应用。Tauri 提交应用公证并装订票据后，工作流会检查应用签名、票据和 Gatekeeper 评估结果。本地未指定发布身份时仍使用临时签名。
+发布时 runner 将证书导入临时钥匙串，使用同一身份签署内置动态库和应用。Tauri 提交应用公证并装订票据后，工作流会检查主程序和每个内置动态库是否属于预期的 Team ID、是否保留库校验，并验证票据和 Gatekeeper 评估结果。
+
+本地未指定身份时使用 ad-hoc 签名。它没有 Team ID，因此打包钩子只为这种本机测试包增加库校验例外；Hardened Runtime 仍然开启。Developer ID 构建使用原始发布权限，不继承该例外。不要将 ad-hoc 包作为正式安装包分发。
 
 ## 发布流程
 

@@ -5,22 +5,44 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { prepareMacosBundleSigning } from "./macos-bundle-signing.mjs";
 import { assertMacosDeployment, macosMinimumVersions } from "./macos-deployment.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const hook = path.join(repository, "scripts/bundle-macos-ffmpeg.mjs");
-const releaseMinimum = JSON.parse(fs.readFileSync(path.join(repository, "src-tauri/tauri.macos.conf.json"), "utf8")).bundle.macOS.minimumSystemVersion;
+const macOS = JSON.parse(fs.readFileSync(path.join(repository, "src-tauri/tauri.macos.conf.json"), "utf8")).bundle.macOS;
+const releaseMinimum = macOS.minimumSystemVersion;
 const run = (command, args, options = {}) => execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...options });
 
-test("macOS native FFmpeg dependencies relocate, survive repeated bundling and pass signature validation", { skip: process.platform !== "darwin" }, () => {
+test("switching from ad-hoc to Developer ID signing restores the release entitlements", { skip: process.platform !== "darwin" }, () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bsr-entitlements-"));
+  try {
+    const plist = path.join(directory, "Entitlements.plist");
+    const release = fs.readFileSync(path.join(repository, "src-tauri/Entitlements.plist"));
+    const developerID = "Developer ID Application: Test (TESTTEAMID)";
+    const override = { TAURI_CONFIG: JSON.stringify({ bundle: { macOS: { signingIdentity: developerID } } }) };
+    assert.equal(prepareMacosBundleSigning(macOS, plist, { ...override, APPLE_SIGNING_IDENTITY: "-" }), "-");
+    assert.equal(run("/usr/libexec/PlistBuddy", ["-c", "Print :com.apple.security.cs.disable-library-validation", plist]).trim(), "true");
+    assert.equal(prepareMacosBundleSigning(macOS, plist, override), developerID);
+    assert.deepEqual(fs.readFileSync(plist), release);
+    assert.equal(prepareMacosBundleSigning(macOS, plist, { APPLE_SIGNING_IDENTITY: developerID }), developerID);
+    assert.deepEqual(fs.readFileSync(plist), release);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the hardened ad-hoc app loads its relocated FFmpeg and MoltenVK libraries after repeated bundling", { skip: process.platform !== "darwin" }, () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bsr-ffmpeg-bundle-"));
   try {
     const source = path.join(directory, "probe.c");
     const binary = path.join(directory, "bili-shadowreplay");
-    const runtime = path.join(directory, "runtime");
+    const runtime = path.join(directory, macOS.files.Frameworks);
+    fs.mkdirSync(path.dirname(runtime), { recursive: true });
     fs.writeFileSync(source, String.raw`#include <stdio.h>
 #include <stdlib.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libswresample/swresample.h>
@@ -36,6 +58,8 @@ int main(void) {
             fprintf(stderr, "Bundled MoltenVK is not available through FFmpeg's loader name\n");
             return 1;
         }
+        // A hardened executable doesn't honor DYLD_PRINT_LIBRARIES.
+        for (uint32_t i = 0; i < _dyld_image_count(); i++) fprintf(stderr, "%s\n", _dyld_get_image_name(i));
     }
     const char *encoders[] = { "libopus", "libmp3lame", "libx264", "libx265", "aac", "flac", "pcm_s16le", "mjpeg", "png", "ass", "mov_text" };
     const char *muxers[] = { "opus", "mp3", "wav", "flac", "ipod", "mp4", "mpegts", "hls", "matroska" };
@@ -87,8 +111,9 @@ int main(void) {
     // Cover newer local SDKs as well as release SDKs whose configured minimum
     // is above the runner's OS version. No Mach-O minimum is rewritten.
     const bundle = [hook, "--binary", binary, "--runtime", runtime, "--minimum-system-version", minimum];
-    run(process.execPath, bundle);
-    run(process.execPath, bundle);
+    const adHoc = { env: { ...process.env, APPLE_SIGNING_IDENTITY: "-" } };
+    run(process.execPath, bundle, adHoc);
+    run(process.execPath, bundle, adHoc);
 
     const application = path.join(directory, "Probe.app");
     const contents = path.join(application, "Contents");
@@ -101,16 +126,16 @@ int main(void) {
     fs.mkdirSync(path.join(contents, "Resources/licenses"), { recursive: true });
     fs.copyFileSync(path.join(repository, "src-tauri/licenses/MoltenVK-LICENSE"), path.join(contents, "Resources/licenses/MoltenVK-LICENSE"));
     fs.writeFileSync(path.join(contents, "Info.plist"), '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>bili-shadowreplay</string><key>CFBundleIdentifier</key><string>cn.vjoi.ffmpeg-smoke</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>1</string><key>LSMinimumSystemVersion</key><string>' + minimum + '</string></dict></plist>');
-    run("codesign", ["--force", "--sign", "-", packaged]);
-    run("codesign", ["--force", "--sign", "-", application]);
+    run("codesign", ["--force", "--sign", "-", "--options", "runtime", "--entitlements", path.join(directory, macOS.entitlements), application]);
     run("codesign", ["--verify", "--deep", "--strict", application]);
     run(process.execPath, [hook, "--verify", application]);
-    const env = { ...process.env, PATH: "/nonexistent", DYLD_PRINT_LIBRARIES: "1", BSR_TEST_BUNDLED_VULKAN: "1" };
+    const env = { ...process.env, PATH: "/nonexistent", BSR_TEST_BUNDLED_VULKAN: "1" };
     delete env.DYLD_LIBRARY_PATH;
     delete env.DYLD_FALLBACK_LIBRARY_PATH;
     const launched = spawnSync(packaged, [], { encoding: "utf8", env });
     assert.equal(launched.status, 0, launched.stderr);
     assert.equal(launched.stdout, expected);
+    assert.match(launched.stderr, /Contents\/Frameworks\/libavcodec/);
     assert.match(launched.stderr, /Contents\/Frameworks\/libavformat/);
     assert.match(launched.stderr, /Contents\/Frameworks\/libswresample/);
     assert.match(launched.stderr, /Contents\/Frameworks\/libavfilter/);
