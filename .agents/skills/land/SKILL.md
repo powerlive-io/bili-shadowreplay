@@ -45,14 +45,12 @@ a genuine blocker, an unsafe scope, an ambiguous conflict, or a failed required 
    Confirm that `origin` exists and points to the intended `powerlive-io/bili-shadowreplay`
    repository. Confirm the GitHub CLI is authenticated with `gh auth status`; do not
    expose its token output. Stop if authentication or the remote is unavailable.
-3. Inspect `git status --short --branch`, the staged diff, the unstaged diff, and the
-   untracked-file list. The expected landing scope is the current requested change. In
-   the setup flow, the newly generated `.agents/skills/land/SKILL.md` is an explicitly
-   requested file and may be the sole untracked path; preserve every other untracked
-   path and stop if one is present. Refuse to proceed when the index already contains
-   staged changes or when the scope cannot be distinguished from unrelated work. Do not
-   reset, clean, stash, or overwrite those files. Stop if there is no requested diff to
-   commit.
+3. Inspect `git status --short --branch`, the staged and unstaged diffs, and each
+   new file listed by `git ls-files --others --exclude-standard`. Build a list of
+   paths for the requested change: new files are eligible on the same basis as
+   tracked edits and deletions. Stop if the index already contains staged work, a
+   path is unrelated or ambiguous, or there is nothing to commit. Do not reset,
+   clean, stash, or overwrite anyone's work.
 4. Fetch the target branch without changing the working tree:
 
    ```sh
@@ -63,8 +61,8 @@ a genuine blocker, an unsafe scope, an ambiguous conflict, or a failed required 
    checkout has diverged or the target moved in a way that makes the intended base
    unclear, stop rather than silently rewriting work. A clean, unambiguous update may
    be incorporated later using the conflict procedure below.
-5. Run `git diff --check` over the requested changes. Do not continue while it reports
-   whitespace errors.
+5. Run `git diff --check` on the tracked edits. New files will be checked in the
+   staged diff below. Do not continue while either check reports whitespace errors.
 
 ## Validate before committing
 
@@ -109,11 +107,10 @@ environment failure whose impact cannot be assessed.
    git switch -c <branch>
    ```
 
-3. Stage only the requested changes. Use `git add -u`, and when the setup flow is
-   landing this skill itself, also stage the explicitly allowed
-   `.agents/skills/land/SKILL.md` path. Inspect `git diff --cached --stat` and
-   `git diff --cached --check`. Stop if the staged paths differ from the requested
-   scope.
+3. Use `git add -- <path>...` with the individual paths reviewed above, including
+   new files. Do not use a blanket `git add .` or `git add -A`. Compare
+   `git diff --cached --name-status` against the list and run `git diff --cached
+   --check`. Stop if any requested path is missing or any other path was staged.
 4. Create one non-interactive conventional commit with a concise subject that explains
    the behavior change. Use `GIT_EDITOR=true git commit -m "<subject>"`; do not amend an
    existing commit or rewrite history. Verify the commit SHA, subject, and changed

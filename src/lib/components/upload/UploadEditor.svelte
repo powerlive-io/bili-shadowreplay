@@ -403,6 +403,9 @@
                   {generatingCover ? "生成中…" : "AI 生成封面"}
                 </button>
               </div>
+              {#if upload.danmu_embedded}
+                <p class="ui-hint mt-1">想用无弹幕封面？在录播预览中保存截图，再到「编辑封面 → 上传图片」选用。</p>
+              {/if}
             {/if}
           </section>
 

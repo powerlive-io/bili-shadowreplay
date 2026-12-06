@@ -16,6 +16,7 @@
   import { keepEventSubscription } from "../event-subscription";
   import { createDanmuHistoryLoader, type DanmuHistoryState } from "../danmu-history";
   import { PLAYBACK_RATES } from "../playback-rates";
+  import { saveRecordingScreenshot } from "../recording-screenshot";
   import { createFloatingOverlay, observeResize } from "../floating-overlay";
   import { createDanmakuFeed, FEED_TICK_MS } from "../danmaku-feed";
   import {
@@ -189,6 +190,24 @@
     });
   }
   let video: HTMLVideoElement;
+  let readyState = $state(0);
+  let seeking = $state(false);
+  let savingScreenshot = $state(false);
+  export function canSaveScreenshot() {
+    return readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !seeking && !savingScreenshot;
+  }
+  export async function saveScreenshot() {
+    if (!canSaveScreenshot()) return;
+    savingScreenshot = true;
+    try {
+      await saveRecordingScreenshot(video, room_id, live_id);
+    } catch (error) {
+      alert(`保存截图失败：${error instanceof Error ? error.message : error}`);
+    } finally {
+      savingScreenshot = false;
+    }
+  }
+
   let last_nonzero_volume = 1;
   let shaka_player: any;
   let start = $state(0);
@@ -558,7 +577,6 @@ ${mediaPlaylistUrl}`;
       await update_stream_list();
     }, 5 * 1000));
 
-    video.crossOrigin = "anonymous";
     video.disableRemotePlayback = true;
     video.setAttribute("x-webkit-airplay", "deny");
     video.setAttribute("webkit-playsinline", "true");
@@ -1717,6 +1735,9 @@ ${mediaPlaylistUrl}`;
     <video
       autoplay
       bind:this={video}
+      bind:readyState
+      bind:seeking
+      crossorigin="anonymous"
       id="video"
       disablepictureinpicture
       disableRemotePlayback

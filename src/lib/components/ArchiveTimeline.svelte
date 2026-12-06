@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    Camera,
     Diamond,
     MessageCircle,
     Pause,
@@ -49,6 +50,7 @@
     danmuAccounts?: { uid: string; name: string }[];
     danmuAccountUid?: string;
     onTogglePlayback?: () => void;
+    onSaveScreenshot?: () => void;
     onSeekLive?: () => void;
     onVolumeChange?: (volume: number) => void;
     onToggleMute?: () => void;
@@ -88,6 +90,7 @@
     danmuAccounts = [],
     danmuAccountUid = "",
     onTogglePlayback,
+    onSaveScreenshot,
     onSeekLive,
     onVolumeChange,
     onToggleMute,
@@ -287,6 +290,16 @@
         onclick={onToggleDanmu}
       >
         <MessageCircle size={15} />
+      </button>
+      <button
+        type="button"
+        class="control-icon"
+        title="保存截图（不含播放器弹幕）"
+        aria-label="保存截图"
+        disabled={!onSaveScreenshot}
+        onclick={onSaveScreenshot}
+      >
+        <Camera size={15} />
       </button>
       {#if canSendDanmaku}
         <div
@@ -683,7 +696,13 @@
     gap: 6px;
   }
 
-  .control-icon:hover,
+  .control-icon:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .control-icon:not(:disabled):hover,
+  .control-icon:focus-visible,
   .control-icon.enabled {
     border-color: #168de0;
     background: #153b5c;
