@@ -1,26 +1,28 @@
 mod messages;
 
+use std::future::Future;
 use std::io::Read;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use deno_core::v8;
 use deno_core::JsRuntime;
 use deno_core::RuntimeOptions;
 use flate2::read::GzDecoder;
-use futures_util::{SinkExt, StreamExt, TryStreamExt};
+use futures_util::{SinkExt, TryStreamExt};
 use log::debug;
 use log::{error, info};
 use messages::*;
 use prost::bytes::Bytes;
 use prost::Message;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, watch};
+use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_tungstenite::{
     connect_async, tungstenite::Message as WsMessage, MaybeTlsStream, WebSocketStream,
 };
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::{provider::DanmuProvider, DanmuMessage, DanmuMessageType, DanmuStreamError, LiveEvent};
 use serde_json::json;
@@ -29,22 +31,17 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
-type WsReadType = futures_util::stream::SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>;
-type WsWriteType =
-    futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, WsMessage>;
-
+#[derive(Clone)]
 pub struct DouyinDanmu {
     room_id: String,
     cookie: String,
-    stop: Arc<RwLock<bool>>,
-    write: Arc<RwLock<Option<WsWriteType>>>,
+    stop: watch::Sender<bool>,
 }
 
 impl DouyinDanmu {
-    async fn connect_and_handle(
+    async fn connect(
         &self,
-        tx: mpsc::UnboundedSender<DanmuMessageType>,
-    ) -> Result<(), DanmuStreamError> {
+    ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, DanmuStreamError> {
         let url = self.get_wss_url().await?;
 
         let request = tokio_tungstenite::tungstenite::http::Request::builder()
@@ -100,9 +97,7 @@ impl DouyinDanmu {
         // Log the response status for debugging
         info!("WebSocket connection response: {:?}", response.status());
 
-        let (write, read) = ws_stream.split();
-        *self.write.write().await = Some(write);
-        self.handle_connection(read, tx).await
+        Ok(ws_stream)
     }
 
     async fn get_wss_url(&self) -> Result<String, DanmuStreamError> {
@@ -151,124 +146,55 @@ impl DouyinDanmu {
         Ok(url)
     }
 
-    async fn handle_connection(
+    async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
-        mut read: WsReadType,
-        tx: mpsc::UnboundedSender<DanmuMessageType>,
+        mut socket: WebSocketStream<S>,
+        tx: &mpsc::UnboundedSender<DanmuMessageType>,
     ) -> Result<(), DanmuStreamError> {
-        // Start heartbeat task with error handling
-        let (tx_write, mut _rx_write) = mpsc::channel(32);
-        let tx_write_clone = tx_write.clone();
-        let stop = Arc::clone(&self.stop);
-        let heartbeat_handle = tokio::spawn(async move {
-            let mut last_heartbeat = SystemTime::now();
-            let mut consecutive_failures = 0;
-            const MAX_FAILURES: u32 = 3;
-
+        let mut stop = self.stop.subscribe();
+        let exchange = async {
+            let mut heartbeat =
+                time::interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+            heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
-                if *stop.read().await {
-                    log::info!("Stopping douyin danmu stream");
-                    break;
-                }
-
-                tokio::time::sleep(HEARTBEAT_INTERVAL).await;
-
-                match Self::send_heartbeat(&tx_write_clone).await {
-                    Ok(_) => {
-                        last_heartbeat = SystemTime::now();
-                        consecutive_failures = 0;
+                tokio::select! {
+                    _ = heartbeat.tick() => {
+                        socket.send(WsMessage::Binary(Bytes::from_static(b"\x3a\x02hb"))).await?;
                     }
-                    Err(e) => {
-                        error!("Failed to send heartbeat: {}", e);
-                        consecutive_failures += 1;
-
-                        if consecutive_failures >= MAX_FAILURES {
-                            error!("Too many consecutive heartbeat failures, closing connection");
-                            break;
-                        }
-
-                        // Check if we've exceeded the maximum time without a successful heartbeat
-                        if let Ok(duration) = last_heartbeat.elapsed() {
-                            if duration > HEARTBEAT_INTERVAL * 2 {
-                                error!("No successful heartbeat for too long, closing connection");
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        // Main message handling loop
-        let room_id = self.room_id.clone();
-        let stop = Arc::clone(&self.stop);
-        let write = Arc::clone(&self.write);
-        let message_handle = tokio::spawn(async move {
-            while let Some(msg) =
-                read.try_next()
-                    .await
-                    .map_err(|e| DanmuStreamError::WebsocketError {
-                        err: format!("Failed to read message: {}", e),
-                    })?
-            {
-                if *stop.read().await {
-                    log::info!("Stopping douyin danmu stream");
-                    break;
-                }
-
-                match msg {
-                    WsMessage::Binary(data) => {
-                        if let Ok(Some(ack)) = handle_binary_message(&data, &tx, &room_id).await {
-                            if let Some(write) = write.write().await.as_mut() {
-                                if let Err(e) =
-                                    write.send(WsMessage::binary(ack.encode_to_vec())).await
-                                {
-                                    error!("Failed to send ack: {}", e);
+                    message = socket.try_next() => match message? {
+                        Some(WsMessage::Binary(data)) => {
+                            match handle_binary_message(&data, tx, &self.room_id).await {
+                                Ok(Some(ack)) => {
+                                    socket.send(WsMessage::binary(ack.encode_to_vec())).await?;
                                 }
+                                Ok(None) => {}
+                                Err(e) => debug!("Failed to handle Douyin message: {e}"),
                             }
                         }
-                    }
-                    WsMessage::Close(_) => {
-                        info!("WebSocket connection closed");
-                        break;
-                    }
-                    WsMessage::Ping(data) => {
-                        // Respond to ping with pong
-                        if let Err(e) = tx_write.send(WsMessage::Pong(data)).await {
-                            error!("Failed to send pong: {}", e);
+                        // Tungstenite queues the matching Pong and Close replies when reading.
+                        Some(WsMessage::Ping(_)) => socket.flush().await?,
+                        Some(WsMessage::Close(_)) => {
+                            socket.flush().await?;
                             break;
                         }
-                    }
-                    _ => {}
+                        None => break,
+                        _ => {}
+                    },
                 }
             }
-            Ok::<(), DanmuStreamError>(())
-        });
+            Ok::<(), tokio_tungstenite::tungstenite::Error>(())
+        };
 
-        // Wait for either the heartbeat or message handling to complete
+        // Cancellation also interrupts a blocked write. No task or socket half
+        // can outlive this connection when the recorder drops the start future.
         tokio::select! {
-            result = heartbeat_handle => {
-                if let Err(e) = result {
-                    error!("Heartbeat task failed: {}", e);
-                }
-            }
-            result = message_handle => {
-                if let Err(e) = result {
-                    error!("Message handling task failed: {}", e);
-                }
-            }
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => {}
+            result = exchange => return result.map_err(|e| DanmuStreamError::WebsocketError {
+                err: e.to_string(),
+            }),
         }
-
-        Ok(())
-    }
-
-    async fn send_heartbeat(tx: &mpsc::Sender<WsMessage>) -> Result<(), DanmuStreamError> {
-        // heartbeat message: 3A 02 68 62
-        tx.send(WsMessage::binary(vec![0x3A, 0x02, 0x68, 0x62]))
-            .await
-            .map_err(|e| DanmuStreamError::WebsocketError {
-                err: format!("Failed to send heartbeat message: {}", e),
-            })?;
+        let _ = time::timeout(Duration::from_secs(1), socket.close(None)).await;
         Ok(())
     }
 }
@@ -466,13 +392,38 @@ impl DanmuProvider for DouyinDanmu {
         Ok(Self {
             room_id: room_id.to_string(),
             cookie: identifier.to_string(),
-            stop: Arc::new(RwLock::new(false)),
-            write: Arc::new(RwLock::new(None)),
+            stop: watch::Sender::new(false),
         })
     }
 
     async fn start(
         &self,
+        tx: mpsc::UnboundedSender<DanmuMessageType>,
+    ) -> Result<(), DanmuStreamError> {
+        run_scoped_driver(self.clone().run(tx)).await
+    }
+
+    async fn stop(&self) -> Result<(), DanmuStreamError> {
+        self.stop.send_replace(true);
+        Ok(())
+    }
+}
+
+// The recorder can stop polling start() while persisting an event. Keep the
+// entire connection/retry loop scheduled, but never detach it on cancellation.
+async fn run_scoped_driver(
+    driver: impl Future<Output = Result<(), DanmuStreamError>> + Send + 'static,
+) -> Result<(), DanmuStreamError> {
+    AbortOnDropHandle::new(tokio::spawn(driver))
+        .await
+        .map_err(|e| DanmuStreamError::WebsocketError {
+            err: format!("Douyin connection task failed: {e}"),
+        })?
+}
+
+impl DouyinDanmu {
+    async fn run(
+        self,
         tx: mpsc::UnboundedSender<DanmuMessageType>,
     ) -> Result<(), DanmuStreamError> {
         let mut retry_count = 0;
@@ -482,12 +433,21 @@ impl DanmuProvider for DouyinDanmu {
             self.room_id
         );
 
+        let mut stop = self.stop.subscribe();
         loop {
-            if *self.stop.read().await {
+            let connection = tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => break,
+                connection = self.connect() => connection,
+            };
+            let result = match connection {
+                Ok(socket) => self.handle_connection(socket, &tx).await,
+                Err(e) => Err(e),
+            };
+            if *stop.borrow() {
                 break;
             }
-
-            match self.connect_and_handle(tx.clone()).await {
+            match result {
                 Ok(_) => {
                     info!(
                         "Douyin WebSocket connection closed normally, room_id: {}",
@@ -507,19 +467,139 @@ impl DanmuProvider for DouyinDanmu {
                 retry_count,
                 self.room_id
             );
-            tokio::time::sleep(RETRY_DELAY).await;
+            tokio::select! {
+                _ = stop.wait_for(|stopped| *stopped) => break,
+                _ = time::sleep(RETRY_DELAY) => {}
+            }
         }
 
         Ok(())
     }
+}
 
-    async fn stop(&self) -> Result<(), DanmuStreamError> {
-        *self.stop.write().await = true;
-        if let Some(mut write) = self.write.write().await.take() {
-            if let Err(e) = write.close().await {
-                error!("Failed to close WebSocket connection: {}", e);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    use tokio::io::{duplex, DuplexStream};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    async fn sockets() -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>) {
+        let (client, server) = duplex(4096);
+        (
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            WebSocketStream::from_raw_socket(server, Role::Server, None).await,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_sends_pongs_ack_and_periodic_heartbeats() {
+        let provider = DouyinDanmu::new("", "1").await.unwrap();
+        let (socket, mut peer) = sockets().await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let server = async {
+            for n in 0..40 {
+                let payload = Bytes::from(vec![n]);
+                peer.send(WsMessage::Ping(payload.clone())).await.unwrap();
+                assert_eq!(
+                    peer.try_next().await.unwrap(),
+                    Some(WsMessage::Pong(payload))
+                );
             }
-        }
-        Ok(())
+
+            let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+            gzip.write_all(
+                &Response {
+                    need_ack: true,
+                    ..Response::default()
+                }
+                .encode_to_vec(),
+            )
+            .unwrap();
+            let frame = PushFrame {
+                log_id: 42,
+                payload: gzip.finish().unwrap(),
+                ..PushFrame::default()
+            };
+            peer.send(WsMessage::binary(frame.encode_to_vec()))
+                .await
+                .unwrap();
+            let Some(WsMessage::Binary(data)) = peer.try_next().await.unwrap() else {
+                panic!("expected binary ACK");
+            };
+            let ack = PushFrame::decode(data).unwrap();
+            assert_eq!(ack.payload_type, "ack");
+            assert_eq!(ack.log_id, 42);
+
+            for _ in 0..2 {
+                assert_eq!(
+                    peer.try_next().await.unwrap(),
+                    Some(WsMessage::binary(b"\x3a\x02hb".to_vec()))
+                );
+            }
+            peer.close(None).await.unwrap();
+            assert!(matches!(
+                peer.try_next().await.unwrap(),
+                Some(WsMessage::Close(_))
+            ));
+        };
+        time::timeout(HEARTBEAT_INTERVAL * 3, async {
+            let (result, ()) = tokio::join!(provider.handle_connection(socket, &tx), server);
+            result.unwrap();
+        })
+        .await
+        .expect("connection stalled");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_an_idle_connection_sends_close_without_waiting_for_heartbeat() {
+        let provider = DouyinDanmu::new("", "1").await.unwrap();
+        let (socket, mut peer) = sockets().await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut connection = Box::pin(provider.handle_connection(socket, &tx));
+        assert!(futures_util::poll!(&mut connection).is_pending());
+        provider.stop().await.unwrap();
+        time::timeout(Duration::from_secs(2), connection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            peer.try_next().await.unwrap(),
+            Some(WsMessage::Close(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unpolled_driver_keeps_servicing_socket_until_dropped() {
+        let provider = DouyinDanmu::new("", "1").await.unwrap();
+        let (socket, mut peer) = sockets().await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut driver = Box::pin(run_scoped_driver(async move {
+            provider.handle_connection(socket, &tx).await
+        }));
+        assert!(futures_util::poll!(&mut driver).is_pending());
+
+        // Do not poll the driver handle again: this is the state while the
+        // recorder waits for space in the persistence queue.
+        time::timeout(HEARTBEAT_INTERVAL * 2, async {
+            let ping = Bytes::from_static(b"backpressure");
+            peer.send(WsMessage::Ping(ping.clone())).await.unwrap();
+            assert_eq!(peer.try_next().await.unwrap(), Some(WsMessage::Pong(ping)));
+            assert_eq!(
+                peer.try_next().await.unwrap(),
+                Some(WsMessage::binary(b"\x3a\x02hb".to_vec()))
+            );
+        })
+        .await
+        .expect("socket stalled while the recorder was busy");
+        drop(driver);
+
+        // No Close handshake on cancellation: the transport itself must be gone,
+        // not held open until a detached reader or heartbeat eventually exits.
+        let message = time::timeout(Duration::from_secs(1), peer.try_next())
+            .await
+            .expect("cancelled connection still owns the socket");
+        assert!(matches!(message, Err(_) | Ok(None)));
     }
 }

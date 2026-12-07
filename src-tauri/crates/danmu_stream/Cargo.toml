@@ -19,6 +19,7 @@ path = "examples/douyin.rs"
 [dependencies]
 base64 = { workspace = true }
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tokio-tungstenite = { version = "0.27", features = ["native-tls"] }
 futures-util = "0.3"
 prost = "0.14"
@@ -45,6 +46,9 @@ gzip = "0.1.2"
 hex = "0.4.3"
 async-trait = { workspace = true }
 uuid = { workspace = true}
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [build-dependencies]
 tonic-build = "0.14"
