@@ -191,7 +191,8 @@ const platformList = [
   { id: "youtube", label: "YouTube" },
 ];
 
-const dockerCommand = `docker run -d -p 3000:3000 \\
+const dockerCommand = `docker run -d -p 127.0.0.1:3000:3000 \\
+  -e BSR_API_BIND=0.0.0.0 \\
   -v $DATA_DIR:/app/data \\
   -v $CACHE_DIR:/app/cache \\
   -v $OUTPUT_DIR:/app/output \\

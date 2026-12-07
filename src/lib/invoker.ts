@@ -93,23 +93,18 @@ async function invoke<T>(
   }
 }
 
-async function get(url: string) {
-  if (TAURI_ENV) {
-    return await tauri_fetch(url);
+/** Web images render directly in <img>; a CDN need not grant fetch/CORS access. */
+async function platformImageSrc(source: string): Promise<string> {
+  try {
+    const url = new URL(source.startsWith("//") ? `https:${source}` : source);
+    if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return "";
+    if (!TAURI_ENV) return url.href;
+    const response = await tauri_fetch(url.href);
+    return response.ok ? URL.createObjectURL(await response.blob()) : "";
+  } catch {
+    // One unavailable avatar must not prevent a room or account list from loading.
+    return "";
   }
-  const response = await fetch(`${ENDPOINT}/api/fetch`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      url,
-      method: "GET",
-      headers: {},
-      body: null,
-    }),
-  });
-  return response;
 }
 
 async function set_title(title: string) {
@@ -165,7 +160,7 @@ async function onOpenUrl(func: (urls: string[]) => void) {
 
 export {
   invoke,
-  get,
+  platformImageSrc,
   set_title,
   TAURI_ENV,
   ENDPOINT,

@@ -3,7 +3,7 @@
   import { Activity, AlertCircle, ChevronRight, Loader2, RefreshCw, X } from "lucide-svelte";
   import { loadRoomArchives, summarizeRoomArchives } from "../archives";
   import { trapFocus } from "../focus-trap";
-  import { get, invoke } from "../invoker";
+  import { invoke, platformImageSrc } from "../invoker";
   import { pageVisibility } from "../page-visibility";
   import { platformLabel } from "../platform";
   import { formatBitrate, formatSize } from "../size-format";
@@ -45,7 +45,7 @@
     (archiveSnapshot === "partial" && archiveTotals.count > 0));
 
   function releaseCover() {
-    if (coverUrl) URL.revokeObjectURL(coverUrl);
+    if (coverUrl?.startsWith("blob:")) URL.revokeObjectURL(coverUrl);
     coverUrl = null;
   }
 
@@ -54,20 +54,14 @@
     requestedCover = source;
     const request = ++coverRequest;
     if (!source) { releaseCover(); return; }
-    try {
-      const response = await get(source);
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const blob = await response.blob();
-      if (disposed || request !== coverRequest) return;
-      const next = URL.createObjectURL(blob);
-      releaseCover();
-      coverUrl = next;
-    } catch {
-      if (!disposed && request === coverRequest) {
-        requestedCover = null;
-        releaseCover();
-      }
+    const next = await platformImageSrc(source);
+    if (disposed || request !== coverRequest) {
+      if (next.startsWith("blob:")) URL.revokeObjectURL(next);
+      return;
     }
+    releaseCover();
+    coverUrl = next || null;
+    if (!next) requestedCover = null;
   }
 
   async function refreshStatus() {

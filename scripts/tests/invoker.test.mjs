@@ -7,8 +7,10 @@ import ts from "typescript";
 async function loadInvoker({ tauri = false } = {}) {
   const fetches = [];
   const tauriCalls = [];
+  const nativeFetches = [];
   const response = { content: "Hello", toolCalls: [] };
   const context = vm.createContext({
+    URL,
     fetch: async (url, options) => {
       fetches.push({ url, ...options });
       return { ok: true, status: 200, json: async () => ({ code: 0, data: response }) };
@@ -22,7 +24,10 @@ async function loadInvoker({ tauri = false } = {}) {
         return response;
       },
     },
-    "@tauri-apps/plugin-http": { fetch: async () => {} },
+    "@tauri-apps/plugin-http": { fetch: async (url) => {
+      nativeFetches.push(url);
+      return new Response(new Blob(["image"]));
+    } },
     "@tauri-apps/plugin-shell": { open: async () => {} },
     "@tauri-apps/plugin-deep-link": { onOpenUrl: async () => {} },
     "./events": { createEventClient: () => ({ listen: async () => () => {} }) },
@@ -44,8 +49,27 @@ async function loadInvoker({ tauri = false } = {}) {
     return linked.get(name);
   });
   await module.evaluate();
-  return { invoke: module.namespace.invoke, fetches, tauriCalls, response };
+  return { ...module.namespace, fetches, nativeFetches, tauriCalls, response };
 }
+
+test("web platform images use img URLs without calling the API or reading cross-origin bytes", async () => {
+  const { platformImageSrc, fetches, nativeFetches } = await loadInvoker();
+  assert.equal(await platformImageSrc("//cdn.example/avatar.jpg"), "https://cdn.example/avatar.jpg");
+  for (const invalid of ["not a URL", "file:///avatar", "https://u:p@cdn.example/cover"]) {
+    assert.equal(await platformImageSrc(invalid), "");
+  }
+  assert.deepEqual(fetches, []);
+  assert.deepEqual(nativeFetches, []);
+});
+
+test("desktop platform images still use native HTTP", async () => {
+  const { platformImageSrc, fetches, nativeFetches } = await loadInvoker({ tauri: true });
+  const src = await platformImageSrc("https://cdn.example/avatar.jpg");
+  assert.match(src, /^blob:/);
+  URL.revokeObjectURL(src);
+  assert.deepEqual(nativeFetches, ["https://cdn.example/avatar.jpg"]);
+  assert.deepEqual(fetches, []);
+});
 
 test("web agent_chat sends the AgentRequest at the HTTP body root", async () => {
   const { invoke, fetches, tauriCalls, response } = await loadInvoker();

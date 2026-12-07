@@ -1132,7 +1132,7 @@
                       模型名称
                     </h3>
                     <p class="ui-hint mt-0.5">
-                      可以刷新模型列表或直接输入模型名称
+                      {TAURI_ENV ? "可以刷新模型列表或直接输入模型名称" : "请直接输入服务端使用的模型名称"}
                     </p>
                   </div>
                   <div class="relative flex w-96 flex-col">
@@ -1142,31 +1142,33 @@
                         class="ui-input min-w-0 flex-1"
                         bind:value={setting_model.llm.model}
                         onblur={saveLlmConfig}
-                        list="llm-model-options"
+                        list={TAURI_ENV ? "llm-model-options" : undefined}
                         placeholder={setting_model.llm.provider === "ollama"
                           ? "qwen3, llama3.2..."
                           : "gpt-4.1-mini..."}
                       />
-                      <datalist id="llm-model-options">
-                        {#each llmModels as model}
-                          <option value={model}>{model}</option>
-                        {/each}
-                      </datalist>
-                      <button
-                        class="ui-btn ui-btn-icon"
-                        onclick={toggleModelList}
-                        disabled={llmModelsLoading ||
-                          !setting_model.llm.endpoint.trim() ||
-                          (setting_model.llm.provider === "openai" &&
-                            !setting_model.llm.api_key.trim())}
-                        title="获取模型列表"
-                      >
-                        <RefreshCw
-                          class="h-4 w-4 {llmModelsLoading
-                            ? 'animate-spin'
-                            : ''}"
-                        />
-                      </button>
+                      {#if TAURI_ENV}
+                        <datalist id="llm-model-options">
+                          {#each llmModels as model}
+                            <option value={model}>{model}</option>
+                          {/each}
+                        </datalist>
+                        <button
+                          class="ui-btn ui-btn-icon"
+                          onclick={toggleModelList}
+                          disabled={llmModelsLoading ||
+                            !setting_model.llm.endpoint.trim() ||
+                            (setting_model.llm.provider === "openai" &&
+                              !setting_model.llm.api_key.trim())}
+                          title="获取模型列表"
+                        >
+                          <RefreshCw
+                            class="h-4 w-4 {llmModelsLoading
+                              ? 'animate-spin'
+                              : ''}"
+                          />
+                        </button>
+                      {/if}
                     </div>
                     {#if showModelList}
                       <div

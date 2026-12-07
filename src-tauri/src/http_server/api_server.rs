@@ -3,7 +3,6 @@ use std::fmt::{self, Display};
 use crate::{
     agent::{agent_chat, AgentRequest, AgentResponse},
     config::{Config, LlmConfig, StorageConfig},
-    constants::API_PORT,
     database::{
         audio::AudioRow,
         message::MessageRow,
@@ -23,8 +22,8 @@ use crate::{
             import_audio_file, rename_audio_file,
         },
         config::{
-            get_config, get_llm_config, get_mcp_server_status, get_static_port, list_llm_models,
-            request_settings, set_storage_config, update_auto_generate, update_clip_name_format,
+            get_config, get_llm_config, get_mcp_server_status, get_static_port, request_settings,
+            set_storage_config, update_auto_generate, update_clip_name_format,
             update_danmu_ass_options, update_llm_config, update_mcp_server, update_notify,
             update_openai_api_endpoint, update_openai_api_key, update_powerlive_hotwords,
             update_powerlive_sentence_max_length, update_status_check_interval,
@@ -100,8 +99,9 @@ use recorder::{
     RecorderInfo,
 };
 use serde::{Deserialize, Serialize};
-use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeDir;
+
+use super::access::ApiAccess;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -347,22 +347,6 @@ async fn handler_update_llm_config(
     )
     .await?;
     Ok(Json(ApiResponse::success(())))
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ListLlmModelsRequest {
-    provider: String,
-    endpoint: String,
-    api_key: String,
-}
-
-async fn handler_list_llm_models(
-    Json(request): Json<ListLlmModelsRequest>,
-) -> Result<Json<ApiResponse<Vec<String>>>, ApiError> {
-    Ok(Json(ApiResponse::success(
-        list_llm_models(request.provider, request.endpoint, request.api_key).await?,
-    )))
 }
 
 async fn handler_get_static_port(
@@ -2531,69 +2515,6 @@ async fn handler_submit_feedback(
     Ok(Json(ApiResponse::success(receipt)))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HttpProxyRequest {
-    url: String,
-    method: String,
-    headers: Option<std::collections::HashMap<String, String>>,
-    body: Option<String>,
-}
-
-async fn handler_fetch(
-    _state: axum::extract::State<State>,
-    Json(param): Json<HttpProxyRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let mut request = match param.method.to_uppercase().as_str() {
-        "GET" => client.get(&param.url),
-        "POST" => client.post(&param.url),
-        "PUT" => client.put(&param.url),
-        "DELETE" => client.delete(&param.url),
-        "PATCH" => client.patch(&param.url),
-        _ => return Err(ApiError("Unsupported HTTP method".to_string())),
-    };
-
-    // Add headers if present
-    if let Some(headers) = param.headers {
-        for (key, value) in headers {
-            request = request.header(key, value);
-        }
-    }
-
-    // Add body if present
-    if let Some(body) = param.body {
-        request = request.body(body);
-    }
-
-    let response = request.send().await.map_err(|e| e.to_string())?;
-
-    let status = axum::http::StatusCode::from_u16(response.status().as_u16())
-        .map_err(|_| "Invalid status code".to_string())?;
-    let headers = response.headers().clone();
-
-    // Get response body
-    let body = response.bytes().await.map_err(|e| e.to_string())?;
-
-    // Create response headers
-    let mut response_headers = axum::http::HeaderMap::new();
-    for (key, value) in headers.iter() {
-        if let Ok(value_str) = value.to_str() {
-            if let Ok(header_name) = axum::http::HeaderName::from_bytes(key.as_ref()) {
-                if let Ok(header_value) = axum::http::HeaderValue::from_str(value_str) {
-                    response_headers.insert(header_name, header_value);
-                }
-            }
-        }
-    }
-
-    Ok((status, response_headers, body))
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportDanmuRequest {
@@ -2885,12 +2806,7 @@ async fn handler_hls(
 
 const MAX_BODY_SIZE: usize = 10 * 1024 * 1024 * 1024;
 
-pub async fn start_api_server(state: State) {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
+async fn api_router(state: State, access: ApiAccess) -> Router {
     // In headless/Docker mode, serve cache and output from the same port (3000) so they are
     // reachable when only one port is exposed. These routes must be registered before "/".
     //
@@ -3135,7 +3051,6 @@ pub async fn start_api_server(state: State) {
             post(handler_get_mcp_server_status),
         )
         .route("/api/get_llm_config", post(handler_get_llm_config))
-        .route("/api/list_llm_models", post(handler_list_llm_models))
         .route("/api/get_static_port", post(handler_get_static_port))
         // Message commands
         .route("/api/get_messages", post(handler_get_messages))
@@ -3216,7 +3131,6 @@ pub async fn start_api_server(state: State) {
         .route("/api/get_disk_info", post(handler_get_disk_info))
         .route("/api/console_log", post(handler_console_log))
         .route("/api/list_folder", post(handler_list_folder))
-        .route("/api/fetch", post(handler_fetch))
         .route("/api/upload_file", post(handler_upload_file))
         .route("/api/agent_chat", post(handler_agent_chat))
         .route("/api/image/:video_id", get(handler_image_base64))
@@ -3226,14 +3140,20 @@ pub async fn start_api_server(state: State) {
 
     let router = app
         .layer(websocket_layer)
-        .layer(cors)
         .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
         .with_state(state);
+    access.protect(router)
+}
 
-    let addr = format!("0.0.0.0:{}", API_PORT);
+pub async fn start_api_server(state: State, access: ApiAccess) {
+    let addr = access.address();
+    let router = api_router(state, access).await;
+    if !addr.ip().is_loopback() {
+        log::warn!("Headless API has no built-in authentication; restrict access to this listener");
+    }
     log::info!("Starting API server on http://{}", addr);
 
-    let listener = match tokio::net::TcpListener::bind(&addr).await {
+    let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => {
             log::info!("API server listening on http://{}", addr);
             listener
@@ -3247,5 +3167,110 @@ pub async fn start_api_server(state: State) {
 
     if let Err(e) = axum::serve(listener, router).await {
         log::error!("Server error: {}", e);
+    }
+}
+
+#[cfg(test)]
+mod headless_http_tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{header, Method, Request},
+    };
+    use tower::ServiceExt;
+
+    fn request(method: Method, path: &str, host: &str, origin: Option<&str>) -> Request<Body> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, host)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        request.body(Body::from("{}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn neither_server_mode_registers_outbound_proxy_commands() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = crate::state::test_state(directory.path()).await;
+        for readonly in [true, false] {
+            state.readonly = readonly;
+            let router = api_router(state.clone(), ApiAccess::for_test(&[])).await;
+            let post = |path| {
+                request(
+                    Method::POST,
+                    path,
+                    "localhost:3000",
+                    Some("http://localhost:3000"),
+                )
+            };
+            assert_eq!(
+                router
+                    .clone()
+                    .oneshot(post("/api/get_account_count"))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+            for path in ["/api/fetch", "/api/list_llm_models", "/mcp"] {
+                // Only the static file fallback handles this path, not a JSON handler.
+                assert_eq!(
+                    router.clone().oneshot(post(path)).await.unwrap().status(),
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "readonly={readonly}: {path}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_boundary_covers_api_preflight_and_event_transport() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(directory.path()).await;
+        let access = ApiAccess::for_test(&["--allow-origin", "https://web.example"]);
+        let router = api_router(state, access).await;
+        let host = "127.0.0.1:8421"; // An externally remapped port.
+        let api = "/api/get_account_count";
+        for (method, path) in [
+            (Method::POST, api),
+            (Method::OPTIONS, api),
+            (Method::GET, "/socket.io/?EIO=4&transport=polling"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(request(method, path, host, Some("https://other.example")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(!response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+        }
+        for origin in [
+            None,
+            Some("http://127.0.0.1:8421"),
+            Some("https://web.example"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(request(Method::POST, api, host, origin))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let mut preflight = request(Method::OPTIONS, api, host, Some("https://web.example"));
+        preflight.headers_mut().insert(
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            "POST".parse().unwrap(),
+        );
+        let response = router.oneshot(preflight).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://web.example"
+        );
     }
 }

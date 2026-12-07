@@ -8,13 +8,14 @@ services:
         networks:
             - stream_replay
         ports:
-            - "3000:3000"
+            - "127.0.0.1:3000:3000"
         volumes:
             - ./data:/app/data
             - ./cache:/app/cache
             - ./output:/app/output
             - ./whisper_model.bin:/app/whisper_model.bin
         environment:
+            BSR_API_BIND: 0.0.0.0
             DATA_DIR: /app/data
             CACHE_DIR: /app/cache
             OUTPUT_DIR: /app/output

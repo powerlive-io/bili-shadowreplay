@@ -1,6 +1,6 @@
 <script lang="ts">
 
-  import { get, invoke } from "../lib/invoker";
+  import { invoke, platformImageSrc } from "../lib/invoker";
   import { scale, fade } from "svelte/transition";
   import { Textarea } from "flowbite-svelte";
   import QRCode from "qrcode";
@@ -29,11 +29,9 @@
         account.avatar = avatar_cache.get(account.avatar);
         continue;
       }
-      const avatar_response = await get(account.avatar);
-      const avatar_blob = await avatar_response.blob();
-      const avatar_url = URL.createObjectURL(avatar_blob);
-      avatar_cache.set(account.avatar, avatar_url);
-      account.avatar = avatar_url;
+      const src = await platformImageSrc(account.avatar);
+      if (src.startsWith("blob:")) avatar_cache.set(account.avatar, src);
+      account.avatar = src || platform_avatar(account.platform);
     }
     account_info = new_account_info;
   }
@@ -200,6 +198,7 @@
                   alt="avatar"
                   class="h-11 w-11 rounded-full border border-line object-cover"
                   src={account.avatar}
+                  referrerpolicy="no-referrer"
                 />
               </div>
               <div class="min-w-0">

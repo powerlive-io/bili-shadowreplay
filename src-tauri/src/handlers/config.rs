@@ -155,29 +155,35 @@ pub async fn update_llm_config(
     Ok(())
 }
 
+#[cfg(feature = "gui")]
 #[derive(serde::Deserialize)]
 struct OpenAiModelList {
     #[serde(default)]
     data: Vec<OpenAiModel>,
 }
 
+#[cfg(feature = "gui")]
 #[derive(serde::Deserialize)]
 struct OpenAiModel {
     id: String,
 }
 
+#[cfg(feature = "gui")]
 #[derive(serde::Deserialize)]
 struct OllamaModelList {
     #[serde(default)]
     models: Vec<OllamaModel>,
 }
 
+#[cfg(feature = "gui")]
 #[derive(serde::Deserialize)]
 struct OllamaModel {
     name: String,
 }
 
-#[cfg_attr(feature = "gui", tauri::command)]
+// Discovery contacts a caller-selected provider; expose it over desktop IPC only.
+#[cfg(feature = "gui")]
+#[tauri::command]
 pub async fn list_llm_models(
     provider: String,
     endpoint: String,
@@ -268,13 +274,8 @@ pub async fn set_storage_config(
 mod storage_settings_tests {
     use super::*;
     use crate::config::RecordingBackendConfig;
-    use crate::database::{credentials::CredentialCipher, Database};
-    use crate::events::EventBus;
-    use crate::recorder_manager::RecorderManager;
-    use crate::task::TaskManager;
-    use crate::webhook::poster::{WebhookConfig, WebhookPoster};
+    use crate::state::test_state as fixture;
     use std::sync::Arc;
-    use tokio::sync::RwLock;
 
     #[tokio::test]
     async fn initialization_status_stays_responsive_and_settles_success_or_failure() {
@@ -530,53 +531,6 @@ mod storage_settings_tests {
         assert_eq!(restored.read_log("events.jsonl").await.unwrap(), b"first\n");
         restored.remove_all().await.unwrap();
         assert!(restored.list("", None, 10).await.unwrap().keys.is_empty());
-    }
-
-    async fn fixture(directory: &std::path::Path) -> State {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
-        let events = EventBus::new();
-        let db = Arc::new(Database::new(
-            pool,
-            CredentialCipher::new(&[0; 32]).unwrap(),
-            events.clone(),
-        ));
-        let config = Arc::new(RwLock::new(
-            Config::load(
-                &directory.join("config.toml"),
-                &directory.join("recordings"),
-                &directory.join("output"),
-            )
-            .unwrap(),
-        ));
-        let task_manager = Arc::new(TaskManager::new());
-        let webhook_poster = WebhookPoster::new(WebhookConfig::default()).unwrap();
-        let recorder_manager = Arc::new(RecorderManager::new(
-            events.clone(),
-            db.clone(),
-            config.clone(),
-            task_manager.clone(),
-            directory.to_path_buf(),
-            webhook_poster.clone(),
-        ));
-        State {
-            mcp_server: Arc::new(crate::mcp::McpServer::default()),
-            temp_storage: crate::temp_storage::TempStorage::new().unwrap(),
-            db,
-            config,
-            webhook_poster,
-            recorder_manager,
-            task_manager,
-            events,
-            resource_dir: directory.to_path_buf(),
-            readonly: false,
-        }
     }
 
     #[tokio::test]

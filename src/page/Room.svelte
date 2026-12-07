@@ -1,7 +1,7 @@
 <script lang="ts">
   import { createStateRefresh, watchStateChanges } from "../lib/state-refresh";
   import { liveRoomUrl } from "../lib/platform";
-  import { invoke, open, onOpenUrl, get } from "../lib/invoker";
+  import { invoke, open, onOpenUrl, platformImageSrc } from "../lib/invoker";
   import { fade, scale } from "svelte/transition";
   import { Dropdown, DropdownItem } from "flowbite-svelte";
   import type { Config, RecorderList, RecorderInfo, RecorderRow, StorageConfig } from "../lib/interface";
@@ -89,30 +89,14 @@
     return coverMap[platform] || "/imgs/huya.png";
   }
 
-  let avatar_cache: Map<string, string> = new Map();
-  async function get_avatar_url(user_id: string, url: string) {
-    if (avatar_cache.has(user_id)) {
-      return avatar_cache.get(user_id);
-    }
-    console.log("get avatar url:", url);
-    const response = await get(url);
-    const blob = await response.blob();
-    const avatar_url = URL.createObjectURL(blob);
-    avatar_cache.set(user_id, avatar_url);
-    return avatar_url;
-  }
-
-  let image_cache: Map<string, string> = new Map();
-  async function get_image_url(url: string) {
-    if (image_cache.has(url)) {
-      return image_cache.get(url);
-    }
-    console.log("get image url:", url);
-    const response = await get(url);
-    const blob = await response.blob();
-    const cover_url = URL.createObjectURL(blob);
-    image_cache.set(url, cover_url);
-    return cover_url;
+  const image_cache = new Map<string, string>();
+  async function get_image_url(url: string, key = url) {
+    if (!url) return "";
+    const cached = image_cache.get(key);
+    if (cached) return cached;
+    const src = await platformImageSrc(url);
+    if (src.startsWith("blob:")) image_cache.set(key, src);
+    return src;
   }
 
   const stateRefresh = createStateRefresh(update_summary);
@@ -136,24 +120,11 @@
 
     // process room cover
     for (const room of new_summary.recorders) {
-      if (room.user_info.user_avatar != "") {
-        room.user_info.user_avatar = await get_avatar_url(
-          room.user_info.user_id,
-          room.user_info.user_avatar,
-        );
-      } else {
-        room.user_info.user_avatar = default_avatar(room.room_info.platform);
-      }
-
-      if (room.room_info.room_cover != "") {
-        room.room_info.room_cover = await get_image_url(
-          room.room_info.room_cover,
-        );
-      } else if (room.user_info.user_avatar != "") {
-        room.room_info.room_cover = room.user_info.user_avatar;
-      } else {
-        room.room_info.room_cover = default_cover(room.room_info.platform);
-      }
+      const avatarKey = `${room.room_info.platform}:${room.user_info.user_id}`;
+      room.user_info.user_avatar = (await get_image_url(room.user_info.user_avatar, avatarKey))
+        || default_avatar(room.room_info.platform);
+      room.room_info.room_cover = (await get_image_url(room.room_info.room_cover))
+        || room.user_info.user_avatar || default_cover(room.room_info.platform);
     }
 
     summary = new_summary;
@@ -528,6 +499,7 @@
           <div class="relative">
             <img
               src={room.room_info.room_cover}
+              referrerpolicy="no-referrer"
               alt="cover"
               class={"h-40 w-full rounded-[8px] bg-sunken object-cover " +
                 (room.room_info.status ? "" : "brightness-75")}
@@ -651,6 +623,7 @@
                 >
                   <img
                     src={room.user_info.user_avatar}
+                    referrerpolicy="no-referrer"
                     alt="avatar"
                     class="h-7 w-7 rounded-full"
                   />

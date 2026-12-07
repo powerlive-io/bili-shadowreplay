@@ -69,6 +69,7 @@ async function page(t, { endpoint, desktop = false, offline = false } = {}) {
     if (name === "get_mcp_server_status") return { enabled: false, running: false, port: 23456, url: "http://127.0.0.1:23456/mcp" };
     if (name === "update_status_check_interval") config.status_check_interval = args.interval;
     if (name === "update_whisper_model") config.whisper_model = args.whisperModel;
+    if (name === "update_llm_config") config.llm.model = args.model;
     if (name === "get_powerlive_status") return { logged_in: false, pending: false };
   }
   w.fetch = async (url, options) => {
@@ -144,6 +145,15 @@ for (const endpoint of ["http://localhost:4321", "https://bsr.example/base/"]) {
     assert.equal(row("output-path").querySelector("button"), null);
     assert.equal(row("log-folder").querySelector("button"), null);
     assert.equal(row("notify-live-start"), null);
+    const model = row("llm-model");
+    assert.equal(model.querySelector("button"), null);
+    const modelInput = model.querySelector("input");
+    modelInput.value = "test-model";
+    modelInput.dispatchEvent(new w.Event("input", { bubbles: true }));
+    modelInput.dispatchEvent(new w.Event("blur"));
+    await settle();
+    assert.equal(calls.at(-1), api + "update_llm_config");
+    assert.equal(config.llm.model, "test-model");
     const input = row("whisper-model").querySelector("input");
     assert.equal(input.value, config.whisper_model);
     input.value = "/models/test.bin";
@@ -223,6 +233,7 @@ test("desktop keeps native actions and uses IPC instead of HTTP", async t => {
   assert.deepEqual(calls, []);
   assert.equal(row("api-endpoint"), null);
   assert.ok(row("launch-at-login") && row("notify-live-start") && row("llm-model"));
+  assert.ok(row("llm-model").querySelector('[title="获取模型列表"]'));
   for (const id of ["output-path", "log-folder", "whisper-model"]) assert.ok(row(id).querySelector("button"));
   assert.equal(row("whisper-model").querySelector("input"), null);
 });
