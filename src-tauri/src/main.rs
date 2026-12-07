@@ -876,7 +876,7 @@ mod storage_migration_tests {
 }
 
 #[cfg(feature = "headless")]
-async fn setup_server_state(args: Args) -> Result<State, Box<dyn std::error::Error>> {
+async fn setup_server_state(args: &Args) -> Result<State, Box<dyn std::error::Error>> {
     use std::path::PathBuf;
 
     use crate::task::TaskManager;
@@ -1527,6 +1527,9 @@ struct Args {
     /// ReadOnly mode
     #[arg(short, long, default_value_t = false)]
     readonly: bool,
+
+    #[command(flatten)]
+    api: http_server::access::ApiAccess,
 }
 
 #[cfg(feature = "headless")]
@@ -1567,7 +1570,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _guard = init_sentry_from_env();
     // get params from command line
     let args = Args::parse();
-    let state = setup_server_state(args).await?;
+    let state = setup_server_state(&args).await?;
     state.mcp_server.restore(state.clone()).await;
 
     // Identify the linked SDK; this does not launch a CLI process.
@@ -1579,7 +1582,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let recorder_manager = state.recorder_manager.clone();
     let mcp_server = state.mcp_server.clone();
     tokio::select! {
-        _ = http_server::api_server::start_api_server(state) => {}
+        _ = http_server::api_server::start_api_server(state, args.api) => {}
         _ = shutdown_signal() => {
             log::info!("Shutdown signal received");
         }

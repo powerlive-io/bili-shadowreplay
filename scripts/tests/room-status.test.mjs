@@ -15,19 +15,16 @@ const code = ts.transpileModule(parsed.statements.filter((node) => !ts.isImportD
 const room = { room_info: { platform: "bilibili", room_id: "123" } };
 const records = (count) => Array.from({ length: count }, (_, index) => ({ live_id: String(count - index) }));
 
-function fixture(invoke, get = async () => { throw new Error("unexpected image request"); }, selectedRoom = room) {
+function fixture(invoke, platformImageSrc = async () => { throw new Error("unexpected image request"); }, selectedRoom = room) {
   let mount;
   const subscriptions = [];
-  const createdUrls = new Map();
   const revokedUrls = [];
-  let urlId = 0;
   const context = vm.createContext({
     invoke,
-    get,
+    platformImageSrc,
     getStorageInitializationStatus: async () => ({ loading: false, error: null }),
     pageVisibility: () => () => true,
     URL: {
-      createObjectURL: (blob) => { const url = `blob:cover-${++urlId}`; createdUrls.set(url, blob); return url; },
       revokeObjectURL: (url) => revokedUrls.push(url),
     },
     loadRoomArchives: async (scope, { active }) => {
@@ -52,7 +49,6 @@ function fixture(invoke, get = async () => { throw new Error("unexpected image r
     get: (expression) => vm.runInContext(expression, context),
     mount: () => mount(),
     subscriptions,
-    createdUrls,
     revokedUrls,
   };
 }
@@ -62,14 +58,14 @@ test("status cover follows fresh metadata, reuses unchanged sources, and release
   const requests = [];
   const f = fixture(async () => ({ recorder: { ...room, room_info: { ...room.room_info, room_cover: source } } }), async (url) => {
     requests.push(url);
-    return { ok: true, blob: async () => url };
+    return `blob:cover-${requests.length}`;
   });
   const cleanup = f.mount();
   const settle = () => new Promise(resolve => setImmediate(resolve));
   await f.context.refreshStatus();
   await settle();
   const first = f.get("coverUrl");
-  assert.equal(f.createdUrls.get(first), source);
+  assert.equal(first, "blob:cover-1");
   await f.context.refreshStatus();
   await settle();
   assert.equal(requests.length, 1);
@@ -77,8 +73,8 @@ test("status cover follows fresh metadata, reuses unchanged sources, and release
   await f.context.refreshStatus();
   await settle();
   const second = f.get("coverUrl");
-  assert.notEqual(second, first);
-  assert.equal(f.createdUrls.get(second), source);
+  assert.equal(second, "blob:cover-2");
+  assert.equal(requests[1], source);
   assert.deepEqual(f.revokedUrls, [first]);
   cleanup();
   assert.deepEqual(f.revokedUrls, [first, second]);
@@ -90,21 +86,21 @@ test("slow and failed cover requests cannot overwrite newer images or update a c
   const cleanup = f.mount();
   const first = f.context.refreshCover("old");
   const second = f.context.refreshCover("new");
-  requests.get("new")({ ok: true, blob: async () => "new" });
+  requests.get("new")("blob:new");
   await second;
-  requests.get("old")({ ok: true, blob: async () => "old" });
+  requests.get("old")("blob:old");
   await first;
-  assert.equal(f.createdUrls.get(f.get("coverUrl")), "new");
+  assert.equal(f.get("coverUrl"), "blob:new");
   const failed = f.context.refreshCover("failed");
-  requests.get("failed")({ ok: false, status: 404 });
+  requests.get("failed")("");
   await failed;
   assert.equal(f.get("coverUrl"), null);
   const pending = f.context.refreshCover("pending");
   cleanup();
-  requests.get("pending")({ ok: true, blob: async () => "pending" });
+  requests.get("pending")("blob:pending");
   await pending;
   assert.equal(f.get("coverUrl"), null);
-  assert.equal(f.createdUrls.size, 1);
+  assert.deepEqual(f.revokedUrls, ["blob:old", "blob:new", "blob:pending"]);
 });
 
 test("room history passes the full room identity to the shared loader and replaces stale snapshots", async () => {

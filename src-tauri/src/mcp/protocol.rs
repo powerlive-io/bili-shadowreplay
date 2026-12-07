@@ -97,7 +97,7 @@ fn safe_headers(headers: &HeaderMap, port: u16) -> bool {
         return false;
     }
     // Native MCP clients omit Origin. Browser origins must be local; never inherit
-    // the web API's permissive CORS policy on this privileged endpoint.
+    // the headless UI's configured origins on this privileged endpoint.
     match headers.get(header::ORIGIN) {
         None => true,
         Some(origin) => origin
