@@ -132,7 +132,8 @@ jobs:
       - name: Run tests
         working-directory: src-tauri
         run: |
-          # Run all workspace tests except whisper-cpp-rs (requires CMake and whisper.cpp submodule)
+          # Exercise the native FFI on x86_64, including the context-lifetime doctest.
+          cargo test --package whisper-cpp-rs --locked
           cargo test --workspace --lib --exclude whisper-cpp-rs
         env:
           RUST_BACKTRACE: 1

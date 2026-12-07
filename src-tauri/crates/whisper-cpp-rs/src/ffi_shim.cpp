@@ -2,6 +2,18 @@
 
 extern "C" {
 
+// Keep whisper.cpp's by-value parameter ABI on the side that includes whisper.h.
+struct whisper_context * whisper_rs_init_from_file(const char * path_model) {
+    auto params = whisper_context_default_params();
+    params.use_gpu = true;
+    return whisper_init_from_file_with_params(path_model, params);
+}
+
+int whisper_rs_full_with_state(struct whisper_context * ctx, struct whisper_state * state,
+                               const struct whisper_full_params * params, const float * samples, int n_samples) {
+    return whisper_full_with_state(ctx, state, *params, samples, n_samples);
+}
+
 void whisper_rs_params_set_greedy_best_of(struct whisper_full_params * params, int best_of) {
     params->greedy.best_of = best_of;
 }

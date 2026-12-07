@@ -41,16 +41,6 @@ pub struct TokenData {
 
 // ── FFI declarations ───────────────────────────────────────────────
 
-// whisper_context_params is ~32+ bytes in whisper.h v1.7.4.
-// We use an opaque buffer to avoid mismatched struct definitions.
-// use_gpu is at byte offset 0 (bool = 1 byte).
-#[repr(C)]
-struct WhisperContextParams([u8; 256]);
-
-extern "C" {
-    fn whisper_context_default_params_by_ref() -> *mut WhisperContextParams;
-}
-
 #[repr(C)]
 #[allow(non_camel_case_types)]
 enum whisper_sampling_strategy {
@@ -61,7 +51,7 @@ enum whisper_sampling_strategy {
 #[repr(C)]
 #[allow(non_camel_case_types)]
 struct whisper_full_params {
-    _opaque: [u8; 1024], // opaque; we only ever hold a pointer from whisper
+    _opaque: [u8; 0], // only used behind pointers; whisper.h owns the layout
 }
 
 type whisper_progress_callback = unsafe extern "C" fn(
@@ -72,32 +62,22 @@ type whisper_progress_callback = unsafe extern "C" fn(
 );
 
 extern "C" {
-    fn whisper_init_from_file_with_params(
-        path_model: *const c_char,
-        params: WhisperContextParams,
-    ) -> *mut std::ffi::c_void;
+    fn whisper_rs_init_from_file(path_model: *const c_char) -> *mut std::ffi::c_void;
 
     fn whisper_init_state(ctx: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 
     fn whisper_free(ctx: *mut std::ffi::c_void);
     fn whisper_free_state(state: *mut std::ffi::c_void);
-    fn whisper_free_params(params: *mut std::ffi::c_void);
+    fn whisper_free_params(params: *mut whisper_full_params);
 
     fn whisper_full_default_params_by_ref(
         strategy: whisper_sampling_strategy,
     ) -> *mut whisper_full_params;
 
-    fn whisper_full(
-        ctx: *mut std::ffi::c_void,
-        params: *mut whisper_full_params,
-        samples: *const f32,
-        n_samples: c_int,
-    ) -> c_int;
-
-    fn whisper_full_with_state(
+    fn whisper_rs_full_with_state(
         ctx: *mut std::ffi::c_void,
         state: *mut std::ffi::c_void,
-        params: *mut whisper_full_params,
+        params: *const whisper_full_params,
         samples: *const f32,
         n_samples: c_int,
     ) -> c_int;
@@ -160,24 +140,23 @@ pub enum SamplingStrategy {
     BeamSearch { beam_size: i32, patience: f32 },
 }
 
-/// Thread-safe context holding the loaded whisper model.
+/// A loaded model. A single context must not be used concurrently.
 pub struct WhisperContext {
     ctx: *mut std::ffi::c_void,
 }
 
+// SAFETY: whisper.cpp permits transferring a context between threads, as long
+// as only one uses it at a time. Creating a state requires an exclusive borrow.
 unsafe impl Send for WhisperContext {}
-unsafe impl Sync for WhisperContext {}
 
-/// A whisper processing state, created from a context.
-/// NOT Send/Sync — one state per inference session.
-pub struct WhisperState {
+/// A processing state with exclusive use of its originating context until dropped.
+pub struct WhisperState<'ctx> {
+    context: &'ctx mut WhisperContext,
     state: *mut std::ffi::c_void,
 }
 
-// SAFETY: WhisperState is used exclusively within a single async task
-// and never shared across threads. The raw pointer is only accessed
-// sequentially from the owning task.
-unsafe impl Send for WhisperState {}
+// SAFETY: Moving the state transfers exclusive access to both native handles.
+unsafe impl Send for WhisperState<'_> {}
 
 /// Full inference parameters.
 pub struct FullParams {
@@ -197,7 +176,7 @@ impl Drop for WhisperContext {
     }
 }
 
-impl Drop for WhisperState {
+impl Drop for WhisperState<'_> {
     fn drop(&mut self) {
         if !self.state.is_null() {
             unsafe { whisper_free_state(self.state) };
@@ -208,7 +187,7 @@ impl Drop for WhisperState {
 impl Drop for FullParams {
     fn drop(&mut self) {
         if !self.params.is_null() {
-            unsafe { whisper_free_params(self.params as *mut std::ffi::c_void) };
+            unsafe { whisper_free_params(self.params) };
         }
     }
 }
@@ -219,19 +198,7 @@ impl WhisperContext {
     /// Load a whisper model from the given file path.
     pub fn new(model_path: &str) -> Result<Self, String> {
         let path = CString::new(model_path).map_err(|e| format!("Invalid path: {e}"))?;
-
-        let ctx = unsafe {
-            let params_ptr = whisper_context_default_params_by_ref();
-            if params_ptr.is_null() {
-                return Err("Failed to get default context params".to_string());
-            }
-            // Read the full struct (256 opaque bytes) to get all defaults,
-            // then enable GPU at byte offset 0 (use_gpu).
-            let mut params: WhisperContextParams = ptr::read(params_ptr);
-            params.0[0] = 1; // use_gpu = true
-
-            whisper_init_from_file_with_params(path.as_ptr(), params)
-        };
+        let ctx = unsafe { whisper_rs_init_from_file(path.as_ptr()) };
 
         if ctx.is_null() {
             return Err(format!("Failed to load whisper model from {model_path}"));
@@ -240,13 +207,26 @@ impl WhisperContext {
         Ok(Self { ctx })
     }
 
-    /// Create a new processing state.
-    pub fn create_state(&self) -> Result<WhisperState, String> {
+    /// Create a processing state. The context must live at least as long as the state.
+    ///
+    /// ```compile_fail,E0505
+    /// # use whisper_cpp_rs::WhisperContext;
+    /// # fn session(mut ctx: WhisperContext) -> Result<(), String> {
+    /// let state = ctx.create_state()?;
+    /// drop(ctx); // still borrowed by the state
+    /// drop(state);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn create_state(&mut self) -> Result<WhisperState<'_>, String> {
         let state = unsafe { whisper_init_state(self.ctx) };
         if state.is_null() {
             return Err("Failed to create whisper state".to_string());
         }
-        Ok(WhisperState { state })
+        Ok(WhisperState {
+            context: self,
+            state,
+        })
     }
 }
 
@@ -352,25 +332,22 @@ impl FullParams {
 
 // ── impl WhisperState ────────────────────────────────────────────────
 
-impl WhisperState {
+impl WhisperState<'_> {
     /// Run inference on the given audio samples (16kHz mono f32 PCM).
-    pub fn full(
-        &mut self,
-        ctx: &WhisperContext,
-        params: &FullParams,
-        samples: &[f32],
-    ) -> Result<i32, String> {
+    pub fn full(&mut self, params: &FullParams, samples: &[f32]) -> Result<i32, String> {
+        let n_samples = c_int::try_from(samples.len())
+            .map_err(|_| format!("Too many audio samples for whisper.cpp: {}", samples.len()))?;
         let ret = unsafe {
-            whisper_full_with_state(
-                ctx.ctx,
+            whisper_rs_full_with_state(
+                self.context.ctx,
                 self.state,
                 params.params,
                 samples.as_ptr(),
-                samples.len() as c_int,
+                n_samples,
             )
         };
         if ret != 0 {
-            Err(format!("whisper_full failed with code {ret}"))
+            Err(format!("whisper_full_with_state failed with code {ret}"))
         } else {
             Ok(ret)
         }
@@ -381,18 +358,36 @@ impl WhisperState {
         unsafe { whisper_full_n_segments_from_state(self.state) }
     }
 
+    // The native getters index result_all directly, without bounds checks.
+    fn has_segment(&self, index: i32) -> bool {
+        (0..self.full_n_segments()).contains(&index)
+    }
+
     /// Get segment start timestamp in centiseconds (divide by 100.0 for seconds).
+    /// Panics if the index is out of range.
     pub fn get_segment_t0(&self, index: i32) -> i64 {
+        assert!(
+            self.has_segment(index),
+            "segment index out of range: {index}"
+        );
         unsafe { whisper_full_get_segment_t0_from_state(self.state, index) }
     }
 
     /// Get segment end timestamp in centiseconds (divide by 100.0 for seconds).
+    /// Panics if the index is out of range.
     pub fn get_segment_t1(&self, index: i32) -> i64 {
+        assert!(
+            self.has_segment(index),
+            "segment index out of range: {index}"
+        );
         unsafe { whisper_full_get_segment_t1_from_state(self.state, index) }
     }
 
     /// Get segment text. Returns None if index is out of range.
     pub fn get_segment_text(&self, index: i32) -> Option<String> {
+        if !self.has_segment(index) {
+            return None;
+        }
         unsafe {
             let ptr = whisper_full_get_segment_text_from_state(self.state, index);
             if ptr.is_null() {
@@ -403,20 +398,32 @@ impl WhisperState {
         }
     }
 
-    /// Number of tokens in a given segment.
+    /// Number of tokens in a given segment, or -1 if the segment is out of range.
     pub fn full_n_tokens(&self, i_segment: i32) -> i32 {
+        if !self.has_segment(i_segment) {
+            return -1;
+        }
         unsafe { whisper_full_n_tokens_from_state(self.state, i_segment) }
     }
 
     /// Get all tokens for a segment with their text, timestamps, and
     /// probabilities.  Special tokens (`[_BEG_]`, `[_TT_*]`, etc.)
-    /// are included — the caller should filter them.
-    pub fn get_segment_tokens(&self, ctx: &WhisperContext, i_segment: i32) -> Vec<TokenData> {
+    /// are included — the caller should filter them. An invalid count or
+    /// segment yields no tokens.
+    pub fn get_segment_tokens(&self, i_segment: i32) -> Vec<TokenData> {
         let n = self.full_n_tokens(i_segment);
-        let mut tokens = Vec::with_capacity(n as usize);
+        let Ok(capacity) = usize::try_from(n) else {
+            return Vec::new();
+        };
+        let mut tokens = Vec::with_capacity(capacity);
         for i in 0..n {
             let text = unsafe {
-                let ptr = whisper_full_get_token_text_from_state(ctx.ctx, self.state, i_segment, i);
+                let ptr = whisper_full_get_token_text_from_state(
+                    self.context.ctx,
+                    self.state,
+                    i_segment,
+                    i,
+                );
                 if ptr.is_null() {
                     String::new()
                 } else {
@@ -483,6 +490,31 @@ pub fn print_system_info() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_model_open_failure() {
+        assert!(WhisperContext::new("").is_err());
+    }
+
+    #[test]
+    fn runs_stateful_inference_with_native_params() {
+        let mut ctx = WhisperContext::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/whisper.cpp/models/for-tests-ggml-tiny.en.bin"
+        ))
+        .unwrap();
+        let mut state = ctx.create_state().unwrap();
+        let params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+
+        // 50 ms of PCM goes through the native call but is too short for a segment.
+        assert_eq!(state.full(&params, &[0.0; 800]).unwrap(), 0);
+        assert_eq!(state.full_n_segments(), 0);
+        for index in [-1, 0] {
+            assert_eq!(state.get_segment_text(index), None);
+            assert_eq!(state.full_n_tokens(index), -1);
+            assert!(state.get_segment_tokens(index).is_empty());
+        }
+    }
 
     #[test]
     fn test_convert_integer_to_float() {
