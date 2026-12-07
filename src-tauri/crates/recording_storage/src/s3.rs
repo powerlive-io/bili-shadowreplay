@@ -20,6 +20,8 @@ use tokio::io::AsyncWriteExt;
 
 use crate::{validate_key, validate_prefix, ObjectMetadata, ObjectPage, StorageBackend};
 
+mod bulk_delete;
+
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -201,6 +203,7 @@ impl S3Backend {
             .with_virtual_hosted_style_request(!config.path_style)
             .with_access_key_id(&credentials.access_key_id)
             .with_secret_access_key(&credentials.secret_access_key)
+            .with_http_connector(bulk_delete::Connector)
             .with_client_options(
                 ClientOptions::new()
                     .with_allow_http(config.endpoint.starts_with("http://"))
@@ -268,24 +271,6 @@ fn storage_error(error: object_store::Error) -> io::Error {
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, error)
-}
-
-fn bulk_delete_unsupported(error: &object_store::Error) -> bool {
-    if matches!(
-        error,
-        object_store::Error::NotSupported { .. } | object_store::Error::NotImplemented
-    ) {
-        return true;
-    }
-    // object_store 0.12 wraps DeleteObjects HTTP status in a private error.
-    // Match only its status line, never a key, response body or per-object error.
-    let mut cause: &dyn std::error::Error = error;
-    while let Some(source) = cause.source() {
-        cause = source;
-    }
-    let message = cause.to_string();
-    message.starts_with("Server returned non-2xx status code: 405 Method Not Allowed:")
-        || message.starts_with("Server returned non-2xx status code: 501 Not Implemented:")
 }
 
 async fn collect_bounded(result: GetResult, max_bytes: usize) -> io::Result<Vec<u8>> {
@@ -486,7 +471,7 @@ impl StorageBackend for S3Backend {
                     .await
                 {
                     Ok(()) => continue,
-                    Err(error) if bulk_delete_unsupported(&error) => {
+                    Err(error) if bulk_delete::is_unsupported(&error) => {
                         self.single_delete_only.store(true, Ordering::Relaxed);
                     }
                     Err(error) => return Err(storage_error(error)),

@@ -20,7 +20,8 @@ struct Server {
     ranges: Mutex<Vec<Option<String>>>,
     delete_batches: Mutex<Vec<usize>>,
     single_deletes: AtomicUsize,
-    batch_status: Mutex<Option<StatusCode>>,
+    next_batch_status: Mutex<Option<StatusCode>>,
+    next_single_delete_status: Mutex<Option<StatusCode>>,
     denied_delete_key: Mutex<Option<String>>,
 }
 
@@ -213,7 +214,7 @@ async fn delete_objects(
         .collect();
     assert!((1..=1_000).contains(&keys.len()));
     state.delete_batches.lock().unwrap().push(keys.len());
-    if let Some(status) = *state.batch_status.lock().unwrap() {
+    if let Some(status) = state.next_batch_status.lock().unwrap().take() {
         return status.into_response();
     }
     let denied = state.denied_delete_key.lock().unwrap();
@@ -259,6 +260,9 @@ async fn object(
     }
     if method == Method::DELETE {
         state.single_deletes.fetch_add(1, Ordering::Relaxed);
+        if let Some(status) = state.next_single_delete_status.lock().unwrap().take() {
+            return status.into_response();
+        }
         objects.remove(&key);
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -318,25 +322,21 @@ async fn backend(list_page_size: usize) -> (S3Backend, Arc<Server>, RunningServe
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let backend = S3Backend {
-        transfer_client: reqwest::Client::new(),
-        create_gate: tokio::sync::Mutex::new(()),
-        single_delete_only: AtomicBool::new(false),
-        store: AmazonS3Builder::new()
-            .with_bucket_name("recordings")
-            .with_region("us-east-1")
-            .with_endpoint(endpoint)
-            .with_allow_http(true)
-            .with_access_key_id("test-id")
-            .with_secret_access_key("test-only-not-a-real-secret")
-            .with_retry(object_store::RetryConfig {
-                max_retries: 0,
-                ..Default::default()
-            })
-            .build()
-            .unwrap(),
-        prefix: "app".into(),
-    };
+    let backend = S3Backend::new(
+        &S3Config {
+            endpoint,
+            bucket: "recordings".into(),
+            region: "us-east-1".into(),
+            prefix: "app".into(),
+            path_style: true,
+        },
+        &S3Credentials {
+            access_key_id: "test-id".into(),
+            secret_access_key: "test-only-not-a-real-secret".into(),
+            session_token: String::new(),
+        },
+    )
+    .unwrap();
     (backend, state, RunningServer(task))
 }
 
@@ -560,7 +560,9 @@ async fn only_an_unsupported_bulk_request_falls_back_to_individual_deletes() {
         StatusCode::FORBIDDEN,
     ] {
         let (backend, server, _task) = backend(2).await;
-        *server.batch_status.lock().unwrap() = Some(status);
+        // A second POST would succeed. Unsupported endpoints must switch on
+        // the first response, even with the production client's retries enabled.
+        *server.next_batch_status.lock().unwrap() = Some(status);
         let keys = ["a".to_owned(), "b".to_owned()];
         for key in &keys {
             backend.write(key, b"media").await.unwrap();
@@ -578,4 +580,29 @@ async fn only_an_unsupported_bulk_request_falls_back_to_individual_deletes() {
         }
         assert_eq!(*server.delete_batches.lock().unwrap(), [2]);
     }
+}
+
+#[tokio::test]
+async fn transient_bulk_delete_failure_still_retries_the_batch() {
+    let (backend, server, _task) = backend(2).await;
+    backend.write("segment.ts", b"media").await.unwrap();
+    *server.next_batch_status.lock().unwrap() = Some(StatusCode::SERVICE_UNAVAILABLE);
+
+    backend.remove_batch(&["segment.ts".into()]).await.unwrap();
+
+    assert_eq!(*server.delete_batches.lock().unwrap(), [1, 1]);
+    assert_eq!(server.single_deletes.load(Ordering::Relaxed), 0);
+    assert!(server.objects.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn single_object_delete_keeps_its_normal_retry_policy() {
+    let (backend, server, _task) = backend(2).await;
+    backend.write("segment.ts", b"media").await.unwrap();
+    *server.next_single_delete_status.lock().unwrap() = Some(StatusCode::NOT_IMPLEMENTED);
+
+    backend.remove("segment.ts").await.unwrap();
+
+    assert_eq!(server.single_deletes.load(Ordering::Relaxed), 2);
+    assert!(server.objects.lock().unwrap().is_empty());
 }
