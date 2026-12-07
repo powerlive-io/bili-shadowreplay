@@ -4,7 +4,7 @@
 // laid out as in Bilibili's live room (see lib/danmaku-layout.ts).
 
 import { invoke } from "./invoker";
-import type { Config, Danmu2AssOptions, DanmuEntry } from "./interface";
+import type { Config, Danmu2AssOptions, DanmuDisplayArea, DanmuEntry } from "./interface";
 import { renderDanmuContent } from "./danmu-content";
 import { formatScPrice, getScColors } from "./superchat";
 import { createFloatingOverlay, observeResize } from "./floating-overlay";
@@ -22,7 +22,7 @@ import {
  * it is changed in the main window. It applies to danmaku drawn after.
  */
 export function watchDanmakuStyle() {
-  let style: Danmu2AssOptions = { font_size: 36, opacity: 0.8 };
+  let style: Danmu2AssOptions = { font_size: 36, opacity: 0.8, display_area: 100 };
   async function load() {
     try {
       const config = await invoke<Config>("get_config");
@@ -62,7 +62,7 @@ export function createDanmakuNode(record: DanmuEntry, style: Danmu2AssOptions, w
 }
 
 /** A super chat as an SC card whose colors depend on the price (see lib/superchat.ts). */
-export function createSuperChatCard(record: DanmuEntry) {
+export function createSuperChatCard(record: DanmuEntry, displayArea: DanmuDisplayArea) {
   const price = record.price ?? 0;
   const colors = getScColors(price);
 
@@ -71,6 +71,11 @@ export function createSuperChatCard(record: DanmuEntry) {
   card.style.display = "flex";
   card.style.flexDirection = "column";
   card.style.maxWidth = "min(420px, 60%)";
+  // Even a card forced onto the top row must leave the reserved area clear.
+  if (displayArea < 100) {
+    card.style.maxHeight = `${displayArea}%`;
+    card.style.overflow = "hidden";
+  }
 
   const head = document.createElement("div");
   head.style.display = "flex";
@@ -150,7 +155,6 @@ export function attachRecordedDanmaku(
   const feed = createDanmakuFeed();
   const times = pacedDanmakuTimes(records);
   const clock = () => video.currentTime;
-  const container = () => ({ width: overlay.clientWidth, height: overlay.clientHeight });
   let enabled = true;
 
   // On screen, they pause with the video, also while it waits for data, and
@@ -174,12 +178,14 @@ export function attachRecordedDanmaku(
   }
 
   function draw(entry: DanmuEntry, at: number) {
+    const options = style();
+    const container = () => ({ width: overlay.clientWidth, height: overlay.clientHeight, displayArea: options.display_area });
     if (entry.type === "super_chat") {
       // Paid messages are never dropped: on a full screen they wait for room.
       const place = createPlacer(space, clock, container, { at, keep: true });
-      floating.add(createSuperChatCard(entry), place, { keep: true, follow: true });
+      floating.add(createSuperChatCard(entry, options.display_area), place, { keep: true, follow: true });
     } else {
-      const { node, dispose } = createDanmakuNode(entry, style(), overlay.clientWidth, overlay.clientHeight);
+      const { node, dispose } = createDanmakuNode(entry, options, overlay.clientWidth, overlay.clientHeight);
       floating.add(node, createPlacer(space, clock, container, { at }), { dispose, follow: true });
     }
   }

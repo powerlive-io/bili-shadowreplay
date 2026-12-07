@@ -69,6 +69,9 @@ async function page(t, { endpoint, desktop = false, offline = false } = {}) {
     if (name === "get_mcp_server_status") return { enabled: false, running: false, port: 23456, url: "http://127.0.0.1:23456/mcp" };
     if (name === "update_status_check_interval") config.status_check_interval = args.interval;
     if (name === "update_whisper_model") config.whisper_model = args.whisperModel;
+    if (name === "update_danmu_ass_options") config.danmu_ass_options = {
+      font_size: args.fontSize, opacity: args.opacity, display_area: args.displayArea,
+    };
     if (name === "update_llm_config") config.llm.model = args.model;
     if (name === "get_powerlive_status") return { logged_in: false, pending: false };
   }
@@ -165,6 +168,24 @@ for (const endpoint of ["http://localhost:4321", "https://bsr.example/base/"]) {
     assert.equal(config.whisper_model, "/models/test.bin");
   });
 }
+
+test("the display area slider defaults to full height and saves each percentage, not its index", async t => {
+  const { w, config, row } = await page(t, { endpoint: "http://localhost:4321" });
+  const control = row("danmu-display-area");
+  const slider = control.querySelector('input[type="range"]');
+  const label = control.querySelector("output");
+  assert.equal(label.textContent, "100%");
+  assert.equal(slider.value, slider.max);
+  for (const [i, percent] of [10, 25, 50, 75, 100].entries()) {
+    slider.value = String(i);
+    slider.dispatchEvent(new w.Event("input", { bubbles: true }));
+    await settle();
+    assert.equal(label.textContent, `${percent}%`);
+    slider.dispatchEvent(new w.Event("change", { bubbles: true }));
+    await settle();
+    assert.deepEqual(config.danmu_ass_options, { font_size: 36, opacity: 0.8, display_area: percent });
+  }
+});
 
 test("a failed poll interval save shows the error and restores the last saved value", async t => {
   const { w, config, row } = await page(t, { endpoint: "http://localhost:4321" });

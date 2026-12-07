@@ -928,10 +928,11 @@ ${mediaPlaylistUrl}`;
 
     /** Where a message flies; super chats (`keep`) wait for room (see createPlacer). */
     function placer(timing: Timing, keep: boolean) {
+      const { display_area: displayArea } = danmuStyle.get();
       const place = createPlacer(
         timing.space,
         timing.now,
-        () => ({ width: overlay.clientWidth, height: overlay.clientHeight }),
+        () => ({ width: overlay.clientWidth, height: overlay.clientHeight, displayArea }),
         { at: timing.at, keep, over: timing.over, since: timing.since },
       );
       return (width: number, height: number) => {
@@ -949,7 +950,7 @@ ${mediaPlaylistUrl}`;
 
     function sc_handler(record: DanmuEntry, timing: Timing) {
       // Paid messages are never dropped: on a full screen they wait for room.
-      floating.add(createSuperChatCard(record), placer(timing, true), {
+      floating.add(createSuperChatCard(record, danmuStyle.get().display_area), placer(timing, true), {
         keep: true,
         follow: timing.space === recordedSpace,
       });

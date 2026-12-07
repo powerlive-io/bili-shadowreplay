@@ -1,10 +1,12 @@
 // Bilibili's live-room danmaku layout, as burned into videos by
 // src-tauri/src/danmu2ass.rs: the roll mode, its space manager and
 // `getBaseDmDuration` of https://s1.hdslb.com/bfs/live-pkg/danmaku/danmaku-v2.js,
-// and the room's render queue, with the room player's default settings (the
-// whole player, normal density and speed). The font size is the danmaku
+// and the room's render queue, with the room player's default density and
+// speed. The font size and display area are the danmaku
 // style's, as burned into videos. Sizes are in CSS pixels of the player,
 // times in seconds.
+
+import type { DanmuDisplayArea } from "./interface";
 
 /** Row height, and image height, in font sizes. */
 export const LINE_HEIGHT = 1.125;
@@ -77,6 +79,12 @@ interface Placed {
   end: number;
 }
 
+interface DanmakuContainer {
+  width: number;
+  height: number;
+  displayArea?: DanmuDisplayArea;
+}
+
 /** The messages on screen, by bottom, then by when they leave. */
 export function createDanmakuSpace() {
   let placed: Placed[] = [];
@@ -102,7 +110,7 @@ export function createDanmakuSpace() {
     now: number,
     width: number,
     height: number,
-    container: { width: number; height: number },
+    container: DanmakuContainer,
     force = false,
   ): Flight | null {
     const entryX = container.width + 1 + SAFE_RIGHT;
@@ -112,7 +120,9 @@ export function createDanmakuSpace() {
     if (force) return { top: 0, entryX, travel, duration };
     placed = placed.filter((other) => other.end > now);
     const middle = now + entryX / speed;
-    const top = findTop(now, entryX, middle, height, container.height + 1);
+    const area = container.displayArea ?? 100;
+    const limit = area === 100 ? container.height + 1 : container.height * area / 100;
+    const top = findTop(now, entryX, middle, height, limit);
     if (top === null) return null;
     const entry: Placed = {
       top,
@@ -185,7 +195,7 @@ export type PlacedFlight = Flight & { elapsed: number; over: boolean };
 export function createPlacer(
   space: DanmakuSpace,
   clock: () => number,
-  container: () => { width: number; height: number },
+  container: () => DanmakuContainer,
   {
     at,
     keep = false,

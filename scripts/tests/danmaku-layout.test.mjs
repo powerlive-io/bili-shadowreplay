@@ -90,6 +90,27 @@ test("rows fill from the top, 1 px apart, and a full player drops messages", asy
   assert.equal(space.place(3, 700, 47, player).top, 0);
 });
 
+test("all display areas limit whole rows from the top without changing their flight", async () => {
+  const api = await loadModule();
+  for (const [width, height] of [[1920, 1080], [1080, 1920]]) {
+    const full = api.createDanmakuSpace().place(0, 700, 47, { width, height });
+    for (const displayArea of [10, 25, 50, 75, 100]) {
+      const container = { width, height, displayArea };
+      const limit = height * displayArea / 100;
+      const space = api.createDanmakuSpace();
+      for (let top = 0; top + 47 <= limit; top += 48) {
+        assert.deepEqual({ ...space.place(0, 700, 47, container) }, { ...full, top });
+      }
+      assert.equal(space.place(0, 700, 47, container), null);
+      if (displayArea < 100) {
+        space.clear();
+        assert.equal(space.place(0, 700, limit + 1, container), null);
+        assert.equal(space.place(0, 700, limit, container).top, 0);
+      }
+    }
+  }
+});
+
 /**
  * Pairs of placed messages whose boxes ever intersect on screen, as CSS moves
  * them, by more than 1 px: the duration is rounded up to 0.01 s, so CSS moves

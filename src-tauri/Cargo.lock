@@ -744,6 +744,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
+ "serde_repr",
  "sha2 0.10.9",
  "sherpa-onnx",
  "simplelog",

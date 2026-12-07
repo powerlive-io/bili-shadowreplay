@@ -3,6 +3,7 @@ use std::fmt::{self, Display};
 use crate::{
     agent::{agent_chat, AgentRequest, AgentResponse},
     config::{Config, LlmConfig, StorageConfig},
+    danmu2ass::DanmuDisplayArea,
     database::{
         audio::AudioRow,
         message::MessageRow,
@@ -2019,13 +2020,14 @@ async fn handler_get_archives_by_parent_id(
 struct UpdateDanmuAssOptionsRequest {
     font_size: f64,
     opacity: f64,
+    display_area: Option<DanmuDisplayArea>,
 }
 
 async fn handler_update_danmu_ass_options(
     state: axum::extract::State<State>,
     Json(param): Json<UpdateDanmuAssOptionsRequest>,
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
-    let _ = update_danmu_ass_options(state.0, param.font_size, param.opacity).await;
+    update_danmu_ass_options(state.0, param.font_size, param.opacity, param.display_area).await?;
     Ok(Json(ApiResponse::success(())))
 }
 
