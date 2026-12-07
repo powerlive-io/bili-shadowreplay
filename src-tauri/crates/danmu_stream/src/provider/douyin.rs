@@ -1,5 +1,6 @@
 mod messages;
 
+use std::future::Future;
 use std::io::Read;
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_tungstenite::{
     connect_async, tungstenite::Message as WsMessage, MaybeTlsStream, WebSocketStream,
 };
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::{provider::DanmuProvider, DanmuMessage, DanmuMessageType, DanmuStreamError, LiveEvent};
 use serde_json::json;
@@ -29,6 +31,7 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
+#[derive(Clone)]
 pub struct DouyinDanmu {
     room_id: String,
     cookie: String,
@@ -397,6 +400,32 @@ impl DanmuProvider for DouyinDanmu {
         &self,
         tx: mpsc::UnboundedSender<DanmuMessageType>,
     ) -> Result<(), DanmuStreamError> {
+        run_scoped_driver(self.clone().run(tx)).await
+    }
+
+    async fn stop(&self) -> Result<(), DanmuStreamError> {
+        self.stop.send_replace(true);
+        Ok(())
+    }
+}
+
+// The recorder can stop polling start() while persisting an event. Keep the
+// entire connection/retry loop scheduled, but never detach it on cancellation.
+async fn run_scoped_driver(
+    driver: impl Future<Output = Result<(), DanmuStreamError>> + Send + 'static,
+) -> Result<(), DanmuStreamError> {
+    AbortOnDropHandle::new(tokio::spawn(driver))
+        .await
+        .map_err(|e| DanmuStreamError::WebsocketError {
+            err: format!("Douyin connection task failed: {e}"),
+        })?
+}
+
+impl DouyinDanmu {
+    async fn run(
+        self,
+        tx: mpsc::UnboundedSender<DanmuMessageType>,
+    ) -> Result<(), DanmuStreamError> {
         let mut retry_count = 0;
         const RETRY_DELAY: Duration = Duration::from_secs(5);
         info!(
@@ -444,11 +473,6 @@ impl DanmuProvider for DouyinDanmu {
             }
         }
 
-        Ok(())
-    }
-
-    async fn stop(&self) -> Result<(), DanmuStreamError> {
-        self.stop.send_replace(true);
         Ok(())
     }
 }
@@ -547,13 +571,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn dropping_connection_future_releases_socket() {
+    async fn unpolled_driver_keeps_servicing_socket_until_dropped() {
         let provider = DouyinDanmu::new("", "1").await.unwrap();
         let (socket, mut peer) = sockets().await;
         let (tx, _rx) = mpsc::unbounded_channel();
-        let mut connection = Box::pin(provider.handle_connection(socket, &tx));
-        assert!(futures_util::poll!(&mut connection).is_pending());
-        drop(connection);
+        let mut driver = Box::pin(run_scoped_driver(async move {
+            provider.handle_connection(socket, &tx).await
+        }));
+        assert!(futures_util::poll!(&mut driver).is_pending());
+
+        // Do not poll the driver handle again: this is the state while the
+        // recorder waits for space in the persistence queue.
+        time::timeout(HEARTBEAT_INTERVAL * 2, async {
+            let ping = Bytes::from_static(b"backpressure");
+            peer.send(WsMessage::Ping(ping.clone())).await.unwrap();
+            assert_eq!(peer.try_next().await.unwrap(), Some(WsMessage::Pong(ping)));
+            assert_eq!(
+                peer.try_next().await.unwrap(),
+                Some(WsMessage::binary(b"\x3a\x02hb".to_vec()))
+            );
+        })
+        .await
+        .expect("socket stalled while the recorder was busy");
+        drop(driver);
 
         // No Close handshake on cancellation: the transport itself must be gone,
         // not held open until a detached reader or heartbeat eventually exits.
