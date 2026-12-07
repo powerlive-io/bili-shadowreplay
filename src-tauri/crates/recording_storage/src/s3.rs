@@ -1,9 +1,14 @@
 //! S3-compatible object storage. Namespace configuration and explicitly supplied
 //! credentials are separate. Buckets must already exist.
-use std::{io, ops::Range, time::Duration};
+use std::{
+    io,
+    ops::Range,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use async_trait::async_trait;
-use futures::TryStreamExt;
+use futures::{stream, StreamExt, TryStreamExt};
 use object_store::signer::Signer;
 use object_store::{
     aws::{AmazonS3, AmazonS3Builder},
@@ -14,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
 use crate::{validate_key, validate_prefix, ObjectMetadata, ObjectPage, StorageBackend};
+
+mod bulk_delete;
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -181,6 +188,7 @@ pub struct S3Backend {
     prefix: String,
     transfer_client: reqwest::Client,
     create_gate: tokio::sync::Mutex<()>,
+    single_delete_only: AtomicBool,
 }
 
 impl S3Backend {
@@ -195,6 +203,7 @@ impl S3Backend {
             .with_virtual_hosted_style_request(!config.path_style)
             .with_access_key_id(&credentials.access_key_id)
             .with_secret_access_key(&credentials.secret_access_key)
+            .with_http_connector(bulk_delete::Connector)
             .with_client_options(
                 ClientOptions::new()
                     .with_allow_http(config.endpoint.starts_with("http://"))
@@ -211,6 +220,7 @@ impl S3Backend {
             store: builder.build().map_err(storage_error)?,
             prefix: config.prefix.clone(),
             create_gate: tokio::sync::Mutex::new(()),
+            single_delete_only: AtomicBool::new(false),
             transfer_client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_gzip()
@@ -443,6 +453,33 @@ impl StorageBackend for S3Backend {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(storage_error(error)),
         }
+    }
+
+    async fn remove_batch(&self, keys: &[String]) -> io::Result<()> {
+        for batch in keys.chunks(crate::DELETE_BATCH_SIZE) {
+            if !self.single_delete_only.load(Ordering::Relaxed) {
+                let paths = batch
+                    .iter()
+                    .map(|key| self.path(key))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let paths = stream::iter(paths.into_iter().map(Ok)).boxed();
+                // Even HTTP 200 can contain a per-object failure.
+                match self
+                    .store
+                    .delete_stream(paths)
+                    .try_for_each(|_| std::future::ready(Ok(())))
+                    .await
+                {
+                    Ok(()) => continue,
+                    Err(error) if bulk_delete::is_unsupported(&error) => {
+                        self.single_delete_only.store(true, Ordering::Relaxed);
+                    }
+                    Err(error) => return Err(storage_error(error)),
+                }
+            }
+            crate::remove_concurrently(self, batch).await?;
+        }
+        Ok(())
     }
 
     async fn stat(&self, key: &str) -> io::Result<ObjectMetadata> {

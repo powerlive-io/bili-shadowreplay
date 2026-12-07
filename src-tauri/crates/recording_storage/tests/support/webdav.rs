@@ -14,6 +14,7 @@ use std::{
         Arc, Mutex,
     },
 };
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Default)]
 pub struct Server {
@@ -23,6 +24,7 @@ pub struct Server {
     pub ignore_range: AtomicBool,
     pub wrong_range: AtomicBool,
     pub chunked: AtomicBool,
+    pub delete_requests: Mutex<Option<mpsc::UnboundedSender<oneshot::Sender<StatusCode>>>>,
 }
 pub struct Fixture {
     pub server: Arc<Server>,
@@ -90,6 +92,17 @@ async fn handle(State(server): State<Arc<Server>>, request: Request) -> Response
     } else {
         Vec::new()
     };
+    if method == "DELETE" {
+        let observer = server.delete_requests.lock().unwrap().clone();
+        if let Some(observer) = observer {
+            let (respond, wait) = oneshot::channel();
+            observer.send(respond).unwrap();
+            let status = wait.await.unwrap();
+            if !status.is_success() {
+                return status.into_response();
+            }
+        }
+    }
     let mut files = server.files.lock().unwrap();
     let mut dirs = server.dirs.lock().unwrap();
     match method {

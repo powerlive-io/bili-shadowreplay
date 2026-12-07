@@ -5,18 +5,24 @@ use axum::{
     extract::{Path as HttpPath, Query, State},
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::any,
+    routing::{any, get},
     Router,
 };
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicUsize, Arc, Mutex},
 };
 
 #[derive(Default)]
 struct Server {
     objects: Mutex<BTreeMap<String, Vec<u8>>>,
+    list_page_size: usize,
     ranges: Mutex<Vec<Option<String>>>,
+    delete_batches: Mutex<Vec<usize>>,
+    single_deletes: AtomicUsize,
+    next_batch_status: Mutex<Option<StatusCode>>,
+    next_single_delete_status: Mutex<Option<StatusCode>>,
+    denied_delete_key: Mutex<Option<String>>,
 }
 
 #[tokio::test]
@@ -175,7 +181,7 @@ async fn list(
         .filter(|(key, _)| key.starts_with(prefix) && offset.is_none_or(|offset| *key > offset));
     // Small service pages force the SDK to follow its own continuation tokens,
     // independently of our backend's public page limit.
-    let page: Vec<_> = matches.by_ref().take(2).collect();
+    let page: Vec<_> = matches.by_ref().take(state.list_page_size).collect();
     let more = matches.next().is_some();
     let contents: String = page.iter().map(|(key, value)| format!(
         "<Contents><Key>{}</Key><Size>{}</Size><LastModified>2025-01-01T00:00:00Z</LastModified><ETag>\"test\"</ETag></Contents>",
@@ -192,6 +198,41 @@ async fn list(
     format!(
         "<ListBucketResult><IsTruncated>{more}</IsTruncated>{contents}{token}</ListBucketResult>"
     )
+}
+
+async fn delete_objects(
+    State(state): State<Arc<Server>>,
+    Query(query): Query<BTreeMap<String, String>>,
+    body: String,
+) -> Response {
+    assert!(query.contains_key("delete"));
+    let document = roxmltree::Document::parse(&body).unwrap();
+    let keys: Vec<_> = document
+        .descendants()
+        .filter(|node| node.has_tag_name("Key"))
+        .map(|node| node.text().unwrap())
+        .collect();
+    assert!((1..=1_000).contains(&keys.len()));
+    state.delete_batches.lock().unwrap().push(keys.len());
+    if let Some(status) = state.next_batch_status.lock().unwrap().take() {
+        return status.into_response();
+    }
+    let denied = state.denied_delete_key.lock().unwrap();
+    let mut objects = state.objects.lock().unwrap();
+    let mut response = String::from("<DeleteResult>");
+    for key in keys {
+        if denied.as_deref() == Some(key) {
+            response.push_str(&format!(
+                "<Error><Key>{}</Key><Code>AccessDenied</Code><Message>denied</Message></Error>",
+                xml(key)
+            ));
+        } else {
+            objects.remove(key);
+            response.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", xml(key)));
+        }
+    }
+    response.push_str("</DeleteResult>");
+    response.into_response()
 }
 
 async fn object(
@@ -218,6 +259,10 @@ async fn object(
         return (StatusCode::OK, [("etag", "\"test\"")]).into_response();
     }
     if method == Method::DELETE {
+        state.single_deletes.fetch_add(1, Ordering::Relaxed);
+        if let Some(status) = state.next_single_delete_status.lock().unwrap().take() {
+            return status.into_response();
+        }
         objects.remove(&key);
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -263,10 +308,13 @@ impl Drop for RunningServer {
     }
 }
 
-async fn backend() -> (S3Backend, Arc<Server>, RunningServer) {
-    let state = Arc::new(Server::default());
+async fn backend(list_page_size: usize) -> (S3Backend, Arc<Server>, RunningServer) {
+    let state = Arc::new(Server {
+        list_page_size,
+        ..Default::default()
+    });
     let app = Router::new()
-        .route("/recordings", any(list))
+        .route("/recordings", get(list).post(delete_objects))
         .route("/recordings/*key", any(object))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -274,30 +322,27 @@ async fn backend() -> (S3Backend, Arc<Server>, RunningServer) {
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let backend = S3Backend {
-        transfer_client: reqwest::Client::new(),
-        create_gate: tokio::sync::Mutex::new(()),
-        store: AmazonS3Builder::new()
-            .with_bucket_name("recordings")
-            .with_region("us-east-1")
-            .with_endpoint(endpoint)
-            .with_allow_http(true)
-            .with_access_key_id("test-id")
-            .with_secret_access_key("test-only-not-a-real-secret")
-            .with_retry(object_store::RetryConfig {
-                max_retries: 0,
-                ..Default::default()
-            })
-            .build()
-            .unwrap(),
-        prefix: "app".into(),
-    };
+    let backend = S3Backend::new(
+        &S3Config {
+            endpoint,
+            bucket: "recordings".into(),
+            region: "us-east-1".into(),
+            prefix: "app".into(),
+            path_style: true,
+        },
+        &S3Credentials {
+            access_key_id: "test-id".into(),
+            secret_access_key: "test-only-not-a-real-secret".into(),
+            session_token: String::new(),
+        },
+    )
+    .unwrap();
     (backend, state, RunningServer(task))
 }
 
 #[tokio::test]
 async fn transfer_create_checks_existing_targets_without_conditional_puts() {
-    let (backend, _, _task) = backend().await;
+    let (backend, _, _task) = backend(2).await;
     let (a, b) = tokio::join!(
         backend.create("new", b"first"),
         backend.create("new", b"second")
@@ -315,7 +360,7 @@ async fn transfer_create_checks_existing_targets_without_conditional_puts() {
 
 #[tokio::test]
 async fn signed_object_io_preserves_ranges_limits_and_errors() {
-    let (backend, server, _task) = backend().await;
+    let (backend, server, _task) = backend(2).await;
     let key = "房间/录像 100%+&.ts";
     backend.write(key, b"abcdef").await.unwrap();
     assert_eq!(
@@ -402,7 +447,7 @@ async fn signed_object_io_preserves_ranges_limits_and_errors() {
 
 #[tokio::test]
 async fn listing_logs_materialization_and_deletion_stay_in_the_namespace() {
-    let (backend, server, _task) = backend().await;
+    let (backend, server, _task) = backend(2).await;
     for key in [
         "room",
         "room/a",
@@ -464,4 +509,100 @@ async fn listing_logs_materialization_and_deletion_stay_in_the_namespace() {
     storage.remove_all().await.unwrap();
     let keys: Vec<_> = server.objects.lock().unwrap().keys().cloned().collect();
     assert_eq!(keys, ["app-other/keep", "app/room10/keep"]);
+}
+
+#[tokio::test]
+async fn recording_deletion_batches_a_large_archive_without_touching_its_sibling() {
+    let (backend, server, _task) = backend(1_000).await;
+    let temp = tempfile::tempdir().unwrap();
+    let store = RecordingStore::with_backend(Arc::new(backend), temp.path());
+    let recording = store.recording("bilibili", "42", "live").unwrap();
+    let sibling = "app/bilibili/42/live2/keep.ts";
+    {
+        let mut objects = server.objects.lock().unwrap();
+        objects.insert(sibling.into(), b"keep".to_vec());
+        for i in 0..2_500 {
+            objects.insert(format!("app/bilibili/42/live/分片 & 日志/{i:04}"), vec![]);
+        }
+    }
+    recording.remove_all().await.unwrap();
+    recording.remove_all().await.unwrap();
+    assert_eq!(*server.delete_batches.lock().unwrap(), [1_000, 1_000, 500]);
+    assert_eq!(server.single_deletes.load(Ordering::Relaxed), 0);
+    assert_eq!(server.objects.lock().unwrap().len(), 1);
+    assert_eq!(server.objects.lock().unwrap()[sibling], b"keep");
+}
+
+#[tokio::test]
+async fn partial_batch_failure_is_reported_and_only_remaining_keys_are_retried() {
+    let (backend, server, _task) = backend(2).await;
+    let temp = tempfile::tempdir().unwrap();
+    let store = RecordingStore::with_backend(Arc::new(backend), temp.path());
+    let recording = store.scope("room/live").unwrap();
+    for key in ["a.ts", "b.ts", "c.ts"] {
+        recording.write(key, b"media").await.unwrap();
+    }
+    *server.denied_delete_key.lock().unwrap() = Some("app/room/live/b.ts".into());
+    let err = recording.remove_all().await.unwrap_err();
+    assert!(err.to_string().contains("AccessDenied"), "{err}");
+    assert_eq!(recording.list("", None, 10).await.unwrap().keys, ["b.ts"]);
+    *server.denied_delete_key.lock().unwrap() = None;
+    recording.remove_all().await.unwrap();
+    assert_eq!(*server.delete_batches.lock().unwrap(), [3, 1]);
+    assert_eq!(server.single_deletes.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn only_an_unsupported_bulk_request_falls_back_to_individual_deletes() {
+    for status in [
+        StatusCode::METHOD_NOT_ALLOWED,
+        StatusCode::NOT_IMPLEMENTED,
+        StatusCode::FORBIDDEN,
+    ] {
+        let (backend, server, _task) = backend(2).await;
+        // A second POST would succeed. Unsupported endpoints must switch on
+        // the first response, even with the production client's retries enabled.
+        *server.next_batch_status.lock().unwrap() = Some(status);
+        let keys = ["a".to_owned(), "b".to_owned()];
+        for key in &keys {
+            backend.write(key, b"media").await.unwrap();
+        }
+        let result = backend.remove_batch(&keys).await;
+        if status == StatusCode::FORBIDDEN {
+            assert!(result.is_err());
+            assert_eq!(server.objects.lock().unwrap().len(), 2);
+            assert_eq!(server.single_deletes.load(Ordering::Relaxed), 0);
+        } else {
+            result.unwrap();
+            assert!(server.objects.lock().unwrap().is_empty());
+            backend.remove_batch(&keys).await.unwrap();
+            assert_eq!(server.single_deletes.load(Ordering::Relaxed), 4);
+        }
+        assert_eq!(*server.delete_batches.lock().unwrap(), [2]);
+    }
+}
+
+#[tokio::test]
+async fn transient_bulk_delete_failure_still_retries_the_batch() {
+    let (backend, server, _task) = backend(2).await;
+    backend.write("segment.ts", b"media").await.unwrap();
+    *server.next_batch_status.lock().unwrap() = Some(StatusCode::SERVICE_UNAVAILABLE);
+
+    backend.remove_batch(&["segment.ts".into()]).await.unwrap();
+
+    assert_eq!(*server.delete_batches.lock().unwrap(), [1, 1]);
+    assert_eq!(server.single_deletes.load(Ordering::Relaxed), 0);
+    assert!(server.objects.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn single_object_delete_keeps_its_normal_retry_policy() {
+    let (backend, server, _task) = backend(2).await;
+    backend.write("segment.ts", b"media").await.unwrap();
+    *server.next_single_delete_status.lock().unwrap() = Some(StatusCode::NOT_IMPLEMENTED);
+
+    backend.remove("segment.ts").await.unwrap();
+
+    assert_eq!(server.single_deletes.load(Ordering::Relaxed), 2);
+    assert!(server.objects.lock().unwrap().is_empty());
 }

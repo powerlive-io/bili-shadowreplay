@@ -30,7 +30,10 @@ HEAD plus a conditional ranged GET to retain EOF semantics without downloading
 whole segments or racing object replacement. Listings include the exact prefix
 object and its descendants, never similarly named siblings. PUT replaces one
 complete object (no multipart uploads; respect the service's single-PUT limit).
-The existing chunked logs, materialization and scoped deletion work unchanged.
+Recording deletion uses `DeleteObjects` for up to 1,000 listed keys per request.
+An HTTP 200 with a per-key error still fails the batch. If the endpoint rejects
+the operation with HTTP 405 or 501, the client uses up to eight concurrent
+single-object deletes instead. Neither path purges historical object versions.
 Do not use overlapping prefixes for independent backends.
 
 Normal tests include a local HTTP protocol fixture. For the opt-in RustFS test
@@ -49,8 +52,10 @@ MOVE and DELETE. Publication uploads a random reserved `.webdav-upload-*`
 sibling, then uses MOVE to replace the final object. Creates use `Overwrite: F`.
 The server must implement atomic MOVE publication. Failed requests attempt to
 clean up temporary uploads; cancellation/process termination may leave hidden
-upload files, which are excluded from listings and transfers. Empty directories
-may remain after deletion. The caller must stop external writers.
+upload files, which are excluded from listings and transfers. Deletion removes
+up to eight files concurrently and still checks that each target is a file,
+never issuing a recursive collection DELETE. Empty directories may remain.
+The caller must stop external writers.
 
 Listings recurse with Depth 1 and validate multistatus paths and property status;
 each XML response is limited to 8 MiB. Ranged reads reject ignored or malformed

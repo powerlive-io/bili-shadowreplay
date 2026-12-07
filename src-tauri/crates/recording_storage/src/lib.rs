@@ -32,6 +32,9 @@ pub use transfer::{
 };
 pub use webdav::{WebDavBackend, WebDavConfig, WebDavCredentials};
 
+// A validated listing page fits in one S3 DeleteObjects request.
+const DELETE_BATCH_SIZE: usize = 1_000;
+
 /// Actual progress copying selected objects into a local lease. The total byte
 /// count is not known up front; discovering it would require an extra stat pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -121,6 +124,15 @@ pub trait StorageBackend: Send + Sync {
     }
     /// Removing a missing key succeeds.
     async fn remove(&self, key: &str) -> io::Result<()>;
+    /// Remove one page of exact object keys, never a directory or raw prefix.
+    /// A batch is not atomic: report any failure even if other keys were removed.
+    async fn remove_batch(&self, keys: &[String]) -> io::Result<()> {
+        for key in keys {
+            ignore_not_found(self.remove(key).await)?;
+        }
+        Ok(())
+    }
+
     async fn stat(&self, key: &str) -> io::Result<ObjectMetadata>;
     /// List a subtree (not a raw string prefix), with keys relative to this backend.
     /// Empty prefix means the root. Return at most `limit` keys, in lexical order.
@@ -526,11 +538,26 @@ fn collect_local_keys(
     Ok(())
 }
 
-async fn remove_file(path: PathBuf) -> io::Result<()> {
-    match tokio::fs::remove_file(path).await {
+fn ignore_not_found(result: io::Result<()>) -> io::Result<()> {
+    match result {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
+}
+
+async fn remove_file(path: PathBuf) -> io::Result<()> {
+    ignore_not_found(tokio::fs::remove_file(path).await)
+}
+
+// Bound remote requests and wait for those already issued before returning an
+// error and releasing the caller's recording lock. No detached delete tasks.
+async fn remove_concurrently(backend: &dyn StorageBackend, keys: &[String]) -> io::Result<()> {
+    for group in keys.chunks(8) {
+        for result in futures::future::join_all(group.iter().map(|key| backend.remove(key))).await {
+            ignore_not_found(result)?;
+        }
+    }
+    Ok(())
 }
 
 // Tempfiles live beside the destination, so persist is a same-filesystem atomic
@@ -814,6 +841,14 @@ impl StorageBackend for ScopedBackend {
         self.backend.remove(&self.key(key)?).await
     }
 
+    async fn remove_batch(&self, keys: &[String]) -> io::Result<()> {
+        let scoped = keys
+            .iter()
+            .map(|key| self.key(key))
+            .collect::<io::Result<Vec<_>>>()?;
+        self.backend.remove_batch(&scoped).await
+    }
+
     async fn stat(&self, key: &str) -> io::Result<ObjectMetadata> {
         self.backend.stat(&self.key(key)?).await
     }
@@ -996,10 +1031,7 @@ impl RecordingStorage {
 
     pub async fn remove(&self, key: &str) -> io::Result<()> {
         validate_key(key)?;
-        match self.backend.remove(key).await {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
+        ignore_not_found(self.backend.remove(key).await)
     }
 
     pub async fn size(&self, key: &str) -> io::Result<u64> {
@@ -1110,13 +1142,13 @@ impl RecordingStorage {
         Ok(page)
     }
 
-    /// Retryable, idempotent deletion, not a transaction. Stop on the first
-    /// failure; earlier deletions remain applied. Caller must stop writers first.
+    /// Retryable, idempotent deletion, not a transaction. A failed batch may
+    /// already have removed some keys. Caller must stop writers first.
     pub async fn remove_all(&self) -> io::Result<()> {
         loop {
             // Restart listing after each batch, avoiding cursors invalidated by
             // removal. This also includes orphan log chunks from failed appends.
-            let page = self.list("", None, 256).await?;
+            let page = self.list("", None, DELETE_BATCH_SIZE).await?;
             if page.keys.is_empty() {
                 if page.next_cursor.is_some() {
                     return Err(io::Error::new(
@@ -1126,9 +1158,7 @@ impl RecordingStorage {
                 }
                 return Ok(());
             }
-            for key in page.keys {
-                self.remove(&key).await?;
-            }
+            self.backend.remove_batch(&page.keys).await?;
         }
     }
 
