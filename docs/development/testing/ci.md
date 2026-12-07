@@ -22,6 +22,7 @@ Rust 测试任务会检出子模块，准备固定 FFmpeg SDK、系统依赖和 
 
 ```bash
 cd src-tauri
+cargo test --package whisper-cpp-rs --locked
 cargo test --workspace --lib --exclude whisper-cpp-rs
 cargo test --package recorder --tests
 cargo test --package bili-shadowreplay --no-default-features --features headless database::catalog --locked

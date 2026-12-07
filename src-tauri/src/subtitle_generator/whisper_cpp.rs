@@ -7,7 +7,7 @@ use crate::{
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::sync::RwLock;
+use tokio::sync::Mutex;
 use whisper_cpp_rs::{FullParams, SamplingStrategy, WhisperContext};
 
 use super::SubtitleGenerator;
@@ -281,7 +281,7 @@ fn pcm_i16_to_mono_f32(samples: &[i16], channels: u16) -> Result<Vec<f32>, Strin
 
 #[derive(Clone)]
 pub struct WhisperCPP {
-    ctx: Arc<RwLock<WhisperContext>>,
+    ctx: Arc<Mutex<WhisperContext>>,
     base_prompt: String,
     previous_context: String,
 }
@@ -294,7 +294,7 @@ pub async fn new(model: &Path, prompt: &str) -> Result<WhisperCPP, String> {
     })?;
 
     Ok(WhisperCPP {
-        ctx: Arc::new(RwLock::new(ctx)),
+        ctx: Arc::new(Mutex::new(ctx)),
         base_prompt: prompt.to_string(),
         previous_context: String::new(),
     })
@@ -316,8 +316,8 @@ impl WhisperCPP {
         beam_size: i32,
         include_previous_context: bool,
     ) -> Result<TranscriptionCandidate, String> {
-        let ctx = self.ctx.read().await;
-        let mut state = ctx.create_state().map_err(|e| e.to_string())?;
+        let mut ctx = self.ctx.lock().await;
+        let mut state = ctx.create_state()?;
         let mut params = FullParams::new(SamplingStrategy::BeamSearch {
             beam_size,
             patience: BEAM_SEARCH_PATIENCE_DEFAULT,
@@ -335,7 +335,7 @@ impl WhisperCPP {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
 
-        if let Err(e) = state.full(&ctx, &params, samples) {
+        if let Err(e) = state.full(&params, samples) {
             log::error!("failed to run model: {e}");
             return Err(e.to_string());
         }
@@ -381,7 +381,7 @@ impl WhisperCPP {
 
             probabilities.extend(
                 state
-                    .get_segment_tokens(&ctx, i)
+                    .get_segment_tokens(i)
                     .into_iter()
                     .filter(|token| is_confidence_token(&token.text))
                     .map(|token| token.p),
@@ -605,52 +605,23 @@ mod tests {
 
     /// Run whisper on test audio and validate output.
     async fn run_whisper_test() -> Vec<srtparse::Item> {
+        use crate::progress::progress_reporter::ProgressReporter;
+
         let model_path = Path::new("tests/model/ggml-tiny-q5_1.bin");
         let audio_path = Path::new("tests/audio/test.wav");
         assert!(model_path.exists(), "Model not found");
         assert!(audio_path.exists(), "Test audio not found");
 
         let whisper = new(model_path, "").await.expect("Failed to create whisper");
-        let audio = hound::WavReader::open(audio_path).unwrap();
-        let audio_samples: Vec<i16> = audio.into_samples::<i16>().map(|x| x.unwrap()).collect();
-        let mut state = whisper
-            .ctx
-            .read()
+        let generated = whisper
+            .generate_subtitle_with_confidence(None::<&ProgressReporter>, audio_path, "auto")
             .await
-            .create_state()
-            .expect("Failed to create state");
-
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: 5,
-            patience: BEAM_SEARCH_PATIENCE_DEFAULT,
-        });
-        params.set_language(Some("auto"));
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
-
-        let mut inter = vec![0.0f32; audio_samples.len()];
-        whisper_cpp_rs::convert_integer_to_float_audio(&audio_samples, &mut inter).unwrap();
-        let mut mono = vec![0.0f32; audio_samples.len() / 2];
-        whisper_cpp_rs::convert_stereo_to_mono_audio(&inter, &mut mono).unwrap();
-        state
-            .full(&*whisper.ctx.read().await, &params, &mono)
-            .unwrap();
-
-        let num_segments = state.full_n_segments();
-        let mut subtitle = Vec::new();
-        for i in 0..num_segments {
-            let text = state.get_segment_text(i).unwrap_or_default();
-            if text.trim().is_empty() {
-                continue;
-            }
-            let t0 = state.get_segment_t0(i);
-            let t1 = state.get_segment_t1(i);
-            let first_pos = subtitle.len() + 1;
-            subtitle.extend(subtitle_items_for_segment(&text, t0, t1, first_pos));
-        }
-        subtitle
+            .expect("Failed to transcribe test audio");
+        assert!(
+            generated.confidence.token_count > 0,
+            "Expected speech tokens"
+        );
+        generated.result.subtitle_content
     }
 
     #[tokio::test]
