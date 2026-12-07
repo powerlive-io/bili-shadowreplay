@@ -168,6 +168,40 @@ async fn listing_logs_and_deletion_respect_subtrees_and_encoded_names() {
     assert!(b.list("room1", None, 10).await.unwrap().keys.is_empty());
     assert_eq!(b.read("room10/sibling.ts").await.unwrap(), b"video");
 }
+
+#[tokio::test]
+async fn deletion_overlaps_eight_files_but_does_not_start_another_group_after_failure() {
+    let f = fixture::Fixture::new().await;
+    let store = RecordingStore::with_backend(Arc::new(backend(&f.endpoint, "app")), "unused");
+    let recording = store.scope("room/live").unwrap();
+    for i in 0..9 {
+        recording.write(&format!("{i}.ts"), b"media").await.unwrap();
+    }
+    let (observe, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    *f.server.delete_requests.lock().unwrap() = Some(observe);
+    let delete = recording.remove_all();
+    let respond = async {
+        let mut pending = Vec::new();
+        for _ in 0..8 {
+            pending.push(requests.recv().await.unwrap());
+        }
+        pending.pop().unwrap().send(StatusCode::FORBIDDEN).unwrap();
+        for request in pending {
+            request.send(StatusCode::NO_CONTENT).unwrap();
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(delete, respond)
+    })
+    .await
+    .expect("expected eight overlapping deletes and no ninth request");
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert!(requests.try_recv().is_err());
+    assert_eq!(recording.list("", None, 10).await.unwrap().keys.len(), 2);
+    *f.server.delete_requests.lock().unwrap() = None;
+    recording.remove_all().await.unwrap();
+}
+
 #[tokio::test]
 async fn transfers_round_trip_with_streamed_files_and_no_clobber() {
     let f = fixture::Fixture::new().await;

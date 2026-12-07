@@ -644,6 +644,10 @@ impl StorageBackend for WebDavBackend {
         )?;
         Ok(())
     }
+    async fn remove_batch(&self, keys: &[String]) -> io::Result<()> {
+        // Keep the per-file PROPFIND guard; a collection DELETE is recursive.
+        crate::remove_concurrently(self, keys).await
+    }
     async fn stat(&self, key: &str) -> io::Result<ObjectMetadata> {
         Ok(ObjectMetadata {
             size: content_length(&self.head(key).await?)?,

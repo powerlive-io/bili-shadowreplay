@@ -1,9 +1,14 @@
 //! S3-compatible object storage. Namespace configuration and explicitly supplied
 //! credentials are separate. Buckets must already exist.
-use std::{io, ops::Range, time::Duration};
+use std::{
+    io,
+    ops::Range,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use async_trait::async_trait;
-use futures::TryStreamExt;
+use futures::{stream, StreamExt, TryStreamExt};
 use object_store::signer::Signer;
 use object_store::{
     aws::{AmazonS3, AmazonS3Builder},
@@ -181,6 +186,7 @@ pub struct S3Backend {
     prefix: String,
     transfer_client: reqwest::Client,
     create_gate: tokio::sync::Mutex<()>,
+    single_delete_only: AtomicBool,
 }
 
 impl S3Backend {
@@ -211,6 +217,7 @@ impl S3Backend {
             store: builder.build().map_err(storage_error)?,
             prefix: config.prefix.clone(),
             create_gate: tokio::sync::Mutex::new(()),
+            single_delete_only: AtomicBool::new(false),
             transfer_client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_gzip()
@@ -261,6 +268,24 @@ fn storage_error(error: object_store::Error) -> io::Error {
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, error)
+}
+
+fn bulk_delete_unsupported(error: &object_store::Error) -> bool {
+    if matches!(
+        error,
+        object_store::Error::NotSupported { .. } | object_store::Error::NotImplemented
+    ) {
+        return true;
+    }
+    // object_store 0.12 wraps DeleteObjects HTTP status in a private error.
+    // Match only its status line, never a key, response body or per-object error.
+    let mut cause: &dyn std::error::Error = error;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    let message = cause.to_string();
+    message.starts_with("Server returned non-2xx status code: 405 Method Not Allowed:")
+        || message.starts_with("Server returned non-2xx status code: 501 Not Implemented:")
 }
 
 async fn collect_bounded(result: GetResult, max_bytes: usize) -> io::Result<Vec<u8>> {
@@ -443,6 +468,33 @@ impl StorageBackend for S3Backend {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(storage_error(error)),
         }
+    }
+
+    async fn remove_batch(&self, keys: &[String]) -> io::Result<()> {
+        for batch in keys.chunks(crate::DELETE_BATCH_SIZE) {
+            if !self.single_delete_only.load(Ordering::Relaxed) {
+                let paths = batch
+                    .iter()
+                    .map(|key| self.path(key))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let paths = stream::iter(paths.into_iter().map(Ok)).boxed();
+                // Even HTTP 200 can contain a per-object failure.
+                match self
+                    .store
+                    .delete_stream(paths)
+                    .try_for_each(|_| std::future::ready(Ok(())))
+                    .await
+                {
+                    Ok(()) => continue,
+                    Err(error) if bulk_delete_unsupported(&error) => {
+                        self.single_delete_only.store(true, Ordering::Relaxed);
+                    }
+                    Err(error) => return Err(storage_error(error)),
+                }
+            }
+            crate::remove_concurrently(self, batch).await?;
+        }
+        Ok(())
     }
 
     async fn stat(&self, key: &str) -> io::Result<ObjectMetadata> {
