@@ -1119,7 +1119,7 @@ mod tests {
     async fn invalid_options_are_rejected_before_downloading() {
         let options = Danmu2AssOptions {
             font_size: f64::NAN,
-            opacity: 0.8,
+            ..Default::default()
         };
         let error = encode_video_danmu(
             None::<&NoopReporter>,
@@ -1393,8 +1393,8 @@ mod tests {
         )
         .await;
         let options = Danmu2AssOptions {
-            font_size: 36.0,
             opacity: 1.0,
+            ..Default::default()
         };
         let plan = danmu_render_plan(&[entry(0, "image")], &options, |_| {
             Some(DanmuImage {

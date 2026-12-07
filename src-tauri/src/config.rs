@@ -608,10 +608,12 @@ impl Config {
         self.save();
     }
 
-    #[allow(dead_code)]
-    pub fn set_danmu_ass_options(&mut self, options: Danmu2AssOptions) {
-        self.danmu_ass_options = options;
-        self.save();
+    pub fn set_danmu_ass_options(&mut self, options: Danmu2AssOptions) -> Result<(), String> {
+        let mut next = self.clone();
+        next.danmu_ass_options = options;
+        next.try_save()?;
+        *self = next;
+        Ok(())
     }
 
     pub fn generate_clip_name(&self, params: &ClipRangeParams) -> PathBuf {

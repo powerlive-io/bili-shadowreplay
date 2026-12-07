@@ -540,10 +540,8 @@ pub async fn export_danmu(
     let danmus = prepare_danmus_for_export(danmus, stream_start_ms, options.x, options.y);
 
     if options.ass {
-        Ok(danmu2ass::danmu_to_ass(
-            danmus,
-            danmu2ass::Danmu2AssOptions::default(),
-        ))
+        let style = state.config.read().await.danmu_ass_options.clone();
+        Ok(danmu2ass::danmu_to_ass(danmus, style))
     } else {
         // map and join entries
         Ok(danmus

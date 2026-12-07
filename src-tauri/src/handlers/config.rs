@@ -1,7 +1,7 @@
 use crate::config::{Config, LlmConfig, StorageConfig};
 #[cfg(feature = "headless")]
 use crate::constants::API_PORT;
-use crate::danmu2ass::Danmu2AssOptions;
+use crate::danmu2ass::{Danmu2AssOptions, DanmuDisplayArea};
 use crate::state::State;
 use crate::state_type;
 use crate::subtitle_generator::SubtitleGeneratorType;
@@ -1083,12 +1083,14 @@ pub async fn update_danmu_ass_options(
     state: state_type!(),
     font_size: f64,
     opacity: f64,
-) -> Result<(), ()> {
+    display_area: Option<DanmuDisplayArea>,
+) -> Result<(), String> {
     log::info!("Updating danmu ass options");
-    state
-        .config
-        .write()
-        .await
-        .set_danmu_ass_options(Danmu2AssOptions { font_size, opacity });
-    Ok(())
+    let mut config = state.config.write().await;
+    let options = Danmu2AssOptions {
+        font_size,
+        opacity,
+        display_area: display_area.unwrap_or(config.danmu_ass_options.display_area),
+    };
+    config.set_danmu_ass_options(options)
 }

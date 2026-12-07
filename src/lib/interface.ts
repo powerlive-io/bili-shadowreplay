@@ -530,9 +530,13 @@ export interface LlmConfig {
   model: string;
 }
 
+export const DANMU_DISPLAY_AREAS = [10, 25, 50, 75, 100] as const;
+export type DanmuDisplayArea = (typeof DANMU_DISPLAY_AREAS)[number];
+
 export interface Danmu2AssOptions {
   font_size: number;
   opacity: number;
+  display_area: DanmuDisplayArea;
 }
 
 export interface AutoGenerateConfig {

@@ -39,6 +39,7 @@ sha2 = "0.10"
 reqwest = { workspace = true}
 serde_derive = "1.0.158"
 serde = "1.0.158"
+serde_repr = "0.1"
 sysinfo = "0.32.0"
 m3u8-rs = { workspace = true }
 chrono = { version = "0.4.24", features = ["serde"] }

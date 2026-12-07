@@ -1,12 +1,13 @@
 use recorder::danmu::DanmuEntry;
 use serde::{Deserialize, Serialize};
+use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{collections::VecDeque, path::PathBuf};
 
 // The layout follows Bilibili's live-room danmaku engine
 // (https://s1.hdslb.com/bfs/live-pkg/danmaku/danmaku-v2.js: the roll mode,
 // its space manager and `getBaseDmDuration`; the room's render queue), with
-// the room player's default settings: the whole screen, normal density and
-// speed, no top offset. Layout uses a 1080-pixel short edge, independent of
+// the room player's default density and speed, no top offset, and the
+// selected display area. Layout uses a 1080-pixel short edge, independent of
 // orientation; ASS uses a 720-unit short edge with the same aspect ratio.
 
 pub const PLAY_RES_Y: f64 = 720.0;
@@ -73,10 +74,24 @@ const TIMER_STEP: f64 = 0.1;
 /// ...and keeps at most one more than this many waiting, dropping the oldest.
 const QUEUE_LIMIT: usize = 20;
 
+/// Percentage of the picture height available for rows, measured from the top.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize_repr, Serialize_repr)]
+#[repr(u8)]
+pub enum DanmuDisplayArea {
+    Ten = 10,
+    Quarter = 25,
+    Half = 50,
+    ThreeQuarters = 75,
+    #[default]
+    Full = 100,
+}
+
 #[derive(Deserialize, Serialize, Clone)]
 pub struct Danmu2AssOptions {
     pub font_size: f64,
     pub opacity: f64, // 透明度，范围 0.0-1.0，0.0为完全透明，1.0为完全不透明
+    #[serde(default)]
+    pub display_area: DanmuDisplayArea,
 }
 
 impl Default for Danmu2AssOptions {
@@ -84,6 +99,7 @@ impl Default for Danmu2AssOptions {
         Self {
             font_size: 36.0,
             opacity: 0.8, // 默认80%透明度
+            display_area: DanmuDisplayArea::Full,
         }
     }
 }
@@ -188,6 +204,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     let line_height = (LINE_HEIGHT * em).ceil();
     let mut space = Space {
         canvas,
+        display_area: options.display_area,
         ..Space::default()
     };
     let mut events = Vec::new();
@@ -450,6 +467,7 @@ impl Placed {
 struct Space {
     placed: Vec<Placed>,
     canvas: DanmuCanvas,
+    display_area: DanmuDisplayArea,
 }
 
 impl Space {
@@ -460,7 +478,11 @@ impl Space {
     /// those.
     fn place(&mut self, now: f64, flight: &Flight, height: f64) -> Option<f64> {
         self.placed.retain(|other| other.end > now);
-        let limit = self.canvas.container_height() + 1.0;
+        let full_height = self.canvas.container_height();
+        let limit = match self.display_area {
+            DanmuDisplayArea::Full => full_height + 1.0, // Original full-screen row bound.
+            area => full_height * f64::from(area as u8) / 100.0,
+        };
         let (mut top, mut bottom) = (0.0, height);
         let mut found = None;
         for (index, other) in self.placed.iter().enumerate() {
@@ -605,6 +627,59 @@ mod tests {
             assert_eq!(space.place(0.0, &flight, 47.0), Some(f64::from(row * 48)));
         }
         assert_eq!(space.place(0.0, &flight, 47.0), None);
+    }
+
+    #[test]
+    fn display_area_limits_text_and_image_rows_on_the_output_canvas() {
+        let text = "弹幕".repeat(60); // No row can be reused during this burst.
+        let entries: Vec<_> = (0..24).map(|i| entry(i * 100, &text)).collect();
+        for size in [(1920, 1080), (1080, 1920)] {
+            let canvas = DanmuCanvas::new(size);
+            for percent in [10, 25, 50, 75, 100] {
+                let options = Danmu2AssOptions {
+                    font_size: 72.0,
+                    display_area: serde_json::from_value(percent.into()).unwrap(),
+                    ..Default::default()
+                };
+                let plan = danmu_render_plan_for_canvas(&entries, &options, canvas, |e| {
+                    (e.ts == 0).then(image)
+                });
+                assert_eq!(plan.images.len(), 1);
+                assert_eq!(plan.images[0].top, 0.0);
+                let area_height = canvas.container_height() * f64::from(percent) / 100.0;
+                let mut top = image().height / PX + 1.0;
+                let row = (image_height(options.font_size) / PX).ceil();
+                for (_, _, _, y) in moves(&plan.ass) {
+                    assert_eq!(y, coordinate((top + row / 2.0) * PX));
+                    assert!(top + row <= area_height);
+                    top += row + 1.0;
+                }
+                assert!(top + row > area_height, "left a row unused at {percent}%");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_styles_keep_the_full_area_and_only_presets_round_trip() {
+        let legacy: Danmu2AssOptions = toml::from_str("font_size = 48.0\nopacity = 0.6").unwrap();
+        assert_eq!(legacy.display_area, DanmuDisplayArea::Full);
+        assert_eq!((legacy.font_size, legacy.opacity), (48.0, 0.6));
+        for percent in [10, 25, 50, 75, 100] {
+            let area: DanmuDisplayArea = serde_json::from_value(percent.into()).unwrap();
+            let options = Danmu2AssOptions {
+                display_area: area,
+                ..legacy
+            };
+            let saved = toml::to_string(&options).unwrap();
+            assert_eq!(
+                toml::from_str::<Danmu2AssOptions>(&saved)
+                    .unwrap()
+                    .display_area,
+                area
+            );
+            assert_eq!(serde_json::to_value(area).unwrap(), percent);
+        }
+        assert!(serde_json::from_value::<DanmuDisplayArea>(60.into()).is_err());
     }
 
     #[test]
@@ -971,8 +1046,8 @@ mod tests {
         let result = danmu_to_ass(
             vec![],
             Danmu2AssOptions {
-                font_size: 36.0,
                 opacity: 1.0,
+                ..Default::default()
             },
         );
         assert!(result.contains("&H00FFFFFF"));
@@ -981,8 +1056,8 @@ mod tests {
         let result = danmu_to_ass(
             vec![],
             Danmu2AssOptions {
-                font_size: 36.0,
                 opacity: 0.0,
+                ..Default::default()
             },
         );
         assert!(result.contains("&HFFFFFFFF"));
@@ -994,7 +1069,7 @@ mod tests {
             vec![],
             Danmu2AssOptions {
                 font_size: 48.0,
-                opacity: 0.8,
+                ..Default::default()
             },
         );
         assert!(result.contains(",48,"));

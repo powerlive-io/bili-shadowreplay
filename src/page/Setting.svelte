@@ -4,7 +4,7 @@
   import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
   import { clickOutside } from "../lib/actions/clickOutside";
 
-  import type { Config, McpServerStatus } from "../lib/interface";
+  import { DANMU_DISPLAY_AREAS, type Config, type McpServerStatus } from "../lib/interface";
   import {
     Bell,
     HardDrive,
@@ -134,6 +134,7 @@
       options: [
         { id: "danmu-font-size", title: "字体大小", keywords: ["danmaku", "font", "size", "preview"] },
         { id: "danmu-opacity", title: "不透明度", keywords: ["danmaku", "opacity", "preview"] },
+        { id: "danmu-display-area", title: "显示区域", keywords: ["danmaku", "area", "弹幕区域"] },
       ],
     },
     {
@@ -213,6 +214,9 @@
 
   let setting_model = $state<Config | null>(null);
   let configError = $state("");
+  let displayAreaIndex = $derived(DANMU_DISPLAY_AREAS.indexOf(setting_model?.danmu_ass_options.display_area ?? 100));
+  let danmuStyleError = $state("");
+  let danmuSaveChain = Promise.resolve();
   let intervalDraft = $derived(setting_model?.status_check_interval);
   let intervalSaving = $state(false);
   let intervalError = $state("");
@@ -465,10 +469,18 @@
     }
   }
 
-  async function update_danmu_ass_options() {
-    await invoke("update_danmu_ass_options", {
-      fontSize: setting_model.danmu_ass_options.font_size,
-      opacity: setting_model.danmu_ass_options.opacity,
+  function update_danmu_ass_options() {
+    const options = setting_model.danmu_ass_options;
+    options.display_area = DANMU_DISPLAY_AREAS[displayAreaIndex];
+    const payload = { fontSize: options.font_size, opacity: options.opacity, displayArea: options.display_area };
+    // Keyboard steps and blur saves can be committed faster than the server replies.
+    danmuSaveChain = danmuSaveChain.then(async () => {
+      try {
+        await invoke("update_danmu_ass_options", payload);
+        danmuStyleError = "";
+      } catch (error) {
+        danmuStyleError = `弹幕样式未保存：${error}`;
+      }
     });
   }
 
@@ -1606,7 +1618,38 @@
                   </div>
                 </div>
               </div>
+              <div class="px-4 py-3" data-setting="danmu-display-area">
+                <div class="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <label class="ui-label" for="danmu-display-area">显示区域</label>
+                    <p class="ui-hint mt-0.5">从画面顶部向下，允许弹幕使用的高度比例</p>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <input
+                      id="danmu-display-area"
+                      type="range"
+                      class="w-32 cursor-pointer accent-accent"
+                      min="0"
+                      max={DANMU_DISPLAY_AREAS.length - 1}
+                      step="1"
+                      list="danmu-area-stops"
+                      bind:value={displayAreaIndex}
+                      aria-valuetext={`${DANMU_DISPLAY_AREAS[displayAreaIndex]}%`}
+                      onchange={update_danmu_ass_options}
+                    />
+                    <datalist id="danmu-area-stops">
+                      {#each DANMU_DISPLAY_AREAS as area, i}
+                        <option value={i} label={`${area}%`}></option>
+                      {/each}
+                    </datalist>
+                    <output for="danmu-display-area" class="w-10 text-right text-sm tabular-nums">{DANMU_DISPLAY_AREAS[displayAreaIndex]}%</output>
+                  </div>
+                </div>
+              </div>
             </div>
+            {#if danmuStyleError}
+              <p class="text-sm text-danger" role="alert">{danmuStyleError}</p>
+            {/if}
           </div>
 
           <!-- Auto Clip Settings -->
