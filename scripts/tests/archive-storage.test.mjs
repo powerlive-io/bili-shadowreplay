@@ -118,8 +118,8 @@ test("whole-clip groups retain missing rows but select and submit only available
   delete rows[2].storage_available;
   const requests = [];
   const state = await handlers("lib/components/GenerateWholeClipModal.svelte", {
-    archive: rows[0], wholeClipArchives: [], selectedLiveIds: [],
-    loadSeq: 0, isLoading: false, isSubmitting: false, generationError: "", outputName: "",
+    archive: rows[0], wholeClipArchives: null, selectedLiveIds: [],
+    loadSeq: 0, archiveLoadState: "loading", isSubmitting: false, generationError: "", outputName: "",
     encodeDanmu: false, reencode: false, showModal: true, onGenerated() {},
     get_static_url: async () => "/cover", console,
     invoke: async (command, args) => {
@@ -144,7 +144,7 @@ test("whole-clip groups retain missing rows but select and submit only available
   state.selectedLiveIds = ["three", "one"];
   state.outputName = "custom.mp4";
   rows[2].storage_available = false;
-  await state.loadWholeClipArchives("room", "parent", true);
+  await state.loadWholeClipArchives("room", "parent");
   assert.deepEqual(plain(state.selectedLiveIds), ["one"]);
   assert.equal(state.outputName, "custom.mp4");
   assert.match(state.generationError, /部分已选片段/);
