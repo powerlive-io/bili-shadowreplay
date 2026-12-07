@@ -25,8 +25,10 @@
   const pageVisible = pageVisibility();
   export const platform: string = "";
 
-  let wholeClipArchives: RecordItem[] = $state([]);
-  let isLoading = $state(false);
+  // Keep the last snapshot mounted during a refresh; null means this group has none yet.
+  let wholeClipArchives: RecordItem[] | null = $state(null);
+  let archiveLoadState = $state<"loading" | "ready" | "error">("loading");
+  const initialLoading = $derived(wholeClipArchives === null && archiveLoadState === "loading");
   let encodeDanmu = $state(false);
   let reencode = $state(false);
   let selectedLiveIds: string[] = $state([]);
@@ -38,10 +40,9 @@
   let loadSeq = 0;
 
 
-  async function loadWholeClipArchives(roomId: string, parentId: string, preserveSelection = false) {
+  async function loadWholeClipArchives(roomId: string, parentId: string) {
     const seq = ++loadSeq;
-    isLoading = true;
-    generationError = "";
+    archiveLoadState = "loading";
     try {
       // 获取与当前archive具有相同parent_id的所有archives
       let sameParentArchives = (await invoke("get_archives_by_parent_id", {
@@ -70,33 +71,33 @@
         );
       });
 
-      wholeClipArchives = sameParentArchives;
       const availableIds = sameParentArchives.filter(archiveFilesAvailable).map((item) => item.live_id);
-      if (preserveSelection && selectedLiveIds.some((id) => !availableIds.includes(id))) {
-        generationError = "部分已选片段的存储不可用或记录已不存在，已取消选择。请确认剩余片段后再合成。";
+      generationError = "";
+      if (wholeClipArchives === null) {
+        selectedLiveIds = availableIds;
+        outputName = buildDefaultOutputName();
+      } else {
+        const remaining = selectedLiveIds.filter((id) => availableIds.includes(id));
+        if (remaining.length !== selectedLiveIds.length) {
+          generationError = "部分已选片段的存储不可用或记录已不存在，已取消选择。请确认剩余片段后再合成。";
+        }
+        selectedLiveIds = remaining;
       }
-      selectedLiveIds = preserveSelection
-        ? selectedLiveIds.filter((id) => availableIds.includes(id))
-        : availableIds;
-      if (!preserveSelection) outputName = buildDefaultOutputName();
+      wholeClipArchives = sameParentArchives;
+      archiveLoadState = "ready";
     } catch (error) {
       console.error("Failed to load whole clip archives:", error);
       if (seq === loadSeq) {
-        wholeClipArchives = [];
-        selectedLiveIds = [];
+        archiveLoadState = "error";
         generationError = `片段加载失败：${String(error)}`;
-      }
-    } finally {
-      if (seq === loadSeq) {
-        isLoading = false;
       }
     }
   }
 
   async function generateWholeClip() {
-    if (!archive || isLoading || isSubmitting || selectedLiveIds.length === 0) return;
+    if (!archive || archiveLoadState !== "ready" || isSubmitting || selectedLiveIds.length === 0) return;
     if (!archiveFilesAvailable(archive) || selectedLiveIds.some((id) =>
-      !archiveFilesAvailable(wholeClipArchives.find((item) => item.live_id === id)))) {
+      !archiveFilesAvailable(wholeClipArchives?.find((item) => item.live_id === id)))) {
       generationError = "选中项包含存储不可用或已不存在的片段，请重新加载并选择可用片段。";
       return;
     }
@@ -151,7 +152,7 @@
   }
 
   function selectAll() {
-    selectedLiveIds = wholeClipArchives.filter(archiveFilesAvailable).map((item) => item.live_id);
+    selectedLiveIds = wholeClipArchives?.filter(archiveFilesAvailable).map((item) => item.live_id) ?? [];
   }
 
   function clearSelection() {
@@ -160,7 +161,7 @@
 
   function toggleArchiveSelection(liveId: string, checked: boolean) {
     if (checked) {
-      if (!archiveFilesAvailable(wholeClipArchives.find((item) => item.live_id === liveId))) return;
+      if (!archiveFilesAvailable(wholeClipArchives?.find((item) => item.live_id === liveId))) return;
       if (!selectedLiveIds.includes(liveId)) {
         selectedLiveIds = [...selectedLiveIds, liveId];
       }
@@ -195,8 +196,7 @@
     if (isSubmitting) return;
     loadSeq++;
     showModal = false;
-    isLoading = false;
-    wholeClipArchives = [];
+    wholeClipArchives = null;
     selectedLiveIds = [];
     outputName = "";
     showSelectionHelp = false;
@@ -215,18 +215,16 @@
   $effect(() => {
     if (!groupKey) return;
     const [currentRoomId, parentId] = untrack(() => [roomId, archive!.parent_id]);
-    untrack(() => { isLoading = true; wholeClipArchives = []; selectedLiveIds = []; });
-    let initial = true;
-    const refresh = createStateRefresh(() => {
-      const preserveSelection = !initial;
-      initial = false;
-      return loadWholeClipArchives(currentRoomId, parentId, preserveSelection);
-    }, 1000);
+    wholeClipArchives = null;
+    selectedLiveIds = [];
+    archiveLoadState = "loading";
+    generationError = "";
+    const refresh = createStateRefresh(() => loadWholeClipArchives(currentRoomId, parentId), 1000);
     const stop = watchStateChanges(refresh, ["records-changed"]);
     return () => { ++loadSeq; stop(); };
   });
   let selectedArchives = $derived(selectedLiveIds
-    .map((id) => wholeClipArchives.find((item) => item.live_id === id))
+    .map((id) => wholeClipArchives?.find((item) => item.live_id === id))
     .filter((item): item is RecordItem => Boolean(item)));
   let totalDuration = $derived(selectedArchives.reduce(
     (sum, item) => sum + item.length,
@@ -277,7 +275,7 @@
         <div class="space-y-4">
           <!-- One scroll container keeps the list and settings aligned. -->
           <div class="min-w-0">
-            {#if isLoading}
+            {#if initialLoading}
               <div class="flex items-center justify-center py-8">
                 <div class="flex items-center space-x-2 text-[12px] text-fg-muted">
                   <div
@@ -286,7 +284,7 @@
                   <span>加载中...</span>
                 </div>
               </div>
-            {:else if wholeClipArchives.length === 0}
+            {:else if !wholeClipArchives?.length}
               <div class="py-8 text-center text-[12px] text-fg-muted">
                 未找到相关片段
               </div>
@@ -396,7 +394,7 @@
             {/if}
           </div>
           <div class="min-w-0 space-y-3 border-t border-line pt-4">
-            <ArchiveEncodingFields bind:encodeDanmu bind:reencode bind:renderSettings wholeRecording disabled={isLoading || isSubmitting} />
+            <ArchiveEncodingFields bind:encodeDanmu bind:reencode bind:renderSettings wholeRecording disabled={initialLoading || isSubmitting} />
             {#if !encodeDanmu && !reencode && selectedLiveIds.length > 1}
               <p class="ui-hint">最大片段按画面像素面积判断，面积相同时以最先出现的片段为准；其它片段等比缩放并补黑边。</p>
             {/if}
@@ -404,7 +402,7 @@
         </div>
 
         <!-- Bottom Summary -->
-        {#if !isLoading && wholeClipArchives.length > 0}
+        {#if wholeClipArchives?.length}
           <label class="block space-y-1.5">
             <span class="flex flex-wrap items-center justify-between gap-2">
               <span class="flex items-center gap-2 text-[12px] font-semibold text-fg">
@@ -436,7 +434,7 @@
         </button>
         <button
           class="ui-btn ui-btn-primary"
-          disabled={isLoading || isSubmitting || !archiveFilesAvailable(archive) || selectedArchives.length === 0 || selectedArchives.some((item) => !archiveFilesAvailable(item))}
+          disabled={archiveLoadState !== "ready" || isSubmitting || !archiveFilesAvailable(archive) || selectedArchives.length === 0 || selectedArchives.some((item) => !archiveFilesAvailable(item))}
           onclick={generateWholeClip}
         >
           {isSubmitting ? "正在提交…" : "开始合成"}
