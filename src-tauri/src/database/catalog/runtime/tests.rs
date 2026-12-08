@@ -640,6 +640,66 @@ async fn catalog_transfer_round_trip_and_lost_binding_commit_recover() {
 }
 
 #[tokio::test]
+async fn storage_transfer_cleanup_requires_both_catalog_writers_again_on_retry() {
+    let (root, db, storage, _) = fixture().await;
+    storage.start_catalogs(false).await.unwrap();
+    create(&db, &storage, "move", "a").await;
+
+    // Stop after committing the binding but before removing the source media.
+    let [a, b] = ["a", "b"].map(|id| root.path().join(id).canonicalize().unwrap());
+    let copy = recording_storage::LocalTransfer::new(&a, &b).unwrap();
+    let key = "bilibili/123/move";
+    let manifest = copy.inspect(key).unwrap();
+    let journal = crate::database::storage_transfer::TransferJournal {
+        platform: "bilibili".into(),
+        room_id: "123".into(),
+        live_id: "move".into(),
+        source_id: "a".into(),
+        target_id: "b".into(),
+        token: Uuid::new_v4().to_string(),
+        manifest: serde_json::to_string(&manifest).unwrap(),
+        phase: "copying".into(),
+        mode: "copy".into(),
+    };
+    db.begin_storage_transfer(&journal).await.unwrap();
+    copy.copy(key, &journal.token, &manifest).unwrap();
+    db.commit_storage_transfer(&journal).await.unwrap();
+
+    let runtime = db.catalogs.get().unwrap();
+    for locked in ["a", "b"] {
+        runtime.detach(locked).await.unwrap();
+        let location = storage.catalog_location(locked).await.unwrap();
+        let other_writer = location.open_writer(false).await.unwrap();
+        storage.refresh_catalogs(false).await.unwrap();
+        runtime.readable(locked).await.unwrap();
+        assert!(storage.preview_storage_transfer("a", "b").await.is_err());
+        let failure = transfer(&db, &storage, "a", "b").await.unwrap();
+        assert!(failure.contains("不可写"), "{locked}: {failure}");
+        assert_eq!(
+            std::fs::read(a.join(key).join("video.ts")).unwrap(),
+            b"recording bytes"
+        );
+        let pending = db.storage_transfer_journals().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].token, journal.token);
+        assert_eq!(pending[0].phase, "cleanup");
+
+        other_writer.close().await.unwrap();
+        runtime.detach(locked).await.unwrap();
+        storage.refresh_catalogs(false).await.unwrap();
+    }
+
+    assert_eq!(transfer(&db, &storage, "a", "b").await, None);
+    assert!(!a.join(key).exists());
+    assert_eq!(
+        std::fs::read(b.join(key).join("video.ts")).unwrap(),
+        b"recording bytes"
+    );
+    assert!(db.storage_transfer_journals().await.unwrap().is_empty());
+    close(&db).await;
+}
+
+#[tokio::test]
 async fn unavailable_catalog_preserves_cached_rows_and_rejects_writes() {
     let (root, db, storage, _) = fixture().await;
     storage.start_catalogs(false).await.unwrap();
