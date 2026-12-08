@@ -123,14 +123,7 @@ impl ArchiveStorage {
         source: &str,
         target: &str,
     ) -> io::Result<(OwnedRwLockReadGuard<()>, Arc<Route>)> {
-        self.initialize().await?;
-        if source == target {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "来源与目标存储不能相同",
-            ));
-        }
-        let gate = self.configuration_gate.clone().read_owned().await;
+        let gate = self.lock_transfer_backends(source, target).await?;
         let config = self.configuration().await?;
         let definition = |id: &str| {
             config.backends.get(id).ok_or_else(|| {

@@ -296,12 +296,13 @@ impl ArchiveStorage {
         Ok(preview)
     }
 
-    /// Shared root policy; only root metadata is inspected, never archive files.
-    async fn local_transfer(
+    /// A journal records progress, not write authority. Keep the checked mounts
+    /// stable through publication, source cleanup and proof removal on retries.
+    async fn lock_transfer_backends(
         &self,
         source: &str,
         target: &str,
-    ) -> io::Result<(OwnedRwLockReadGuard<()>, Arc<LocalTransfer>)> {
+    ) -> io::Result<OwnedRwLockReadGuard<()>> {
         self.initialize().await?;
         if source == target {
             return Err(io::Error::new(
@@ -310,6 +311,21 @@ impl ArchiveStorage {
             ));
         }
         let gate = self.configuration_gate.clone().read_owned().await;
+        if let Some(runtime) = self.db.catalogs.get() {
+            for id in [source, target] {
+                runtime.writable(id).await.map_err(database_error)?;
+            }
+        }
+        Ok(gate)
+    }
+
+    /// Shared root policy; only root metadata is inspected, never archive files.
+    async fn local_transfer(
+        &self,
+        source: &str,
+        target: &str,
+    ) -> io::Result<(OwnedRwLockReadGuard<()>, Arc<LocalTransfer>)> {
+        let gate = self.lock_transfer_backends(source, target).await?;
         let config = self.configuration().await?;
         let roots = [source, target].map(|id| {
             let backend = config.backends.get(id).ok_or_else(|| {
