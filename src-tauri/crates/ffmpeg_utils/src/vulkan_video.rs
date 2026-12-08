@@ -480,8 +480,55 @@ impl FramePool {
     }
 }
 
+// The overlay is private to the renderer until publication. Treat the acquire
+// barrier, Skia draws and publish barrier as one transaction: lock this frame
+// before the graphics queue and never reacquire it while holding the queue.
+struct LockedRenderFrame {
+    video: frame::Video,
+    pool: *mut ffi::AVHWFramesContext,
+    raw: *mut ffi::AVVkFrame,
+    unlock: unsafe extern "C" fn(*mut ffi::AVHWFramesContext, *mut ffi::AVVkFrame),
+}
+
+impl LockedRenderFrame {
+    fn new(video: frame::Video) -> Result<Self, String> {
+        // The owning AVFrame retains both the initialized Vulkan pool and the
+        // AVVkFrame through the unlock callback in Drop.
+        let frame = unsafe { &*video.as_ptr() };
+        let raw = frame.data[0].cast::<ffi::AVVkFrame>();
+        if video.format() != ffmpeg::format::Pixel::VULKAN
+            || frame.hw_frames_ctx.is_null()
+            || raw.is_null()
+        {
+            return Err("Expected an owning Vulkan render frame".into());
+        }
+        let pool = unsafe { (*frame.hw_frames_ctx).data.cast::<ffi::AVHWFramesContext>() };
+        let hw = unsafe { &*(*pool).hwctx.cast::<ffi::AVVulkanFramesContext>() };
+        let (Some(lock), Some(unlock)) = (hw.lock_frame, hw.unlock_frame) else {
+            return Err("Vulkan render pool has no frame lock callbacks".into());
+        };
+        unsafe { lock(pool, raw) };
+        Ok(Self {
+            video,
+            pool,
+            raw,
+            unlock,
+        })
+    }
+
+    fn state(&mut self) -> &mut ffi::AVVkFrame {
+        unsafe { &mut *self.raw }
+    }
+}
+
+impl Drop for LockedRenderFrame {
+    fn drop(&mut self) {
+        unsafe { (self.unlock)(self.pool, self.raw) };
+    }
+}
+
 pub struct VulkanFrameLease {
-    frame: frame::Video,
+    frame: LockedRenderFrame,
     pool: Rc<FramePool>,
     image: VulkanImageInfo,
     wait: Duration,
@@ -489,12 +536,6 @@ pub struct VulkanFrameLease {
 impl VulkanFrameLease {
     pub fn image(&self) -> VulkanImageInfo {
         self.image
-    }
-    fn vk_frame(&mut self) -> &mut ffi::AVVkFrame {
-        unsafe { &mut *(*self.frame.as_mut_ptr()).data[0].cast::<ffi::AVVkFrame>() }
-    }
-    fn unlock_queue(&mut self) {
-        self.pool.unlock_queue();
     }
 }
 impl Drop for VulkanFrameLease {
@@ -523,7 +564,21 @@ fn acquire_pool_frame(
             "Acquire Vulkan RGB frame",
         )?;
     }
-    let vk = unsafe { &*(*frame.as_ptr()).data[0].cast::<ffi::AVVkFrame>() };
+    unsafe {
+        let raw = &mut *frame.as_mut_ptr();
+        raw.pts = pts;
+        raw.duration = 1;
+        raw.time_base = options.rate().invert().into();
+        raw.sample_aspect_ratio = ffi::AVRational { num: 1, den: 1 };
+        raw.colorspace = ffi::AVColorSpace::AVCOL_SPC_RGB;
+        raw.color_range = ffi::AVColorRange::AVCOL_RANGE_JPEG;
+        raw.color_primaries = ffi::AVColorPrimaries::AVCOL_PRI_BT709;
+        raw.color_trc = ffi::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1;
+        // The renderer composes onto an opaque background before encoding.
+        raw.alpha_mode = ffi::AVAlphaMode::AVALPHA_MODE_PREMULTIPLIED;
+    }
+    let mut frame = LockedRenderFrame::new(frame)?;
+    let vk = frame.state();
     if vk.img[0] == 0 || vk.img[1] != 0 {
         return Err("Expected one RGBA Vulkan image".into());
     }
@@ -538,34 +593,21 @@ fn acquire_pool_frame(
         queue_family: vk.queue_family[0],
         sharing_mode: u32::from(vk.queue_family[0] == u32::MAX),
     };
-    pool.lock_queue();
-    unsafe {
-        let raw = &mut *frame.as_mut_ptr();
-        raw.pts = pts;
-        raw.duration = 1;
-        raw.time_base = options.rate().invert().into();
-        raw.sample_aspect_ratio = ffi::AVRational { num: 1, den: 1 };
-        raw.colorspace = ffi::AVColorSpace::AVCOL_SPC_RGB;
-        raw.color_range = ffi::AVColorRange::AVCOL_RANGE_JPEG;
-        raw.color_primaries = ffi::AVColorPrimaries::AVCOL_PRI_BT709;
-        raw.color_trc = ffi::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1;
-        // The renderer composes onto an opaque background before encoding.
-        raw.alpha_mode = ffi::AVAlphaMode::AVALPHA_MODE_PREMULTIPLIED;
-    }
     let mut lease = VulkanFrameLease {
         frame,
         pool: pool.clone(),
         image,
         wait: Duration::ZERO,
     };
+    pool.lock_queue();
     pool.active_lease.set(true);
     let started = Instant::now();
     // A device-side semaphore wait plus a real image barrier establishes
     // visibility across FFmpeg's compute/transfer and Skia's graphics queue.
     // Asynchronous draws use this exact graphics queue, so queue order
     // carries the dependency into Skia without a CPU completion wait.
-    let keep_alive = reference_video_frame(&lease.frame)?;
-    let vk = lease.vk_frame();
+    let keep_alive = reference_video_frame(&lease.frame.video)?;
+    let vk = lease.frame.state();
     let next = pool.device.0.sync.transition(sync::ImageTransition {
         image: vk.img[0],
         semaphore: vk.sem[0],
@@ -601,16 +643,11 @@ fn complete_pool_frame(
         return Err("Renderer changed Vulkan image ownership unexpectedly".into());
     }
     let mut gpu_wait = lease.wait;
-    let fc = pool.context();
-    let hw = unsafe { &*(*fc).hwctx.cast::<ffi::AVVulkanFramesContext>() };
-    let keep_alive = reference_video_frame(&lease.frame)?;
-    let vk = lease.vk_frame();
-    if let Some(lock) = hw.lock_frame {
-        unsafe { lock(fc, vk) };
-    }
+    let keep_alive = reference_video_frame(&lease.frame.video)?;
+    let vk = lease.frame.state();
     vk.layout[0] = state.layout as i32;
     vk.access[0] = 0x100 | 0x10000; // COLOR_ATTACHMENT_WRITE | MEMORY_WRITE
-    let signalled = pool.device.0.sync.transition(sync::ImageTransition {
+    let next = pool.device.0.sync.transition(sync::ImageTransition {
         image: vk.img[0],
         semaphore: vk.sem[0],
         value: vk.sem_value[0],
@@ -618,24 +655,17 @@ fn complete_pool_frame(
         new_layout: 1,
         src_access: vk.access[0],
         keep_alive,
-    });
-    if let Ok(next) = signalled {
-        vk.sem_value[0] = next;
-        vk.layout[0] = 1;
-        vk.access[0] = 0x8000 | 0x10000;
-    }
-    let semaphore = vk.sem[0];
-    if let Some(unlock) = hw.unlock_frame {
-        unsafe { unlock(fc, vk) };
-    }
-    let next = signalled?;
+    })?;
+    vk.sem_value[0] = next;
+    vk.layout[0] = 1;
+    vk.access[0] = 0x8000 | 0x10000;
     let wait = Instant::now();
     if pool.device.0.mode == VulkanSubmissionMode::Synchronous {
-        pool.device.0.sync.wait(semaphore, next)?;
+        pool.device.0.sync.wait(vk.sem[0], next)?;
         gpu_wait += wait.elapsed();
     }
-    lease.unlock_queue();
-    Ok((reference_video_frame(&lease.frame)?, gpu_wait))
+    pool.unlock_queue();
+    Ok((reference_video_frame(&lease.frame.video)?, gpu_wait))
 }
 
 /// `Video::clone` allocates a software pixel buffer and does not retain Vulkan
@@ -725,6 +755,58 @@ mod tests {
             },
         ] {
             assert!(invalid.validate().is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU and FFmpeg 9"]
+    fn vulkan_gpu_render_frame_lock_spans_both_barriers() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+
+        crate::metadata::initialize().unwrap();
+        let options = VulkanRenderOptions::default();
+        for mode in [
+            VulkanSubmissionMode::Synchronous,
+            VulkanSubmissionMode::Asynchronous,
+        ] {
+            let device = VulkanDevice::new_with_mode(&options.device_selector, mode).unwrap();
+            let pool = FramePool::new(device, &options).unwrap();
+            let mut lease = acquire_pool_frame(&pool, &options, 0).unwrap();
+            let image = lease.image();
+            let acquire_value = lease.frame.state().sem_value[0];
+
+            // An FFmpeg consumer of the same AVVkFrame must not see the
+            // intermediate render layout/timeline, even though it owns a ref.
+            let observer = reference_video_frame(&lease.frame.video).unwrap();
+            let (started, attempting_lock) = channel();
+            let (observed, state) = channel();
+            let reader = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                let mut locked = LockedRenderFrame::new(observer).unwrap();
+                let vk = locked.state();
+                observed
+                    .send((vk.layout[0], vk.access[0], vk.sem_value[0]))
+                    .unwrap();
+            });
+            attempting_lock.recv().unwrap();
+            assert_eq!(
+                state.recv_timeout(Duration::from_millis(50)),
+                Err(RecvTimeoutError::Timeout)
+            );
+            complete_pool_frame(
+                &pool,
+                lease,
+                VulkanImageState {
+                    layout: image.layout,
+                    queue_family: image.queue_family,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                state.recv_timeout(Duration::from_secs(5)).unwrap(),
+                (1, 0x8000 | 0x10000, acquire_value + 1)
+            );
+            reader.join().unwrap();
         }
     }
 

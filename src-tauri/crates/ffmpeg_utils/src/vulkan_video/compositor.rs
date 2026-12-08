@@ -195,7 +195,7 @@ impl VulkanCompositor {
             // Skia's unmanaged premultiplied RGB values use the same SDR
             // nonlinear blend convention as the production CPU overlay.
             unsafe {
-                (*lease.frame.as_mut_ptr()).color_trc =
+                (*lease.frame.video.as_mut_ptr()).color_trc =
                     ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
             }
         }
@@ -220,16 +220,17 @@ impl VulkanCompositor {
         if self.base_pool.is_some() != base.is_some() {
             return Err("Vulkan composition base does not match its input mode".into());
         }
-        let pts = lease.frame.pts().ok_or("Vulkan overlay PTS missing")?;
+        let frame = &mut lease.frame.video;
+        let pts = frame.pts().ok_or("Vulkan overlay PTS missing")?;
         validate_pts(self.last_pts, pts, self.flushed)?;
         let transfer = if let Some(base) = base {
             let transfer = validate_base(base, &self.options, &self.device)?;
-            unsafe { (*lease.frame.as_mut_ptr()).duration = (*base.as_ptr()).duration };
+            unsafe { (*frame.as_mut_ptr()).duration = (*base.as_ptr()).duration };
             transfer
         } else {
             SdrTransfer::Bt709
         };
-        let duration = unsafe { (*lease.frame.as_ptr()).duration };
+        let duration = unsafe { (*frame.as_ptr()).duration };
         let started = Instant::now();
         // Complete/unlock Skia's graphics submission before asking FFmpeg to
         // upload on the shared device; transfer_data takes queue locks itself.
