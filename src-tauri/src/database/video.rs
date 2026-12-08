@@ -53,11 +53,18 @@ pub struct MaterialSource {
 }
 
 impl Database {
-    pub async fn get_videos(&self, room_id: &str) -> Result<Vec<VideoRow>, DatabaseError> {
-        let videos = sqlx::query_as::<_, VideoRow>("SELECT * FROM videos WHERE room_id = $1;")
-            .bind(room_id)
-            .fetch_all(&self.pool)
-            .await?;
+    pub async fn get_videos(
+        &self,
+        platform: &str,
+        room_id: &str,
+    ) -> Result<Vec<VideoRow>, DatabaseError> {
+        let videos = sqlx::query_as::<_, VideoRow>(
+            "SELECT * FROM videos WHERE platform = ? AND room_id = ?",
+        )
+        .bind(platform)
+        .bind(room_id)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(videos)
     }
 

@@ -123,11 +123,14 @@ test("whole-clip groups retain missing rows but select and submit only available
     encodeDanmu: false, reencode: false, showModal: true, onGenerated() {},
     get_static_url: async () => "/cover", console,
     invoke: async (command, args) => {
-      if (command === "get_archives_by_parent_id") return rows.map(row => ({ ...row }));
+      if (command === "get_archives_by_parent_id") {
+        assert.deepEqual(plain(args), { platform: "bilibili", roomId: "room", parentId: "parent" });
+        return rows.map(row => ({ ...row }));
+      }
       requests.push({ command, args: plain(args) });
     },
   });
-  await state.loadWholeClipArchives("room", "parent");
+  await state.loadWholeClipArchives("bilibili", "room", "parent");
   assert.equal(state.wholeClipArchives.length, 3);
   assert.deepEqual(plain(state.selectedLiveIds), ["one", "three"]);
   state.selectAll();
@@ -144,7 +147,7 @@ test("whole-clip groups retain missing rows but select and submit only available
   state.selectedLiveIds = ["three", "one"];
   state.outputName = "custom.mp4";
   rows[2].storage_available = false;
-  await state.loadWholeClipArchives("room", "parent");
+  await state.loadWholeClipArchives("bilibili", "room", "parent");
   assert.deepEqual(plain(state.selectedLiveIds), ["one"]);
   assert.equal(state.outputName, "custom.mp4");
   assert.match(state.generationError, /部分已选片段/);
@@ -186,8 +189,12 @@ test("direct preview waits for archive metadata and hides every file surface on 
     assert.ok(source.indexOf(component) > workspace);
   }
   const state = await handlers("AppLive.svelte", {
-    archive: row("initial"), archiveError: "", disposed: false, room_id: "room", live_id: "missing",
-    invoke: async () => row("missing", false), set_title() {},
+    archive: row("initial"), archiveError: "", disposed: false, platform: "bilibili", room_id: "room", live_id: "missing",
+    invoke: async (cmd, args) => {
+      assert.equal(cmd, "get_archive");
+      assert.deepEqual(plain(args), { platform: "bilibili", roomId: "room", liveId: "missing" });
+      return row("missing", false);
+    }, set_title() {},
   });
   await state.refreshArchive();
   assert.equal(archiveFilesAvailable(state.archive), false);

@@ -421,16 +421,12 @@ pub async fn get_archive_metadata(
     room_id: String,
     live_id: String,
 ) -> Result<serde_json::Value, String> {
-    // Use get_record instead of get_archive
     let archive = state
         .db
-        .get_record(&room_id, &live_id)
+        .get_record(&platform, &room_id, &live_id)
         .await
         .map_err(|e| format!("Failed to get archive: {}", e))?;
 
-    if archive.platform != platform {
-        return Err("Archive platform does not match the request".into());
-    }
     let storage = state
         .recorder_manager
         .recording_storage(PlatformType::from_str(&platform)?, &room_id, &live_id)

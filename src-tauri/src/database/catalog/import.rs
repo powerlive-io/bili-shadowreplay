@@ -67,31 +67,51 @@ impl LegacyImportReport {
 }
 
 pub(super) async fn check_binding(
-    tx: &mut Transaction<'_, Sqlite>,
+    conn: &mut sqlx::SqliteConnection,
     alias: &str,
     uuid: Uuid,
     record: &CatalogRecord,
     target: Uuid,
 ) -> Result<(), DatabaseError> {
+    check_recording_binding(
+        conn,
+        alias,
+        uuid,
+        (&record.platform, &record.room_id, &record.live_id),
+        Some(target),
+    )
+    .await
+}
+
+/// Check the same permanent reservation before importing a UUID, resuming one,
+/// or opening media for a new recording (no UUID assigned yet).
+pub(super) async fn check_recording_binding(
+    conn: &mut sqlx::SqliteConnection,
+    alias: &str,
+    uuid: Uuid,
+    (platform, room, live): (&str, &str, &str),
+    target: Option<Uuid>,
+) -> Result<(), DatabaseError> {
+    let target = target.map(|id| id.to_string());
     let conflict: Option<String> = sqlx::query_scalar(
-        "SELECT recording_uuid FROM catalog_record_keys WHERE live_id=?1 AND recording_uuid!=?5
+        "SELECT recording_uuid FROM catalog_record_keys WHERE live_id=?1 AND recording_uuid IS NOT ?5
          UNION ALL SELECT live_id FROM catalog_record_keys WHERE recording_uuid=?5 AND live_id!=?1
-         UNION ALL SELECT recording_uuid FROM catalog_legacy_matches WHERE live_id=?1 AND recording_uuid!=?5
+         UNION ALL SELECT recording_uuid FROM catalog_legacy_matches WHERE live_id=?1 AND recording_uuid IS NOT ?5
          UNION ALL SELECT live_id FROM catalog_legacy_matches WHERE recording_uuid=?5 AND live_id!=?1
          UNION ALL SELECT storage_uuid || '/' || recording_uuid FROM catalog_record_links WHERE live_id=?1
-             AND (storage_uuid!=?6 OR recording_uuid!=?5)
+             AND (storage_uuid!=?6 OR recording_uuid IS NOT ?5)
          UNION ALL SELECT live_id FROM catalog_record_links WHERE recording_uuid=?5 AND live_id!=?1
          UNION ALL SELECT storage_id || '/' || platform || '/' || room_id FROM recording_storage_bindings
              WHERE live_id=?1 AND (storage_id!=?4 OR platform!=?2 OR room_id!=?3)
          UNION ALL SELECT platform || '/' || room_id FROM records WHERE live_id=?1
              AND (platform!=?2 OR room_id!=?3 OR NOT EXISTS(
                  SELECT 1 FROM recording_records WHERE live_id=?1 AND storage_backend_id=?4)) LIMIT 1",
-    ).bind(&record.live_id).bind(&record.platform).bind(&record.room_id).bind(alias)
-        .bind(target.to_string()).bind(uuid.to_string()).fetch_optional(&mut **tx).await?;
+    ).bind(live).bind(platform).bind(room).bind(alias)
+        .bind(&target).bind(uuid.to_string()).fetch_optional(conn).await?;
     if let Some(other) = conflict {
         return Err(error(format!(
-            "录播 {}/{}/{} 与本机绑定 {other} 冲突，不能指向 {alias}/{target}",
-            record.platform, record.room_id, record.live_id
+            "录播 {platform}/{room}/{live} 与本机绑定 {other} 冲突，不能指向 {alias}/{}",
+            target.as_deref().unwrap_or("新录播")
         )));
     }
     Ok(())
@@ -191,7 +211,7 @@ impl Database {
                 return Err(error("存储的导入计划与本机冻结快照不匹配，未修改存储"));
             }
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for record in inventory.active_records() {
             inventory
                 .resolve(

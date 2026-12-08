@@ -66,6 +66,13 @@ async fn room_records_filter_platform_and_room_with_stable_pagination() {
         db.get_room_records("douyin", "same", 0, 20).await.unwrap()[0].live_id,
         "3000"
     );
+    assert!(db.get_record("bilibili", "same", "3000").await.is_err());
+    let group = db
+        .get_archives_by_parent_id("douyin", "same", "parent")
+        .await
+        .unwrap();
+    assert_eq!(group.len(), 1);
+    assert_eq!(group[0].live_id, "3000");
 }
 
 #[tokio::test]
@@ -101,6 +108,11 @@ async fn video_notifications_follow_committed_mutations() {
         "videos-changed"
     );
     assert_eq!(db.get_all_videos().await.unwrap()[0].id, video.id);
+    assert!(db.get_videos("douyin", "1").await.unwrap().is_empty());
+    assert_eq!(
+        db.get_videos("bilibili", "1").await.unwrap()[0].id,
+        video.id
+    );
 
     video.note = "updated".into();
     db.update_video(&video).await.unwrap();
@@ -272,7 +284,7 @@ async fn recording_statistics_notify_after_committing_and_coalesce_bursts() {
         changes.recv().await.unwrap().client_event().name,
         "records-changed"
     );
-    let record = db.get_record("1", "live").await.unwrap();
+    let record = db.get_record("bilibili", "1", "live").await.unwrap();
     assert_eq!(record.length, 50.0);
     assert_eq!(record.size, 1_000);
     assert!(

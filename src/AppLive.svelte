@@ -360,7 +360,7 @@
 
   async function refreshArchive() {
     try {
-      const result = await invoke<RecordItem>("get_archive", { roomId: room_id, liveId: live_id });
+      const result = await invoke<RecordItem>("get_archive", { platform, roomId: room_id, liveId: live_id });
       if (disposed) return;
       archive = result;
       archiveError = "";
@@ -461,6 +461,7 @@
 
   async function get_video_list() {
     const videoList = (await invoke("get_videos", {
+      platform,
       roomId: room_id,
     })) as VideoItem[];
     videos = await Promise.all(

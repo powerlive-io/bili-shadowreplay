@@ -335,7 +335,7 @@ mod tests {
             .remove_recorder_for_platform("bilibili", "123")
             .await
             .is_err());
-        let archive = db.get_record("123", "target").await.unwrap();
+        let archive = db.get_record("bilibili", "123", "target").await.unwrap();
         db.finish_record_deletion(&archive).await.unwrap();
         let removed = db
             .remove_recorder_for_platform("bilibili", "123")
@@ -397,6 +397,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conflicting_live_id_cannot_start_or_overwrite_another_rooms_recording() {
+        let db = database().await;
+        let platform = PlatformType::BiliBili;
+        db.bind_recording_storage(platform.as_str(), "6", "live", "default")
+            .await
+            .unwrap();
+        assert!(db
+            .bind_recording_storage("douyu", "6", "live", "default")
+            .await
+            .is_err());
+        let add =
+            |platform, parent, title| db.add_record(platform, parent, "live", "6", title, None);
+        add(platform, "original", "title").await.unwrap();
+        assert_eq!(
+            add(platform, "original", "retry").await.unwrap().title,
+            "title"
+        );
+        assert!(add(PlatformType::Douyu, "another-parent", "wrong")
+            .await
+            .is_err());
+        assert!(add(platform, "another-parent", "wrong").await.is_err());
+        assert_eq!(db.get_recent_records(0, 10).await.unwrap().len(), 1);
+        assert!(db.get_record("douyu", "6", "live").await.is_err());
+    }
+
+    #[tokio::test]
     async fn same_room_number_on_two_platforms_is_kept_and_removed_independently() {
         let db = database().await;
         db.add_recorder_with_storage(PlatformType::BiliBili, "6", "bili", None)
@@ -435,7 +461,7 @@ mod tests {
         .await
         .unwrap();
 
-        let archive = db.get_record("6", "bili-live").await.unwrap();
+        let archive = db.get_record("bilibili", "6", "bili-live").await.unwrap();
         db.finish_record_deletion(&archive).await.unwrap();
         let removed = db
             .remove_recorder_for_platform("bilibili", "6")

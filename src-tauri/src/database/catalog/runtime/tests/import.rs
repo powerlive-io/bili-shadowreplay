@@ -75,12 +75,18 @@ async fn adoption_only_sync_preserves_storage_and_legacy_snapshot_without_a_jour
         a.record.recording_id
     );
     assert_eq!(
-        db.get_record("123", "adopt").await.unwrap().title,
+        db.get_record("bilibili", "123", "adopt")
+            .await
+            .unwrap()
+            .title,
         "Storage title"
     );
     assert!(
-        db.get_record("123", "deleted").await.is_err()
-            && db.get_record("123", "transferred").await.is_err()
+        db.get_record("bilibili", "123", "deleted").await.is_err()
+            && db
+                .get_record("bilibili", "123", "transferred")
+                .await
+                .is_err()
     );
     let snapshot: String =
         sqlx::query_scalar("SELECT record FROM catalog_legacy_matches WHERE live_id='adopt'")

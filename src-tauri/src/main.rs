@@ -735,6 +735,16 @@ fn get_migrations() -> Vec<Migration> {
             sql: database::catalog::import::SCHEMA_SQL,
             kind: MigrationKind::Up,
         },
+        // Recorder progress and permanent catalog UUID reservations both address a
+        // live_id globally. Never silently pick a winner in an ambiguous old DB.
+        Migration {
+            version: 41,
+            description: "enforce_unique_recording_live_ids",
+            sql: "CREATE UNIQUE INDEX records_live_id ON records(live_id);
+                  CREATE UNIQUE INDEX recording_storage_unique_live_id ON recording_storage_bindings(live_id);
+                  DROP INDEX recording_storage_bindings_live;",
+            kind: MigrationKind::Up,
+        },
     ]
 }
 
@@ -799,6 +809,49 @@ mod storage_migration_tests {
     }
 
     #[tokio::test]
+    async fn ambiguous_legacy_live_ids_fail_upgrade_without_removing_either_row() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let released = get_migrations()
+            .into_iter()
+            .filter(|m| m.version < 41)
+            .collect();
+        Migrator::new(MigrationList(released))
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO records(platform,room_id,parent_id,live_id) VALUES
+            ('bilibili','1','old','same'), ('douyin','1','new','same')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = Migrator::new(MigrationList(get_migrations()))
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("UNIQUE constraint failed: records.live_id"),
+            "{error}"
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM records WHERE live_id='same'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
     async fn released_database_upgrades_directly_to_final_storage_schema() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -830,7 +883,7 @@ mod storage_migration_tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 40);
+        assert_eq!(version, 41);
         let legacy_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM records")
             .fetch_one(&pool)
             .await

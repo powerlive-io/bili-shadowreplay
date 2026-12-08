@@ -193,10 +193,7 @@ impl Database {
             summary.model_provider = Some(model_provider.into());
             summary.model_name = Some(model_name.into());
             summary.updated_at = Utc::now().to_rfc3339();
-            let row = self.get_record(room_id, live_id).await?;
-            if row.platform != platform {
-                return Err(DatabaseError::NotFound);
-            }
+            let row = self.get_record(platform, room_id, live_id).await?;
             let record = super::catalog::legacy_record(row, Some(summary))?;
             catalogs
                 .update(
@@ -248,10 +245,7 @@ impl Database {
         live_id: &str,
     ) -> Result<(), DatabaseError> {
         if let Some(catalogs) = self.catalogs.get() {
-            let row = self.get_record(room_id, live_id).await?;
-            if row.platform != platform {
-                return Err(DatabaseError::NotFound);
-            }
+            self.get_record(platform, room_id, live_id).await?;
             catalogs
                 .update(
                     live_id.into(),

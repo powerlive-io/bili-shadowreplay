@@ -1110,10 +1110,14 @@ pub(crate) async fn ensure_material_duration(state: &State, mut video: VideoRow)
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
-pub async fn get_videos(state: state_type!(), room_id: String) -> Result<Vec<VideoRow>, String> {
+pub async fn get_videos(
+    state: state_type!(),
+    platform: String,
+    room_id: String,
+) -> Result<Vec<VideoRow>, String> {
     state
         .db
-        .get_videos(&room_id)
+        .get_videos(&platform, &room_id)
         .await
         .map_err(|e| e.to_string())
 }

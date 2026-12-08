@@ -324,15 +324,19 @@ async fn live_end_parent_id(
         recorder.platform_live_id.clone()
     } else if !recorder.live_id.is_empty() {
         // Keep compatibility with recorders that only retain their current archive ID.
-        db.get_record(room_id, &recorder.live_id).await?.parent_id
+        db.get_record(platform.as_str(), room_id, &recorder.live_id)
+            .await?
+            .parent_id
     } else {
         return Ok(None);
     };
 
-    let records = db.get_archives_by_parent_id(room_id, &parent_id).await?;
+    let records = db
+        .get_archives_by_parent_id(platform.as_str(), room_id, &parent_id)
+        .await?;
     Ok(records
         .iter()
-        .any(|record| record.platform == platform.as_str() && record.size > 0)
+        .any(|record| record.size > 0)
         .then_some(parent_id))
 }
 
@@ -606,7 +610,11 @@ impl RecorderManager {
                     // can fail after media publication. Verify the assets under
                     // the deletion lock before removing anything.
                     let room_id = recorder.room_info.room_id.clone();
-                    let record = match self.db.get_record(&room_id, &live_id).await {
+                    let record = match self
+                        .db
+                        .get_record(&recorder.room_info.platform, &room_id, &live_id)
+                        .await
+                    {
                         Ok(r) => r,
                         Err(e) => {
                             log::error!("Record not found in db: {recorder:?}, err={e:?}");
@@ -1407,11 +1415,10 @@ impl RecorderManager {
     ) -> Result<Vec<RelatedPlaylist>, RecorderManagerError> {
         let archives = self
             .db
-            .get_archives_by_parent_id(room_id, parent_id)
+            .get_archives_by_parent_id(platform.as_str(), room_id, parent_id)
             .await?;
         let archives: Vec<_> = archives
             .into_iter()
-            .filter(|archive| archive.platform == platform.as_str())
             .filter(|archive| selected_live_ids.is_none_or(|ids| ids.contains(&archive.live_id)))
             .collect();
         let mut playlists = Vec::new();
@@ -1673,7 +1680,11 @@ impl RecorderManager {
             (info, RoomCheckStatus::default(), 0, false)
         };
         let current_record = if info.recording && !info.live_id.is_empty() {
-            match self.db.get_record(room_id, &info.live_id).await {
+            match self
+                .db
+                .get_record(platform.as_str(), room_id, &info.live_id)
+                .await
+            {
                 Ok(record) => Some(record),
                 // RecordStart may still be queued when the status is requested.
                 Err(DatabaseError::DB(sqlx::Error::RowNotFound)) => None,
@@ -1729,23 +1740,6 @@ impl RecorderManager {
             });
         }
         archives
-    }
-
-    pub async fn get_archives(
-        &self,
-        room_id: &str,
-        offset: i64,
-        limit: i64,
-    ) -> Result<Vec<RecordRow>, RecorderManagerError> {
-        Ok(self.db.get_records(room_id, offset, limit).await?)
-    }
-
-    pub async fn get_archive(
-        &self,
-        room_id: &str,
-        live_id: &str,
-    ) -> Result<RecordRow, RecorderManagerError> {
-        Ok(self.db.get_record(room_id, live_id).await?)
     }
 
     pub async fn get_archive_subtitle(
@@ -1939,10 +1933,10 @@ impl RecorderManager {
         require_empty: bool,
     ) -> Result<Option<RecordRow>, RecorderManagerError> {
         log::info!("Deleting archive {room_id}:{live_id}");
-        let record = self.db.get_record(room_id, live_id).await?;
-        if record.platform != platform.as_str() || record.room_id != room_id {
-            return Err(DatabaseError::NotFound.into());
-        }
+        let record = self
+            .db
+            .get_record(platform.as_str(), room_id, live_id)
+            .await?;
         if let Some(recorder) = self.get_recorder_info(platform, room_id).await {
             if recorder.live_id == live_id && recorder.recording {
                 return Err(RecorderManagerError::Recording {
@@ -2615,7 +2609,7 @@ mod live_end_tests {
             .unwrap();
             assert_eq!(parent, "session-1");
             let archives = db
-                .get_archives_by_parent_id("10220184", &parent)
+                .get_archives_by_parent_id("bilibili", "10220184", &parent)
                 .await
                 .unwrap();
             assert_eq!(archives.len(), 2);
@@ -3034,8 +3028,16 @@ mod archive_storage_tests {
         assert!(!first.exists("segment.ts").await.unwrap());
         assert_eq!(second.read("segment.ts").await.unwrap(), b"new");
         assert_eq!(other_platform.read("segment.ts").await.unwrap(), b"twitch");
-        assert!(manager.db.get_record("room", "old").await.is_err());
-        assert!(manager.db.get_record("room", "new").await.is_ok());
+        assert!(manager
+            .db
+            .get_record("bilibili", "room", "old")
+            .await
+            .is_err());
+        assert!(manager
+            .db
+            .get_record("bilibili", "room", "new")
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -3057,7 +3059,11 @@ mod archive_storage_tests {
             .await
             .is_err());
         assert_eq!(storage.read("segment.ts").await.unwrap(), b"old");
-        assert!(manager.db.get_record("room", "old").await.is_ok());
+        assert!(manager
+            .db
+            .get_record("bilibili", "room", "old")
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -3110,7 +3116,11 @@ mod archive_storage_tests {
             captured.prepare().await.unwrap_err().kind(),
             std::io::ErrorKind::NotFound
         );
-        assert!(manager.db.get_record("room", "old").await.is_err());
+        assert!(manager
+            .db
+            .get_record("bilibili", "room", "old")
+            .await
+            .is_err());
         assert!(manager
             .db
             .recording_storage_id("bilibili", "room", "old")
@@ -3160,7 +3170,8 @@ mod archive_storage_tests {
         let original = archive(&manager, PlatformType::BiliBili, "old", "archive").await;
         assert!(
             manager
-                .get_archive("room", "old")
+                .db
+                .get_record("bilibili", "room", "old")
                 .await
                 .unwrap()
                 .storage_available
@@ -3172,19 +3183,21 @@ mod archive_storage_tests {
             .await
             .unwrap();
 
-        let record = manager.get_archive("room", "old").await.unwrap();
+        let record = manager
+            .db
+            .get_record("bilibili", "room", "old")
+            .await
+            .unwrap();
         assert_eq!(record.storage_backend_id, "archive");
         assert!(!record.storage_available);
         assert!(record.storage_unavailable_reason.is_some());
         let lists = [
-            manager.get_archives("room", 0, 10).await.unwrap(),
             manager
                 .db
-                .get_archives_by_parent_id("room", &record.parent_id)
+                .get_archives_by_parent_id("bilibili", "room", &record.parent_id)
                 .await
                 .unwrap(),
-            manager.db.get_recent_record("", 0, 10).await.unwrap(),
-            manager.db.get_recent_record("room", 0, 10).await.unwrap(),
+            manager.db.get_recent_records(0, 10).await.unwrap(),
             manager
                 .db
                 .get_room_records("bilibili", "room", 0, 10)
@@ -3208,7 +3221,11 @@ mod archive_storage_tests {
             .delete_archive(PlatformType::BiliBili, "room", "old")
             .await
             .is_err());
-        assert!(manager.db.get_record("room", "old").await.is_ok());
+        assert!(manager
+            .db
+            .get_record("bilibili", "room", "old")
+            .await
+            .is_ok());
         assert_eq!(
             manager
                 .db
@@ -3252,7 +3269,11 @@ mod archive_storage_tests {
             .delete_archive(PlatformType::BiliBili, "room", "old")
             .await
             .is_err());
-        assert!(manager.db.get_record("room", "old").await.is_ok());
+        assert!(manager
+            .db
+            .get_record("bilibili", "room", "old")
+            .await
+            .is_ok());
         assert_eq!(original.read("subtitle.srt").await.unwrap(), b"old");
         assert_eq!(
             fallback.read("subtitle.srt").await.unwrap(),
@@ -3307,7 +3328,11 @@ mod archive_storage_tests {
             .delete_archive(PlatformType::BiliBili, "room", "old")
             .await
             .is_err());
-        assert!(manager.db.get_record("room", "old").await.is_ok());
+        assert!(manager
+            .db
+            .get_record("bilibili", "room", "old")
+            .await
+            .is_ok());
         assert!(manager
             .load_danmus(PlatformType::BiliBili, "room", "old")
             .await
@@ -3356,10 +3381,18 @@ mod archive_storage_tests {
             .await
             .unwrap();
 
-        assert!(manager.db.get_record("room", "old").await.is_err());
+        assert!(manager
+            .db
+            .get_record("bilibili", "room", "old")
+            .await
+            .is_err());
         assert!(!removed.exists("segment.ts").await.unwrap());
         assert_eq!(kept.read("segment.ts").await.unwrap(), b"other");
-        assert!(manager.db.get_record("room", "other").await.is_ok());
+        assert!(manager
+            .db
+            .get_record("douyu", "room", "other")
+            .await
+            .is_ok());
         let remaining = manager.db.get_recorders().await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].platform, "douyu");

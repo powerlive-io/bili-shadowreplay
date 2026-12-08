@@ -471,8 +471,9 @@ impl BsrTool {
             }
             "get_archives" => {
                 let rows = self
-                    .recorder_manager
-                    .get_archives(
+                    .db
+                    .get_room_records(
+                        &Self::string_arg(args, "platform")?,
                         &Self::string_arg(args, "room_id")?,
                         Self::i64_arg(args, "offset")?,
                         Self::i64_arg(args, "limit")?,
@@ -483,8 +484,9 @@ impl BsrTool {
             }
             "get_archive" => {
                 let row = self
-                    .recorder_manager
-                    .get_archive(
+                    .db
+                    .get_record(
+                        &Self::string_arg(args, "platform")?,
                         &Self::string_arg(args, "room_id")?,
                         &Self::string_arg(args, "live_id")?,
                     )
@@ -495,7 +497,8 @@ impl BsrTool {
             "get_recent_record" => {
                 let rows = self
                     .db
-                    .get_recent_record(
+                    .get_room_records(
+                        &Self::string_arg(args, "platform")?,
                         &Self::string_arg(args, "room_id")?,
                         Self::i64_arg(args, "offset")?,
                         Self::i64_arg(args, "limit")?,
@@ -507,8 +510,7 @@ impl BsrTool {
             "get_recent_record_all" => {
                 let rows = self
                     .db
-                    .get_recent_record(
-                        "",
+                    .get_recent_records(
                         Self::i64_arg(args, "offset")?,
                         Self::i64_arg(args, "limit")?,
                     )
@@ -517,7 +519,7 @@ impl BsrTool {
                 Ok(json!({ "records": rows }))
             }
             "get_videos" => Ok(
-                json!({ "videos": self.db.get_videos(&Self::string_arg(args, "room_id")?).await.map_err(|e| BsrToolError(e.to_string()))? }),
+                json!({ "videos": self.db.get_videos(&Self::string_arg(args, "platform")?, &Self::string_arg(args, "room_id")?).await.map_err(|e| BsrToolError(e.to_string()))? }),
             ),
             "get_all_videos" => Ok(
                 json!({ "videos": self.db.get_all_videos().await.map_err(|e| BsrToolError(e.to_string()))? }),
@@ -602,6 +604,7 @@ impl BsrTool {
 
     fn action_definitions() -> Vec<Value> {
         let platform = || json!({ "type": "string", "enum": ["bilibili", "douyin", "douyu"] });
+        let archive_platform = || json!({ "type": "string", "enum": recorder::platforms::PlatformType::ALL.map(|p| p.as_str()) });
         let string = || json!({ "type": "string" });
         let integer = || json!({ "type": "integer" });
         let number = || json!({ "type": "number" });
@@ -664,14 +667,14 @@ impl BsrTool {
             Self::action_schema(
                 "get_archives",
                 "List archives for a room.",
-                json!({ "room_id": string(), "offset": integer(), "limit": integer() }),
-                &["room_id", "offset", "limit"],
+                json!({ "platform": archive_platform(), "room_id": string(), "offset": integer(), "limit": integer() }),
+                &["platform", "room_id", "offset", "limit"],
             ),
             Self::action_schema(
                 "get_archive",
                 "Get one archive.",
-                json!({ "room_id": string(), "live_id": string() }),
-                &["room_id", "live_id"],
+                json!({ "platform": archive_platform(), "room_id": string(), "live_id": string() }),
+                &["platform", "room_id", "live_id"],
             ),
             Self::action_schema(
                 "delete_archive",
@@ -700,8 +703,8 @@ impl BsrTool {
             Self::action_schema(
                 "get_videos",
                 "List videos for a room.",
-                json!({ "room_id": string() }),
-                &["room_id"],
+                json!({ "platform": archive_platform(), "room_id": string() }),
+                &["platform", "room_id"],
             ),
             Self::action_schema(
                 "get_all_videos",
@@ -784,8 +787,8 @@ impl BsrTool {
             Self::action_schema(
                 "get_recent_record",
                 "List recent archives for a room.",
-                json!({ "room_id": string(), "offset": integer(), "limit": integer() }),
-                &["room_id", "offset", "limit"],
+                json!({ "platform": archive_platform(), "room_id": string(), "offset": integer(), "limit": integer() }),
+                &["platform", "room_id", "offset", "limit"],
             ),
             Self::action_schema(
                 "get_recent_record_all",
