@@ -647,6 +647,9 @@ impl ArchiveStorage {
     ) -> io::Result<Vec<RecordingStorage>> {
         validate_component(platform)?;
         validate_component(room_id)?;
+        // Keep the checked mounts stable until the caller finishes cover cleanup,
+        // including backends for which there is no indexed recording to lock.
+        let gate = Arc::new(self.configuration_gate.clone().read_owned().await);
         let config = self.configuration().await?;
         let legacy_id = self.db.legacy_storage_id().await.map_err(database_error)?;
         let mut ids: BTreeSet<String> = self
@@ -677,9 +680,13 @@ impl ArchiveStorage {
         });
         let mut scopes = Vec::with_capacity(ids.len());
         for id in ids {
+            if let Some(runtime) = self.db.catalogs.get() {
+                runtime.writable(&id).await.map_err(database_error)?;
+            }
             scopes.push(
                 self.store(&id)
                     .await?
+                    .with_lease(gate.clone())
                     .scope(&format!("{platform}/{room_id}"))?,
             );
         }
@@ -707,6 +714,7 @@ impl ArchiveStorage {
             .map_err(database_error)
     }
 
+    #[cfg(test)]
     pub async fn forget_recording(
         &self,
         platform: &str,

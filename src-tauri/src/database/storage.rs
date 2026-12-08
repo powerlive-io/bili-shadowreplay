@@ -492,7 +492,7 @@ impl Database {
         Ok(())
     }
 
-    /// Call only after assets and the archive row were successfully deleted.
+    #[cfg(test)]
     pub async fn forget_recording_storage(
         &self,
         platform: &str,
@@ -501,9 +501,20 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         self.ensure_storage_schema().await?;
         let mut transaction = self.pool.begin().await?;
+        Self::forget_binding(&mut transaction, platform, room_id, live_id).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub(super) async fn forget_binding(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        platform: &str,
+        room_id: &str,
+        live_id: &str,
+    ) -> Result<(), DatabaseError> {
         sqlx::query(
             "INSERT OR IGNORE INTO recording_storage_deletions (platform, room_id, live_id) VALUES (?, ?, ?)",
-        ).bind(platform).bind(room_id).bind(live_id).execute(&mut *transaction).await?;
+        ).bind(platform).bind(room_id).bind(live_id).execute(&mut **transaction).await?;
         sqlx::query(
             "DELETE FROM recording_storage_bindings \
              WHERE platform = ? AND room_id = ? AND live_id = ?",
@@ -511,9 +522,8 @@ impl Database {
         .bind(platform)
         .bind(room_id)
         .bind(live_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
-        transaction.commit().await?;
         Ok(())
     }
 

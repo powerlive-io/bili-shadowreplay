@@ -83,6 +83,153 @@ impl Drop for Stopped {
 }
 
 #[tokio::test]
+async fn room_removal_requires_a_tombstone_and_retries_failed_media_cleanup() {
+    let directory = tempfile::tempdir().unwrap();
+    let (manager, _rx) = manager(directory.path()).await;
+    let platform = PlatformType::BiliBili;
+    manager
+        .db
+        .add_recorder_with_storage(platform, "room", "", Some("other"))
+        .await
+        .unwrap();
+    create(&manager, platform, "other", "live").await;
+    manager.db.finish_catalog_recording("live").await.unwrap();
+    let room = directory.path().join("other/bilibili/room");
+    let media = room.join("live/video.ts");
+    std::fs::create_dir(room.join("unindexed")).unwrap();
+    std::fs::write(room.join("unindexed/video.ts"), b"not in catalog").unwrap();
+    std::fs::write(room.join("cover.jpg"), b"room cover").unwrap();
+
+    let runtime = manager.db.catalogs.get().unwrap();
+    let writer = runtime.handles.lock().await["other"]
+        .writer
+        .clone()
+        .unwrap();
+    writer.close().await.unwrap();
+    assert!(manager.remove_recorder(platform, "room").await.is_err());
+    assert!(manager.db.has_recorder("bilibili", "room").await.unwrap());
+    assert_eq!(std::fs::read(&media).unwrap(), b"preserve media");
+    manager
+        .archive_storage
+        .refresh_catalogs(true)
+        .await
+        .unwrap();
+    let writer = runtime.handles.lock().await["other"]
+        .writer
+        .clone()
+        .unwrap();
+    assert!(writer
+        .find_recording("bilibili", "room", "live")
+        .await
+        .unwrap()
+        .is_some());
+
+    // A non-directory ancestor prevents listing media without breaking the catalog.
+    let saved = room.with_file_name("saved");
+    std::fs::rename(&room, &saved).unwrap();
+    std::fs::write(&room, b"not a directory").unwrap();
+    assert!(manager.remove_recorder(platform, "room").await.is_err());
+    let pending = writer.pending_deletions().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].live_id, "live");
+    assert!(manager.db.get_record("room", "live").await.is_ok());
+    assert!(manager.db.has_recorder("bilibili", "room").await.unwrap());
+    std::fs::remove_file(&room).unwrap();
+    std::fs::rename(saved, &room).unwrap();
+
+    manager.remove_recorder(platform, "room").await.unwrap();
+    assert!(writer.pending_deletions().await.unwrap().is_empty());
+    assert!(!media.exists());
+    assert!(!room.join("cover.jpg").exists());
+    assert_eq!(
+        std::fs::read(room.join("unindexed/video.ts")).unwrap(),
+        b"not in catalog"
+    );
+    assert!(!manager.db.has_recorder("bilibili", "room").await.unwrap());
+    assert!(manager.db.get_record("room", "live").await.is_err());
+}
+
+#[tokio::test]
+async fn room_removal_without_archives_cannot_clean_a_read_only_mount() {
+    let directory = tempfile::tempdir().unwrap();
+    let (manager, _rx) = manager(directory.path()).await;
+    let platform = PlatformType::BiliBili;
+    manager
+        .db
+        .add_recorder_with_storage(platform, "room", "", Some("other"))
+        .await
+        .unwrap();
+    let room = directory.path().join("other/bilibili/room");
+    std::fs::create_dir_all(room.join("unindexed")).unwrap();
+    std::fs::write(room.join("cover.jpg"), b"room cover").unwrap();
+    std::fs::write(room.join("unindexed/video.ts"), b"not in catalog").unwrap();
+    manager.archive_storage.start_catalogs(true).await.unwrap();
+    manager
+        .archive_storage
+        .refresh_catalogs(true)
+        .await
+        .unwrap();
+    assert!(manager
+        .db
+        .catalog_status()
+        .await
+        .unwrap()
+        .iter()
+        .all(|s| s.ready && !s.writable));
+
+    assert!(manager.remove_recorder(platform, "room").await.is_err());
+    assert!(manager.db.has_recorder("bilibili", "room").await.unwrap());
+    assert_eq!(
+        std::fs::read(room.join("cover.jpg")).unwrap(),
+        b"room cover"
+    );
+    assert_eq!(
+        std::fs::read(room.join("unindexed/video.ts")).unwrap(),
+        b"not in catalog"
+    );
+}
+
+#[tokio::test]
+async fn room_removal_after_sqlite_failure_does_not_redelete_completed_media() {
+    let directory = tempfile::tempdir().unwrap();
+    let (manager, _rx) = manager(directory.path()).await;
+    let platform = PlatformType::BiliBili;
+    manager
+        .db
+        .add_recorder_with_storage(platform, "room", "", Some("other"))
+        .await
+        .unwrap();
+    create(&manager, platform, "other", "live").await;
+    manager.db.finish_catalog_recording("live").await.unwrap();
+    let runtime = manager.db.catalogs.get().unwrap();
+    let writer = runtime.handles.lock().await["other"]
+        .writer
+        .clone()
+        .unwrap();
+    sqlx::query("CREATE TRIGGER fail_forget BEFORE INSERT ON recording_storage_deletions BEGIN SELECT RAISE(ABORT, 'injected'); END")
+        .execute(&runtime.pool).await.unwrap();
+    assert!(manager.remove_recorder(platform, "room").await.is_err());
+    assert!(manager.db.has_recorder("bilibili", "room").await.unwrap());
+    assert!(manager.db.get_record("room", "live").await.is_ok());
+    assert!(writer.pending_deletions().await.unwrap().is_empty());
+    let media = directory.path().join("other/bilibili/room/live/video.ts");
+    assert!(!media.exists());
+    std::fs::write(&media, b"new unindexed data").unwrap();
+    sqlx::query("DROP TRIGGER fail_forget")
+        .execute(&runtime.pool)
+        .await
+        .unwrap();
+    manager.remove_recorder(platform, "room").await.unwrap();
+    manager
+        .archive_storage
+        .refresh_catalogs(true)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(media).unwrap(), b"new unindexed data");
+    assert!(manager.db.get_record("room", "live").await.is_err());
+}
+
+#[tokio::test]
 async fn competing_removal_cannot_release_an_aborted_recordings_claim() {
     let directory = tempfile::tempdir().unwrap();
     let (manager, rx) = manager(directory.path()).await;

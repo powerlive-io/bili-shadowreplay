@@ -1150,8 +1150,7 @@ impl RecorderManager {
 
     /// Remove a recorder from the manager
     ///
-    /// This will stop the recorder and remove it from the manager
-    /// and remove the related cache folder
+    /// Stop the producer, delete its indexed archives, then remove the room.
     pub async fn remove_recorder(
         &self,
         platform: PlatformType,
@@ -1183,47 +1182,36 @@ impl RecorderManager {
 
         // The live map no longer contains a stopped producer. If storage fails,
         // the catalog room remains available for retry and monitor reload.
-        let recorder = {
-            let room_stores = self
-                .archive_storage
-                .room_stores(platform.as_str(), room_id)
+        let archives = self
+            .db
+            .get_room_records(platform.as_str(), room_id, 0, -1)
+            .await?;
+        let _mutations = archives
+            .iter()
+            .map(|archive| {
+                self.archive_storage.try_lock_recording(
+                    platform.as_str(),
+                    room_id,
+                    &archive.live_id,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let room_stores = self
+            .archive_storage
+            .room_stores(platform.as_str(), room_id)
+            .await?;
+        for archive in archives {
+            self.delete_archive_locked(platform, room_id, &archive.live_id, false)
                 .await?;
-            let archives = self
-                .db
-                .get_room_records(platform.as_str(), room_id, 0, -1)
-                .await?;
-            let _mutations = archives
-                .iter()
-                .map(|archive| {
-                    self.archive_storage.try_lock_recording(
-                        platform.as_str(),
-                        room_id,
-                        &archive.live_id,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            for archive in &archives {
-                self.recording_storage(platform, room_id, &archive.live_id)
-                    .await?
-                    .remove_all()
-                    .await?;
-            }
-            for storage in room_stores {
-                storage.remove_all().await?;
-            }
-            let recorder = self
-                .db
-                .remove_recorder_for_platform(platform.as_str(), room_id)
-                .await?;
-            for archive in archives {
-                self.archive_storage
-                    .forget_recording(platform.as_str(), room_id, &archive.live_id)
-                    .await?;
-            }
-            recorder
-        };
-
-        Ok(recorder)
+        }
+        // A room prefix can also contain media that was never cataloged.
+        for storage in room_stores {
+            storage.remove("cover.jpg").await?;
+        }
+        Ok(self
+            .db
+            .remove_recorder_for_platform(platform.as_str(), room_id)
+            .await?)
     }
 
     async fn load_playlist_bytes(
@@ -1939,6 +1927,17 @@ impl RecorderManager {
         let _mutation =
             self.archive_storage
                 .try_lock_recording(platform.as_str(), room_id, live_id)?;
+        self.delete_archive_locked(platform, room_id, live_id, require_empty)
+            .await
+    }
+
+    async fn delete_archive_locked(
+        &self,
+        platform: PlatformType,
+        room_id: &str,
+        live_id: &str,
+        require_empty: bool,
+    ) -> Result<Option<RecordRow>, RecorderManagerError> {
         log::info!("Deleting archive {room_id}:{live_id}");
         let record = self.db.get_record(room_id, live_id).await?;
         if record.platform != platform.as_str() || record.room_id != room_id {
@@ -1957,18 +1956,15 @@ impl RecorderManager {
             log::warn!("Preserving recording {room_id}:{live_id}: assets do not confirm an empty recording");
             return Ok(None);
         }
-        if let Some(catalogs) = self.db.catalogs.get() {
-            catalogs.begin_delete(live_id).await?;
+        let remove_assets = match self.db.catalogs.get() {
+            Some(catalogs) => catalogs.begin_delete(&record).await?,
+            None => true,
+        };
+        if remove_assets {
+            assets.remove_all().await?;
         }
-        assets.remove_all().await?;
-        if let Some(catalogs) = self.db.catalogs.get() {
-            catalogs.finish_delete(live_id).await?;
-        }
-        let to_delete = self.db.remove_record(live_id).await?;
-        self.archive_storage
-            .forget_recording(platform.as_str(), room_id, live_id)
-            .await?;
-        Ok(Some(to_delete))
+        self.db.finish_record_deletion(&record).await?;
+        Ok(Some(record))
     }
 
     pub async fn delete_archives(

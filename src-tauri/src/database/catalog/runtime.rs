@@ -559,17 +559,21 @@ impl CatalogRuntime {
 
     /// Mark remote metadata before removing any media. SQLite is left in place
     /// until cleanup succeeds so a failed foreground delete remains retryable.
-    pub async fn begin_delete(&self, live: &str) -> Result<(), DatabaseError> {
+    pub async fn begin_delete(&self, record: &RecordRow) -> Result<bool, DatabaseError> {
+        self.writable(&record.storage_backend_id).await?;
         let handles = self.handles.lock().await;
-        let (alias, id) = self.resolve(live).await?;
-        let handle = writer(&handles, &alias)?;
-        let db = handle.writer.as_ref().expect("writer checked");
-        if let Some(entry) = db.get(id).await.map_err(error)? {
-            db.delete_recording(entry.record, entry.revision)
-                .await
-                .map_err(error)?;
+        let (alias, id) = self.resolve(&record.live_id).await?;
+        if alias != record.storage_backend_id {
+            return Err(DatabaseError::StorageBindingConflict);
         }
-        Ok(())
+        let handle = writer(&handles, &alias)?;
+        handle
+            .writer
+            .as_ref()
+            .expect("writer checked")
+            .begin_deletion(id, &record.platform, &record.room_id, &record.live_id)
+            .await
+            .map_err(error)
     }
 
     pub async fn finish_delete(&self, live: &str) -> Result<(), DatabaseError> {
@@ -582,27 +586,6 @@ impl CatalogRuntime {
             .finish_deletion(id)
             .await
             .map_err(error)
-    }
-
-    pub async fn delete(self: &Arc<Self>, live: String) -> Result<(), DatabaseError> {
-        let this = self.clone();
-        tokio::spawn(async move {
-            let handles = this.handles.lock().await;
-            let (alias, id) = this.resolve(&live).await?;
-            let handle = writer(&handles, &alias)?;
-            let db = handle.writer.as_ref().expect("writer checked");
-            if let Some(entry) = db.get(id).await.map_err(error)? {
-                db.delete_recording(entry.record, entry.revision)
-                    .await
-                    .map_err(error)?;
-            }
-            let mut tx = this.pool.begin().await?;
-            remove_cache(&mut tx, &live).await?;
-            tx.commit().await?;
-            Ok(())
-        })
-        .await
-        .map_err(error)?
     }
 
     pub(crate) async fn resolve(&self, live: &str) -> Result<(String, Uuid), DatabaseError> {
