@@ -63,19 +63,29 @@ async fn fixture() -> (
     (root, db, storage, config)
 }
 
-async fn create(db: &Database, storage: &ArchiveStorage, live: &str, alias: &str) {
+async fn start_recording(
+    db: &Database,
+    storage: &ArchiveStorage,
+    room: &str,
+    live: &str,
+    alias: &str,
+) {
     let scope = storage
         .selected_store(Some(alias))
         .await
         .unwrap()
-        .recording("bilibili", "123", live)
+        .recording("bilibili", room, live)
         .unwrap();
     scope.prepare().await.unwrap();
     scope.write("video.ts", b"recording bytes").await.unwrap();
-    db.add_record(PlatformType::BiliBili, "parent", live, "123", "Title", None)
+    db.add_record(PlatformType::BiliBili, "parent", live, room, "Title", None)
         .await
         .unwrap();
     db.update_record_delta(live, 3.5, 15).await.unwrap();
+}
+
+async fn create(db: &Database, storage: &ArchiveStorage, live: &str, alias: &str) {
+    start_recording(db, storage, "123", live, alias).await;
     db.finish_catalog_recording(live).await.unwrap();
 }
 
@@ -697,6 +707,88 @@ async fn storage_transfer_cleanup_requires_both_catalog_writers_again_on_retry()
     );
     assert!(db.storage_transfer_journals().await.unwrap().is_empty());
     close(&db).await;
+}
+
+#[tokio::test]
+async fn rejected_record_updates_leave_other_rooms_recording_on_the_same_backend() {
+    let (_root, db, storage, _) = fixture().await;
+    storage.start_catalogs(false).await.unwrap();
+    create(&db, &storage, "archive", "a").await;
+    start_recording(&db, &storage, "456", "ongoing", "a").await;
+    assert!(db.catalog_recording_active("a").await.unwrap());
+
+    for duration in [-1.0, f64::NAN] {
+        assert!(db
+            .update_record_delta("archive", duration, 10)
+            .await
+            .is_err());
+    }
+    let archive = db.get_record("123", "archive").await.unwrap();
+    assert_eq!((archive.length, archive.size), (3.5, 15));
+
+    db.start_record_summary("bilibili", "123", "archive", "task", false)
+        .await
+        .unwrap();
+    let oversized = "x".repeat(4 * 1024 * 1024);
+    let error = db
+        .complete_record_summary(
+            "bilibili", "123", "archive", &oversized, "[]", "test", "test",
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("exceeds size limit"), "{error}");
+    db.complete_record_summary("bilibili", "123", "archive", "fits", "[]", "test", "test")
+        .await
+        .unwrap();
+
+    // A late metadata update can find a link whose record is already tombstoned.
+    db.catalogs
+        .get()
+        .unwrap()
+        .begin_delete(&archive)
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.update_record_cover("archive", None).await,
+        Err(DatabaseError::NotFound)
+    ));
+    assert!(db
+        .add_record(
+            PlatformType::BiliBili,
+            "parent",
+            "archive",
+            "123",
+            "Late start",
+            None
+        )
+        .await
+        .is_err());
+
+    assert_ready(&db).await;
+    let _lease = storage
+        .try_lock_recording("bilibili", "456", "ongoing")
+        .unwrap();
+    db.update_record_delta("ongoing", 1.0, 5).await.unwrap();
+    let other = db.get_record("456", "ongoing").await.unwrap();
+    assert_eq!((other.length, other.size), (4.5, 20));
+}
+
+#[tokio::test]
+async fn failed_catalog_publication_takes_only_its_mount_offline() {
+    let (root, db, storage, _) = fixture().await;
+    storage.start_catalogs(false).await.unwrap();
+    create(&db, &storage, "archive", "a").await;
+    std::fs::rename(root.path().join("a"), root.path().join("disconnected")).unwrap();
+
+    let error = db.update_record_delta("archive", 1.0, 5).await.unwrap_err();
+    let statuses = db.catalog_status().await.unwrap();
+    let failed = statuses.iter().find(|s| s.alias == "a").unwrap();
+    assert!(!failed.ready && !failed.writable);
+    assert_eq!(failed.error.as_ref().unwrap(), &error.to_string());
+    assert!(storage
+        .try_lock_recording("bilibili", "123", "archive")
+        .is_err());
+    create(&db, &storage, "unaffected", "b").await;
 }
 
 #[tokio::test]

@@ -31,6 +31,13 @@ fn invalid(message: &str) -> io::Error {
 fn conflict(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::AlreadyExists, message)
 }
+fn encode_json<T: Serialize>(value: &T, max: usize) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    if bytes.len() > max {
+        return Err(invalid("catalog JSON exceeds size limit"));
+    }
+    Ok(bytes)
+}
 fn store_error(error: object_store::Error) -> io::Error {
     let kind = match error {
         object_store::Error::NotFound { .. } => io::ErrorKind::NotFound,
@@ -341,11 +348,8 @@ impl CatalogLocation {
     }
     /// Publish a complete object and resolve lost acknowledgements by readback.
     /// Local publication uses fsync + atomic replacement, never truncate.
-    async fn write_json<T: Serialize>(&self, key: &str, value: &T, max: usize) -> io::Result<()> {
-        let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
-        if bytes.len() > max {
-            return Err(invalid("catalog JSON exceeds size limit"));
-        }
+    async fn write_verified(&self, key: &str, bytes: Vec<u8>) -> io::Result<()> {
+        let max = bytes.len();
         if let Some(root) = &self.local_root {
             let root = root.clone();
             let key = key.to_owned();
@@ -451,7 +455,8 @@ impl CatalogLocation {
                             format_version: FORMAT_VERSION,
                             storage_uuid: Uuid::new_v4(),
                         };
-                        self.write_json(IDENTITY_PATH, &identity, 4096).await?;
+                        self.write_verified(IDENTITY_PATH, encode_json(&identity, 4096)?)
+                            .await?;
                         identity
                     }
                     Err(error) => return Err(error),
@@ -671,13 +676,15 @@ impl WriterState {
     }
     async fn persist(&mut self, document: Document) -> io::Result<()> {
         let id = document.entry.record.recording_id;
+        // Reject invalid input before invalidating the cache or attempting publication.
+        let bytes = encode_json(&document, MAX_RECORD_BYTES)?;
         let cache = self.location.cache.as_ref();
         if let Some(cache) = cache {
             cache.invalidate(self.identity.storage_uuid).await?;
         }
         let result = async {
             self.location
-                .write_json(&record_path(id), &document, MAX_RECORD_BYTES)
+                .write_verified(&record_path(id), bytes)
                 .await?;
             if let Some(cache) = cache {
                 cache.update(&document).await?;
@@ -704,6 +711,15 @@ pub struct CatalogWriter {
 impl CatalogWriter {
     pub fn identity(&self) -> &StorageIdentity {
         &self.identity
+    }
+    /// A rejected record can be retried; a closed writer or uncertain publication cannot.
+    pub async fn needs_reopen(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .await
+            .as_ref()
+            .is_none_or(|state| state.failed)
     }
     pub async fn put(
         &self,

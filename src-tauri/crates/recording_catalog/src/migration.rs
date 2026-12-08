@@ -214,11 +214,8 @@ impl WriterState {
     }
     async fn persist_import(&mut self, import: ImportState) -> io::Result<()> {
         import.validate()?;
-        if let Err(e) = self
-            .location
-            .write_json(IMPORT_PATH, &import, MAX_IMPORT_BYTES)
-            .await
-        {
+        let bytes = encode_json(&import, MAX_IMPORT_BYTES)?;
+        if let Err(e) = self.location.write_verified(IMPORT_PATH, bytes).await {
             self.failed = true;
             return Err(e);
         }
@@ -306,7 +303,7 @@ impl CatalogWriter {
                     None => {
                         state
                             .location
-                            .write_json(&old, previous, MAX_IMPORT_BYTES)
+                            .write_verified(&old, encode_json(previous, MAX_IMPORT_BYTES)?)
                             .await?
                     }
                     _ => {}

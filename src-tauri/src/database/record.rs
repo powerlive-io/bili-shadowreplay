@@ -124,10 +124,9 @@ impl Database {
                 .recording_storage_id(platform.as_str(), room_id, live_id)
                 .await?
                 .ok_or_else(|| DatabaseError::Catalog("Recording has no storage binding".into()))?;
-            let result = catalogs
+            catalogs
                 .create(alias, super::catalog::legacy_record(record, None)?)
-                .await;
-            self.catalog_write_result(live_id, result).await?;
+                .await?;
             sqlx::query(
                 "INSERT OR REPLACE INTO catalog_active_recordings(live_id,storage_uuid) \
                 SELECT live_id,storage_uuid FROM catalog_record_links WHERE live_id=?",
@@ -189,13 +188,12 @@ impl Database {
     ) -> Result<(), DatabaseError> {
         let size = i64::try_from(size).map_err(|_| DatabaseError::NumberExceedI64Range)?;
         if let Some(catalogs) = self.catalogs.get() {
-            let result = catalogs
+            return catalogs
                 .update(
                     live_id.into(),
                     super::catalog::runtime::Change::Delta(length, size as u64),
                 )
                 .await;
-            return self.catalog_write_result(live_id, result).await;
         }
         sqlx::query("UPDATE records SET length = length + $1, size = size + $2 WHERE live_id = $3")
             .bind(length)
@@ -213,13 +211,12 @@ impl Database {
         parent_id: &str,
     ) -> Result<(), DatabaseError> {
         if let Some(catalogs) = self.catalogs.get() {
-            let result = catalogs
+            return catalogs
                 .update(
                     live_id.into(),
                     super::catalog::runtime::Change::Parent(parent_id.into()),
                 )
                 .await;
-            return self.catalog_write_result(live_id, result).await;
         }
         sqlx::query("UPDATE records SET parent_id = $1 WHERE live_id = $2")
             .bind(parent_id)
@@ -236,13 +233,12 @@ impl Database {
         cover: Option<String>,
     ) -> Result<(), DatabaseError> {
         if let Some(catalogs) = self.catalogs.get() {
-            let result = catalogs
+            return catalogs
                 .update(
                     live_id.into(),
                     super::catalog::runtime::Change::Cover(cover),
                 )
                 .await;
-            return self.catalog_write_result(live_id, result).await;
         }
         sqlx::query("UPDATE records SET cover = $1 WHERE live_id = $2")
             .bind(cover)
