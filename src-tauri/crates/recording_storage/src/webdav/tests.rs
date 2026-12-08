@@ -170,6 +170,30 @@ async fn listing_logs_and_deletion_respect_subtrees_and_encoded_names() {
 }
 
 #[tokio::test]
+async fn percent_sequences_round_trip_as_literal_key_components() {
+    let f = fixture::Fixture::new().await;
+    let b = backend(&f.endpoint, "app");
+    let keys = [
+        "room/%2e%2e/%2f.ts",
+        "room/clip 1.ts",
+        "room/clip%201.ts",
+        "room/literal%25.ts",
+    ];
+    for key in keys {
+        b.write(key, key.as_bytes()).await.unwrap();
+    }
+
+    // Check the server's once-decoded MOVE destinations independently of list().
+    {
+        let files = f.server.files.lock().unwrap();
+        for key in keys {
+            assert_eq!(files[&format!("/dav/app/{key}")], key.as_bytes());
+        }
+    }
+    assert_eq!(b.list("room", None, 10).await.unwrap().keys, keys);
+}
+
+#[tokio::test]
 async fn deletion_overlaps_eight_files_but_does_not_start_another_group_after_failure() {
     let f = fixture::Fixture::new().await;
     let store = RecordingStore::with_backend(Arc::new(backend(&f.endpoint, "app")), "unused");
