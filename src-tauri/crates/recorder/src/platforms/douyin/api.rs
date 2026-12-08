@@ -38,9 +38,14 @@ fn setup_js_runtime() -> Result<JsRuntime, RecorderError> {
     Ok(runtime)
 }
 
-async fn generate_a_bogus(params: &str, user_agent: &str) -> Result<String, RecorderError> {
+async fn generate_a_bogus(params: String, user_agent: String) -> Result<String, RecorderError> {
+    tokio::task::spawn_blocking(move || sign_params(&params, &user_agent))
+        .await
+        .map_err(|e| RecorderError::JsRuntimeError(format!("Douyin signing worker failed: {e}")))?
+}
+
+fn sign_params(params: &str, user_agent: &str) -> Result<String, RecorderError> {
     let mut runtime = setup_js_runtime()?;
-    // Call the get_wss_url function
     let sign_call = format!("generate_a_bogus(\"{params}\", \"{user_agent}\")");
     let result = runtime
         .execute_script("<sign_call>", deno_core::FastString::from(sign_call))
@@ -139,13 +144,11 @@ pub async fn get_room_info(
     let user_agent = headers
         .get("user-agent")
         .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .to_owned();
     let params = format!(
             "aid=6383&app_name=douyin_web&live_id=1&device_platform=web&language=zh-CN&enter_from=web_live&cookie_enabled=true&screen_width=1920&screen_height=1080&browser_language=zh-CN&browser_platform=MacIntel&browser_name=Chrome&browser_version=122.0.0.0&web_rid={room_id}&ms_token={ms_token}");
-    let a_bogus = generate_a_bogus(&params, user_agent).await?;
-    // log::debug!("params: {params}");
-    // log::debug!("user_agent: {user_agent}");
-    // log::debug!("a_bogus: {a_bogus}");
+    let a_bogus = generate_a_bogus(params, user_agent).await?;
     let url = format!(
             "https://live.douyin.com/webcast/room/web/enter/?aid=6383&app_name=douyin_web&live_id=1&device_platform=web&language=zh-CN&enter_from=web_live&cookie_enabled=true&screen_width=1920&screen_height=1080&browser_language=zh-CN&browser_platform=MacIntel&browser_name=Chrome&browser_version=122.0.0.0&web_rid={room_id}&ms_token={ms_token}&a_bogus={a_bogus}"
         );
@@ -421,6 +424,15 @@ pub async fn get_room_owner_sec_uid(
 mod tests {
     use super::*;
     use crate::platforms::douyin::response;
+
+    #[tokio::test]
+    async fn signs_room_params_offline() {
+        danmu_stream::init_douyin_signing();
+        let signature = generate_a_bogus("aid=6383&web_rid=123".into(), "Mozilla/5.0".into())
+            .await
+            .unwrap();
+        assert!(!signature.is_empty());
+    }
 
     fn web_room_response_with_room(room: Option<response::Daum>) -> DouyinRoomInfoResponse {
         DouyinRoomInfoResponse {

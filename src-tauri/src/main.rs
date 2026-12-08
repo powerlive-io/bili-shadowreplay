@@ -1420,6 +1420,7 @@ fn init_sentry_from_env() -> Option<sentry::ClientInitGuard> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
+    danmu_stream::init_douyin_signing();
     let _guard = init_sentry_from_env();
 
     let _ = fix_path_env::fix();
@@ -1565,8 +1566,14 @@ async fn shutdown_signal() {
 }
 
 #[cfg(feature = "headless")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    danmu_stream::init_douyin_signing();
+    run_headless()
+}
+
+#[cfg(feature = "headless")]
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_headless() -> Result<(), Box<dyn std::error::Error>> {
     let _guard = init_sentry_from_env();
     // get params from command line
     let args = Args::parse();

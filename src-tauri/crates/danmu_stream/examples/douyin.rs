@@ -3,8 +3,13 @@ use std::{sync::Arc, time::Duration};
 use danmu_stream::{danmu_stream::DanmuStream, provider::ProviderType, DanmuMessageType};
 use tokio::time::sleep;
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    danmu_stream::init_douyin_signing();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logging
     env_logger::init();
     // Replace these with actual values

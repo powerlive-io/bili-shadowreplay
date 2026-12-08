@@ -59,7 +59,10 @@ pub(crate) async fn extract_audio_chunks_guarded(file: &Path) -> Result<TempDir,
 /// Extract the full audio track as a single 16 kHz mono WAV file.
 pub async fn extract_full_audio(file: &Path) -> Result<PathBuf, String> {
     log::info!("Extract full audio: {}", file.display());
-    let output_path = file.with_extension("full.wav");
+    // A cancelled decoder can still own its WAV when another job starts on
+    // the same source. Its cleanup must never unlink the new job's input.
+    let output_path =
+        file.with_file_name(format!(".bili-full-{}.wav", uuid::Uuid::new_v4().simple()));
     write_native_wav(file, &output_path, None).await?;
     Ok(output_path)
 }

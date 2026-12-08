@@ -287,11 +287,10 @@ pub struct WhisperCPP {
 }
 
 pub async fn new(model: &Path, prompt: &str) -> Result<WhisperCPP, String> {
-    let model_path = model.to_string_lossy();
-    let ctx = WhisperContext::new(&model_path).map_err(|e| {
-        log::error!("Create whisper context failed: {e}");
-        e.to_string()
-    })?;
+    let model_path = model.to_string_lossy().into_owned();
+    let ctx = tokio::task::spawn_blocking(move || WhisperContext::new(&model_path))
+        .await
+        .map_err(|e| format!("Whisper model loader failed: {e}"))??;
 
     Ok(WhisperCPP {
         ctx: Arc::new(Mutex::new(ctx)),
@@ -311,12 +310,32 @@ impl WhisperCPP {
 
     async fn transcribe_samples(
         &self,
-        samples: &[f32],
+        samples: Arc<Vec<f32>>,
         language_hint: &str,
         beam_size: i32,
         include_previous_context: bool,
     ) -> Result<TranscriptionCandidate, String> {
-        let mut ctx = self.ctx.lock().await;
+        let prompt = if include_previous_context {
+            compose_prompt(&self.base_prompt, &self.previous_context)
+        } else {
+            self.base_prompt.trim().to_string()
+        };
+        let language = language_hint.to_owned();
+        let mut ctx = self.ctx.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            Self::infer(&mut ctx, &samples, &language, beam_size, &prompt)
+        })
+        .await
+        .map_err(|e| format!("Whisper inference worker failed: {e}"))?
+    }
+
+    fn infer(
+        ctx: &mut WhisperContext,
+        samples: &[f32],
+        language_hint: &str,
+        beam_size: i32,
+        prompt: &str,
+    ) -> Result<TranscriptionCandidate, String> {
         let mut state = ctx.create_state()?;
         let mut params = FullParams::new(SamplingStrategy::BeamSearch {
             beam_size,
@@ -324,12 +343,7 @@ impl WhisperCPP {
         });
 
         params.set_language(Some(language_hint));
-        let prompt = if include_previous_context {
-            compose_prompt(&self.base_prompt, &self.previous_context)
-        } else {
-            self.base_prompt.trim().to_string()
-        };
-        params.set_initial_prompt(&prompt);
+        params.set_initial_prompt(prompt);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -414,29 +428,40 @@ impl WhisperCPP {
     ) -> Result<WhisperGenerateResult, String> {
         log::info!("Generating subtitle for {:?}", audio_path);
         let start_time = std::time::Instant::now();
-        let mut audio = hound::WavReader::open(audio_path).map_err(|e| e.to_string())?;
-        let spec = audio.spec();
-        if spec.sample_rate != 16_000 {
-            return Err(format!(
-                "Whisper expects 16000 Hz audio, got {} Hz",
-                spec.sample_rate
-            ));
-        }
-        let samples: Vec<i16> = audio
-            .samples::<i16>()
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("Failed to decode WAV samples: {e}"))?;
-
         if let Some(reporter) = reporter {
             reporter.update("处理音频中").await;
         }
-        let samples = pcm_i16_to_mono_f32(&samples, spec.channels)?;
+        // Give the decoder an open handle rather than a temporary pathname
+        // that cancellation could unlink before a blocking thread opens it.
+        let file = tokio::fs::File::open(audio_path)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_std()
+            .await;
+        let samples = tokio::task::spawn_blocking(move || {
+            let audio =
+                hound::WavReader::new(std::io::BufReader::new(file)).map_err(|e| e.to_string())?;
+            let spec = audio.spec();
+            if spec.sample_rate != 16_000 {
+                return Err(format!(
+                    "Whisper expects 16000 Hz audio, got {} Hz",
+                    spec.sample_rate
+                ));
+            }
+            let pcm = audio
+                .into_samples::<i16>()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to decode WAV samples: {e}"))?;
+            pcm_i16_to_mono_f32(&pcm, spec.channels).map(Arc::new)
+        })
+        .await
+        .map_err(|e| format!("Whisper audio decoder failed: {e}"))??;
 
         if let Some(reporter) = reporter {
             reporter.update("生成字幕中").await;
         }
         let initial = self
-            .transcribe_samples(&samples, language_hint, INITIAL_BEAM_SIZE, true)
+            .transcribe_samples(samples.clone(), language_hint, INITIAL_BEAM_SIZE, true)
             .await?;
         log::info!(
             "Whisper confidence: geometric_mean={:.3}, low_token_ratio={:.1}%, tokens={}, retry={}",
@@ -451,7 +476,7 @@ impl WhisperCPP {
                 reporter.update("低置信度片段重试中").await;
             }
             let retry = self
-                .transcribe_samples(&samples, language_hint, RETRY_BEAM_SIZE, false)
+                .transcribe_samples(samples, language_hint, RETRY_BEAM_SIZE, false)
                 .await?;
             let use_retry = retry.confidence.is_better_than(&initial.confidence);
             log::info!(
