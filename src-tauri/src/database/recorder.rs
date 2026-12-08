@@ -55,30 +55,13 @@ impl Database {
         Ok(recorder)
     }
 
-    /// Delete a room only after its pinned storage assets were removed. Keep
-    /// bindings until the caller explicitly forgets them after this transaction.
+    /// Remove room metadata only. An archive still present here has not
+    /// completed the media deletion protocol and must not be cascaded away.
     pub async fn remove_recorder_for_platform(
         &self,
         platform: &str,
         room_id: &str,
     ) -> Result<RecorderRow, DatabaseError> {
-        if self.catalogs.get().is_some() {
-            let lives: Vec<String> = sqlx::query_scalar(
-                "SELECT live_id FROM recording_records WHERE platform=? AND room_id=?",
-            )
-            .bind(platform)
-            .bind(room_id)
-            .fetch_all(&self.pool)
-            .await?;
-            for live in lives {
-                self.remove_record(&live).await?;
-            }
-            sqlx::query("DELETE FROM catalog_room_preferences WHERE platform=? AND room_id=?")
-                .bind(platform)
-                .bind(room_id)
-                .execute(&self.pool)
-                .await?;
-        }
         let mut transaction = self.pool.begin().await?;
         let recorder = sqlx::query_as::<_, RecorderRow>(
             "DELETE FROM recorders WHERE platform = ? AND room_id = ? RETURNING *",
@@ -88,11 +71,23 @@ impl Database {
         .fetch_optional(&mut *transaction)
         .await?
         .ok_or(DatabaseError::NotFound)?;
-        sqlx::query("DELETE FROM records WHERE platform = ? AND room_id = ?")
-            .bind(platform)
-            .bind(room_id)
-            .execute(&mut *transaction)
-            .await?;
+        let has_archives: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM records WHERE platform = ? AND room_id = ?)",
+        )
+        .bind(platform)
+        .bind(room_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if has_archives {
+            return Err(DatabaseError::Catalog("直播间仍有未完成删除的录播".into()));
+        }
+        if self.catalogs.get().is_some() {
+            sqlx::query("DELETE FROM catalog_room_preferences WHERE platform=? AND room_id=?")
+                .bind(platform)
+                .bind(room_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
         sqlx::query("DELETE FROM record_summaries WHERE platform = ? AND room_id = ?")
             .bind(platform)
             .bind(room_id)
@@ -336,6 +331,12 @@ mod tests {
             db.remove_recorder_for_platform("douyin", "123").await,
             Err(DatabaseError::NotFound)
         ));
+        assert!(db
+            .remove_recorder_for_platform("bilibili", "123")
+            .await
+            .is_err());
+        let archive = db.get_record("123", "target").await.unwrap();
+        db.finish_record_deletion(&archive).await.unwrap();
         let removed = db
             .remove_recorder_for_platform("bilibili", "123")
             .await
@@ -356,7 +357,7 @@ mod tests {
                 .await
                 .unwrap()
                 .as_deref(),
-            Some("one")
+            None
         );
         for (platform, room, live) in [
             ("douyin", "123", "other-platform"),
@@ -384,9 +385,6 @@ mod tests {
         db.add_recorder_with_storage(PlatformType::BiliBili, "123", "", None)
             .await
             .unwrap();
-        db.add_record(PlatformType::BiliBili, "live", "live", "123", "title", None)
-            .await
-            .unwrap();
         sqlx::query("DROP TABLE record_summaries")
             .execute(&db.pool)
             .await
@@ -396,13 +394,6 @@ mod tests {
             .await
             .is_err());
         assert_eq!(db.get_recorders().await.unwrap().len(), 1);
-        assert_eq!(
-            db.get_room_records("bilibili", "123", 0, 10)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
     }
 
     #[tokio::test]
@@ -444,6 +435,8 @@ mod tests {
         .await
         .unwrap();
 
+        let archive = db.get_record("6", "bili-live").await.unwrap();
+        db.finish_record_deletion(&archive).await.unwrap();
         let removed = db
             .remove_recorder_for_platform("bilibili", "6")
             .await

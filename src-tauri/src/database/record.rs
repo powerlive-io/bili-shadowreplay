@@ -150,33 +150,35 @@ impl Database {
         self.get_record(room_id, live_id).await
     }
 
-    pub async fn remove_record(&self, live_id: &str) -> Result<RecordRow, DatabaseError> {
-        self.ensure_storage_schema().await?;
-        let to_delete =
-            sqlx::query_as::<_, RecordRow>("SELECT * FROM recording_records WHERE live_id = $1")
-                .bind(live_id)
-                .fetch_one(&self.pool)
-                .await?;
+    /// Acknowledge a successful media deletion before dropping its local row
+    /// and binding. A failed SQLite commit leaves both available for retry.
+    pub async fn finish_record_deletion(&self, record: &RecordRow) -> Result<(), DatabaseError> {
         if let Some(catalogs) = self.catalogs.get() {
-            let result = catalogs.delete(live_id.to_owned()).await;
-            self.catalog_write_result(live_id, result).await?;
-            self.notify_change(DataChange::Records);
-            return Ok(to_delete);
+            catalogs.finish_delete(&record.live_id).await?;
+        }
+        let mut tx = self.pool.begin().await?;
+        if self.catalogs.get().is_some() {
+            sqlx::query("DELETE FROM catalog_record_links WHERE live_id=?")
+                .bind(&record.live_id)
+                .execute(&mut *tx)
+                .await?;
         }
         sqlx::query(
             "DELETE FROM record_summaries WHERE platform = $1 AND room_id = $2 AND live_id = $3",
         )
-        .bind(&to_delete.platform)
-        .bind(&to_delete.room_id)
-        .bind(&to_delete.live_id)
-        .execute(&self.pool)
+        .bind(&record.platform)
+        .bind(&record.room_id)
+        .bind(&record.live_id)
+        .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM records WHERE live_id = $1")
-            .bind(live_id)
-            .execute(&self.pool)
+            .bind(&record.live_id)
+            .execute(&mut *tx)
             .await?;
+        Self::forget_binding(&mut tx, &record.platform, &record.room_id, &record.live_id).await?;
+        tx.commit().await?;
         self.notify_change(DataChange::Records);
-        Ok(to_delete)
+        Ok(())
     }
 
     pub async fn update_record_delta(

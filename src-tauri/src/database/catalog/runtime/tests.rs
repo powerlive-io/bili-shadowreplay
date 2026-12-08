@@ -278,7 +278,8 @@ async fn cached_deletion_cannot_remove_media_restored_by_another_instance() {
         .path()
         .join(format!("a/.bsr/records/{uuid}/recording.json"));
     let original = std::fs::read(&document).unwrap();
-    runtime.begin_delete("restored").await.unwrap();
+    let restored = db.get_record("123", "restored").await.unwrap();
+    runtime.begin_delete(&restored).await.unwrap();
     close(&db).await;
     std::fs::write(&document, original).unwrap();
 
@@ -435,10 +436,11 @@ async fn remount_finishes_media_cleanup_from_json_deletion_marker() {
     create(&db, &storage, "delete-recovery", "a").await;
     let media = root.path().join("a/bilibili/123/delete-recovery/video.ts");
     assert!(media.exists());
+    let record = db.get_record("123", "delete-recovery").await.unwrap();
     db.catalogs
         .get()
         .unwrap()
-        .begin_delete("delete-recovery")
+        .begin_delete(&record)
         .await
         .unwrap();
     // Simulate interruption before file removal and SQLite cleanup.
@@ -550,6 +552,13 @@ async fn production_catalog_writes_unmount_remount_and_alias_reuse() {
             .as_deref(),
         Some("Summary")
     );
+    let record = db.get_record("123", "new").await.unwrap();
+    db.catalogs
+        .get()
+        .unwrap()
+        .begin_delete(&record)
+        .await
+        .unwrap();
     storage
         .recording("bilibili", "123", "new")
         .await
@@ -557,11 +566,7 @@ async fn production_catalog_writes_unmount_remount_and_alias_reuse() {
         .remove_all()
         .await
         .unwrap();
-    db.remove_record("new").await.unwrap();
-    storage
-        .forget_recording("bilibili", "123", "new")
-        .await
-        .unwrap();
+    db.finish_record_deletion(&record).await.unwrap();
     storage.refresh_catalogs(true).await.unwrap();
     assert_eq!(db.get_recent_record("", 0, 100).await.unwrap().len(), 1);
     assert!(db.get_record("123", "new").await.is_err());

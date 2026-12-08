@@ -96,6 +96,37 @@ impl CatalogWriter {
         Ok(None)
     }
 
+    /// Authorize media removal for this exact namespace. A retry after the
+    /// completion receipt only needs to finish local bookkeeping.
+    pub async fn begin_deletion(
+        &self,
+        id: Uuid,
+        platform: &str,
+        room: &str,
+        live: &str,
+    ) -> io::Result<bool> {
+        let entry = {
+            let guard = self.inner.state.lock().await;
+            let state = guard.as_ref().ok_or_else(|| invalid("catalog is closed"))?;
+            state.check()?;
+            let doc = state
+                .documents
+                .get(&id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "recording is missing"))?;
+            let record = &doc.entry.record;
+            if record.platform != platform || record.room_id != room || record.live_id != live {
+                return Err(conflict("recording scope changed"));
+            }
+            match doc.status {
+                RecordStatus::Active => doc.entry.clone(),
+                RecordStatus::Deleted => return Ok(!doc.assets_removed),
+                _ => return Err(conflict("recording is no longer active")),
+            }
+        };
+        self.delete_recording(entry.record, entry.revision).await?;
+        Ok(true)
+    }
+
     pub async fn delete_recording(&self, record: CatalogRecord, revision: u64) -> io::Result<()> {
         let inner = self.inner.clone();
         tokio::spawn(async move {
