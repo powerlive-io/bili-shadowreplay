@@ -2,6 +2,13 @@ pub mod danmu_stream;
 mod http_client;
 pub mod provider;
 
+/// Initialize V8 on the common parent thread before starting runtimes that
+/// sign Douyin room or WebSocket requests. V8's protected platform requires
+/// this on hosts with thread-isolated memory (e.g. Linux with pkeys).
+pub fn init_douyin_signing() {
+    deno_core::JsRuntime::init_platform(None, false);
+}
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;

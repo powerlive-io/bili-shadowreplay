@@ -18,10 +18,11 @@ use recorder::danmu::DanmuEntry;
 use recorder::platforms::bilibili;
 use recorder::platforms::bilibili::profile::Profile;
 use serde_json::json;
-use std::fs::File;
 use std::future::Future;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// 检测路径是否为网络协议路径（排除Windows盘符）
 fn is_network_protocol(path_str: &str) -> bool {
@@ -70,13 +71,18 @@ use crate::state_type;
 async fn copy_file_with_progress(
     source: &Path,
     dest: &Path,
-    reporter: &ProgressReporter,
+    reporter: &impl ProgressReporterTrait,
 ) -> Result<(), String> {
-    let mut source_file = File::open(source).map_err(|e| format!("无法打开源文件: {e}"))?;
-    let mut dest_file = File::create(dest).map_err(|e| format!("无法创建目标文件: {e}"))?;
+    let mut source_file = File::open(source)
+        .await
+        .map_err(|e| format!("无法打开源文件: {e}"))?;
+    let mut dest_file = File::create(dest)
+        .await
+        .map_err(|e| format!("无法创建目标文件: {e}"))?;
 
     let total_size = source_file
         .metadata()
+        .await
         .map_err(|e| format!("无法获取文件大小: {e}"))?
         .len();
     let mut copied = 0u64;
@@ -91,6 +97,7 @@ async fn copy_file_with_progress(
     loop {
         let bytes_read = source_file
             .read(&mut buffer)
+            .await
             .map_err(|e| format!("读取文件失败: {e}"))?;
         if bytes_read == 0 {
             break;
@@ -98,6 +105,7 @@ async fn copy_file_with_progress(
 
         dest_file
             .write_all(&buffer[..bytes_read])
+            .await
             .map_err(|e| format!("写入文件失败: {e}"))?;
         copied += bytes_read as u64;
 
@@ -121,6 +129,7 @@ async fn copy_file_with_progress(
 
     dest_file
         .flush()
+        .await
         .map_err(|e| format!("刷新文件缓冲区失败: {e}"))?;
     Ok(())
 }
@@ -201,13 +210,18 @@ async fn copy_then_convert_strategy(
 async fn copy_file_with_network_optimization(
     source: &Path,
     dest: &Path,
-    reporter: &ProgressReporter,
+    reporter: &impl ProgressReporterTrait,
 ) -> Result<(), String> {
-    let mut source_file = File::open(source).map_err(|e| format!("无法打开网络源文件: {e}"))?;
-    let mut dest_file = File::create(dest).map_err(|e| format!("无法创建本地临时文件: {e}"))?;
+    let mut source_file = File::open(source)
+        .await
+        .map_err(|e| format!("无法打开网络源文件: {e}"))?;
+    let mut dest_file = File::create(dest)
+        .await
+        .map_err(|e| format!("无法创建本地临时文件: {e}"))?;
 
     let total_size = source_file
         .metadata()
+        .await
         .map_err(|e| format!("无法获取文件大小: {e}"))?
         .len();
     let mut copied = 0u64;
@@ -221,7 +235,7 @@ async fn copy_file_with_network_optimization(
     const MAX_RETRIES: u32 = 3;
 
     loop {
-        match source_file.read(&mut buffer) {
+        match source_file.read(&mut buffer).await {
             Ok(bytes_read) => {
                 if bytes_read == 0 {
                     break; // 文件读取完成
@@ -232,6 +246,7 @@ async fn copy_file_with_network_optimization(
 
                 dest_file
                     .write_all(&buffer[..bytes_read])
+                    .await
                     .map_err(|e| format!("写入临时文件失败: {e}"))?;
                 copied += bytes_read as u64;
 
@@ -276,9 +291,54 @@ async fn copy_file_with_network_optimization(
 
     dest_file
         .flush()
+        .await
         .map_err(|e| format!("刷新临时文件缓冲区失败: {e}"))?;
     reporter.update("网络文件复制完成").await;
     Ok(())
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Messages(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    #[async_trait::async_trait]
+    impl ProgressReporterTrait for Messages {
+        async fn update(&self, content: &str) {
+            self.0.lock().unwrap().push(content.to_owned());
+        }
+        async fn finish(&self, _: bool, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn both_copy_paths_flush_the_final_chunk_and_report_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.mp4");
+        let dest = dir.path().join("copy.mp4");
+        let bytes: Vec<_> = (0..200_003).map(|i| (i % 251) as u8).collect();
+        tokio::fs::write(&source, &bytes).await.unwrap();
+        for network in [false, true] {
+            let messages = Messages::default();
+            if network {
+                copy_file_with_network_optimization(&source, &dest, &messages)
+                    .await
+                    .unwrap();
+            } else {
+                copy_file_with_progress(&source, &dest, &messages)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(tokio::fs::read(&dest).await.unwrap(), bytes);
+            assert!(messages
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|msg| msg.contains("100%")));
+            tokio::fs::remove_file(&dest).await.unwrap();
+        }
+    }
 }
 
 #[cfg(feature = "gui")]

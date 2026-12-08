@@ -15,6 +15,7 @@ pub fn silero_vad(
     samples: &[f32],
     sample_rate: u32,
     model_path: &Path,
+    cancelled: impl Fn() -> bool,
 ) -> Result<Vec<SpeechSegment>, String> {
     if sample_rate != 16_000 {
         return Err(format!(
@@ -54,6 +55,9 @@ pub fn silero_vad(
     };
 
     for chunk in samples.chunks(512) {
+        if cancelled() {
+            return Err("Silero VAD cancelled".into());
+        }
         vad.accept_waveform(chunk);
         drain_segments();
     }
@@ -197,8 +201,13 @@ mod tests {
         let model = std::env::var("SILERO_VAD_TEST_MODEL").unwrap();
         let audio = std::env::var("SILERO_VAD_TEST_AUDIO").unwrap();
         let wave = sherpa_onnx::Wave::read(&audio).unwrap();
-        let segments =
-            silero_vad(wave.samples(), wave.sample_rate() as u32, Path::new(&model)).unwrap();
+        let segments = silero_vad(
+            wave.samples(),
+            wave.sample_rate() as u32,
+            Path::new(&model),
+            || false,
+        )
+        .unwrap();
         let speech_duration: f64 = segments
             .iter()
             .map(|segment| segment.end - segment.start)

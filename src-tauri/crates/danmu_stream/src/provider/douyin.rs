@@ -101,6 +101,15 @@ impl DouyinDanmu {
     }
 
     async fn get_wss_url(&self) -> Result<String, DanmuStreamError> {
+        let room_id = self.room_id.clone();
+        tokio::task::spawn_blocking(move || Self::sign_wss_url(&room_id))
+            .await
+            .map_err(|e| DanmuStreamError::WebsocketError {
+                err: format!("Douyin signing worker failed: {e}"),
+            })?
+    }
+
+    fn sign_wss_url(room_id: &str) -> Result<String, DanmuStreamError> {
         // Create a new V8 runtime
         let mut runtime = JsRuntime::new(RuntimeOptions::default());
 
@@ -124,7 +133,7 @@ impl DouyinDanmu {
             })?;
 
         // Call the get_wss_url function
-        let sign_call = format!("get_wss_url(\"{}\")", self.room_id);
+        let sign_call = format!("get_wss_url(\"{room_id}\")");
         let result = runtime
             .execute_script("<sign_call>", deno_core::FastString::from(sign_call))
             .map_err(|e| DanmuStreamError::WebsocketError {
@@ -484,6 +493,17 @@ mod tests {
     use std::io::Write;
     use tokio::io::{duplex, DuplexStream};
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn signs_websocket_url_offline() {
+        crate::init_douyin_signing();
+        let provider = DouyinDanmu::new("", "123").await.unwrap();
+        let url = url::Url::parse(&provider.get_wss_url().await.unwrap()).unwrap();
+        assert_eq!(url.scheme(), "wss");
+        assert!(url
+            .query_pairs()
+            .any(|(key, value)| key == "signature" && !value.is_empty()));
+    }
 
     async fn sockets() -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>) {
         let (client, server) = duplex(4096);

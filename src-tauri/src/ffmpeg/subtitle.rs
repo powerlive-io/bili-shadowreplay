@@ -213,6 +213,32 @@ fn read_wav_f32(path: &Path) -> Result<(Vec<f32>, u32), String> {
     Ok((samples, sample_rate))
 }
 
+fn speech_chunks(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    model: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<crate::audio_utils::SpeechSegment>, String> {
+    use crate::audio_utils::{cut_and_merge, rms_energies, silero_vad, SpeechSegment};
+    let mut segments = silero_vad(&samples, sample_rate, model, cancelled)?;
+    let duration = samples.len() as f64 / f64::from(sample_rate);
+    if segments.is_empty() && duration > 0.0 {
+        log::warn!("Silero VAD detected no speech; falling back to the full audio");
+        segments.push(SpeechSegment {
+            start: 0.0,
+            end: duration,
+        });
+    }
+    let (energies, frame_sec) = rms_energies(&samples, sample_rate);
+    let chunks = cut_and_merge(&segments, &energies, frame_sec, 30.0, 10.0);
+    log::info!(
+        "Silero VAD: {} speech segments from {duration:.1}s audio → {} chunks",
+        segments.len(),
+        chunks.len()
+    );
+    Ok(chunks)
+}
+
 /// Generate subtitles through one of the configured subtitle services.
 #[allow(clippy::too_many_arguments)]
 pub async fn generate_video_subtitle(
@@ -309,49 +335,26 @@ pub(crate) async fn generate_video_subtitle_with_resources(
                     Ok((path, guard))
                 })
                 .await?;
-            let (f32_samples, sample_rate) = read_wav_f32(&full_wav)?;
-            // The samples are in memory and chunks are cut from `file`, so the
-            // WAV is no longer needed. The guard also removes it if decoding fails.
-            drop(full_wav_guard);
+            let decode_resources = resources.clone();
+            let (samples, sample_rate) = tokio::task::spawn_blocking(move || {
+                // The caller may be aborted while this worker still needs the
+                // WAV and its containing materialized archive directory.
+                let _resources = decode_resources;
+                let _wav = full_wav_guard;
+                read_wav_f32(&full_wav)
+            })
+            .await
+            .map_err(|e| format!("WAV decoder failed: {e}"))??;
 
             if let Some(reporter) = reporter {
                 reporter.update("检测语音片段中").await;
             }
-            let mut speech_segments =
-                crate::audio_utils::silero_vad(&f32_samples, sample_rate, &vad_model)?;
-            let audio_duration = f32_samples.len() as f64 / f64::from(sample_rate);
-            if speech_segments.is_empty() && audio_duration > 0.0 {
-                log::warn!("Silero VAD detected no speech; falling back to the full audio");
-                speech_segments.push(crate::audio_utils::SpeechSegment {
-                    start: 0.0,
-                    end: audio_duration,
-                });
-            }
-            let (energies, frame_sec) = crate::audio_utils::rms_energies(&f32_samples, sample_rate);
-            // Chunks are re-extracted from `file` below, so free the decoded
-            // recording before the long transcription loop.
-            drop(f32_samples);
-            log::info!(
-                "Silero VAD detected {} speech segments from {:.1}s audio",
-                speech_segments.len(),
-                audio_duration
-            );
-
-            // Cut & Merge: normalize to ≤30s chunks
-            let max_chunk = 30.0;
-            let chunks = crate::audio_utils::cut_and_merge(
-                &speech_segments,
-                &energies,
-                frame_sec,
-                max_chunk, // cut_max: split segments >30s
-                10.0,      // merge_max: merge adjacent segments ≤10s
-            );
-            log::info!(
-                "Cut & Merge: {} speech segments → {} chunks (≤{}s each)",
-                speech_segments.len(),
-                chunks.len(),
-                max_chunk
-            );
+            let (caller, _alive) = tokio::sync::oneshot::channel::<()>();
+            let chunks = tokio::task::spawn_blocking(move || {
+                speech_chunks(samples, sample_rate, &vad_model, || caller.is_closed())
+            })
+            .await
+            .map_err(|e| format!("Silero VAD worker failed: {e}"))??;
 
             // Process each chunk
             let mut results = Vec::new();

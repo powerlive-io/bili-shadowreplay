@@ -1,9 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
-use tokio::task::JoinHandle;
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{interval, Duration};
 
 /// Task execution function type
@@ -30,14 +30,10 @@ pub enum TaskPriority {
 }
 
 /// Represents a single task
-#[allow(dead_code)]
 pub struct Task {
     pub task_id: String,
     pub priority: TaskPriority,
-    pub status: TaskStatus,
-    pub created_at: std::time::Instant,
-    task_fn: Option<TaskFn>,
-    cancel_handle: Option<tokio::sync::oneshot::Sender<()>>,
+    task_fn: TaskFn,
 }
 
 impl Task {
@@ -48,10 +44,7 @@ impl Task {
         Task {
             task_id,
             priority,
-            status: TaskStatus::Pending,
-            created_at: std::time::Instant::now(),
-            task_fn: Some(Box::pin(task_fn)),
-            cancel_handle: None,
+            task_fn: Box::pin(task_fn),
         }
     }
 
@@ -85,12 +78,54 @@ impl Default for TaskManagerConfig {
     }
 }
 
-/// Main task manager structure
+struct RunningTask {
+    abort: AbortHandle,
+    // Filled only when a cancellation claim wins. The supervisor signals
+    // after the worker has exited and its slot and status have been updated.
+    cancelled: Option<oneshot::Sender<()>>,
+}
+
+const RECENT_TASK_LIMIT: usize = 128;
+
+#[derive(Default)]
+struct SchedulerState {
+    queue: VecDeque<Task>,
+    running: HashMap<String, RunningTask>,
+    claiming: HashSet<String>,
+    // SQLite owns durable history. Keep only recent outcomes for diagnostics.
+    recent: VecDeque<(String, TaskStatus)>,
+}
+
+impl SchedulerState {
+    fn record(&mut self, id: String, status: TaskStatus) {
+        self.recent.retain(|(key, _)| *key != id);
+        if self.recent.len() == RECENT_TASK_LIMIT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((id, status));
+    }
+
+    fn is_active(&self, id: &str) -> bool {
+        self.running.contains_key(id) || self.queue.iter().any(|task| task.task_id == id)
+    }
+}
+
+// Reserve just this ID across the external claim, including if the caller
+// errors or drops its future. No mutex guard crosses an await.
+struct Claim<'a> {
+    state: &'a Mutex<SchedulerState>,
+    id: &'a str,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().claiming.remove(self.id);
+    }
+}
+
 pub struct TaskManager {
     config: TaskManagerConfig,
-    queue: Arc<Mutex<VecDeque<Task>>>,
-    running_tasks: Arc<RwLock<HashMap<String, JoinHandle<()>>>>,
-    task_statuses: Arc<RwLock<HashMap<String, TaskStatus>>>,
+    state: Arc<Mutex<SchedulerState>>,
     scheduler_handle: Option<JoinHandle<()>>,
     shutdown_tx: Option<tokio::sync::broadcast::Sender<()>>,
 }
@@ -105,9 +140,7 @@ impl TaskManager {
     pub fn with_config(config: TaskManagerConfig) -> Self {
         TaskManager {
             config,
-            queue: Arc::new(Mutex::new(VecDeque::new())),
-            running_tasks: Arc::new(RwLock::new(HashMap::new())),
-            task_statuses: Arc::new(RwLock::new(HashMap::new())),
+            state: Arc::default(),
             scheduler_handle: None,
             shutdown_tx: None,
         }
@@ -118,9 +151,7 @@ impl TaskManager {
         let (shutdown_tx, _) = tokio::sync::broadcast::channel(1);
         self.shutdown_tx = Some(shutdown_tx.clone());
 
-        let queue = Arc::clone(&self.queue);
-        let running_tasks = Arc::clone(&self.running_tasks);
-        let task_statuses = Arc::clone(&self.task_statuses);
+        let state = Arc::clone(&self.state);
         let config = self.config.clone();
         let mut shutdown_rx = shutdown_tx.subscribe();
 
@@ -130,13 +161,7 @@ impl TaskManager {
             loop {
                 tokio::select! {
                     _ = check_interval.tick() => {
-                        Self::process_queue(
-                            &queue,
-                            &running_tasks,
-                            &task_statuses,
-                            config.max_concurrent_tasks,
-                        )
-                        .await;
+                        Self::process_queue(&state, config.max_concurrent_tasks);
                     }
                     _ = shutdown_rx.recv() => {
                         break;
@@ -160,40 +185,30 @@ impl TaskManager {
         }
 
         // Cancel all running tasks
-        let running_tasks = self.running_tasks.read().await;
-        for handle in running_tasks.values() {
-            handle.abort();
+        for task in self.state.lock().unwrap().running.values() {
+            task.abort.abort();
         }
     }
 
     /// Add a task to the queue
     pub async fn add_task(&self, task: Task) -> Result<(), String> {
-        let mut queue = self.queue.lock().await;
-        let mut statuses = self.task_statuses.write().await;
-
-        if matches!(
-            statuses.get(&task.task_id),
-            Some(TaskStatus::Pending | TaskStatus::Running)
-        ) {
+        let mut state = self.state.lock().unwrap();
+        if state.is_active(&task.task_id) || state.claiming.contains(&task.task_id) {
             return Err("Task already exists".to_string());
         }
 
-        if self.config.max_queue_size > 0 && queue.len() >= self.config.max_queue_size {
+        if self.config.max_queue_size > 0 && state.queue.len() >= self.config.max_queue_size {
             return Err("Queue is full".to_string());
         }
 
-        let task_id = task.task_id.clone();
-
         // Insert task based on priority
-        let insert_pos = queue
+        let insert_pos = state
+            .queue
             .iter()
             .position(|t| t.priority < task.priority)
-            .unwrap_or(queue.len());
-
-        queue.insert(insert_pos, task);
-
-        // Update task status
-        statuses.insert(task_id, TaskStatus::Pending);
+            .unwrap_or(state.queue.len());
+        state.recent.retain(|(id, _)| *id != task.task_id);
+        state.queue.insert(insert_pos, task);
 
         Ok(())
     }
@@ -212,128 +227,120 @@ impl TaskManager {
     where
         F: Future<Output = Result<bool, String>> + Send,
     {
-        // Use the scheduler's lock order so a task cannot move from the queue
-        // to the running map between these checks.
-        let mut queue = self.queue.lock().await;
-        let mut running_tasks = self.running_tasks.write().await;
-        let pos = queue.iter().position(|t| t.task_id == task_id);
-        if !running_tasks.contains_key(task_id) && pos.is_none() {
-            return Err("Task not found".to_string());
-        }
+        let _reservation = {
+            let mut state = self.state.lock().unwrap();
+            if !state.is_active(task_id) {
+                return Err("Task not found".to_string());
+            }
+            if !state.claiming.insert(task_id.to_owned()) {
+                return Err("Task cancellation already in progress".to_string());
+            }
+            Claim {
+                state: &self.state,
+                id: task_id,
+            }
+        };
         if !claim.await? {
             return Ok(false);
         }
-
-        if let Some(handle) = running_tasks.remove(task_id) {
-            handle.abort();
-            // Keep the slot locked until the future (and its owned FFmpeg
-            // child with kill_on_drop) has been dropped. The persistence guard
-            // above decides whether cancellation won over task completion.
-            let _ = handle.await;
-        } else if let Some(pos) = pos {
-            queue.remove(pos);
+        let (queued, stopped) = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(worker) = state.running.get_mut(task_id) {
+                let (tx, rx) = oneshot::channel();
+                worker.cancelled = Some(tx);
+                worker.abort.abort();
+                (None, Some(rx))
+            } else {
+                // A running worker can finish during the SQLite claim. Its ID
+                // cannot be reused until we publish the winning outcome.
+                let queued = state
+                    .queue
+                    .iter()
+                    .position(|t| t.task_id == task_id)
+                    .and_then(|pos| state.queue.remove(pos));
+                state.record(task_id.to_owned(), TaskStatus::Cancelled);
+                (queued, None)
+            }
+        };
+        drop(queued); // release captured resources outside the scheduler lock
+        if let Some(stopped) = stopped {
+            stopped
+                .await
+                .map_err(|e| format!("Task supervisor stopped: {e}"))?;
         }
-        let mut statuses = self.task_statuses.write().await;
-        statuses.insert(task_id.to_string(), TaskStatus::Cancelled);
         Ok(true)
     }
 
     /// Get the status of a task
     #[allow(dead_code)]
     pub async fn get_task_status(&self, task_id: &str) -> Option<TaskStatus> {
-        let statuses = self.task_statuses.read().await;
-        statuses.get(task_id).cloned()
-    }
-
-    /// Get all task statuses
-    #[allow(dead_code)]
-    pub async fn get_all_task_statuses(&self) -> HashMap<String, TaskStatus> {
-        let statuses = self.task_statuses.read().await;
-        statuses.clone()
+        let state = self.state.lock().unwrap();
+        if state.running.contains_key(task_id) {
+            Some(TaskStatus::Running)
+        } else if state.queue.iter().any(|task| task.task_id == task_id) {
+            Some(TaskStatus::Pending)
+        } else {
+            state
+                .recent
+                .iter()
+                .find(|(id, _)| id == task_id)
+                .map(|(_, status)| status.clone())
+        }
     }
 
     /// Get the number of tasks in queue
     #[allow(dead_code)]
     pub async fn queue_size(&self) -> usize {
-        let queue = self.queue.lock().await;
-        queue.len()
+        self.state.lock().unwrap().queue.len()
     }
 
     /// Get the number of running tasks
     #[allow(dead_code)]
     pub async fn running_count(&self) -> usize {
-        let running = self.running_tasks.read().await;
-        running.len()
-    }
-
-    /// Clear all completed and failed tasks from status tracking
-    #[allow(dead_code)]
-    pub async fn clear_finished_tasks(&self) {
-        let mut statuses = self.task_statuses.write().await;
-        statuses.retain(|_, status| {
-            !matches!(
-                status,
-                TaskStatus::Completed | TaskStatus::Failed(_) | TaskStatus::Cancelled
-            )
-        });
+        self.state.lock().unwrap().running.len()
     }
 
     /// Process the queue and start tasks if slots are available
-    async fn process_queue(
-        queue: &Arc<Mutex<VecDeque<Task>>>,
-        running_tasks: &Arc<RwLock<HashMap<String, JoinHandle<()>>>>,
-        task_statuses: &Arc<RwLock<HashMap<String, TaskStatus>>>,
-        max_concurrent: usize,
-    ) {
-        let mut queue = queue.lock().await;
-        let mut running = running_tasks.write().await;
-        // Reclaim panicked/aborted workers before testing capacity.
-        running.retain(|_, handle| !handle.is_finished());
-        if running.len() >= max_concurrent {
+    fn process_queue(shared: &Arc<Mutex<SchedulerState>>, max_concurrent: usize) {
+        let mut state = shared.lock().unwrap();
+        if state.running.len() >= max_concurrent {
             return;
         }
 
-        if let Some(mut task) = queue.pop_front() {
-            let task_id = task.task_id.clone();
-
-            // Update status to running
-            {
-                let mut statuses = task_statuses.write().await;
-                statuses.insert(task_id.clone(), TaskStatus::Running);
+        let Some(pos) = state
+            .queue
+            .iter()
+            .position(|t| !state.claiming.contains(&t.task_id))
+        else {
+            return;
+        };
+        let task = state.queue.remove(pos).unwrap();
+        let id = task.task_id;
+        let worker = tokio::spawn(task.task_fn);
+        state.running.insert(
+            id.clone(),
+            RunningTask {
+                abort: worker.abort_handle(),
+                cancelled: None,
+            },
+        );
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let outcome = match worker.await {
+                Ok(Ok(())) => TaskStatus::Completed,
+                Ok(Err(e)) => TaskStatus::Failed(e),
+                Err(e) if e.is_cancelled() => TaskStatus::Cancelled,
+                Err(e) => TaskStatus::Failed(e.to_string()),
+            };
+            let mut state = shared.lock().unwrap();
+            let worker = state.running.remove(&id).expect("registered worker");
+            if let Some(stopped) = worker.cancelled {
+                state.record(id, TaskStatus::Cancelled);
+                let _ = stopped.send(());
+            } else {
+                state.record(id, outcome);
             }
-
-            // Take the task function
-            if let Some(task_fn) = task.task_fn.take() {
-                let task_id_clone = task_id.clone();
-                let running_tasks_clone = Arc::clone(running_tasks);
-                let task_statuses_clone = Arc::clone(task_statuses);
-
-                // Spawn the task
-                let handle = tokio::spawn(async move {
-                    let result = task_fn.await;
-
-                    // Match the scheduler/cancellation lock order. Registration
-                    // below holds this lock so even an immediate completion
-                    // cannot remove itself before its handle is registered.
-                    let mut running = running_tasks_clone.write().await;
-                    let mut statuses = task_statuses_clone.write().await;
-                    match result {
-                        Ok(_) => {
-                            statuses.insert(task_id_clone.clone(), TaskStatus::Completed);
-                        }
-                        Err(e) => {
-                            statuses.insert(task_id_clone.clone(), TaskStatus::Failed(e));
-                        }
-                    }
-
-                    // Remove from running tasks
-                    running.remove(&task_id_clone);
-                });
-
-                // Add to running tasks
-                running.insert(task_id, handle);
-            }
-        }
+        });
     }
 }
 
@@ -363,6 +370,192 @@ mod tests {
             check_interval_ms: 5,
             max_queue_size,
         })
+    }
+
+    fn ready_task(id: &str) -> Task {
+        Task::new(id.into(), TaskPriority::Normal, async { Ok(()) })
+    }
+
+    #[tokio::test]
+    async fn pending_claim_reserves_only_its_target() {
+        let mut manager = fast_manager(20);
+        let (ran_tx, ran_rx) = oneshot::channel();
+        manager
+            .add_task(Task::new("held".into(), TaskPriority::High, async move {
+                ran_tx.send(()).unwrap();
+                Ok(())
+            }))
+            .await
+            .unwrap();
+        manager.start();
+        let mut cancel = Box::pin(manager.cancel_task_if("held", std::future::pending()));
+        assert!(futures::poll!(&mut cancel).is_pending());
+
+        // Submission, cancellation, and scheduling of other IDs keep working.
+        timeout(Duration::from_secs(1), async {
+            manager.add_task(ready_task("other")).await.unwrap();
+            manager.cancel_task("other").await.unwrap();
+            let (tx, rx) = oneshot::channel();
+            manager
+                .add_task(Task::new("next".into(), TaskPriority::Normal, async move {
+                    tx.send(()).unwrap();
+                    Ok(())
+                }))
+                .await
+                .unwrap();
+            rx.await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            manager.get_task_status("held").await,
+            Some(TaskStatus::Pending)
+        );
+
+        drop(cancel);
+        assert_eq!(
+            manager
+                .cancel_task_if("held", async { Err("busy".into()) })
+                .await,
+            Err("busy".into())
+        );
+        assert!(!manager
+            .cancel_task_if("held", async { Ok(false) })
+            .await
+            .unwrap());
+        timeout(Duration::from_secs(1), ran_rx)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_wait_keeps_the_slot_but_not_the_scheduler_lock() {
+        let mut manager = fast_manager(20);
+        let (started, running) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        manager
+            .add_task(Task::new("slow".into(), TaskPriority::Normal, async move {
+                started.send(()).unwrap();
+                // Simulate a worker that cannot observe abort until this poll exits.
+                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(())
+            }))
+            .await
+            .unwrap();
+        manager.start();
+        timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut cancel = Box::pin(manager.cancel_task("slow"));
+        assert!(futures::poll!(&mut cancel).is_pending());
+        timeout(Duration::from_secs(1), async {
+            manager.add_task(ready_task("other")).await.unwrap();
+            manager.cancel_task("other").await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.running_count().await, 1);
+        assert!(manager.add_task(ready_task("slow")).await.is_err());
+        release.send(()).unwrap();
+        timeout(Duration::from_secs(1), cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            manager.get_task_status("slow").await,
+            Some(TaskStatus::Cancelled)
+        );
+        manager.add_task(ready_task("slow")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn completing_during_a_claim_cannot_cancel_a_replacement() {
+        let mut manager = fast_manager(20);
+        let (started, running) = oneshot::channel();
+        let (finish, release) = oneshot::channel();
+        manager
+            .add_task(Task::new("job".into(), TaskPriority::Normal, async move {
+                started.send(()).unwrap();
+                release.await.unwrap();
+                Ok(())
+            }))
+            .await
+            .unwrap();
+        manager.start();
+        timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .unwrap();
+        let (claim_tx, claim_rx) = oneshot::channel();
+        let mut cancel = Box::pin(manager.cancel_task_if("job", async { claim_rx.await.unwrap() }));
+        assert!(futures::poll!(&mut cancel).is_pending());
+        finish.send(()).unwrap();
+        timeout(Duration::from_secs(1), async {
+            while manager.running_count().await != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(manager.add_task(ready_task("job")).await.is_err());
+        claim_tx.send(Ok(true)).unwrap();
+        assert!(cancel.await.unwrap());
+        assert_eq!(
+            manager.get_task_status("job").await,
+            Some(TaskStatus::Cancelled)
+        );
+        manager.add_task(ready_task("job")).await.unwrap();
+        assert_eq!(
+            manager.get_task_status("job").await,
+            Some(TaskStatus::Pending)
+        );
+    }
+
+    #[tokio::test]
+    async fn panic_records_failure_releases_slot_and_allows_retry() {
+        let mut manager = fast_manager(20);
+        manager
+            .add_task(Task::new("panic".into(), TaskPriority::Normal, async {
+                panic!("test panic")
+            }))
+            .await
+            .unwrap();
+        manager.start();
+        timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(TaskStatus::Failed(message)) = manager.get_task_status("panic").await {
+                    assert!(message.contains("test panic"));
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.running_count().await, 0);
+        manager.add_task(ready_task("panic")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_recent_terminal_statuses_are_retained() {
+        let manager = fast_manager(20);
+        manager.add_task(ready_task("pending")).await.unwrap();
+        for index in 0..=RECENT_TASK_LIMIT {
+            let id = index.to_string();
+            manager.add_task(ready_task(&id)).await.unwrap();
+            manager.cancel_task(&id).await.unwrap();
+        }
+        assert_eq!(manager.get_task_status("0").await, None);
+        assert_eq!(
+            manager.get_task_status("1").await,
+            Some(TaskStatus::Cancelled)
+        );
+        assert_eq!(
+            manager.get_task_status("pending").await,
+            Some(TaskStatus::Pending)
+        );
     }
 
     #[tokio::test]
