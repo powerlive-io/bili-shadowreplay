@@ -132,7 +132,11 @@ async fn room_removal_requires_a_tombstone_and_retries_failed_media_cleanup() {
     let pending = writer.pending_deletions().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].live_id, "live");
-    assert!(manager.db.get_record("room", "live").await.is_ok());
+    assert!(manager
+        .db
+        .get_record(platform.as_str(), "room", "live")
+        .await
+        .is_ok());
     assert!(manager.db.has_recorder("bilibili", "room").await.unwrap());
     std::fs::remove_file(&room).unwrap();
     std::fs::rename(saved, &room).unwrap();
@@ -146,7 +150,11 @@ async fn room_removal_requires_a_tombstone_and_retries_failed_media_cleanup() {
         b"not in catalog"
     );
     assert!(!manager.db.has_recorder("bilibili", "room").await.unwrap());
-    assert!(manager.db.get_record("room", "live").await.is_err());
+    assert!(manager
+        .db
+        .get_record(platform.as_str(), "room", "live")
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -210,7 +218,11 @@ async fn room_removal_after_sqlite_failure_does_not_redelete_completed_media() {
         .execute(&runtime.pool).await.unwrap();
     assert!(manager.remove_recorder(platform, "room").await.is_err());
     assert!(manager.db.has_recorder("bilibili", "room").await.unwrap());
-    assert!(manager.db.get_record("room", "live").await.is_ok());
+    assert!(manager
+        .db
+        .get_record(platform.as_str(), "room", "live")
+        .await
+        .is_ok());
     assert!(writer.pending_deletions().await.unwrap().is_empty());
     let media = directory.path().join("other/bilibili/room/live/video.ts");
     assert!(!media.exists());
@@ -226,7 +238,11 @@ async fn room_removal_after_sqlite_failure_does_not_redelete_completed_media() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(media).unwrap(), b"new unindexed data");
-    assert!(manager.db.get_record("room", "live").await.is_err());
+    assert!(manager
+        .db
+        .get_record(platform.as_str(), "room", "live")
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -365,10 +381,22 @@ async fn record_end_only_deletes_confirmed_empty_archives() {
             .await
             .unwrap());
         if live == "empty" {
-            assert!(manager.db.get_record("room", live).await.is_err());
+            assert!(manager
+                .db
+                .get_record("bilibili", "room", live)
+                .await
+                .is_err());
             assert!(storage.list("", None, 10).await.unwrap().keys.is_empty());
         } else {
-            assert_eq!(manager.db.get_record("room", live).await.unwrap().size, 0);
+            assert_eq!(
+                manager
+                    .db
+                    .get_record("bilibili", "room", live)
+                    .await
+                    .unwrap()
+                    .size,
+                0
+            );
             assert_eq!(storage.read(key).await.unwrap(), bytes);
             // Only automatic cleanup is conservative; explicit deletion works.
             manager
@@ -507,10 +535,22 @@ async fn record_end_cleans_only_verified_empty_object_logs() {
             .unwrap();
         end_recording(&manager, live).await;
         if live == "empty-object-log" {
-            assert!(manager.db.get_record("room", live).await.is_err());
+            assert!(manager
+                .db
+                .get_record("bilibili", "room", live)
+                .await
+                .is_err());
             assert!(storage.list("", None, 10).await.unwrap().keys.is_empty());
         } else {
-            assert_eq!(manager.db.get_record("room", live).await.unwrap().size, 0);
+            assert_eq!(
+                manager
+                    .db
+                    .get_record("bilibili", "room", live)
+                    .await
+                    .unwrap()
+                    .size,
+                0
+            );
             assert_eq!(storage.read(&key).await.unwrap(), bytes);
         }
     }
@@ -584,7 +624,11 @@ async fn record_end_preserves_native_media_when_progress_stat_fails() {
     let consumer = manager.clone();
     let events = tokio::spawn(async move { consumer.handle_events(rx).await });
     end_recording(&manager, live).await;
-    let record = manager.db.get_record("room", live).await.unwrap();
+    let record = manager
+        .db
+        .get_record("bilibili", "room", live)
+        .await
+        .unwrap();
     assert_eq!(record.size, 0, "failed stat did not report media progress");
     assert!(record.storage_available);
     assert!(!manager
@@ -601,7 +645,11 @@ async fn record_end_preserves_native_media_when_progress_stat_fails() {
         .refresh_catalogs(true)
         .await
         .unwrap();
-    assert!(manager.db.get_record("room", live).await.is_ok());
+    assert!(manager
+        .db
+        .get_record("bilibili", "room", live)
+        .await
+        .is_ok());
     events.abort();
     let _ = events.await;
 }
@@ -812,7 +860,7 @@ async fn failed_catalog_update_retires_aborted_attempts_and_reconnects_without_r
         assert_eq!(
             manager
                 .db
-                .get_record("room", "unrelated")
+                .get_record("twitch", "room", "unrelated")
                 .await
                 .unwrap()
                 .size,

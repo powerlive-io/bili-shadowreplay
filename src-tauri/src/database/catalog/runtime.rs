@@ -172,49 +172,36 @@ impl Database {
 
     pub async fn enable_catalogs(&self) -> Result<Arc<CatalogRuntime>, DatabaseError> {
         self.ensure_storage_schema().await?;
-        let first = self.catalogs.get().is_none();
-        let runtime = self
-            .catalogs
-            .get_or_init(|| {
-                Arc::new(CatalogRuntime {
-                    pool: self.pool.clone(),
-                    handles: Mutex::new(HashMap::new()),
-                    events: self.events.clone(),
-                    mutation_access: std::sync::RwLock::new(HashMap::new()),
-                })
-            })
-            .clone();
-        if first {
+        self.catalogs.get_or_try_init(|| async {
+            let mut tx = self.pool.begin().await?;
             sqlx::query("DELETE FROM catalog_active_recordings")
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
             sqlx::query("DELETE FROM catalog_projection_entries WHERE NOT EXISTS( \
                 SELECT 1 FROM catalog_projection_heads h WHERE h.storage_uuid=catalog_projection_entries.storage_uuid \
-                AND h.generation=catalog_projection_entries.generation)").execute(&self.pool).await?;
+                AND h.generation=catalog_projection_entries.generation)").execute(&mut *tx).await?;
             sqlx::query(
                 "UPDATE catalog_runtime_backends SET ready=0,writable=0,error='正在连接存储目录'",
             )
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
             let rows: Vec<(String, String, String, String)> = sqlx::query_as(
                 "SELECT platform,room_id,live_id,storage_id FROM recording_storage_bindings",
             )
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *tx)
             .await?;
-            let mut access = runtime
-                .mutation_access
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            for (platform, room, live, alias) in rows {
-                access.insert(format!("{platform}/{room}/{live}"), (alias, false));
-            }
-        }
-        if first {
-            let mut tx = self.pool.begin().await?;
             sqlx::query(VIEW_SQL).execute(&mut *tx).await?;
             tx.commit().await?;
-        }
-        Ok(runtime)
+            let access = rows.into_iter().map(|(platform, room, live, alias)| {
+                (format!("{platform}/{room}/{live}"), (alias, false))
+            }).collect();
+            Ok(Arc::new(CatalogRuntime {
+                pool: self.pool.clone(),
+                handles: Mutex::new(HashMap::new()),
+                events: self.events.clone(),
+                mutation_access: std::sync::RwLock::new(access),
+            }))
+        }).await.cloned()
     }
 
     pub async fn catalog_status(&self) -> Result<Vec<Status>, DatabaseError> {
@@ -357,14 +344,24 @@ impl CatalogRuntime {
     ) -> Result<(), DatabaseError> {
         self.writable(alias).await?;
         let handles = self.handles.lock().await;
-        writer(&handles, alias)?
+        let handle = writer(&handles, alias)?;
+        let existing = handle
             .writer
             .as_ref()
             .expect("writer")
             .find_recording(platform, room, live)
             .await
             .map_err(error)?;
-        Ok(())
+        // Reservations outlive the binding and the mount. Do not let a producer
+        // start writing media for a live_id that cannot be projected locally.
+        import::check_recording_binding(
+            &mut *self.pool.acquire().await?,
+            alias,
+            handle.uuid,
+            (platform, room, live),
+            existing.map(|entry| entry.record.recording_id),
+        )
+        .await
     }
 
     pub async fn detach(&self, alias: &str) -> Result<(), DatabaseError> {
@@ -415,7 +412,7 @@ impl CatalogRuntime {
     }
 
     async fn publish_cache(&self, alias: &str, uuid: Uuid) -> Result<(), DatabaseError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // The public legacy API uses live_id as a key. Do not overwrite another
         // mounted archive if an imported catalog has a colliding legacy ID.
         let collision: bool = sqlx::query_scalar(
@@ -429,8 +426,8 @@ impl CatalogRuntime {
         if collision {
             return Err(error("Recording live_id conflicts with another mounted storage; no records were overwritten"));
         }
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT live_id FROM recording_records r WHERE storage_backend_id=? \
+        let ids: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT platform,room_id,live_id FROM recording_records r WHERE storage_backend_id=? \
              AND NOT EXISTS(SELECT 1 FROM recording_storage_transfers t WHERE t.live_id=r.live_id) \
              AND NOT EXISTS(SELECT 1 FROM catalog_projection_entries e \
                  JOIN catalog_projection_heads h ON h.storage_uuid=e.storage_uuid AND h.generation=e.generation \
@@ -440,8 +437,8 @@ impl CatalogRuntime {
         .bind(uuid.to_string())
         .fetch_all(&mut *tx)
         .await?;
-        for id in ids {
-            remove_cache(&mut tx, &id).await?;
+        for (platform, room, live) in ids {
+            remove_cache(&mut tx, &platform, &room, &live).await?;
         }
         let mut after = String::new();
         loop {
@@ -484,6 +481,16 @@ impl CatalogRuntime {
             let entry = match this.writer_result(&alias, db, found).await? {
                 Some(entry) => entry,
                 None => {
+                    // Check permanent UUID reservations (also for unmounted catalogs)
+                    // before creating a document that the projection cannot accept.
+                    import::check_binding(
+                        &mut *this.pool.acquire().await?,
+                        &alias,
+                        handle.uuid,
+                        &record,
+                        record.recording_id,
+                    )
+                    .await?;
                     this.writer_result(&alias, db, db.put(record, None).await)
                         .await?
                 }
@@ -616,20 +623,30 @@ pub(crate) fn writer<'a>(
 
 pub(crate) async fn remove_cache(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    platform: &str,
+    room: &str,
     live: &str,
 ) -> Result<(), DatabaseError> {
-    sqlx::query("DELETE FROM record_summaries WHERE live_id=?")
+    sqlx::query("DELETE FROM record_summaries WHERE platform=? AND room_id=? AND live_id=?")
+        .bind(platform)
+        .bind(room)
         .bind(live)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("DELETE FROM records WHERE live_id=?")
+    sqlx::query("DELETE FROM records WHERE platform=? AND room_id=? AND live_id=?")
+        .bind(platform)
+        .bind(room)
         .bind(live)
         .execute(&mut **tx)
         .await?;
-    sqlx::query("DELETE FROM recording_storage_bindings WHERE live_id=?")
-        .bind(live)
-        .execute(&mut **tx)
-        .await?;
+    sqlx::query(
+        "DELETE FROM recording_storage_bindings WHERE platform=? AND room_id=? AND live_id=?",
+    )
+    .bind(platform)
+    .bind(room)
+    .bind(live)
+    .execute(&mut **tx)
+    .await?;
     sqlx::query("DELETE FROM catalog_record_links WHERE live_id=?")
         .bind(live)
         .execute(&mut **tx)

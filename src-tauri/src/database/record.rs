@@ -26,34 +26,18 @@ pub struct RecordRow {
     pub storage_initializing: bool,
 }
 
-// CREATE TABLE records (live_id INTEGER PRIMARY KEY, room_id TEXT, title TEXT, length INTEGER, size INTEGER, created_at TEXT);
 impl Database {
-    pub async fn get_records(
-        &self,
-        room_id: &str,
-        offset: i64,
-        limit: i64,
-    ) -> Result<Vec<RecordRow>, DatabaseError> {
-        self.ensure_storage_schema().await?;
-        Ok(sqlx::query_as::<_, RecordRow>(
-            "SELECT * FROM recording_records WHERE room_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-        )
-        .bind(room_id)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
     pub async fn get_record(
         &self,
+        platform: &str,
         room_id: &str,
         live_id: &str,
     ) -> Result<RecordRow, DatabaseError> {
         self.ensure_storage_schema().await?;
         Ok(sqlx::query_as::<_, RecordRow>(
-            "SELECT * FROM recording_records WHERE room_id = $1 and live_id = $2",
+            "SELECT * FROM recording_records WHERE platform = ? AND room_id = ? AND live_id = ?",
         )
+        .bind(platform)
         .bind(room_id)
         .bind(live_id)
         .fetch_one(&self.pool)
@@ -82,13 +66,15 @@ impl Database {
 
     pub async fn get_archives_by_parent_id(
         &self,
+        platform: &str,
         room_id: &str,
         parent_id: &str,
     ) -> Result<Vec<RecordRow>, DatabaseError> {
         self.ensure_storage_schema().await?;
         Ok(sqlx::query_as::<_, RecordRow>(
-            "SELECT * FROM recording_records WHERE room_id = $1 and parent_id = $2",
+            "SELECT * FROM recording_records WHERE platform = ? AND room_id = ? AND parent_id = ?",
         )
+        .bind(platform)
         .bind(room_id)
         .bind(parent_id)
         .fetch_all(&self.pool)
@@ -135,18 +121,29 @@ impl Database {
             .execute(&self.pool)
             .await?;
             self.notify_change(DataChange::Records);
-            return self.get_record(room_id, live_id).await;
+            return self.get_record(platform.as_str(), room_id, live_id).await;
         }
-        if let Err(e) = sqlx::query("INSERT INTO records (live_id, room_id, title, length, size, cover, created_at, platform, parent_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)").bind(record.live_id.clone())
-            .bind(&record.room_id).bind(&record.title).bind(0).bind(0).bind(&record.cover).bind(&record.created_at).bind(platform.as_str().to_string()).bind(parent_id).execute(&self.pool).await {
-                // if the record already exists, return the existing record
-                if e.to_string().contains("UNIQUE constraint failed") {
-                    return self.get_record(room_id, live_id).await;
+        let inserted = sqlx::query(
+            "INSERT INTO records (live_id, room_id, title, length, size, cover, created_at, platform, parent_id)
+             VALUES (?, ?, ?, 0, 0, ?, ?, ?, ?) ON CONFLICT(live_id) DO NOTHING",
+        )
+            .bind(live_id).bind(room_id).bind(title).bind(&record.cover)
+            .bind(&record.created_at).bind(platform.as_str()).bind(parent_id)
+            .execute(&self.pool).await?.rows_affected();
+        let row = self.get_record(platform.as_str(), room_id, live_id).await;
+        if inserted == 0 {
+            return match row {
+                Ok(existing) if existing.parent_id == parent_id => Ok(existing),
+                Ok(_) | Err(DatabaseError::DB(sqlx::Error::RowNotFound)) => {
+                    Err(DatabaseError::Catalog(format!(
+                        "录播 {live_id} 已属于其他直播间或场次，未覆盖现有记录"
+                    )))
                 }
-                return Err(e.into());
-            }
+                Err(error) => Err(error),
+            };
+        }
         self.notify_change(DataChange::Records);
-        self.get_record(room_id, live_id).await
+        row
     }
 
     /// Acknowledge a successful media deletion before dropping its local row
@@ -170,7 +167,9 @@ impl Database {
         .bind(&record.live_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM records WHERE live_id = $1")
+        sqlx::query("DELETE FROM records WHERE platform = ? AND room_id = ? AND live_id = ?")
+            .bind(&record.platform)
+            .bind(&record.room_id)
             .bind(&record.live_id)
             .execute(&mut *tx)
             .await?;
@@ -268,31 +267,19 @@ impl Database {
         Ok(result.0)
     }
 
-    pub async fn get_recent_record(
+    pub async fn get_recent_records(
         &self,
-        room_id: &str,
         offset: i64,
         limit: i64,
     ) -> Result<Vec<RecordRow>, DatabaseError> {
         self.ensure_storage_schema().await?;
-        if room_id.is_empty() {
-            Ok(sqlx::query_as::<_, RecordRow>(
-                "SELECT * FROM recording_records ORDER BY created_at DESC, live_id ASC LIMIT $1 OFFSET $2",
-            )
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await?)
-        } else {
-            Ok(sqlx::query_as::<_, RecordRow>(
-                "SELECT * FROM recording_records WHERE room_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-            )
-            .bind(room_id)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await?)
-        }
+        Ok(sqlx::query_as::<_, RecordRow>(
+            "SELECT * FROM recording_records ORDER BY created_at DESC, live_id ASC LIMIT ? OFFSET ?",
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn get_record_disk_usage(&self) -> Result<i64, DatabaseError> {

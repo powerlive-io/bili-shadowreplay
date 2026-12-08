@@ -906,6 +906,7 @@ async fn handler_get_archives(
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GetArchiveRequest {
+    platform: String,
     room_id: String,
     live_id: String,
 }
@@ -914,7 +915,7 @@ async fn handler_get_archive(
     state: axum::extract::State<State>,
     Json(param): Json<GetArchiveRequest>,
 ) -> Result<Json<ApiResponse<RecordRow>>, ApiError> {
-    let archive = get_archive(state.0, param.room_id, param.live_id).await?;
+    let archive = get_archive(state.0, param.platform, param.room_id, param.live_id).await?;
     Ok(Json(ApiResponse::success(archive)))
 }
 
@@ -1102,6 +1103,7 @@ async fn handler_get_today_record_count(
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GetRecentRecordRequest {
+    platform: Option<String>,
     room_id: String,
     offset: i64,
     limit: i64,
@@ -1111,8 +1113,14 @@ async fn handler_get_recent_record(
     state: axum::extract::State<State>,
     Json(param): Json<GetRecentRecordRequest>,
 ) -> Result<Json<ApiResponse<Vec<RecordRow>>>, ApiError> {
-    let recent_record =
-        get_recent_record(state.0, param.room_id, param.offset, param.limit).await?;
+    let recent_record = get_recent_record(
+        state.0,
+        param.room_id,
+        param.offset,
+        param.limit,
+        param.platform,
+    )
+    .await?;
     Ok(Json(ApiResponse::success(recent_record)))
 }
 
@@ -1204,6 +1212,7 @@ async fn handler_get_video(
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GetVideosRequest {
+    platform: String,
     room_id: String,
 }
 
@@ -1211,7 +1220,7 @@ async fn handler_get_videos(
     state: axum::extract::State<State>,
     Json(param): Json<GetVideosRequest>,
 ) -> Result<Json<ApiResponse<Vec<VideoRow>>>, ApiError> {
-    let videos = get_videos(state.0, param.room_id).await?;
+    let videos = get_videos(state.0, param.platform, param.room_id).await?;
     Ok(Json(ApiResponse::success(videos)))
 }
 
@@ -2003,6 +2012,7 @@ async fn handler_generate_whole_clip(
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GetArchivesByParentIdRequest {
+    platform: String,
     room_id: String,
     parent_id: String,
 }
@@ -2011,7 +2021,8 @@ async fn handler_get_archives_by_parent_id(
     state: axum::extract::State<State>,
     Json(param): Json<GetArchivesByParentIdRequest>,
 ) -> Result<Json<ApiResponse<Vec<RecordRow>>>, ApiError> {
-    let archives = get_archives_by_parent_id(state.0, param.room_id, param.parent_id).await?;
+    let archives =
+        get_archives_by_parent_id(state.0, param.platform, param.room_id, param.parent_id).await?;
     Ok(Json(ApiResponse::success(archives)))
 }
 

@@ -331,10 +331,7 @@ pub async fn generate_archive_summary(
     live_id: String,
     force: bool,
 ) -> Result<TaskRow, String> {
-    let record = state.db.get_record(&room_id, &live_id).await?;
-    if record.platform != platform {
-        return Err("录播平台与请求参数不一致".to_string());
-    }
+    state.db.get_record(&platform, &room_id, &live_id).await?;
     let platform_type = recorder::platforms::PlatformType::from_str(&platform)?;
     if let Some(recorder) = state
         .recorder_manager

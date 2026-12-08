@@ -233,14 +233,14 @@ impl Database {
                         "旧录播迁移尚未完成，请恢复存储连接后再卸载".into(),
                     ));
                 }
-                let lives: Vec<String> = sqlx::query_scalar(
-                    "SELECT r.live_id FROM recording_records r WHERE storage_backend_id=?",
+                let records: Vec<(String, String, String)> = sqlx::query_as(
+                    "SELECT platform,room_id,live_id FROM recording_records WHERE storage_backend_id=?",
                 )
                 .bind(id)
                 .fetch_all(&mut *tx)
                 .await?;
-                for live in lives {
-                    super::catalog::runtime::remove_cache(&mut tx, &live).await?;
+                for (platform, room, live) in records {
+                    super::catalog::runtime::remove_cache(&mut tx, &platform, &room, &live).await?;
                 }
                 sqlx::query("INSERT OR IGNORE INTO recording_storage_deletions(platform,room_id,live_id) \
                     SELECT platform,room_id,live_id FROM recording_storage_bindings WHERE storage_id=?")
@@ -393,11 +393,6 @@ impl Database {
                     .execute(&self.pool)
                     .await?;
                 self.ensure_object_transfer_schema().await?;
-                if self.catalogs.get().is_some() {
-                    sqlx::raw_sql(super::catalog::runtime::VIEW_SQL)
-                        .execute(&self.pool)
-                        .await?;
-                }
                 Ok::<_, DatabaseError>(())
             })
             .await?;
@@ -436,6 +431,7 @@ impl Database {
              SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS ( \
                  SELECT 1 FROM recording_storage_deletions \
                  WHERE platform = ?1 AND room_id = ?2 AND live_id = ?3) \
+                 AND NOT EXISTS (SELECT 1 FROM records WHERE live_id=?3 AND (platform IS NOT ?1 OR room_id IS NOT ?2)) \
              ON CONFLICT (platform, room_id, live_id) DO UPDATE SET storage_id = excluded.storage_id \
              WHERE recording_storage_bindings.storage_id = excluded.storage_id \
              RETURNING storage_id",
@@ -480,6 +476,7 @@ impl Database {
             "INSERT INTO recording_storage_bindings (platform, room_id, live_id, storage_id) \
              SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM recording_storage_deletions \
              WHERE platform = ?1 AND room_id = ?2 AND live_id = ?3) \
+             AND NOT EXISTS (SELECT 1 FROM records WHERE live_id=?3 AND (platform IS NOT ?1 OR room_id IS NOT ?2)) \
              ON CONFLICT(platform, room_id, live_id) DO UPDATE \
              SET storage_id = recording_storage_bindings.storage_id \
              WHERE recording_storage_bindings.storage_id = excluded.storage_id \

@@ -60,6 +60,10 @@ async fn database() -> Database {
         .connect("sqlite::memory:")
         .await
         .unwrap();
+    database_with_pool(pool).await
+}
+
+async fn database_with_pool(pool: SqlitePool) -> Database {
     for migration in crate::get_migrations() {
         sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
     }
@@ -121,6 +125,121 @@ async fn writer() -> CatalogWriter {
         .open_writer(true)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn catalog_writes_wait_for_a_competing_sqlite_writer() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    use std::{future::Future, time::Duration};
+
+    async fn while_locked<T>(
+        pool: &SqlitePool,
+        operation: impl Future<Output = Result<T, DatabaseError>>,
+    ) -> T {
+        let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        tokio::pin!(operation);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut operation)
+                .await
+                .is_err()
+        );
+        lock.rollback().await.unwrap();
+        operation.await.unwrap()
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(10)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(root.path().join("catalog.db"))
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                .busy_timeout(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    let db = database_with_pool(pool).await;
+    legacy(&db, "live").await;
+    let writer = writer().await;
+    let inventory = writer.import_inventory().await.unwrap();
+    let plan = while_locked(
+        &db.pool,
+        db.prepare_legacy_catalog_import("legacy", &inventory),
+    )
+    .await;
+    // An existing document found after freezing forces preflight to save a match.
+    writer.put(record("live", 0), None).await.unwrap();
+    let inventory = writer.import_inventory().await.unwrap();
+    let report = while_locked(
+        &db.pool,
+        db.resume_legacy_catalog_import("legacy", &writer, &inventory),
+    )
+    .await;
+    assert_eq!(report.adopted, 1);
+
+    let mount = db.mount_catalog("legacy", plan.storage_uuid).await.unwrap();
+    db.rebuild_catalog_projection(mount, writer.scan().await.unwrap(), false)
+        .await
+        .unwrap();
+    let runtime = db.enable_catalogs().await.unwrap();
+    while_locked(
+        &db.pool,
+        runtime.attach(
+            "legacy".into(),
+            runtime::Handle {
+                uuid: plan.storage_uuid,
+                writer: Some(writer),
+                _reader: None,
+                credential_revision: None,
+            },
+            true,
+        ),
+    )
+    .await;
+    assert_eq!(
+        db.get_record("bilibili", "123", "live")
+            .await
+            .unwrap()
+            .title,
+        "live"
+    );
+}
+
+#[tokio::test]
+async fn catalog_initialization_is_published_only_after_the_view_commits() {
+    let db = database().await;
+    // A table of the same name makes DROP VIEW fail at the end of initialization.
+    sqlx::raw_sql(
+        "DROP VIEW recording_records; CREATE TABLE recording_records(x);
+        INSERT INTO catalog_active_recordings VALUES ('still-active', 'storage');",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(db.enable_catalogs().await.is_err());
+    assert!(db.catalogs.get().is_none());
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM catalog_active_recordings")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        count, 1,
+        "startup cleanup must roll back with the failed view"
+    );
+    sqlx::query("DROP TABLE recording_records")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (a, b) = tokio::try_join!(db.enable_catalogs(), db.enable_catalogs()).unwrap();
+    assert!(Arc::ptr_eq(&a, &b));
+    let view: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type='view' AND name='recording_records'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(view.contains("catalog_runtime_backends"));
 }
 
 #[tokio::test]
@@ -238,7 +357,7 @@ async fn frozen_legacy_snapshot_preserves_completed_results_and_survives_lost_ac
         .unwrap()
         .is_none());
     assert_eq!(
-        db.get_recent_record("", 0, 10).await.unwrap().len(),
+        db.get_recent_records(0, 10).await.unwrap().len(),
         2,
         "legacy source retained"
     );
@@ -275,7 +394,7 @@ async fn invalid_legacy_rows_rollback_the_whole_snapshot() {
         .await
         .unwrap();
     assert_eq!(count, 0);
-    assert_eq!(db.get_recent_record("", 0, 10).await.unwrap().len(), 2);
+    assert_eq!(db.get_recent_records(0, 10).await.unwrap().len(), 2);
 }
 
 #[tokio::test]
