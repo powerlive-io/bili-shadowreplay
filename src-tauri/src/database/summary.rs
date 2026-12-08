@@ -198,13 +198,12 @@ impl Database {
                 return Err(DatabaseError::NotFound);
             }
             let record = super::catalog::legacy_record(row, Some(summary))?;
-            let result = catalogs
+            catalogs
                 .update(
                     live_id.into(),
                     super::catalog::runtime::Change::Results(record.results),
                 )
-                .await;
-            self.catalog_write_result(live_id, result).await?;
+                .await?;
         }
         sqlx::query(
             "UPDATE record_summaries SET status = 'success', stage = 'completed', summary_markdown = $1, highlights_json = $2, model_provider = $3, model_name = $4, error_message = NULL, updated_at = $5 WHERE platform = $6 AND room_id = $7 AND live_id = $8",
@@ -253,15 +252,14 @@ impl Database {
             if row.platform != platform {
                 return Err(DatabaseError::NotFound);
             }
-            let result = catalogs
+            catalogs
                 .update(
                     live_id.into(),
                     super::catalog::runtime::Change::Results(
                         serde_json::json!({"version": 1, "summary": null}),
                     ),
                 )
-                .await;
-            self.catalog_write_result(live_id, result).await?;
+                .await?;
         }
         sqlx::query(
             "DELETE FROM record_summaries WHERE platform = $1 AND room_id = $2 AND live_id = $3",

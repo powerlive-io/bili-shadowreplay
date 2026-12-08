@@ -146,25 +146,6 @@ impl Database {
         )
     }
 
-    pub async fn catalog_write_result(
-        &self,
-        live: &str,
-        result: Result<(), DatabaseError>,
-    ) -> Result<(), DatabaseError> {
-        if let Err(error) = &result {
-            if let Ok(Some(alias)) = sqlx::query_scalar::<_, String>(
-                "SELECT storage_id FROM recording_storage_bindings WHERE live_id=?",
-            )
-            .bind(live)
-            .fetch_optional(&self.pool)
-            .await
-            {
-                let _ = self.catalog_failed(&alias, &error.to_string()).await;
-            }
-        }
-        result
-    }
-
     pub async fn catalog_mount_for_alias(
         &self,
         alias: &str,
@@ -245,22 +226,6 @@ impl Database {
             .fetch_all(&self.pool).await?)
     }
 
-    pub async fn catalog_failed(&self, alias: &str, message: &str) -> Result<(), DatabaseError> {
-        sqlx::query(
-            "INSERT INTO catalog_runtime_backends(alias, error) VALUES (?, ?) \
-            ON CONFLICT(alias) DO UPDATE SET ready=0, writable=0, error=excluded.error",
-        )
-        .bind(alias)
-        .bind(message)
-        .execute(&self.pool)
-        .await?;
-        self.notify_change(DataChange::Records);
-        if let Some(runtime) = self.catalogs.get() {
-            runtime.deny_mutations(alias);
-        }
-        Ok(())
-    }
-
     /// Stray legacy media must never resurrect an archive removed by another
     /// instance or claim a live_id already assigned to another recording.
     pub async fn legacy_live_id_reserved(
@@ -291,6 +256,42 @@ impl Database {
 }
 
 impl CatalogRuntime {
+    pub async fn mark_unavailable(&self, alias: &str, message: &str) -> Result<(), DatabaseError> {
+        sqlx::query(
+            "INSERT INTO catalog_runtime_backends(alias, error) VALUES (?, ?) \
+            ON CONFLICT(alias) DO UPDATE SET ready=0, writable=0, error=excluded.error",
+        )
+        .bind(alias)
+        .bind(message)
+        .execute(&self.pool)
+        .await?;
+        self.deny_mutations(alias);
+        self.events
+            .publish(crate::events::AppEvent::DataChanged(DataChange::Records));
+        Ok(())
+    }
+
+    // Called with the mount handle locked, so a failed write cannot take a replacement offline.
+    async fn writer_result<T>(
+        &self,
+        alias: &str,
+        writer: &CatalogWriter,
+        result: std::io::Result<T>,
+    ) -> Result<T, DatabaseError> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(cause) => {
+                let error = error(cause);
+                if writer.needs_reopen().await {
+                    if let Err(report) = self.mark_unavailable(alias, &error.to_string()).await {
+                        log::warn!("Could not mark catalog {alias} unavailable: {report}");
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
     pub async fn readable(&self, alias: &str) -> Result<(), DatabaseError> {
         let ready: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM catalog_runtime_backends WHERE alias=? AND ready=1)",
@@ -477,13 +478,15 @@ impl CatalogRuntime {
             let handles = this.handles.lock().await;
             let handle = writer(&handles, &alias)?;
             let db = handle.writer.as_ref().expect("writer checked");
-            let entry = match db
+            let found = db
                 .find_recording(&record.platform, &record.room_id, &record.live_id)
-                .await
-                .map_err(error)?
-            {
+                .await;
+            let entry = match this.writer_result(&alias, db, found).await? {
                 Some(entry) => entry,
-                None => db.put(record, None).await.map_err(error)?,
+                None => {
+                    this.writer_result(&alias, db, db.put(record, None).await)
+                        .await?
+                }
             };
             let mut tx = this.pool.begin().await?;
             cache_entry(&mut tx, &alias, handle.uuid, &entry).await?;
@@ -515,10 +518,9 @@ impl CatalogRuntime {
             let (alias, id) = this.resolve(&live).await?;
             let handle = writer(&handles, &alias)?;
             let db = handle.writer.as_ref().expect("writer checked");
-            let mut entry = db
-                .get(id)
-                .await
-                .map_err(error)?
+            let mut entry = this
+                .writer_result(&alias, db, db.get(id).await)
+                .await?
                 .ok_or(DatabaseError::NotFound)?;
             let results_changed = matches!(change, Change::Results(_));
             match change {
@@ -538,10 +540,8 @@ impl CatalogRuntime {
                 Change::Results(results) => entry.record.results = results,
             }
             i64::try_from(entry.record.size).map_err(|_| DatabaseError::NumberExceedI64Range)?;
-            let entry = db
-                .put(entry.record, Some(entry.revision))
-                .await
-                .map_err(error)?;
+            let written = db.put(entry.record, Some(entry.revision)).await;
+            let entry = this.writer_result(&alias, db, written).await?;
             let mut tx = this.pool.begin().await?;
             cache_entry(&mut tx, &alias, handle.uuid, &entry).await?;
             if results_changed {

@@ -281,8 +281,8 @@ impl ArchiveStorage {
             }
             // While producers are excluded, revoke access to this backend.
             // New recording IDs also fail writable() until attach succeeds.
-            self.db
-                .catalog_failed(id, "正在连接存储目录")
+            runtime
+                .mark_unavailable(id, "正在连接存储目录")
                 .await
                 .map_err(database_error)?;
             runtime.detach(id).await.map_err(database_error)?;
@@ -292,13 +292,14 @@ impl ArchiveStorage {
         // readers or new producers on OTHER backends during remote I/O.
         // A second refresh/config replacement cannot race this read guard.
         let _configuration = tokio::sync::RwLockWriteGuard::downgrade(gate);
+        let runtime = &runtime;
         let results = futures::future::join_all(reconnect.into_iter().map(|id| async move {
             match self.attach_catalog(id, force, only.is_some()).await {
                 Ok(report) => Ok(report),
                 Err(error) => {
                     self.db.startup_preview.discard(id);
-                    self.db
-                        .catalog_failed(id, &error.to_string())
+                    runtime
+                        .mark_unavailable(id, &error.to_string())
                         .await
                         .map_err(database_error)?;
                     log::warn!("Storage catalog {id} unavailable: {error}");
