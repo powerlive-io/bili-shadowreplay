@@ -278,8 +278,8 @@ impl ComputeCompositor {
             slot.frames.push(reference_video_frame(base)?);
         }
         slot.frames.push(reference_video_frame(output)?);
-        // Stable pointer ordering makes multi-frame locking independent of
-        // frame role, including when a caller reuses an earlier output as base.
+        // Like the render lease and FFmpeg, take all frame locks before the
+        // queue lock. Pointer order is independent of input/output roles.
         let mut pointers: Vec<_> = slot
             .frames
             .iter()
