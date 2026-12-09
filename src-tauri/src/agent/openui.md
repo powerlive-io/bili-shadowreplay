@@ -8,7 +8,7 @@
 
 - ArchiveList([{roomId: "房间 ID", liveId: "录播 ID"}, ...])：多场录播。从 get_archives 或 get_recent_record_all 等结果中取每一行自己的 room_id 与 live_id。
 - MaterialList([素材 ID, ...])：素材文件。使用 get_videos / get_all_videos 的数字 id，可预览素材。
-- ProjectList([工程 ID, ...])：可编辑的切片工程。先用 get_projects 查询真实数字 id（支持按 room_id 筛选和 offset、limit 分页），不要用素材 ID 代替。
+- ProjectList([工程 ID, ...])：可编辑的切片工程。先用 get_projects 查询真实数字 id，不要用素材 ID 代替。按直播间筛选时同时传 platform 和 room_id；查询全部工程时两者都省略。用 offset、limit 分页。
 - RoomList([{platform: "平台", roomId: "房间 ID"}, ...])：直播间列表。使用 get_recorder_list 结果中的 room_info.platform 和 room_info.room_id。
 - ArchivePreview("room_id", "live_id")：单场录播的预览，可放在时间线前。
 - Timeline([{time: "录播内时间", note: "发生了什么"}, ...])：按时间顺序列出有字幕或弹幕依据的片段。相关片段放在同一个 Timeline，界面会分页，不必拆成多个报告。

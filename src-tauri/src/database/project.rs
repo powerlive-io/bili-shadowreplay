@@ -33,6 +33,7 @@ pub struct ProjectRow {
 pub struct ProjectIndexRow {
     pub id: i64,
     pub room_id: String,
+    pub platform: String,
     pub title: String,
     pub note: String,
     pub updated_at: String,
@@ -59,15 +60,17 @@ impl Database {
     /// Paged discovery for the assistant; upload profiles and edit timelines never enter model context.
     pub async fn project_index(
         &self,
-        room_id: Option<&str>,
+        room: Option<(&str, &str)>,
         offset: i64,
         limit: i64,
     ) -> Result<Vec<ProjectIndexRow>, DatabaseError> {
+        let (platform, room_id) = room.map_or((None, None), |(p, id)| (Some(p), Some(id)));
         Ok(sqlx::query_as(
-            "SELECT id, room_id, title, note, updated_at FROM projects
-             WHERE (?1 IS NULL OR room_id = ?1)
-             ORDER BY updated_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+            "SELECT id, room_id, platform, title, note, updated_at FROM projects
+             WHERE (?1 IS NULL OR (platform = ?1 AND room_id = ?2))
+             ORDER BY updated_at DESC, id DESC LIMIT ?3 OFFSET ?4",
         )
+        .bind(platform)
         .bind(room_id)
         .bind(limit)
         .bind(offset)

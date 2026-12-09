@@ -31,7 +31,7 @@ Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` �
 | --- | --- | --- |
 | `ArchiveList` | `{roomId, liveId}` 数组 | 打开录播播放器 |
 | `MaterialList` | 素材数字 ID 数组 | 预览素材文件 |
-| `ProjectList` | `get_projects` 返回的切片工程数字 ID 数组 | 打开剪辑工程 |
+| `ProjectList` | `get_projects` 返回的切片工程数字 ID 数组（按房间查询须同时传 `platform` 和 `room_id`） | 打开剪辑工程 |
 | `RoomList` | `{platform, roomId}` 数组 | 查看录制中的场次，或进入平台直播间（如有） |
 
 素材和工程通过只读 `get_media_list_item` 取封面与摘要，不打开编辑器、不探测媒体文件。`Timeline` 仍使用原来的输入格式，默认每页 4 个时间点；超长说明可在列表内滚动阅读。`ResultTable` 保留给统计和普通比较。

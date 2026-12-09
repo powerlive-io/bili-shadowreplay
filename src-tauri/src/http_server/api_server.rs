@@ -3342,21 +3342,51 @@ mod headless_http_tests {
             })
             .await
             .unwrap();
+        let other_platform = state
+            .db
+            .add_project(&ProjectRow {
+                platform: "douyu".into(),
+                title: "其他平台的同号直播间".into(),
+                updated_at: "2026-12-03".into(),
+                ..project.clone()
+            })
+            .await
+            .unwrap();
         let filtered = crate::agent::execute_bsr_read_tool(
             &state,
             "get_projects",
-            json!({"room_id":"42","limit":1}),
+            json!({"platform":"bilibili","room_id":"42","limit":1}),
         )
         .await
         .unwrap();
         assert_eq!(
             filtered["projects"],
-            json!([{"id":project.id,"room_id":"42","title":"切片","note":"","updated_at":"2026-12-02"}])
+            json!([{"id":project.id,"platform":"bilibili","room_id":"42","title":"切片","note":"","updated_at":"2026-12-02"}])
         );
-        let next = crate::agent::execute_bsr_read_tool(&state, "get_projects", json!({"offset":1}))
+        let all = crate::agent::execute_bsr_read_tool(&state, "get_projects", json!({}))
             .await
             .unwrap();
+        assert_eq!(all["projects"][0]["id"], other_platform.id);
+        assert_eq!(all["projects"][0]["platform"], "douyu");
+        assert_eq!(all["projects"][1]["id"], project.id);
+        let next = crate::agent::execute_bsr_read_tool(
+            &state,
+            "get_projects",
+            json!({"platform":"bilibili","room_id":"42","offset":1}),
+        )
+        .await
+        .unwrap();
         assert_eq!(next["projects"], json!([]));
+        for args in [
+            json!({"room_id":"42"}),
+            json!({"platform":"bilibili"}),
+            json!({"platform":"bilibili","room_id":""}),
+        ] {
+            let error = crate::agent::execute_bsr_read_tool(&state, "get_projects", args)
+                .await
+                .unwrap_err();
+            assert!(error.contains("both platform and room_id"));
+        }
 
         let api = api_router(state.clone(), ApiAccess::for_test(&[])).await;
         for (kind, id, duration) in [("material", video.id, 60.0), ("project", project.id, 30.0)] {

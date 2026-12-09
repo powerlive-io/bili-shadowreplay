@@ -559,6 +559,8 @@ impl BsrTool {
                 json!({ "video": self.db.get_video(Self::i64_arg(args, "id")?).await.map_err(|e| BsrToolError(e.to_string()))? }),
             ),
             "get_projects" => {
+                use recorder::platforms::PlatformType;
+
                 let offset = args
                     .get("offset")
                     .and_then(Value::as_i64)
@@ -569,10 +571,20 @@ impl BsrTool {
                     .and_then(Value::as_i64)
                     .unwrap_or(20)
                     .clamp(1, 100);
-                let room = args
-                    .get("room_id")
-                    .and_then(Value::as_str)
-                    .filter(|room| !room.is_empty());
+                let room = match (args.get("platform"), args.get("room_id")) {
+                    (None, None) => None,
+                    (Some(Value::String(platform)), Some(Value::String(room_id)))
+                        if !room_id.trim().is_empty() =>
+                    {
+                        let platform: PlatformType = platform.parse().map_err(BsrToolError)?;
+                        Some((platform.as_str(), room_id.as_str()))
+                    }
+                    _ => {
+                        return Err(BsrToolError(
+                            "To list projects for a room, supply both platform and room_id".into(),
+                        ));
+                    }
+                };
                 let rows = self
                     .db
                     .project_index(room, offset, limit)
@@ -773,8 +785,8 @@ impl BsrTool {
             ),
             Self::action_schema(
                 "get_projects",
-                "List clip editing projects (切片, not video materials), newest edit first. Use their ids for ProjectList.",
-                json!({ "room_id": string(), "offset": {"type":"integer","minimum":0}, "limit":{"type":"integer","minimum":1,"maximum":100} }),
+                "List clip editing projects (切片, not video materials), newest edit first. For one room supply both platform and room_id; omit both to list across rooms. Use their ids for ProjectList.",
+                json!({ "platform": archive_platform(), "room_id": string(), "offset": {"type":"integer","minimum":0}, "limit":{"type":"integer","minimum":1,"maximum":100} }),
                 &[],
             ),
             Self::action_schema(
