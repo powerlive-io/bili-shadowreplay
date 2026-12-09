@@ -18,17 +18,17 @@
   import { PLAYBACK_RATES } from "../playback-rates";
   import { saveRecordingScreenshot } from "../recording-screenshot";
   import { createFloatingOverlay, observeResize } from "../floating-overlay";
-  import { createDanmakuFeed, FEED_TICK_MS } from "../danmaku-feed";
+  import { createDanmakuFeed, startDanmakuRendering } from "../danmaku-feed";
   import {
     createDanmakuPacer,
     createDanmakuSpace,
     createPlacer,
+    indexRecordedDanmaku,
     type DanmakuSpace,
   } from "../danmaku-layout";
   import {
     createDanmakuNode,
     createSuperChatCard,
-    pacedDanmakuTimes,
     watchDanmakuStyle,
   } from "../danmaku-overlay";
 
@@ -49,7 +49,6 @@
   let danmuHistoryState = $state<DanmuHistoryState>("idle");
   let reloadDanmuHistory: (() => Promise<void>) | undefined;
   let floatingOverlay: { clear(): void; destroy(): void } | undefined;
-  let floatingPacer: ReturnType<typeof createDanmakuPacer<DanmuEntry>> | undefined;
   /**
    * The clock a message is laid out on, in seconds, its space, and for a
    * recorded danmaku, or a live one laid out again, its time on that clock,
@@ -712,57 +711,6 @@ ${mediaPlaylistUrl}`;
     // add to shaka-spacer
     const shakaSpacer = document.querySelector(".shaka-spacer") as HTMLElement;
 
-    // Recorded danmaku go through the room's queue on the video's clock, as
-    // burned videos do, so speed, pauses and seeks follow playback. Super
-    // chats keep their own times.
-    let paced: { records: DanmuEntry[]; times: (number | null)[] } | undefined;
-    function pacedTimes() {
-      if (paced?.records !== danmu_records) {
-        paced = { records: danmu_records, times: pacedDanmakuTimes(danmu_records) };
-      }
-      return paced.times;
-    }
-    // Where playback is on the danmaku's timeline, in seconds.
-    const videoClock = () => video.currentTime + local_offset + global_offset;
-    // history danmaku sender: hands each message over as playback reaches it,
-    // at its own time (see lib/danmaku-feed.ts). At the live edge, live
-    // danmaku are drawn as they arrive instead; the feed decides which, on
-    // the same step that clears the other kind away, so the two never both
-    // draw a message nor share the screen.
-    const feed = createDanmakuFeed();
-    let showLive = false;
-    video.addEventListener("seeking", () => feed.reset());
-    const feedStep = () => {
-      if (!danmu_enabled || !floatingOverlay) {
-        feed.reset();
-        showLive = false;
-        return;
-      }
-      const cur = Math.floor(videoClock() * 1000);
-      const step = feed.step({
-        now: cur,
-        offset: local_offset,
-        paused: video.paused,
-        // using live source
-        atLiveEdge: isLive() && get_total() - video.currentTime <= 5,
-      });
-      if (step.clear) floatingOverlay.clear();
-      showLive = step.live;
-      if (step.from === null || danmu_records.length == 0) return;
-
-      const times = pacedTimes();
-      const due: [number, DanmuEntry][] = [];
-      danmu_records.forEach((v, index) => {
-        const time = times[index];
-        if (time !== null && time >= step.from && time < cur) due.push([time, v]);
-      });
-      due.sort((a, b) => a[0] - b[0]);
-      for (const [time, v] of due) {
-        drawFloatingEntry(v, { space: recordedSpace, now: videoClock, at: time / 1000 });
-      }
-    };
-    intervals.push(setInterval(feedStep, FEED_TICK_MS));
-
     if (isLive()) {
       if (platform == "bilibili") {
         // Sending controls are optional; slow/rejected account loading must not
@@ -903,6 +851,7 @@ ${mediaPlaylistUrl}`;
       };
     }
     function drawLive(entry: DanmuEntry) {
+      if (!showLive || !danmu_enabled || !rendering.canDrawLive()) return;
       const now = liveTiming.now();
       liveDrawn = liveDrawn.filter((record) => record.start > now - LIVE_KEPT_S);
       const record = { entry, start: now, flying: false, over: false };
@@ -910,21 +859,13 @@ ${mediaPlaylistUrl}`;
       drawFloatingEntry(entry, liveFlightTiming(record));
     }
     const pacer = createDanmakuPacer<DanmuEntry>(drawLive);
-    floatingPacer = pacer;
-    floatingOverlay = {
-      clear() {
-        pacer.clear();
-        floating.clear();
-        liveSpace.clear();
-        recordedSpace.clear();
-        liveDrawn = [];
-      },
-      destroy() {
-        stopResize();
-        pacer.clear();
-        floating.destroy();
-      },
-    };
+    function clearFloating() {
+      pacer.clear();
+      floating.clear();
+      liveSpace.clear();
+      recordedSpace.clear();
+      liveDrawn = [];
+    }
 
     /** Where a message flies; super chats (`keep`) wait for room (see createPlacer). */
     function placer(timing: Timing, keep: boolean) {
@@ -967,9 +908,9 @@ ${mediaPlaylistUrl}`;
     // Live danmaku go through the room's queue before they are drawn; super
     // chats, which it may drop, do not.
     function renderFloatingEntry(entry: DanmuEntry) {
-      if (destroyed || !danmu_enabled) return;
+      if (!showLive || !danmu_enabled || !rendering.canDrawLive()) return;
       if (entry.type === "super_chat") drawLive(entry);
-      else floatingPacer?.push(entry);
+      else pacer.push(entry);
     }
 
     function drawFloatingEntry(entry: DanmuEntry, timing: Timing) {
@@ -978,17 +919,7 @@ ${mediaPlaylistUrl}`;
       renderer(entry, timing);
     }
 
-    // Step at once, now that danmaku can be drawn: whether live danmaku
-    // arriving now are drawn, and what recorded ones are on screen here.
-    feedStep();
-    // A new player size lays out what is in flight anew: recorded danmaku
-    // start over, like after a seek, and at the live edge, live ones are
-    // placed again at the times they started flying, as far into their
-    // flight, and those waiting for room wait on.
-    const stopResize = observeResize(overlay, () => {
-      feed.reset();
-      feedStep();
-      if (!showLive || destroyed || !danmu_enabled) return;
+    function relayoutLive() {
       floating.clear();
       liveSpace.clear();
       // Those flying first, at their own times, so those waiting take only
@@ -997,7 +928,61 @@ ${mediaPlaylistUrl}`;
       for (const record of liveDrawn) {
         drawFloatingEntry(record.entry, liveFlightTiming(record, true));
       }
+    }
+
+    const feed = createDanmakuFeed();
+    const videoClock = () => video.currentTime + local_offset + global_offset;
+    let indexed: { records: DanmuEntry[]; drawDue: ReturnType<typeof indexRecordedDanmaku> } | undefined;
+    let showLive = false;
+    let resized = false;
+    video.addEventListener("seeking", () => feed.reset());
+    const rendering = startDanmakuRendering(() => {
+      const relayout = resized;
+      resized = false;
+      if (!danmu_enabled) {
+        feed.reset();
+        showLive = false;
+        return;
+      }
+      const cur = Math.floor(videoClock() * 1000);
+      const step = feed.step({
+        now: cur,
+        offset: local_offset,
+        paused: video.paused,
+        atLiveEdge: isLive() && get_total() - video.currentTime <= 5,
+      });
+      if (step.clear) clearFloating();
+      showLive = step.live;
+      if (relayout && showLive) relayoutLive();
+      if (step.from === null || danmu_records.length === 0) return;
+
+      if (indexed?.records !== danmu_records) {
+        indexed = { records: danmu_records, drawDue: indexRecordedDanmaku(danmu_records) };
+      }
+      indexed.drawDue(step.from, cur, (entry, at) => {
+        drawFloatingEntry(entry, { space: recordedSpace, now: videoClock, at });
+      });
+    }, () => {
+      showLive = false;
+      feed.reset();
+      clearFloating();
     });
+    // A resize starts recorded playback's layout over, or keeps the flights
+    // already on screen at the live edge. Both wait for a paintable frame.
+    const stopResize = observeResize(overlay, () => {
+      resized = true;
+      feed.reset();
+      rendering.request();
+    });
+    floatingOverlay = {
+      clear: clearFloating,
+      destroy() {
+        rendering.stop();
+        stopResize();
+        pacer.clear();
+        floating.destroy();
+      },
+    };
 
     shakaSpacer.appendChild(danmakuToggle);
 
@@ -1532,15 +1517,13 @@ ${mediaPlaylistUrl}`;
     let lastMarkerSignature = "";
     let lastStatsSignature = "";
 
-    startDanmuUpdates(isLive, (entry) => {
-      if (danmu_enabled && showLive) renderFloatingEntry(entry);
-    }, () => {
+    startDanmuUpdates(isLive, renderFloatingEntry, () => {
       update_statistics();
       // Backfill recorded playback at its current position, but don't wipe
       // live messages already flying when a slow history request completes.
       if (!showLive) {
         feed.reset();
-        feedStep();
+        rendering.request();
       }
     });
 

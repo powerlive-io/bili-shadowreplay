@@ -8,13 +8,13 @@ import type { Config, Danmu2AssOptions, DanmuDisplayArea, DanmuEntry } from "./i
 import { renderDanmuContent } from "./danmu-content";
 import { formatScPrice, getScColors } from "./superchat";
 import { createFloatingOverlay, observeResize } from "./floating-overlay";
-import { createDanmakuFeed, FEED_TICK_MS } from "./danmaku-feed";
+import { createDanmakuFeed, startDanmakuRendering } from "./danmaku-feed";
 import {
   createDanmakuSpace,
   createPlacer,
   danmakuFontSize,
+  indexRecordedDanmaku,
   LINE_HEIGHT,
-  paceTimes,
 } from "./danmaku-layout";
 
 /**
@@ -127,19 +127,6 @@ export function createSuperChatCard(record: DanmuEntry, displayArea: DanmuDispla
 }
 
 /**
- * When each recorded message is drawn (ms), or null when it is dropped:
- * danmaku go through the room's queue on the video's clock, as burned videos
- * do; super chats keep their own times.
- */
-export function pacedDanmakuTimes(records: DanmuEntry[]): (number | null)[] {
-  const queued = records.flatMap((entry, index) => (entry.type === "super_chat" ? [] : [index]));
-  const drawn = paceTimes(queued.map((index) => records[index].ts));
-  const times = records.map((entry) => (entry.type === "super_chat" ? entry.ts : null));
-  queued.forEach((index, i) => (times[index] = drawn[i]));
-  return times;
-}
-
-/**
  * Draw the recorded danmaku of `video`, timed in ms of it, into `overlay`,
  * which covers its picture: each as playback reaches it, moving with the
  * video, and after a seek or a resize, those in flight there.
@@ -153,7 +140,7 @@ export function attachRecordedDanmaku(
   const floating = createFloatingOverlay(overlay);
   const space = createDanmakuSpace();
   const feed = createDanmakuFeed();
-  const times = pacedDanmakuTimes(records);
+  let drawDue: ReturnType<typeof indexRecordedDanmaku> | undefined;
   const clock = () => video.currentTime;
   let enabled = true;
 
@@ -199,31 +186,31 @@ export function attachRecordedDanmaku(
     const next = feed.step({ now, offset: 0, paused: video.paused, atLiveEdge: false });
     if (next.clear) clear();
     if (next.from === null) return;
-    const due: [number, DanmuEntry][] = [];
-    records.forEach((entry, index) => {
-      const time = times[index];
-      if (time !== null && time >= (next.from as number) && time < now) due.push([time, entry]);
-    });
-    due.sort((a, b) => a[0] - b[0]);
-    for (const [time, entry] of due) draw(entry, time / 1000);
+    drawDue ??= indexRecordedDanmaku(records);
+    drawDue(next.from, now, draw);
   }
-  const timer = setInterval(step, FEED_TICK_MS);
-  step();
+  const rendering = startDanmakuRendering(step, () => {
+    feed.reset();
+    clear();
+  });
   // A new size starts over, like a seek, laying out what is in flight anew.
   const stopResize = observeResize(overlay, () => {
     feed.reset();
-    step();
+    rendering.request();
   });
 
   return {
     /** Show or hide them; shown again, those in flight come back. */
     setEnabled(value: boolean) {
       enabled = value;
-      if (!value) clear();
-      step();
+      if (!value) {
+        feed.reset();
+        clear();
+      }
+      rendering.request();
     },
     destroy() {
-      clearInterval(timer);
+      rendering.stop();
       stopResize();
       for (const [type, listener] of listeners) video.removeEventListener(type, listener);
       // The overlay is the caller's; only what was drawn into it goes.

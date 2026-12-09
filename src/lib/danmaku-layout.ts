@@ -6,7 +6,7 @@
 // style's, as burned into videos. Sizes are in CSS pixels of the player,
 // times in seconds.
 
-import type { DanmuDisplayArea } from "./interface";
+import type { DanmuDisplayArea, DanmuEntry } from "./interface";
 
 /** Row height, and image height, in font sizes. */
 export const LINE_HEIGHT = 1.125;
@@ -262,6 +262,34 @@ export function paceTimes(times: number[]): (number | null)[] {
     }
   }
   return drawn;
+}
+
+/**
+ * Index recorded messages by draw time (ms), not arrival time: danmaku go
+ * through the room's queue, as burned videos do; super chats keep their
+ * own times. Visit only the requested slice, emitting flight times in seconds.
+ */
+export function indexRecordedDanmaku(records: DanmuEntry[]) {
+  const queued = records.flatMap((entry, index) => (entry.type === "super_chat" ? [] : [index]));
+  const drawn = paceTimes(queued.map((index) => records[index].ts));
+  const times = records.map((entry) => (entry.type === "super_chat" ? entry.ts : null));
+  queued.forEach((index, i) => (times[index] = drawn[i]));
+  const timeline = times.flatMap((time, i) => time === null ? [] : [{ time, entry: records[i] }]);
+  timeline.sort((a, b) => a.time - b.time);
+
+  return (from: number, until: number, draw: (entry: DanmuEntry, at: number) => void) => {
+    let start = 0;
+    let end = timeline.length;
+    while (start < end) {
+      const mid = Math.floor((start + end) / 2);
+      if (timeline[mid].time < from) start = mid + 1;
+      else end = mid;
+    }
+    for (let i = start; i < timeline.length && timeline[i].time < until; i++) {
+      const { entry, time } = timeline[i];
+      draw(entry, time / 1000);
+    }
+  };
 }
 
 /**

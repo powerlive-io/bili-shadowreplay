@@ -320,6 +320,27 @@ test("the queue runs on any clock", async () => {
   assert.deepEqual(api.paceTimes([]), []);
 });
 
+test("recorded windows use paced draw times, keep super chats, and do not repeat boundary entries", async () => {
+  const { indexRecordedDanmaku } = await loadModule();
+  const burst = Array.from({ length: 40 }, (_, i) => ({ ts: 1000, type: "danmu", content: i }));
+  const paid = { ts: 1100, type: "super_chat", content: "paid" };
+  const later = { ts: 90_000, type: "danmu", content: "later" };
+  const records = [later, paid, ...burst];
+  const visit = indexRecordedDanmaku(records);
+  const slice = (from, until) => {
+    const due = [];
+    visit(from, until, (entry, at) => due.push([entry.content, at]));
+    return due;
+  };
+  assert.deepEqual(slice(1000, 1100), [[0, 1]]);
+  // At the same draw time, keep the original order, including the super chat.
+  assert.deepEqual(slice(1100, 1200), [["paid", 1.1], [1, 1.1]]);
+  const all = slice(0, 2000);
+  assert.ok(all.every(([content]) => typeof content !== "number" || content < 10 || content >= 19));
+  assert.deepEqual(slice(90_000, 90_001), [["later", 90]]);
+  assert.deepEqual(slice(1000, 1100), [[0, 1]]); // Backward seek is independent of prior queries.
+});
+
 test("a row is reused once the message ahead cannot be caught", async () => {
   const api = await loadModule();
   const close = api.createDanmakuSpace();

@@ -2,12 +2,14 @@
 // which stretch of the danmaku timeline is due, and when the screen starts
 // over. Times are in milliseconds of the danmaku timeline.
 
-/** How often the player steps. */
-export const FEED_TICK_MS = 200;
+/** How often the player steps while it can paint. */
+const FEED_TICK_MS = 200;
 /** Playback moving further than this between steps jumped, like a seek. */
 const JUMP_MS = 2000;
 /** After a jump, how far back danmaku may still be on screen. */
 const CATCH_UP_MS = 20_000;
+/** A paint delay this long means the overlay should start fresh. */
+const PAINT_IDLE_MS = 2000;
 
 export interface FeedInput {
   /** Where playback is. */
@@ -61,6 +63,63 @@ export function createDanmakuFeed() {
       cursor = input.now;
       offset = input.offset;
       return { clear: crossed || jumped, live: false, from };
+    },
+  };
+}
+
+/**
+ * Drive an overlay only when the page can paint. Timers may keep firing when
+ * a WebView stops delivering frames, so a timer must not enqueue DOM work.
+ */
+export function startDanmakuRendering(step: () => void, suspend: () => void) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let frame: number | undefined;
+  let lastFrame: number | undefined;
+  let stopped = false;
+
+  function request() {
+    if (stopped || document.hidden || frame !== undefined) return;
+    clearTimeout(timer);
+    frame = requestAnimationFrame(() => {
+      frame = undefined;
+      if (stopped || document.hidden) return;
+      const now = performance.now();
+      // Some WebViews stop painting an occluded window without hiding the page.
+      if (lastFrame !== undefined && now - lastFrame > PAINT_IDLE_MS) suspend();
+      lastFrame = now;
+      step();
+      if (!stopped) timer = setTimeout(request, FEED_TICK_MS);
+    });
+  }
+
+  function cancel() {
+    clearTimeout(timer);
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    frame = undefined;
+    lastFrame = undefined;
+  }
+
+  function syncVisibility() {
+    if (document.hidden) {
+      cancel();
+      suspend();
+    } else {
+      request();
+    }
+  }
+
+  document.addEventListener("visibilitychange", syncVisibility);
+  syncVisibility();
+  return {
+    request,
+    /** Live events have their own clock; don't draw if frames stopped arriving. */
+    canDrawLive() {
+      return !document.hidden && lastFrame !== undefined && performance.now() - lastFrame <= PAINT_IDLE_MS;
+    },
+    stop() {
+      stopped = true;
+      document.removeEventListener("visibilitychange", syncVisibility);
+      cancel();
     },
   };
 }
