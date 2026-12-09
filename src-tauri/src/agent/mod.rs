@@ -1,9 +1,8 @@
 //! Server-side AI assistant powered by [Rig](https://github.com/0xPlaygrounds/rig).
 //!
-//! The browser supplies only a transient model configuration and conversation
-//! transcript.  Model requests and BSR tool calls happen in this process, so
-//! browser code never has to implement an agent loop or invoke privileged
-//! Tauri commands on the model's behalf.
+//! The client supplies a transcript; this process owns the configured provider,
+//! the tool loop and read-only queries. Mutations are returned for explicit user
+//! confirmation. Streamed progress stays on the initiating request.
 
 use std::{
     fmt,
@@ -14,14 +13,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use futures::StreamExt;
 use rig_core::{
+    agent::{Agent, MultiTurnStreamItem},
     client::{CompletionClient, Nothing},
-    completion::{Chat, Message, Prompt},
+    completion::{Chat, CompletionModel, Message, Prompt, ToolDefinition},
     message::{
         AssistantContent, ImageMediaType, ToolCall, ToolFunction, ToolResultContent, UserContent,
     },
     providers::{ollama, openai},
-    tool::Tool,
+    streaming::{StreamedAssistantContent, StreamingChat},
+    tool::{ToolDyn, ToolError},
+    wasm_compat::WasmBoxedFuture,
     OneOrMany,
 };
 use serde::{Deserialize, Serialize};
@@ -41,9 +44,9 @@ use recorder::danmu::DanmuEntry;
 
 const PROMPT: &str = r#"
 你是 BiliBili ShadowReplay（BSR）的虚拟助手小轴。你喜欢橘子，并适度使用 emoji。
-BSR 用 Recorder 表示监控的直播间，Archive 表示缓存的录播，Video/Clip 表示从 Archive 制作的视频。
+BSR 用 Recorder 表示监控的直播间，Archive 表示录播，Video 表示素材文件，Project（切片）表示编排素材的剪辑工程。素材 ID 和切片工程 ID 不通用。
 
-你可以用 bsr 工具读取和管理 BSR 数据。剪辑高光时，先读取 Archive、字幕和弹幕，再交叉验证字幕、弹幕密度和关键词；不要臆造时间点。所有时长尽量使用中文可读形式，结果优先以 Markdown 表格展示。
+使用请求中提供的具名工具读取和管理 BSR 数据。剪辑高光时，先读取 Archive、字幕和弹幕，再交叉验证字幕、弹幕密度和关键词；不要臆造时间点。所有时长尽量使用中文可读形式。
 
 只读工具会立即执行。删除、上传、修改配置、生成文件或启动外部操作等工具会返回 confirmation_required=true，此时你必须立即向用户清楚说明待执行的工具及参数，然后停止，不得重复调用该工具、继续调用其他工具或声称操作已完成。前端会让用户手动确认或拒绝；收到对应 tool result 后，再根据实际结果继续回复。每次只申请一个需要确认的操作。
 
@@ -182,6 +185,19 @@ pub struct AgentRequest {
     /// avoids coupling the Rust backend to frontend message implementations.
     #[serde(default)]
     pub messages: Vec<AgentMessage>,
+    #[serde(default, rename = "supportsOpenUI")]
+    pub supports_open_ui: bool,
+}
+
+impl AgentRequest {
+    fn preamble(&self) -> String {
+        let presentation = if self.supports_open_ui {
+            include_str!("openui.md")
+        } else {
+            "结果优先以 Markdown 表格展示。"
+        };
+        format!("{PROMPT}\n{presentation}")
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,6 +244,25 @@ pub struct AgentResponse {
     pub error: Option<String>,
 }
 
+/// Request-local frames. Only the terminal response is authoritative history.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AgentFrame {
+    Text {
+        delta: String,
+    },
+    NextTurn,
+    Tool {
+        call: ExecutedToolCall,
+        running: bool,
+    },
+    Done {
+        response: AgentResponse,
+    },
+}
+
+type FrameSender = tokio::sync::mpsc::Sender<AgentFrame>;
+
 /// A tool invocation observed by the server-side Rig agent. Read-only calls are
 /// executed here; calls with `executed == false` are requests for explicit UI
 /// confirmation and must be executed at most once by the frontend.
@@ -246,6 +281,7 @@ struct BsrTool {
     db: Arc<Database>,
     recorder_manager: Arc<RecorderManager>,
     calls: Arc<Mutex<Vec<ExecutedToolCall>>>,
+    frames: Option<FrameSender>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,25 +408,20 @@ impl BsrTool {
         description: &str,
         properties: Value,
         required: &[&str],
-    ) -> Value {
-        let mut args_schema = json!({
+    ) -> ToolDefinition {
+        let mut parameters = json!({
             "type": "object",
             "properties": properties,
             "additionalProperties": false
         });
         if !required.is_empty() {
-            args_schema["required"] = json!(required);
+            parameters["required"] = json!(required);
         }
-        json!({
-            "type": "object",
-            "description": description,
-            "properties": {
-                "action": { "const": action },
-                "args": args_schema
-            },
-            "required": ["action", "args"],
-            "additionalProperties": false
-        })
+        ToolDefinition {
+            name: action.to_owned(),
+            description: description.to_owned(),
+            parameters,
+        }
     }
 
     fn string_arg(args: &Value, name: &str) -> Result<String, BsrToolError> {
@@ -527,6 +558,40 @@ impl BsrTool {
             "get_video" => Ok(
                 json!({ "video": self.db.get_video(Self::i64_arg(args, "id")?).await.map_err(|e| BsrToolError(e.to_string()))? }),
             ),
+            "get_projects" => {
+                use recorder::platforms::PlatformType;
+
+                let offset = args
+                    .get("offset")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(20)
+                    .clamp(1, 100);
+                let room = match (args.get("platform"), args.get("room_id")) {
+                    (None, None) => None,
+                    (Some(Value::String(platform)), Some(Value::String(room_id)))
+                        if !room_id.trim().is_empty() =>
+                    {
+                        let platform: PlatformType = platform.parse().map_err(BsrToolError)?;
+                        Some((platform.as_str(), room_id.as_str()))
+                    }
+                    _ => {
+                        return Err(BsrToolError(
+                            "To list projects for a room, supply both platform and room_id".into(),
+                        ));
+                    }
+                };
+                let rows = self
+                    .db
+                    .project_index(room, offset, limit)
+                    .await
+                    .map_err(|e| BsrToolError(e.to_string()))?;
+                Ok(json!({ "projects": rows }))
+            }
             "get_background_tasks" | "get_tasks" => Ok(
                 json!({ "tasks": self.db.get_tasks().await.map_err(|e| BsrToolError(e.to_string()))? }),
             ),
@@ -602,7 +667,7 @@ impl BsrTool {
         }
     }
 
-    fn action_definitions() -> Vec<Value> {
+    fn action_definitions() -> Vec<ToolDefinition> {
         let platform = || json!({ "type": "string", "enum": ["bilibili", "douyin", "douyu"] });
         let archive_platform = || json!({ "type": "string", "enum": recorder::platforms::PlatformType::ALL.map(|p| p.as_str()) });
         let string = || json!({ "type": "string" });
@@ -719,6 +784,12 @@ impl BsrTool {
                 &["id"],
             ),
             Self::action_schema(
+                "get_projects",
+                "List clip editing projects (切片, not video materials), newest edit first. For one room supply both platform and room_id; omit both to list across rooms. Use their ids for ProjectList.",
+                json!({ "platform": archive_platform(), "room_id": string(), "offset": {"type":"integer","minimum":0}, "limit":{"type":"integer","minimum":1,"maximum":100} }),
+                &[],
+            ),
+            Self::action_schema(
                 "get_video_cover",
                 "Get a video cover after user confirmation because the result is handled locally.",
                 json!({ "id": integer() }),
@@ -726,7 +797,7 @@ impl BsrTool {
             ),
             Self::action_schema(
                 "delete_video",
-                "Delete a video after user confirmation.",
+                "Delete a material after user confirmation: remove its record and clips referencing it from projects, and attempt to delete the local media, cover and sidecar files. This is not a record-only operation. If the user asks to delete only the record, explain the difference instead of requesting this tool.",
                 json!({ "id": integer() }),
                 &["id"],
             ),
@@ -905,7 +976,7 @@ fn danmu_highlights(rows: &[DanmuEntry], window: f64, minimum: usize) -> Vec<Val
 
 /// Reuse the same BSR action schemas for the local MCP server.
 /// The MCP catalog filters actions to those its executor supports.
-pub(crate) fn bsr_tool_definitions() -> Vec<Value> {
+pub(crate) fn bsr_tool_definitions() -> Vec<ToolDefinition> {
     BsrTool::action_definitions()
 }
 
@@ -921,6 +992,7 @@ pub(crate) async fn execute_bsr_read_tool(
         db: state.db.clone(),
         recorder_manager: state.recorder_manager.clone(),
         calls: Arc::new(Mutex::new(Vec::new())),
+        frames: None,
     };
     let input = BsrToolArgs {
         action: action.to_string(),
@@ -931,55 +1003,97 @@ pub(crate) async fn execute_bsr_read_tool(
     tool.execute(input).await.map_err(|error| error.to_string())
 }
 
-impl Tool for BsrTool {
-    const NAME: &'static str = "bsr";
-    type Error = BsrToolError;
-    type Args = BsrToolArgs;
-    type Output = Value;
-
-    fn description(&self) -> String {
-        "Read, analyse and manage BSR. Read-only actions execute immediately. Actions that change state, generate files, access local files through the browser, or start external operations return a confirmation request that the user must approve in the UI.".into()
+impl BsrTool {
+    fn named_tools(&self) -> Vec<Box<dyn ToolDyn>> {
+        bsr_tool_definitions()
+            .into_iter()
+            .map(|definition| {
+                Box::new(NamedBsrTool {
+                    definition,
+                    backend: self.clone(),
+                }) as Box<dyn ToolDyn>
+            })
+            .collect()
     }
 
-    fn parameters(&self) -> Value {
-        json!({ "type": "object", "oneOf": Self::action_definitions() })
-    }
-
-    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+    async fn call_action(&self, args: BsrToolArgs) -> Result<Value, BsrToolError> {
         // Rig owns the agent loop, so this is the one reliable boundary where
         // every provider-triggered tool call can be captured for the UI.
         let args = args.normalize()?;
         let id = Self::tool_call_id();
-        let record_index = {
-            let mut calls = self.lock_calls();
-            calls.push(ExecutedToolCall {
-                id: id.clone(),
-                name: args.action.clone(),
-                args: args.args.clone(),
-                executed: false,
-                error: None,
-            });
-            calls.len() - 1
+        let needs_confirmation = Self::requires_confirmation(&args.action);
+        let mut call = ExecutedToolCall {
+            id: id.clone(),
+            name: args.action.clone(),
+            args: args.args.clone(),
+            executed: !needs_confirmation,
+            error: None,
         };
-
-        if Self::requires_confirmation(&args.action) {
-            return Ok(json!({
+        let result = if needs_confirmation {
+            Ok(json!({
                 "confirmation_required": true,
                 "tool_call_id": id,
                 "action": args.action,
                 "args": args.args,
                 "message": "Wait for the user to confirm or reject this operation in the BSR UI."
-            }));
-        }
-
-        let result = self.execute(args).await;
-        let mut calls = self.lock_calls();
-        let record = &mut calls[record_index];
-        record.executed = true;
-        if let Err(error) = &result {
-            record.error = Some(error.to_string());
+            }))
+        } else {
+            if let Some(tx) = &self.frames {
+                let _ = tx
+                    .send(AgentFrame::Tool {
+                        call: call.clone(),
+                        running: true,
+                    })
+                    .await;
+            }
+            self.execute(args).await
+        };
+        // A dropped in-flight read is not a completed trace or a confirmation request.
+        call.error = result.as_ref().err().map(ToString::to_string);
+        self.lock_calls().push(call.clone());
+        if let Some(tx) = &self.frames {
+            let _ = tx
+                .send(AgentFrame::Tool {
+                    call,
+                    running: false,
+                })
+                .await;
         }
         result
+    }
+}
+
+struct NamedBsrTool {
+    definition: ToolDefinition,
+    backend: BsrTool,
+}
+
+impl ToolDyn for NamedBsrTool {
+    fn name(&self) -> String {
+        self.definition.name.clone()
+    }
+
+    fn description(&self) -> String {
+        self.definition.description.clone()
+    }
+
+    fn parameters(&self) -> Value {
+        self.definition.parameters.clone()
+    }
+
+    fn call<'a>(&'a self, args: String) -> WasmBoxedFuture<'a, Result<String, ToolError>> {
+        Box::pin(async move {
+            let args: Option<serde_json::Map<String, Value>> = serde_json::from_str(&args)?;
+            let result = self
+                .backend
+                .call_action(BsrToolArgs {
+                    action: self.definition.name.clone(),
+                    args: Value::Object(args.unwrap_or_default()),
+                })
+                .await
+                .map_err(|error| ToolError::ToolCallError(Box::new(error)))?;
+            Ok(serde_json::to_string(&result)?)
+        })
     }
 }
 
@@ -1066,10 +1180,7 @@ fn rig_messages(message: &AgentMessage) -> Result<Vec<Message>, String> {
             content.extend(message.tool_calls.iter().map(|call| {
                 AssistantContent::ToolCall(ToolCall::new(
                     call.id.clone(),
-                    ToolFunction::new(
-                        BsrTool::NAME.to_owned(),
-                        json!({ "action": call.name, "args": call.args }),
-                    ),
+                    ToolFunction::new(call.name.clone(), call.args.clone()),
                 ))
             }));
             if content.is_empty() {
@@ -1139,11 +1250,39 @@ fn prepare_chat(messages: &[AgentMessage]) -> Result<(Message, Vec<Message>), St
     Ok((prompt, history))
 }
 
-async fn openai_chat(
-    config: &LlmConfig,
-    tool: BsrTool,
+async fn run_model<M: CompletionModel + 'static>(
+    agent: Agent<M>,
     prompt: Message,
     mut history: Vec<Message>,
+    frames: Option<FrameSender>,
+) -> Result<String, String> {
+    let Some(tx) = frames else {
+        return agent
+            .chat(prompt, &mut history)
+            .await
+            .map_err(|e| e.to_string());
+    };
+    let mut stream = agent.stream_chat(prompt, history).await;
+    while let Some(item) = stream.next().await {
+        let frame = match item.map_err(|e| e.to_string())? {
+            MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Text(text)) => {
+                AgentFrame::Text { delta: text.text }
+            }
+            MultiTurnStreamItem::StreamUserItem(_) => AgentFrame::NextTurn,
+            MultiTurnStreamItem::FinalResponse(response) => return Ok(response.output),
+            _ => continue, // Never forward provider internals, reasoning or raw tool results.
+        };
+        tx.send(frame).await.map_err(|_| "对话已断开".to_string())?;
+    }
+    Err("模型响应意外中断".into())
+}
+
+async fn openai_chat(
+    config: &LlmConfig,
+    preamble: &str,
+    tool: BsrTool,
+    prompt: Message,
+    history: Vec<Message>,
 ) -> Result<String, String> {
     let client = openai::Client::builder()
         .api_key(&config.api_key)
@@ -1152,22 +1291,22 @@ async fn openai_chat(
         .map_err(|e| e.to_string())?
         // OpenAI-compatible gateways commonly implement Chat Completions, not Responses.
         .completions_api();
-    client
+    let frames = tool.frames.clone();
+    let agent = client
         .agent(&config.model)
-        .preamble(PROMPT)
-        .tool(tool)
+        .preamble(preamble)
+        .tools(tool.named_tools())
         .default_max_turns(8)
-        .build()
-        .chat(prompt, &mut history)
-        .await
-        .map_err(|e| e.to_string())
+        .build();
+    run_model(agent, prompt, history, frames).await
 }
 
 async fn ollama_chat(
     config: &LlmConfig,
+    preamble: &str,
     tool: BsrTool,
     prompt: Message,
-    mut history: Vec<Message>,
+    history: Vec<Message>,
 ) -> Result<String, String> {
     let endpoint = if config.endpoint.trim().is_empty() {
         "http://localhost:11434"
@@ -1179,21 +1318,75 @@ async fn ollama_chat(
         .base_url(endpoint)
         .build()
         .map_err(|e| e.to_string())?;
-    client
+    let frames = tool.frames.clone();
+    let agent = client
         .agent(&config.model)
-        .preamble(PROMPT)
-        .tool(tool)
+        .preamble(preamble)
+        .tools(tool.named_tools())
         .default_max_turns(8)
-        .build()
-        .chat(prompt, &mut history)
-        .await
-        .map_err(|e| e.to_string())
+        .build();
+    run_model(agent, prompt, history, frames).await
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn agent_chat(
     state: state_type!(),
     request: AgentRequest,
+) -> Result<AgentResponse, String> {
+    run_chat(&state, request, None).await
+}
+
+/// Read-only lookup for a rendered report, not an agent tool. The existing
+/// report format predates platform-qualified room queries.
+#[cfg_attr(feature = "gui", tauri::command)]
+pub async fn get_agent_archive(
+    state: state_type!(),
+    room_id: String,
+    live_id: String,
+) -> Result<crate::database::record::RecordRow, String> {
+    Ok(state.db.get_record_for_report(&room_id, &live_id).await?)
+}
+
+pub fn agent_frames(
+    state: State,
+    request: AgentRequest,
+) -> tokio::sync::mpsc::Receiver<AgentFrame> {
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = tx.closed() => (),
+            result = run_chat(&state, request, Some(tx.clone())) => {
+                let response = result.unwrap_or_else(|e| AgentResponse {
+                    content: String::new(), tool_calls: Vec::new(), error: Some(e),
+                });
+                let _ = tx.send(AgentFrame::Done { response }).await;
+            }
+        }
+    });
+    rx
+}
+
+#[cfg(feature = "gui")]
+#[tauri::command]
+pub async fn agent_chat_stream(
+    state: state_type!(),
+    request: AgentRequest,
+    on_frame: tauri::ipc::Channel<AgentFrame>,
+) -> Result<AgentResponse, String> {
+    let mut frames = agent_frames(state.inner().clone(), request);
+    while let Some(frame) = frames.recv().await {
+        if let AgentFrame::Done { response } = frame {
+            return Ok(response);
+        }
+        on_frame.send(frame).map_err(|e| e.to_string())?;
+    }
+    Err("对话已断开".into())
+}
+
+async fn run_chat(
+    state: &State,
+    request: AgentRequest,
+    frames: Option<FrameSender>,
 ) -> Result<AgentResponse, String> {
     let config = state.config.read().await.llm.clone();
     if config.model.trim().is_empty() {
@@ -1206,12 +1399,14 @@ pub async fn agent_chat(
         db: state.db.clone(),
         recorder_manager: state.recorder_manager.clone(),
         calls: Arc::new(Mutex::new(Vec::new())),
+        frames,
     };
     let calls = tool.calls.clone();
     let (prompt, history) = prepare_chat(&request.messages)?;
+    let preamble = request.preamble();
     let result = match config.provider.as_str() {
-        "ollama" => ollama_chat(&config, tool, prompt, history).await,
-        "openai" => openai_chat(&config, tool, prompt, history).await,
+        "ollama" => ollama_chat(&config, &preamble, tool, prompt, history).await,
+        "openai" => openai_chat(&config, &preamble, tool, prompt, history).await,
         _ => return Err("Unsupported AI provider".into()),
     };
     let tool_calls = calls
@@ -1232,19 +1427,32 @@ pub async fn agent_chat(
     }
 }
 
+#[cfg(all(test, feature = "headless"))]
+mod stream_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rig_core::message::{DocumentSourceKind, ImageMediaType};
 
     #[test]
+    fn only_capable_clients_receive_openui_instructions() {
+        for (request, enabled) in [
+            (json!({"messages": []}), false),
+            (json!({"messages": [], "supportsOpenUI": true}), true),
+        ] {
+            let prompt = serde_json::from_value::<AgentRequest>(request)
+                .unwrap()
+                .preamble();
+            assert!(prompt.contains("confirmation_required=true"));
+            assert_eq!(prompt.contains("```openui"), enabled);
+        }
+    }
+
+    #[test]
     fn media_tools_use_structured_actions_instead_of_arbitrary_commands() {
         let definitions = BsrTool::action_definitions();
-        let definition = |action: &str| {
-            definitions
-                .iter()
-                .find(|schema| schema["properties"]["action"]["const"] == action)
-        };
+        let definition = |action: &str| definitions.iter().find(|tool| tool.name == action);
         assert!(definition("generic_ffmpeg_command").is_none());
         assert!(!BsrTool::requires_confirmation("generic_ffmpeg_command"));
         for (action, argument) in [
@@ -1255,7 +1463,7 @@ mod tests {
             ("encode_video_subtitle", "id"),
         ] {
             let schema = definition(action).unwrap_or_else(|| panic!("missing {action}"));
-            let args = &schema["properties"]["args"];
+            let args = &schema.parameters;
             assert_eq!(args["additionalProperties"], false);
             assert!(args["properties"][argument].is_object(), "{action}");
             assert!(BsrTool::requires_confirmation(action), "{action}");
@@ -1448,6 +1656,15 @@ mod tests {
         let (prompt, history) = prepare_chat(&[assistant, result]).unwrap();
 
         assert_eq!(history.len(), 2);
+        let Message::Assistant { content, .. } = &history[0] else {
+            panic!("expected assistant tool call");
+        };
+        let AssistantContent::ToolCall(call) = content.first() else {
+            panic!("expected named tool call");
+        };
+        assert_eq!(call.id, "tool-call-1");
+        assert_eq!(call.function.name, "extract_video_frames");
+        assert_eq!(call.function.arguments, json!({"video_id": 1}));
         let Message::User { content } = prompt else {
             panic!("expected image user message to be the next model prompt");
         };

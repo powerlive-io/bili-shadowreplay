@@ -1390,6 +1390,7 @@ fn setup_invoke_handlers(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         crate::handlers::video::get_file_size,
         crate::handlers::video::get_import_progress,
         crate::handlers::project::get_projects,
+        crate::handlers::project::get_media_list_item,
         crate::handlers::project::get_project,
         crate::handlers::project::create_project,
         crate::handlers::project::update_project_info,
@@ -1445,6 +1446,8 @@ fn setup_invoke_handlers(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         crate::handlers::video_editing::merge_videos,
         crate::handlers::video_editing::extract_video_audio,
         crate::agent::agent_chat,
+        crate::agent::agent_chat_stream,
+        crate::agent::get_agent_archive,
     ])
 }
 

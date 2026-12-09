@@ -1,4 +1,4 @@
-import { invoke } from "../invoker";
+import { streamAgentChat, type AgentProgress } from "./stream";
 import { protocolPartsFromAttachments } from "./attachments";
 import {
   isAssistantMessage,
@@ -7,12 +7,6 @@ import {
   type AssistantMessage,
   type ChatMessage,
 } from "./messages";
-
-interface AgentChatResponse {
-  content: string;
-  toolCalls?: unknown;
-  error?: string | null;
-}
 
 function contentText(message: ChatMessage): string {
   return typeof message.content === "string"
@@ -27,6 +21,7 @@ function contentText(message: ChatMessage): string {
  */
 export async function agentChat(
   conversation: ChatMessage[],
+  onProgress: (frame: AgentProgress) => void,
 ): Promise<AssistantMessage> {
   const toolResultIds = new Set(
     conversation.filter(isToolMessage).map((message) => message.toolCallId),
@@ -77,11 +72,7 @@ export async function agentChat(
       };
     });
 
-  const response = await invoke<AgentChatResponse>("agent_chat", {
-    request: {
-      messages,
-    },
-  });
+  const response = await streamAgentChat({ messages, supportsOpenUI: true }, onProgress);
 
   return {
     kind: "assistant",

@@ -12,8 +12,10 @@ const stub = () => {};
 const dependencies = {
   "../agent/messages": await loadLibModule("agent/messages"),
   "../safe-markdown": await loadLibModule("safe-markdown", ["dompurify", "marked"]),
-  "./CopyMarkdownButton.svelte": { default: stub },
-  "lucide-svelte": { Bot: stub, Check: stub, X: stub, AlertTriangle: stub },
+  "./ChatMessageFooter.svelte": { default: stub },
+  "./AgentToolTrace.svelte": { default: stub },
+  "./AgentApproval.svelte": { default: stub },
+  "lucide-svelte": { AlertTriangle: stub },
 };
 const source = await readFile(new URL("../../src/lib/components/AIMessage.svelte", import.meta.url), "utf8");
 const component = new vm.SourceTextModule(compile(source, { generate: "server" }).js.code);

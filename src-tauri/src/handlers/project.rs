@@ -208,22 +208,96 @@ fn validate_timeline(
 
 fn project_view(project: ProjectRow, materials: &HashMap<i64, VideoRow>) -> ProjectView {
     let timeline = Timeline::parse(&project.timeline).unwrap_or_default();
-    let display_cover = if project.cover.is_empty() {
-        timeline
-            .clips
-            .first()
-            .and_then(|clip| materials.get(&clip.material_id))
-            .map(|material| material.cover.clone())
-            .unwrap_or_default()
-    } else {
-        project.cover.clone()
-    };
+    let first = timeline
+        .clips
+        .first()
+        .and_then(|clip| materials.get(&clip.material_id));
+    let display_cover = project_cover(&project, first);
     ProjectView {
         needs_render: true,
         duration: timeline.duration(),
         clip_count: timeline.clips.len(),
         display_cover,
         project,
+    }
+}
+
+fn project_cover(project: &ProjectRow, first: Option<&VideoRow>) -> String {
+    if project.cover.is_empty() {
+        first
+            .map(|material| material.cover.clone())
+            .unwrap_or_default()
+    } else {
+        project.cover.clone()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Material,
+    Project,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum MediaListItem {
+    Material {
+        id: i64,
+        title: String,
+        duration: f64,
+        cover: String,
+        room_id: String,
+        size: i64,
+    },
+    Project {
+        id: i64,
+        title: String,
+        duration: f64,
+        cover: String,
+        updated_at: String,
+        clip_count: usize,
+    },
+}
+
+/// Catalog-only counterpart to opening an editor: never probe files, update
+/// durations, or send the project's timeline and upload profile to chat.
+#[cfg_attr(feature = "gui", tauri::command)]
+pub async fn get_media_list_item(
+    state: state_type!(),
+    kind: MediaKind,
+    id: i64,
+) -> Result<MediaListItem, String> {
+    match kind {
+        MediaKind::Material => {
+            let row = state.db.get_video(id).await?;
+            Ok(MediaListItem::Material {
+                id,
+                duration: material_duration(&row),
+                title: row.title,
+                cover: row.cover,
+                room_id: row.room_id,
+                size: row.size,
+            })
+        }
+        MediaKind::Project => {
+            let row = state.db.get_project(id).await?;
+            let timeline = Timeline::parse(&row.timeline).unwrap_or_default();
+            let first = match timeline.clips.first() {
+                Some(clip) if row.cover.is_empty() => {
+                    state.db.get_video(clip.material_id).await.ok()
+                }
+                _ => None,
+            };
+            Ok(MediaListItem::Project {
+                id,
+                duration: timeline.duration(),
+                clip_count: timeline.clips.len(),
+                cover: project_cover(&row, first.as_ref()),
+                title: row.title,
+                updated_at: row.updated_at,
+            })
+        }
     }
 }
 

@@ -38,6 +38,10 @@
     --c-danger-fg: 200 35 56;
     --c-scrollbar: 203 210 220;
     --c-scrollbar-hover: 160 170 185;
+    /* Chat messages are set directly on the page, so this surface is quieter
+       than the app canvas and the user's message carries the tint instead. */
+    --c-chat-canvas: 255 255 255;
+    --c-chat-bubble: 241 244 248;
   }
 
   .dark {
@@ -69,6 +73,8 @@
     --c-danger-fg: 255 133 145;
     --c-scrollbar: 52 64 82;
     --c-scrollbar-hover: 74 90 112;
+    --c-chat-canvas: 14 18 25;
+    --c-chat-bubble: 41 51 65;
   }
 
   html,

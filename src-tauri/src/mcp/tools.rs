@@ -168,24 +168,22 @@ pub(super) fn definitions(readonly: bool) -> Vec<Value> {
     let shared = agent::bsr_tool_definitions();
     let clip_range_params = shared
         .iter()
-        .find(|schema| schema["properties"]["action"]["const"] == "clip_range")
-        .map(|schema| schema["properties"]["args"]["properties"]["clip_range_params"].clone())
+        .find(|tool| tool.name == "clip_range")
+        .map(|tool| tool.parameters["properties"]["clip_range_params"].clone())
         .unwrap_or_default();
     let own = workflow::definitions(clip_range_params);
     let own_names: Vec<&str> = own.iter().map(|(name, _, _)| *name).collect();
     shared
         .into_iter()
-        .filter_map(|schema| {
-            let name = schema["properties"]["action"]["const"].as_str()?.to_string();
+        .filter_map(|tool| {
+            let name = tool.name;
             // Tools defined for MCP replace the assistant's of the same name.
             if own_names.contains(&name.as_str()) {
                 return None;
             }
             // Confirmation is provided by external clients. The in-app
             // assistant retains its own, separate confirmation behavior.
-            let mut description = schema["description"]
-                .as_str()
-                .unwrap_or_default()
+            let mut description = tool.description
                 .replace(" after user confirmation because the result is handled locally", "")
                 .replace(" after user confirmation", "");
             match name.as_str() {
@@ -195,7 +193,7 @@ pub(super) fn definitions(readonly: bool) -> Vec<Value> {
                 "generate_archive_subtitle" => description = "Recognize and save an archive's subtitles, overwriting existing ones, in the background. Returns a task_id; read them with get_archive_subtitle once get_task reports success.".into(),
                 _ => {}
             }
-            Some((name, description, schema["properties"]["args"].clone()))
+            Some((name, description, tool.parameters))
         })
         .chain(
             own.into_iter()
@@ -1147,10 +1145,10 @@ mod tests {
         let assistant = agent::bsr_tool_definitions();
         let recorder = assistant
             .iter()
-            .find(|schema| schema["properties"]["action"]["const"] == "add_recorder")
+            .find(|tool| tool.name == "add_recorder")
             .unwrap();
         assert_eq!(
-            recorder["properties"]["args"]["properties"]["platform"]["enum"],
+            recorder.parameters["properties"]["platform"]["enum"],
             json!(["bilibili", "douyin", "douyu"])
         );
     }
@@ -1170,13 +1168,11 @@ mod tests {
         let assistant = agent::bsr_tool_definitions();
         let clip = assistant
             .iter()
-            .find(|schema| schema["properties"]["action"]["const"] == "clip_range")
+            .find(|tool| tool.name == "clip_range")
             .unwrap();
-        assert!(clip["properties"]["args"]["properties"]
-            .get("reason")
-            .is_some());
+        assert!(clip.parameters["properties"].get("reason").is_some());
         assert_eq!(
-            clip["properties"]["args"]["required"],
+            clip.parameters["required"],
             json!(["reason", "clip_range_params"])
         );
     }

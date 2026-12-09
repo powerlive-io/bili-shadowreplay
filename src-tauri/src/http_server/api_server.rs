@@ -38,10 +38,10 @@ use crate::{
         message::{delete_message, get_messages, read_message},
         project::{
             create_project, delete_project, export_project, generate_materials, get_material_danmu,
-            get_material_peaks, get_material_usage, get_project, get_project_frame_rate,
-            get_projects, update_project_info, update_project_output_settings,
-            update_project_timeline, ExportStarted, GeneratedMaterials, OverlayImage, ProjectBrief,
-            ProjectView,
+            get_material_peaks, get_material_usage, get_media_list_item, get_project,
+            get_project_frame_rate, get_projects, update_project_info,
+            update_project_output_settings, update_project_timeline, ExportStarted,
+            GeneratedMaterials, MediaKind, MediaListItem, OverlayImage, ProjectBrief, ProjectView,
         },
         recorder::{
             add_recorder, delete_archive, delete_archives, export_danmu, fetch_hls,
@@ -1004,6 +1004,45 @@ async fn handler_agent_chat(
     )))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentArchiveRequest {
+    room_id: String,
+    live_id: String,
+}
+
+async fn handler_agent_archive(
+    axum::extract::State(state): axum::extract::State<State>,
+    Json(request): Json<AgentArchiveRequest>,
+) -> Result<Json<ApiResponse<RecordRow>>, ApiError> {
+    Ok(Json(ApiResponse::success(
+        crate::agent::get_agent_archive(state, request.room_id, request.live_id).await?,
+    )))
+}
+
+async fn handler_agent_chat_stream(
+    axum::extract::State(state): axum::extract::State<State>,
+    Json(request): Json<AgentRequest>,
+) -> impl IntoResponse {
+    let frames = crate::agent::agent_frames(state, request);
+    let lines = futures::stream::unfold(frames, |mut frames| async move {
+        let frame = frames.recv().await?;
+        let line = serde_json::to_vec(&frame).map(|mut bytes| {
+            bytes.push(b'\n');
+            bytes
+        });
+        Some((line, frames))
+    });
+    (
+        [
+            ("content-type", "application/x-ndjson"),
+            ("cache-control", "no-store"),
+            ("x-accel-buffering", "no"),
+        ],
+        axum::body::Body::from_stream(lines),
+    )
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GenerateArchiveSubtitleRequest {
@@ -1287,6 +1326,21 @@ async fn handler_update_video_cover(
 #[serde(rename_all = "camelCase")]
 struct IdRequest {
     id: i64,
+}
+
+#[derive(Deserialize)]
+struct MediaListRequest {
+    kind: MediaKind,
+    id: i64,
+}
+
+async fn handler_media_list_item(
+    state: axum::extract::State<State>,
+    Json(param): Json<MediaListRequest>,
+) -> Result<Json<ApiResponse<MediaListItem>>, ApiError> {
+    Ok(Json(ApiResponse::success(
+        get_media_list_item(state.0, param.kind, param.id).await?,
+    )))
 }
 
 async fn handler_get_projects(
@@ -3112,6 +3166,7 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
         .route("/api/get_video_cover", post(handler_get_video_cover))
         .route("/api/get_all_videos", post(handler_get_all_videos))
         .route("/api/get_projects", post(handler_get_projects))
+        .route("/api/get_media_list_item", post(handler_media_list_item))
         .route("/api/get_project", post(handler_get_project))
         .route("/api/get_uploads", post(handler_get_uploads))
         .route("/api/get_upload", post(handler_get_upload))
@@ -3146,6 +3201,8 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
         .route("/api/list_folder", post(handler_list_folder))
         .route("/api/upload_file", post(handler_upload_file))
         .route("/api/agent_chat", post(handler_agent_chat))
+        .route("/api/agent_chat_stream", post(handler_agent_chat_stream))
+        .route("/api/get_agent_archive", post(handler_agent_archive))
         .route("/api/image/:video_id", get(handler_image_base64))
         .route("/hls/*uri", get(handler_hls));
 
@@ -3202,6 +3259,159 @@ mod headless_http_tests {
             request = request.header(header::ORIGIN, origin);
         }
         request.body(Body::from("{}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn saved_agent_report_resolves_recording_without_guessing_platform() {
+        use recorder::platforms::PlatformType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::state::test_state(dir.path()).await;
+        state.readonly = true;
+        state
+            .db
+            .add_record(
+                PlatformType::Douyin,
+                "session",
+                "live-123",
+                "42",
+                "Replay",
+                None,
+            )
+            .await
+            .unwrap();
+        let api = api_router(state, ApiAccess::for_test(&[])).await;
+        let request_for_room = |room| {
+            let mut req = request(
+                Method::POST,
+                "/api/get_agent_archive",
+                "localhost:3000",
+                None,
+            );
+            *req.body_mut() =
+                Body::from(serde_json::json!({"roomId":room,"liveId":"live-123"}).to_string());
+            req
+        };
+        let response = api.clone().oneshot(request_for_room("42")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(decoded["data"]["platform"], "douyin");
+        assert_eq!(decoded["data"]["title"], "Replay");
+        let wrong_room = api.oneshot(request_for_room("other")).await.unwrap();
+        let body = axum::body::to_bytes(wrong_room.into_body(), 4096)
+            .await
+            .unwrap();
+        let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(decoded["code"], 1);
+        assert!(decoded["data"].is_null());
+    }
+
+    #[tokio::test]
+    async fn media_list_cards_and_project_discovery_are_readonly_catalog_views() {
+        use crate::database::project::ProjectRow;
+        use serde_json::{json, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::state::test_state(dir.path()).await;
+        state.readonly = true;
+        let video: VideoRow = serde_json::from_value(json!({
+            "id": 0, "file": "absent.mp4", "room_id":"42", "cover":"first.jpg", "note":"",
+            "length": 60, "duration":0, "size":1024, "status":0, "bvid":"", "title":"素材",
+            "desc":"", "tags":"", "area":0, "created_at":"2026-12-01", "platform":"bilibili"
+        }))
+        .unwrap();
+        let video = state.db.add_video(&video).await.unwrap();
+        let project = state
+            .db
+            .add_project(&ProjectRow {
+                id: 0,
+                room_id: "42".into(),
+                platform: "bilibili".into(),
+                title: "切片".into(),
+                note: "".into(),
+                cover: "".into(),
+                timeline: crate::project::Timeline::from_materials(&[(video.id, 30.0)]).to_json(),
+                profile: "private upload data".into(),
+                status: 0,
+                bvid: "".into(),
+                created_at: "2026-12-01".into(),
+                updated_at: "2026-12-02".into(),
+            })
+            .await
+            .unwrap();
+        let other_platform = state
+            .db
+            .add_project(&ProjectRow {
+                platform: "douyu".into(),
+                title: "其他平台的同号直播间".into(),
+                updated_at: "2026-12-03".into(),
+                ..project.clone()
+            })
+            .await
+            .unwrap();
+        let filtered = crate::agent::execute_bsr_read_tool(
+            &state,
+            "get_projects",
+            json!({"platform":"bilibili","room_id":"42","limit":1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            filtered["projects"],
+            json!([{"id":project.id,"platform":"bilibili","room_id":"42","title":"切片","note":"","updated_at":"2026-12-02"}])
+        );
+        let all = crate::agent::execute_bsr_read_tool(&state, "get_projects", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(all["projects"][0]["id"], other_platform.id);
+        assert_eq!(all["projects"][0]["platform"], "douyu");
+        assert_eq!(all["projects"][1]["id"], project.id);
+        let next = crate::agent::execute_bsr_read_tool(
+            &state,
+            "get_projects",
+            json!({"platform":"bilibili","room_id":"42","offset":1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next["projects"], json!([]));
+        for args in [
+            json!({"room_id":"42"}),
+            json!({"platform":"bilibili"}),
+            json!({"platform":"bilibili","room_id":""}),
+        ] {
+            let error = crate::agent::execute_bsr_read_tool(&state, "get_projects", args)
+                .await
+                .unwrap_err();
+            assert!(error.contains("both platform and room_id"));
+        }
+
+        let api = api_router(state.clone(), ApiAccess::for_test(&[])).await;
+        for (kind, id, duration) in [("material", video.id, 60.0), ("project", project.id, 30.0)] {
+            let mut req = request(
+                Method::POST,
+                "/api/get_media_list_item",
+                "localhost:3000",
+                None,
+            );
+            *req.body_mut() = Body::from(json!({"kind":kind,"id":id}).to_string());
+            let resp = api.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let decoded: Value = serde_json::from_slice(&body).unwrap();
+            let card = &decoded["data"];
+            assert_eq!(card["kind"], kind);
+            assert_eq!(card["cover"], "first.jpg");
+            assert_eq!(card["duration"], duration);
+            assert!(
+                card.get("timeline").is_none()
+                    && card.get("profile").is_none()
+                    && card.get("file").is_none()
+            );
+        }
+        assert_eq!(state.db.get_video(video.id).await.unwrap().duration, 0.0);
     }
 
     #[tokio::test]

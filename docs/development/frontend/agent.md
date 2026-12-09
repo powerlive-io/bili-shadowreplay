@@ -13,7 +13,30 @@ Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` �
 
 [AI 工具调用：Rust 只读查询与前端确认分支](https://bsr.powerlive.io/diagrams/agent-tools.html)
 
-每次请求会携带前端当前保存的完整对话记录。用户、助手和工具消息会转换为 Rig 的真实角色消息，而不是拼接成单个文本提示。Rust Agent 在单次 command 内完成模型调用和只读工具循环，并将最终文本、工具调用轨迹及错误状态一起返回。
+每次请求携带完整对话记录，用户、助手和工具消息分别转换为 Rig 的对应角色。桌面使用请求专属的 Tauri IPC Channel，Web 使用 `POST /api/agent_chat_stream` 的 NDJSON 响应体，不通过公共事件广播对话。`text` 是模型正文增量，`tool` 更新同一 ID 的工具状态，`nextTurn` 清空上一轮临时正文。桌面 command 的返回值和 Web 的 `done.response` 是最终结果。旧客户端仍可使用非流式 `agent_chat`。
+
+### OpenUI 分析结果
+
+桌面和 Web 聊天界面在请求中发送 `supportsOpenUI: true`。Rust 为 OpenAI 和 Ollama 附加同一份展示约定（`src-tauri/src/agent/openui.md`）；不声明此能力的客户端继续收到 Markdown 格式提示。
+
+例如，问小轴「按时长列出最近三场录播」或「根据字幕和弹幕，按录播时间列出高光片段和依据」。模型可以在 Markdown 段落之间插入完整的 `openui` 代码块：`Report` 展示标题和结论，`ResultTable` 展示对比表，`Timeline` 展示时间线。报告前后的说明、追问和其他代码块保留原有顺序。模型漏标语言时，以 `root = Report(` 开头的独立无语言代码块也会被识别。
+
+前端按需加载 `@openuidev/svelte-lang`，随正文增量渲染未闭合的报告，不把半成品存入历史。最终无效的程序保留为源码，不影响工具确认。
+
+`ArchivePreview("room_id", "live_id")` 在回复完成后向本地目录查询真实录播，展示标题、封面、时长和日期；封面缺失时保留占位图。只有用户点击才会打开项目已有的录播播放器。存储不可用或记录不存在时不能打开；模型不能指定媒体 URL、文件路径或任意命令。新旧报告都通过只读 `get_agent_archive` 精确匹配房间和录播 ID，再使用目录记录中的平台，不猜测平台，也不放宽按平台查询直播间的接口。
+
+多项结果使用专用列表，每页 3 项，只读取当前页靠近视口的记录：
+
+| 组件 | 输入（由工具返回） | 入口 |
+| --- | --- | --- |
+| `ArchiveList` | `{roomId, liveId}` 数组 | 打开录播播放器 |
+| `MaterialList` | 素材数字 ID 数组 | 预览素材文件 |
+| `ProjectList` | `get_projects` 返回的切片工程数字 ID 数组（按房间查询须同时传 `platform` 和 `room_id`） | 打开剪辑工程 |
+| `RoomList` | `{platform, roomId}` 数组 | 查看录制中的场次，或进入平台直播间（如有） |
+
+素材和工程通过只读 `get_media_list_item` 取封面与摘要，不打开编辑器、不探测媒体文件。`Timeline` 仍使用原来的输入格式，默认每页 4 个时间点；超长说明可在列表内滚动阅读。`ResultTable` 保留给统计和普通比较。
+
+同一报告中连续出现的不同类型资源列表，共用一个分类栏。首次切换到某分类时才挂载它的列表，切回时保留已看的页码；方向键、Home 和 End 也能切换。时间线、表格或另一份同类列表会分开呈现，不会把两段分析重排到一起。长时间线除了逐页翻看，还可以按每页实际的起止时间直接选择时间段；这只浏览报告，不会改变播放器进度。
 
 ## 模型配置
 
@@ -22,27 +45,16 @@ UI 支持以下 Provider：
 - `openai`：使用 OpenAI Chat Completions 兼容接口，需要 endpoint、API Key 和模型名。
 - `ollama`：使用 Ollama 接口；endpoint 为空时默认使用 `http://localhost:11434`。
 
-助手从 BSR 的模型设置中读取配置，并随 `agent_chat` 请求将 API Key 传入 Rust 端。保存模型设置时，密钥会保存在运行 BSR 的机器上，而不只存在于浏览器中。它不会作为工具结果返回；请限制对应用配置文件的访问，不要在共享设备上保存敏感密钥。
+可从助手窗口顶栏的齿轮菜单快速选择模型，或清空当前对话上下文。快速切换仍使用已配置的模型服务，也会更新录播总结共用的模型。桌面端可从服务返回的列表选择，Web 端直接填写模型名称。
 
-前端准备模型配置：
-
-```typescript
-import { agentChat, type AgentConfig } from '$lib/agent/agent';
-
-const config: AgentConfig = {
-  provider: 'openai',
-  baseURL: 'https://api.example.com/v1',
-  apiKey: 'your-api-key',
-  model: 'model-name',
-};
-```
+Rust 从 BSR 已保存的模型设置中读取 Provider、endpoint、API Key 和模型名，`agent_chat` 不需要前端重发密钥。密钥保存在运行 BSR 的机器上，不会作为工具结果返回；请限制对应用配置文件的访问，不要在共享设备上保存敏感密钥。
 
 ## 请求流程
 
 前端直接传入完整消息列表：
 
 ```typescript
-const response = await agentChat(config, messages);
+const response = await agentChat(messages, onProgress);
 // response.content: 最终回答或错误信息
 // response.toolCalls: 已执行的只读调用，以及等待用户确认的调用
 ```
@@ -51,10 +63,7 @@ const response = await agentChat(config, messages);
 
 ```typescript
 interface AgentRequest {
-  provider: 'openai' | 'ollama';
-  endpoint: string;
-  apiKey?: string;
-  model: string;
+  supportsOpenUI?: boolean;
   messages: Array<{
     role: 'user' | 'assistant' | 'tool';
     content: string;
@@ -66,7 +75,7 @@ interface AgentRequest {
 
 ## BSR 工具
 
-Rust Agent 注册一个名为 `bsr` 的工具，通过带类型约束的 `oneOf` schema 选择具体 `action` 和参数。工具覆盖账户、录制器、录播、视频、字幕、弹幕、剪辑、转码和上传等原有能力。
+Rust Agent 将每项能力注册为独立的具名工具。模型直接调用 `get_danmu_record` 等工具，只传该工具自己的参数，不再传 `bsr` 或 `{ action, args }`。内置助手和 MCP 共用基础工具定义，但各自保留执行和审批策略。已有对话保存的就是具体工具名和参数，不需要迁移。
 
 - 账户与录制器：`get_accounts`、`get_recorder_list`、`get_recorder_info`
 - 录播：`get_archives`、`get_archive`、`get_recent_record`、`get_recent_record_all`
@@ -78,7 +87,7 @@ Rust Agent 注册一个名为 `bsr` 的工具，通过带类型约束的 `oneOf`
 
 工具在 Rust 进程内直接访问 `Database` 和 `RecorderManager`。`get_accounts` 返回前会屏蔽 Cookie，避免凭据进入模型上下文。
 
-对于删除、上传、修改录制配置或生成文件等操作，Rust Agent 只返回 `confirmation_required`，不自行执行。前端显示工具名和完整参数，等用户决定。用户确认后，前端执行一次调用，将结果作为带有匹配 `toolCallId` 的 ToolMessage 加入对话，再把完整历史发给 Agent。拒绝也会生成对应的 ToolMessage。只要还有待处理的调用，就不能发送普通消息。
+对于删除、上传、修改录制配置或生成文件等操作，Rust Agent 只返回 `confirmation_required`，不自行执行。查询轨迹在正文前，待确认操作在正文后；确认区由客户端根据实际调用显示操作和目标，展开「完整参数」可核对原始工具名及参数。删除素材并非仅删除记录：还会从切片工程中移除相关片段，并尝试清理本地文件。用户确认后，前端执行一次调用，将结果作为带有匹配 `toolCallId` 的 ToolMessage 加入对话，再把完整历史发给 Agent。拒绝也会生成对应的 ToolMessage。只要还有待处理的调用，就不能发送普通消息。
 
 ## 工具调用轨迹
 
@@ -98,7 +107,7 @@ interface ToolCall {
 
 ## 错误处理
 
-配置错误或不支持的 Provider 会使 Tauri command 直接失败。模型请求失败、工具循环超出轮次等运行期错误会作为正常的 `AgentResponse` 返回，并包含：
+流式接口在最终响应中报告配置和模型错误。传输中断不会把草稿里的工具请求提升为可执行操作。`AgentResponse` 包含：
 
 - `error`：错误信息
 - `toolCalls`：失败前已经执行的工具轨迹
