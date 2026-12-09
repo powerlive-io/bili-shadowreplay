@@ -338,25 +338,7 @@ pub async fn get_archives(
     platform: Option<String>,
     include_timing: Option<bool>,
 ) -> Result<Vec<ArchiveRecord>, String> {
-    let records = if state.db.ensure_catalog_startup_complete().is_err() {
-        state
-            .db
-            .startup_preview
-            .page(&room_id, platform.as_deref(), offset, limit)
-    } else if let Some(platform) = platform {
-        let platform = PlatformType::from_str(&platform).map_err(|error| error.to_string())?;
-        state
-            .db
-            .get_room_records(platform.as_str(), &room_id, offset, limit)
-            .await?
-    } else if room_id.is_empty() {
-        state.db.get_recent_record("", offset, limit).await?
-    } else {
-        state
-            .recorder_manager
-            .get_archives(&room_id, offset, limit)
-            .await?
-    };
+    let records = get_recent_record(state.clone(), room_id, offset, limit, platform).await?;
     Ok(state
         .recorder_manager
         .archive_records(records, include_timing.unwrap_or(false))
@@ -366,24 +348,23 @@ pub async fn get_archives(
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn get_archive(
     state: state_type!(),
+    platform: String,
     room_id: String,
     live_id: String,
 ) -> Result<RecordRow, String> {
-    Ok(state
-        .recorder_manager
-        .get_archive(&room_id, &live_id)
-        .await?)
+    Ok(state.db.get_record(&platform, &room_id, &live_id).await?)
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn get_archives_by_parent_id(
     state: state_type!(),
+    platform: String,
     room_id: String,
     parent_id: String,
 ) -> Result<Vec<RecordRow>, String> {
     Ok(state
         .db
-        .get_archives_by_parent_id(&room_id, &parent_id)
+        .get_archives_by_parent_id(&platform, &room_id, &parent_id)
         .await?)
 }
 
@@ -595,13 +576,27 @@ pub async fn get_recent_record(
     room_id: String,
     offset: i64,
     limit: i64,
+    platform: Option<String>,
 ) -> Result<Vec<RecordRow>, String> {
+    let platform = match (room_id.is_empty(), platform) {
+        (true, None) => None,
+        (false, Some(p)) => Some(PlatformType::from_str(&p)?),
+        _ => return Err("查询指定直播间时必须同时提供 platform 和 roomId".into()),
+    };
     if state.db.ensure_catalog_startup_complete().is_err() {
-        return Ok(state.db.startup_preview.page(&room_id, None, offset, limit));
+        return Ok(state.db.startup_preview.page(
+            &room_id,
+            platform.as_ref().map(|p| p.as_str()),
+            offset,
+            limit,
+        ));
     }
-    match state.db.get_recent_record(&room_id, offset, limit).await {
-        Ok(records) => Ok(records),
-        Err(e) => Err(format!("Failed to get recent record: {e}")),
+    match platform {
+        Some(p) => Ok(state
+            .db
+            .get_room_records(p.as_str(), &room_id, offset, limit)
+            .await?),
+        None => Ok(state.db.get_recent_records(offset, limit).await?),
     }
 }
 

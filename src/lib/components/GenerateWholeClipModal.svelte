@@ -40,14 +40,13 @@
   let loadSeq = 0;
 
 
-  async function loadWholeClipArchives(roomId: string, parentId: string) {
+  async function loadWholeClipArchives(platform: string, roomId: string, parentId: string) {
     const seq = ++loadSeq;
     archiveLoadState = "loading";
     try {
       // 获取与当前archive具有相同parent_id的所有archives
       let sameParentArchives = (await invoke("get_archives_by_parent_id", {
-        roomId: roomId,
-        parentId: parentId,
+        platform, roomId, parentId,
       })) as RecordItem[];
 
       if (seq !== loadSeq) return;
@@ -214,12 +213,12 @@
   const groupKey = $derived(showModal && archive ? `${archive.platform}:${roomId}:${archive.parent_id}` : "");
   $effect(() => {
     if (!groupKey) return;
-    const [currentRoomId, parentId] = untrack(() => [roomId, archive!.parent_id]);
+    const [currentPlatform, currentRoomId, parentId] = untrack(() => [archive!.platform, roomId, archive!.parent_id]);
     wholeClipArchives = null;
     selectedLiveIds = [];
     archiveLoadState = "loading";
     generationError = "";
-    const refresh = createStateRefresh(() => loadWholeClipArchives(currentRoomId, parentId), 1000);
+    const refresh = createStateRefresh(() => loadWholeClipArchives(currentPlatform, currentRoomId, parentId), 1000);
     const stop = watchStateChanges(refresh, ["records-changed"]);
     return () => { ++loadSeq; stop(); };
   });

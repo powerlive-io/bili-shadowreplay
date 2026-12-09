@@ -1509,7 +1509,7 @@
       sources
         .filter((video) => video.live_id)
         .map((video) =>
-          invoke<RecordItem>("get_archive", { roomId: video.room_id, liveId: video.live_id })
+          invoke<RecordItem>("get_archive", { platform: video.platform, roomId: video.room_id, liveId: video.live_id })
             .then((record) => record.title)
             .catch(() => ""),
         ),

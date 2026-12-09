@@ -76,6 +76,22 @@ title: "存储自带的 JSON 录播目录"
 
 ## 格式与已有 SQLite 记录导入
 
+房间由 `(platform, room_id)` 标识；按房间查录播、同场片段或素材时必须同时传平台，
+不能用房间号区分不同平台。`parent_id` 用于分组，不是录播本身的标识。
+录制进度事件和 Catalog 的 UUID 预留都使用全局 `live_id`。
+
+SQLite 迁移 41 对 `records` 和 `recording_storage_bindings` 分别建立 `live_id` 唯一索引。
+若旧库已有重复，升级会停止，不会自动改名、删除录播或合并绑定。可先用只读查询定位冲突：
+
+```sql
+SELECT live_id, group_concat(platform || '/' || room_id || '/' || parent_id)
+FROM records GROUP BY live_id HAVING count(*) > 1;
+SELECT live_id, group_concat(platform || '/' || room_id || '/' || storage_id)
+FROM recording_storage_bindings GROUP BY live_id HAVING count(*) > 1;
+```
+
+处理前请备份数据库和对应存储，核对媒体路径、目录 UUID 和绑定；不能只依据时间或大小选一条保留。
+
 手动同步导入本机旧 SQLite 时，以通过身份校验的存储为准。先核对整批记录的
 `平台 / 房间 / live_id` 和本机 UUID 绑定，再写远端进度。唯一有效的同路径录播
 直接认领其 UUID，不重写它的 `recording.json`；已删除或转移的录播不复活。

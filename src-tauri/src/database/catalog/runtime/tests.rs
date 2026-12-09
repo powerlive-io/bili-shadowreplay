@@ -137,8 +137,18 @@ async fn restart_uses_local_catalog_until_syncing_the_selected_storage() {
     let restored = Arc::new(ArchiveStorage::new(reopened.clone(), config));
     restored.start_catalogs(false).await.unwrap();
     assert_ready(&reopened).await;
-    assert_eq!(reopened.get_record("123", "first").await.unwrap().size, 15);
-    assert!(reopened.get_record("123", "second").await.is_err());
+    assert_eq!(
+        reopened
+            .get_record("bilibili", "123", "first")
+            .await
+            .unwrap()
+            .size,
+        15
+    );
+    assert!(reopened
+        .get_record("bilibili", "123", "second")
+        .await
+        .is_err());
     let unrelated = reopened.catalogs.get().unwrap().handles.lock().await["b"]
         .writer
         .clone()
@@ -149,10 +159,13 @@ async fn restart_uses_local_catalog_until_syncing_the_selected_storage() {
     assert!(restored.sync_catalog("a".into()).await.is_err());
     drop(busy);
     restored.sync_catalog("a".into()).await.unwrap();
-    assert!(reopened.get_record("123", "first").await.is_err());
+    assert!(reopened
+        .get_record("bilibili", "123", "first")
+        .await
+        .is_err());
     assert!(
         reopened
-            .get_record("123", "second")
+            .get_record("bilibili", "123", "second")
             .await
             .unwrap()
             .storage_available
@@ -173,7 +186,7 @@ async fn restart_uses_local_catalog_until_syncing_the_selected_storage() {
     assert!(restored.sync_catalog("a".into()).await.is_err());
     assert!(
         !reopened
-            .get_record("123", "second")
+            .get_record("bilibili", "123", "second")
             .await
             .unwrap()
             .storage_available
@@ -181,7 +194,10 @@ async fn restart_uses_local_catalog_until_syncing_the_selected_storage() {
     // An operator can also intentionally restore an older (even empty) catalog.
     std::fs::remove_dir_all(documents).unwrap();
     restored.sync_catalog("a".into()).await.unwrap();
-    assert!(reopened.get_record("123", "second").await.is_err());
+    assert!(reopened
+        .get_record("bilibili", "123", "second")
+        .await
+        .is_err());
     assert_ready(&reopened).await;
     close(&reopened).await;
 }
@@ -218,10 +234,15 @@ async fn only_manual_writable_sync_migrates_legacy_rows_and_media_on_one_storage
     let dir = root.path().join("a/douyin/123/old");
     assert!(!dir.join("playlist.m3u8").exists());
     assert!(!dir.join("cover.jpg").exists());
-    assert!(!db.get_record("123", "old").await.unwrap().storage_available);
-    assert!(db.get_record("123", "orphan").await.is_err());
+    assert!(
+        !db.get_record("douyin", "123", "old")
+            .await
+            .unwrap()
+            .storage_available
+    );
+    assert!(db.get_record("douyin", "123", "orphan").await.is_err());
     storage.sync_catalog("a".into()).await.unwrap();
-    let old = db.get_record("123", "old").await.unwrap();
+    let old = db.get_record("douyin", "123", "old").await.unwrap();
     assert!(old.storage_available);
     assert_eq!(
         (old.title.as_str(), old.parent_id.as_str(), old.size),
@@ -229,17 +250,23 @@ async fn only_manual_writable_sync_migrates_legacy_rows_and_media_on_one_storage
     );
     assert_eq!(std::fs::read(dir.join("cover.jpg")).unwrap(), b"cover");
     assert!(dir.join("playlist.m3u8").exists());
-    assert_eq!(db.get_record("123", "orphan").await.unwrap().length, 2.0);
+    assert_eq!(
+        db.get_record("douyin", "123", "orphan")
+            .await
+            .unwrap()
+            .length,
+        2.0
+    );
     assert_eq!(
         std::fs::read(root.path().join("a/douyin/123/damaged/entries.log")).unwrap(),
         b"bad entry"
     );
-    assert!(db.get_record("123", "damaged").await.is_err());
+    assert!(db.get_record("douyin", "123", "damaged").await.is_err());
     assert!(db
-        .get_record("123", ".recording-transfer-stage-copy")
+        .get_record("douyin", "123", ".recording-transfer-stage-copy")
         .await
         .is_err());
-    assert!(db.get_record("123", "other").await.is_err());
+    assert!(db.get_record("douyin", "123", "other").await.is_err());
     assert!(!root
         .path()
         .join("b/douyin/123/other/playlist.m3u8")
@@ -263,13 +290,16 @@ async fn only_manual_writable_sync_migrates_legacy_rows_and_media_on_one_storage
         .await
         .unwrap();
     storage.sync_catalog("a".into()).await.unwrap();
-    assert!(db.get_record("123", "orphan").await.is_err());
-    assert_eq!(db.get_record("123", "old").await.unwrap().length, 2.0);
+    assert!(db.get_record("douyin", "123", "orphan").await.is_err());
+    assert_eq!(
+        db.get_record("douyin", "123", "old").await.unwrap().length,
+        2.0
+    );
 
     close(&db).await;
     storage.start_catalogs(true).await.unwrap();
     storage.sync_catalog("b".into()).await.unwrap();
-    assert!(db.get_record("123", "other").await.is_err());
+    assert!(db.get_record("douyin", "123", "other").await.is_err());
     assert!(!root
         .path()
         .join("b/douyin/123/other/playlist.m3u8")
@@ -288,14 +318,14 @@ async fn cached_deletion_cannot_remove_media_restored_by_another_instance() {
         .path()
         .join(format!("a/.bsr/records/{uuid}/recording.json"));
     let original = std::fs::read(&document).unwrap();
-    let restored = db.get_record("123", "restored").await.unwrap();
+    let restored = db.get_record("bilibili", "123", "restored").await.unwrap();
     runtime.begin_delete(&restored).await.unwrap();
     close(&db).await;
     std::fs::write(&document, original).unwrap();
 
     storage.refresh_catalogs(false).await.unwrap();
     assert!(
-        !db.get_record("123", "restored")
+        !db.get_record("bilibili", "123", "restored")
             .await
             .unwrap()
             .storage_available
@@ -446,7 +476,10 @@ async fn remount_finishes_media_cleanup_from_json_deletion_marker() {
     create(&db, &storage, "delete-recovery", "a").await;
     let media = root.path().join("a/bilibili/123/delete-recovery/video.ts");
     assert!(media.exists());
-    let record = db.get_record("123", "delete-recovery").await.unwrap();
+    let record = db
+        .get_record("bilibili", "123", "delete-recovery")
+        .await
+        .unwrap();
     db.catalogs
         .get()
         .unwrap()
@@ -458,7 +491,10 @@ async fn remount_finishes_media_cleanup_from_json_deletion_marker() {
     close(&db).await;
     storage.refresh_catalogs(true).await.unwrap();
     assert!(!media.exists());
-    assert!(db.get_record("123", "delete-recovery").await.is_err());
+    assert!(db
+        .get_record("bilibili", "123", "delete-recovery")
+        .await
+        .is_err());
     assert_ready(&db).await;
     close(&db).await;
 }
@@ -488,7 +524,12 @@ async fn production_catalog_writes_unmount_remount_and_alias_reuse() {
     // Legacy SQLite rows are preserved and the mount waits for an explicit sync.
     create(&db, &storage, "old", "a").await;
     storage.start_catalogs(false).await.unwrap();
-    assert!(!db.get_record("123", "old").await.unwrap().storage_available);
+    assert!(
+        !db.get_record("bilibili", "123", "old")
+            .await
+            .unwrap()
+            .storage_available
+    );
     storage.sync_catalog("a".into()).await.unwrap();
     assert_ready(&db).await;
     create(&db, &storage, "new", "a").await;
@@ -509,7 +550,7 @@ async fn production_catalog_writes_unmount_remount_and_alias_reuse() {
     removed.default_backend = "b".into();
     removed.backends.remove("a");
     storage.replace_configuration(removed).await.unwrap();
-    assert!(db.get_recent_record("", 0, 100).await.unwrap().is_empty());
+    assert!(db.get_recent_records(0, 100).await.unwrap().is_empty());
     assert_eq!(db.get_record_disk_usage().await.unwrap(), 0);
     assert!(root.path().join("a/bilibili/123/new/video.ts").exists());
     let mut reused = storage.configuration().await.unwrap();
@@ -536,7 +577,7 @@ async fn production_catalog_writes_unmount_remount_and_alias_reuse() {
         .backends
         .insert("restored".into(), original.backends["a"].clone());
     storage.replace_configuration(restored).await.unwrap();
-    assert_eq!(db.get_recent_record("", 0, 100).await.unwrap().len(), 2);
+    assert_eq!(db.get_recent_records(0, 100).await.unwrap().len(), 2);
     assert_eq!(
         db.recorder_storage_id("bilibili", "123")
             .await
@@ -550,7 +591,10 @@ async fn production_catalog_writes_unmount_remount_and_alias_reuse() {
         .unwrap();
     storage.refresh_catalogs(true).await.unwrap();
     assert!(
-        db.get_record("123", "old").await.unwrap().storage_available,
+        db.get_record("bilibili", "123", "old")
+            .await
+            .unwrap()
+            .storage_available,
         "damaged projection links are rebuilt, not treated as another legacy import"
     );
     assert_eq!(
@@ -562,7 +606,7 @@ async fn production_catalog_writes_unmount_remount_and_alias_reuse() {
             .as_deref(),
         Some("Summary")
     );
-    let record = db.get_record("123", "new").await.unwrap();
+    let record = db.get_record("bilibili", "123", "new").await.unwrap();
     db.catalogs
         .get()
         .unwrap()
@@ -578,8 +622,8 @@ async fn production_catalog_writes_unmount_remount_and_alias_reuse() {
         .unwrap();
     db.finish_record_deletion(&record).await.unwrap();
     storage.refresh_catalogs(true).await.unwrap();
-    assert_eq!(db.get_recent_record("", 0, 100).await.unwrap().len(), 1);
-    assert!(db.get_record("123", "new").await.is_err());
+    assert_eq!(db.get_recent_records(0, 100).await.unwrap().len(), 1);
+    assert!(db.get_record("bilibili", "123", "new").await.is_err());
     close(&db).await;
 }
 
@@ -615,7 +659,7 @@ async fn catalog_transfer_round_trip_and_lost_binding_commit_recover() {
     assert_eq!(transfer(&reopened, &restored, "a", "b").await, None);
     assert_eq!(
         reopened
-            .get_record("123", "move")
+            .get_record("bilibili", "123", "move")
             .await
             .unwrap()
             .storage_backend_id,
@@ -635,7 +679,7 @@ async fn catalog_transfer_round_trip_and_lost_binding_commit_recover() {
     restored.refresh_catalogs(true).await.unwrap();
     assert_eq!(
         reopened
-            .get_record("123", "move")
+            .get_record("bilibili", "123", "move")
             .await
             .unwrap()
             .storage_backend_id,
@@ -710,6 +754,45 @@ async fn storage_transfer_cleanup_requires_both_catalog_writers_again_on_retry()
 }
 
 #[tokio::test]
+async fn recording_start_respects_a_live_id_reserved_by_an_unmounted_catalog() {
+    let (_root, db, storage, _) = fixture().await;
+    storage.start_catalogs(false).await.unwrap();
+    // This reservation survives even after the row, storage binding and link are gone.
+    sqlx::query("INSERT INTO catalog_record_keys(live_id,recording_uuid) VALUES ('reserved',?)")
+        .bind(Uuid::new_v4().to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let runtime = db.catalogs.get().unwrap();
+    assert!(runtime
+        .validate_recording("a", "douyin", "123", "reserved")
+        .await
+        .is_err());
+    // A delayed RecordStart also must not create an unprojectable storage document.
+    db.bind_recording_storage("douyin", "123", "reserved", "a")
+        .await
+        .unwrap();
+    assert!(db
+        .add_record(
+            PlatformType::Douyin,
+            "parent",
+            "reserved",
+            "123",
+            "new",
+            None
+        )
+        .await
+        .is_err());
+    let writer = runtime.handles.lock().await["a"].writer.clone().unwrap();
+    assert!(writer
+        .find_recording("douyin", "123", "reserved")
+        .await
+        .unwrap()
+        .is_none());
+    close(&db).await;
+}
+
+#[tokio::test]
 async fn rejected_record_updates_leave_other_rooms_recording_on_the_same_backend() {
     let (_root, db, storage, _) = fixture().await;
     storage.start_catalogs(false).await.unwrap();
@@ -723,7 +806,7 @@ async fn rejected_record_updates_leave_other_rooms_recording_on_the_same_backend
             .await
             .is_err());
     }
-    let archive = db.get_record("123", "archive").await.unwrap();
+    let archive = db.get_record("bilibili", "123", "archive").await.unwrap();
     assert_eq!((archive.length, archive.size), (3.5, 15));
 
     db.start_record_summary("bilibili", "123", "archive", "task", false)
@@ -769,7 +852,7 @@ async fn rejected_record_updates_leave_other_rooms_recording_on_the_same_backend
         .try_lock_recording("bilibili", "456", "ongoing")
         .unwrap();
     db.update_record_delta("ongoing", 1.0, 5).await.unwrap();
-    let other = db.get_record("456", "ongoing").await.unwrap();
+    let other = db.get_record("bilibili", "456", "ongoing").await.unwrap();
     assert_eq!((other.length, other.size), (4.5, 20));
 }
 
@@ -799,7 +882,7 @@ async fn unavailable_catalog_preserves_cached_rows_and_rejects_writes() {
     db.catalogs.get().unwrap().detach("a").await.unwrap();
     std::fs::rename(root.path().join("a"), root.path().join("disconnected")).unwrap();
     storage.refresh_catalogs(true).await.unwrap();
-    let row = db.get_record("123", "offline").await.unwrap();
+    let row = db.get_record("bilibili", "123", "offline").await.unwrap();
     assert!(!row.storage_available);
     assert!(storage
         .recording("bilibili", "123", "offline")
@@ -813,7 +896,7 @@ async fn unavailable_catalog_preserves_cached_rows_and_rejects_writes() {
     std::fs::rename(root.path().join("disconnected"), root.path().join("a")).unwrap();
     storage.refresh_catalogs(true).await.unwrap();
     assert!(
-        db.get_record("123", "offline")
+        db.get_record("bilibili", "123", "offline")
             .await
             .unwrap()
             .storage_available
@@ -1030,7 +1113,7 @@ async fn pending_end_events_and_overlapping_namespaces_block_configuration_chang
     db.update_record_delta("pending-end", 1.0, 1).await.unwrap();
     db.finish_catalog_recording("pending-end").await.unwrap();
     storage.replace_configuration(removed).await.unwrap();
-    assert!(db.get_recent_record("", 0, 10).await.unwrap().is_empty());
+    assert!(db.get_recent_records(0, 10).await.unwrap().is_empty());
     close(&db).await;
 }
 
@@ -1057,7 +1140,7 @@ async fn another_writer_allows_reading_but_blocks_asset_mutations() {
     other.start_catalogs(false).await.unwrap();
     assert!(
         other_db
-            .get_record("123", "shared")
+            .get_record("bilibili", "123", "shared")
             .await
             .unwrap()
             .storage_available
@@ -1184,9 +1267,9 @@ async fn rustfs_production_catalog_transfers_all_directions_and_remounts() {
             "{from} -> {to}"
         );
         storage.refresh_catalogs(true).await.unwrap();
-        assert_eq!(db.get_recent_record("", 0, 10).await.unwrap().len(), 1);
+        assert_eq!(db.get_recent_records(0, 10).await.unwrap().len(), 1);
         assert_eq!(
-            db.get_record("123", "round-trip")
+            db.get_record("bilibili", "123", "round-trip")
                 .await
                 .unwrap()
                 .storage_backend_id,
@@ -1215,7 +1298,7 @@ async fn rustfs_production_catalog_transfers_all_directions_and_remounts() {
             let mut next = storage.configuration().await.unwrap();
             next.backends.remove("cloud1");
             storage.replace_configuration(next).await.unwrap();
-            assert!(db.get_recent_record("", 0, 10).await.unwrap().is_empty());
+            assert!(db.get_recent_records(0, 10).await.unwrap().is_empty());
             storage
                 .replace_configuration_with_credentials(
                     config.clone(),
@@ -1224,7 +1307,7 @@ async fn rustfs_production_catalog_transfers_all_directions_and_remounts() {
                 )
                 .await
                 .unwrap();
-            assert_eq!(db.get_recent_record("", 0, 10).await.unwrap().len(), 1);
+            assert_eq!(db.get_recent_records(0, 10).await.unwrap().len(), 1);
         }
         from = to;
     }

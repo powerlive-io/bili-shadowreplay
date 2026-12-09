@@ -62,13 +62,13 @@ async function fixture() {
     }, { context });
   });
   await module.evaluate();
-  await module.namespace.loadWholeClipArchives("room", "parent");
+  await module.namespace.loadWholeClipArchives("bilibili", "room", "parent");
   return { handlers: module.namespace, requests, generated, setVisible: value => { visible = value; } };
 }
 
 test("complete recording generation defaults to stream copy without danmaku", async () => {
   const f = await fixture();
-  await f.handlers.loadWholeClipArchives("room", "parent");
+  await f.handlers.loadWholeClipArchives("bilibili", "room", "parent");
   const completion = f.handlers.generateWholeClip();
   const request = f.requests[0];
   assert.equal(request.args.renderSettings, undefined);

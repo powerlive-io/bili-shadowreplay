@@ -171,7 +171,7 @@ impl Database {
     ) -> Result<ImportPlan, DatabaseError> {
         let storage_uuid = inventory.storage_uuid;
         self.ensure_storage_schema().await?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(saved) = sqlx::query_scalar::<_, String>(
             "SELECT plan FROM catalog_legacy_imports WHERE source_id = ?",
         )
