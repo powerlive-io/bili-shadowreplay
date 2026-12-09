@@ -12,12 +12,22 @@ use std::{
 use super::runner::{run_native_media_with_sources, ProgressMode};
 use crate::{danmu2ass::ImageDanmu, progress::progress_reporter::ProgressReporterTrait};
 use ffmpeg_utils::{
-    MediaBindings, MediaInput, MediaJobResult, MediaPlan, RawVideoAlpha, RawVideoCancelHandle,
-    RawVideoFrame, RawVideoSpec, RawVideoStats,
+    MediaBindings, MediaInput, MediaJobResult, MediaPlan, MediaProbe, RawVideoAlpha,
+    RawVideoCancelHandle, RawVideoFrame, RawVideoSpec, RawVideoStats,
 };
 
 const FRAME_BUFFERS: usize = 3;
 const BUFFER_POLL: Duration = Duration::from_millis(25);
+const OVERLAY_FPS_RANGE: std::ops::RangeInclusive<f64> = 1.0..=240.0;
+
+/// A VFR stream's base rate (`r_frame_rate`) can describe its timestamp
+/// grid rather than how many frames it actually presents per second.
+pub(super) fn overlay_source_fps(probe: &MediaProbe, fallback: f64) -> f64 {
+    [probe.metadata.fps, probe.video_average_fps]
+        .into_iter()
+        .find(|fps| OVERLAY_FPS_RANGE.contains(fps))
+        .unwrap_or(fallback)
+}
 
 /// The same system font manager and scene renderer are used by preview and burn.
 pub fn system_renderer(
@@ -60,16 +70,26 @@ impl OverlaySpec {
             || self.width > 8192
             || self.height > 8192
             || pixels > 16_777_216
-            || !self.fps.is_finite()
-            || !(1.0..=240.0).contains(&self.fps)
-            || !self.start.is_finite()
+        {
+            return Err(format!(
+                "原生叠加层分辨率超出支持范围：{} × {}",
+                self.width, self.height
+            ));
+        }
+        if !OVERLAY_FPS_RANGE.contains(&self.fps) {
+            return Err(format!("原生叠加层帧率超出支持范围：{} FPS", self.fps));
+        }
+        if !self.start.is_finite()
             || self.start < 0.0
             || !self.duration.is_finite()
             || self.duration <= 0.0
             || self.duration > 7.0 * 24.0 * 60.0 * 60.0
             || !(self.start + self.duration).is_finite()
         {
-            return Err("Invalid native overlay dimensions, FPS or time range".into());
+            return Err(format!(
+                "原生叠加层时间范围无效：起点 {} 秒，时长 {} 秒",
+                self.start, self.duration
+            ));
         }
         Ok((
             (pixels * 4) as usize,
@@ -120,7 +140,9 @@ pub async fn run_overlay_plan<R: ProgressReporterTrait>(
     context: impl Into<String>,
     reporter: Option<&R>,
 ) -> Result<MediaJobResult, String> {
-    spec.layout()?;
+    let context = context.into();
+    spec.layout()
+        .inspect_err(|error| log::warn!("{context}: {error}"))?;
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     if super::native_gpu::uses_vulkan(&plan) {
         return super::native_gpu::run_overlay_plan(plan, spec, progress, context, reporter).await;
@@ -131,7 +153,7 @@ pub async fn run_overlay_plan<R: ProgressReporterTrait>(
         spec,
         input_index,
         progress,
-        context.into(),
+        context,
         reporter,
         profile,
     )

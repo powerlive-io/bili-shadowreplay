@@ -133,7 +133,7 @@ async fn encode_native_srt_with_resources<R: ProgressReporterTrait>(
     resources: Vec<ffmpeg_utils::MediaResourceLease>,
     settings: Option<&crate::project::RenderSettings>,
 ) -> Result<(), String> {
-    use super::native_overlay::{run_overlay_plan, OverlaySpec};
+    use super::native_overlay::{overlay_source_fps, run_overlay_plan, OverlaySpec};
     use native_overlay::{AssSource, RenderInput, SourceKind};
     use tokio::io::AsyncReadExt;
 
@@ -155,11 +155,7 @@ async fn encode_native_srt_with_resources<R: ProgressReporterTrait>(
     let probe = ffmpeg_utils::probe_media(file).await?;
     let metadata = &probe.metadata;
     let duration = super::danmu::probe_overlay_duration(file, metadata.duration).await?;
-    let fps = if metadata.fps.is_finite() && metadata.fps > 0.0 {
-        metadata.fps
-    } else {
-        30.0
-    };
+    let fps = overlay_source_fps(&probe, 30.0);
     let (width, height) = hwaccel::output_dimensions_from_probe(&probe, settings);
     let spec = OverlaySpec {
         input: RenderInput {

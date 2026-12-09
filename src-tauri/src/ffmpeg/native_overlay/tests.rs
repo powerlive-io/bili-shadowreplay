@@ -85,18 +85,19 @@ fn rejects_unbounded_work_before_appending_input() {
         let mut spec = spec();
         spec.fps = invalid;
         let mut plan = MediaPlan::default();
-        assert!(append_input(&mut plan, &spec, 0).is_err());
+        let error = append_input(&mut plan, &spec, 0).unwrap_err();
+        assert!(error.contains(&format!("{invalid} FPS")), "{error}");
         assert!(plan.inputs.is_empty());
     }
     let mut spec = spec();
     spec.width = u32::MAX;
-    assert!(spec.layout().is_err());
+    assert!(spec.layout().unwrap_err().contains("分辨率"));
     spec.width = 1920;
     spec.duration = f64::MAX;
-    assert!(spec.layout().is_err());
+    assert!(spec.layout().unwrap_err().contains("时长"));
     spec.duration = 1.0;
     spec.start = f64::NAN;
-    assert!(spec.layout().is_err());
+    assert!(spec.layout().unwrap_err().contains("起点 NaN"));
 }
 #[tokio::test]
 async fn dropping_guard_closes_a_backpressured_source_without_a_worker() {
