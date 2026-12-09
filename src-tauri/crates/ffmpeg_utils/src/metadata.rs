@@ -71,6 +71,8 @@ pub struct MediaProbe {
     pub container_duration: Option<f64>,
     pub container_start_time: Option<f64>,
     pub video_start_time: Option<f64>,
+    /// The first video stream's `avg_frame_rate`, `0.0` when unknown.
+    pub video_average_fps: f64,
     pub audio: Option<AudioStreamMetadata>,
 }
 
@@ -352,6 +354,9 @@ fn describe(input: &format::context::Input) -> Result<MediaProbe, String> {
     let video_start_time = video
         .as_ref()
         .and_then(|stream| timestamp(stream.start_time(), stream.time_base()));
+    let video_average_fps = video
+        .as_ref()
+        .map_or(0.0, |stream| frame_rate(stream.avg_frame_rate()));
     let mut metadata = VideoMetadata {
         duration: video_duration(
             video
@@ -392,6 +397,7 @@ fn describe(input: &format::context::Input) -> Result<MediaProbe, String> {
         container_duration,
         container_start_time,
         video_start_time,
+        video_average_fps,
         audio,
     })
 }

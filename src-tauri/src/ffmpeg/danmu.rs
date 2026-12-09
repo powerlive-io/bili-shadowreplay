@@ -33,7 +33,7 @@ use crate::{
 
 use super::{
     hwaccel,
-    native_overlay::{image_events, run_overlay_plan, OverlaySpec},
+    native_overlay::{image_events, overlay_source_fps, run_overlay_plan, OverlaySpec},
     runner::{ProgressMode, ProgressTotal},
 };
 
@@ -429,7 +429,7 @@ async fn encode_danmu_plan<R: ProgressReporterTrait>(
         .await
         .map_err(|error| format!("Failed to inspect source video: {error}"))?;
     let metadata = &probe.metadata;
-    let fps = danmu_output_fps(metadata.fps);
+    let fps = danmu_output_fps(overlay_source_fps(&probe, MIN_DANMU_FPS));
     let mut pipeline = hwaccel::material_overlay_pipeline(settings).await;
     if pipeline.uses_gpu() && !ffmpeg_utils::video_supports_gpu_sdr(file).await? {
         log::info!("Source colour metadata selects the existing CPU composition backend");
@@ -617,6 +617,54 @@ mod tests {
     #[tokio::test]
     async fn native_danmu_export_preserves_sixty_fps_and_copied_audio_without_cli() {
         assert_danmu_export(None).await;
+    }
+
+    #[tokio::test]
+    async fn native_danmu_export_uses_average_rate_when_vfr_base_rate_is_too_high() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("variable-rate.mp4");
+        // Alternate 15 and 16 ms between frames. FFmpeg can report a base
+        // rate of 2000 FPS for this clip, even though it averages about 64 FPS.
+        let generated = ffmpeg_command()
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=64x64:r=60:d=2",
+                "-vf",
+                "settb=1/1000,setpts='N*15+floor(N/2)'",
+                "-enc_time_base",
+                "1:1000",
+                "-fps_mode",
+                "passthrough",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+            ])
+            .arg(&source)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            generated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let input = ffmpeg_utils::extract_video_metadata(&source).await.unwrap();
+        assert!(input.fps > 240.0, "fixture base rate: {}", input.fps);
+        let output = encode_video_danmu(
+            None::<&NoopReporter>,
+            &source,
+            &[entry(0, "VFR")],
+            &Danmu2AssOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let output = ffmpeg_utils::extract_video_metadata(&output).await.unwrap();
+        assert!((64.0..65.0).contains(&output.fps), "{}", output.fps);
+        assert!((input.duration - output.duration).abs() < 0.04);
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
