@@ -29,6 +29,15 @@ pub struct ProjectRow {
     pub updated_at: String,
 }
 
+#[derive(serde::Serialize, sqlx::FromRow)]
+pub struct ProjectIndexRow {
+    pub id: i64,
+    pub room_id: String,
+    pub title: String,
+    pub note: String,
+    pub updated_at: String,
+}
+
 fn insert_project(project: &ProjectRow) -> Query<'_, Sqlite, SqliteArguments<'_>> {
     sqlx::query(
         "INSERT INTO projects (room_id, platform, title, note, cover, timeline, profile, status, bvid, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
@@ -47,6 +56,25 @@ fn insert_project(project: &ProjectRow) -> Query<'_, Sqlite, SqliteArguments<'_>
 }
 
 impl Database {
+    /// Paged discovery for the assistant; upload profiles and edit timelines never enter model context.
+    pub async fn project_index(
+        &self,
+        room_id: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<ProjectIndexRow>, DatabaseError> {
+        Ok(sqlx::query_as(
+            "SELECT id, room_id, title, note, updated_at FROM projects
+             WHERE (?1 IS NULL OR room_id = ?1)
+             ORDER BY updated_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+        )
+        .bind(room_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn get_projects(&self) -> Result<Vec<ProjectRow>, DatabaseError> {
         Ok(
             sqlx::query_as::<_, ProjectRow>("SELECT * FROM projects ORDER BY updated_at DESC;")

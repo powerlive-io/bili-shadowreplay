@@ -599,6 +599,13 @@
   onMount(() => {
     void loadSettings();
     void loadLaunchAtLogin();
+    // A quick switch in the assistant title bar only changes the model name.
+    function syncModel(event: Event) {
+      const model = (event as CustomEvent<{ model?: string }>).detail?.model;
+      if (setting_model && typeof model === "string") setting_model.llm.model = model;
+    }
+    window.addEventListener("llm-config-updated", syncModel);
+    return () => window.removeEventListener("llm-config-updated", syncModel);
   });
 </script>
 

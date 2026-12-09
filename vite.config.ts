@@ -21,6 +21,8 @@ export default defineConfig(async ({ mode }) => {
       __API_BASE_URL__: JSON.stringify(env.API_BASE_URL || ""),
     },
     optimizeDeps: {
+      // Lazy report rendering must not trigger a dev-server reload mid-answer.
+      include: ["@openuidev/svelte-lang", "zod/v4"],
       exclude: ["@ffmpeg/ffmpeg", "@ffmpeg/util"],
     },
     resolve: {

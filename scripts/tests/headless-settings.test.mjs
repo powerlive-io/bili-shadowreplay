@@ -169,6 +169,15 @@ for (const endpoint of ["http://localhost:4321", "https://bsr.example/base/"]) {
   });
 }
 
+test("the model field reflects a quick switch from the assistant without saving again", async t => {
+  const { w, calls, row } = await page(t, { endpoint: "http://localhost:4321" });
+  const previousCalls = calls.length;
+  w.dispatchEvent(new w.CustomEvent("llm-config-updated", { detail: { model: "qwen3:14b" } }));
+  await settle();
+  assert.equal(row("llm-model").querySelector("input").value, "qwen3:14b");
+  assert.equal(calls.length, previousCalls);
+});
+
 test("the display area slider defaults to full height and saves each percentage, not its index", async t => {
   const { w, config, row } = await page(t, { endpoint: "http://localhost:4321" });
   const control = row("danmu-display-area");

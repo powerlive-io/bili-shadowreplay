@@ -28,6 +28,27 @@ pub struct RecordRow {
 
 // CREATE TABLE records (live_id INTEGER PRIMARY KEY, room_id TEXT, title TEXT, length INTEGER, size INTEGER, created_at TEXT);
 impl Database {
+    /// Saved assistant reports identify an archive by room and recording ID.
+    /// Resolve only an exact, unambiguous match, without guessing its platform.
+    pub(crate) async fn get_record_for_report(
+        &self,
+        room_id: &str,
+        live_id: &str,
+    ) -> Result<RecordRow, DatabaseError> {
+        self.ensure_storage_schema().await?;
+        let mut records = sqlx::query_as::<_, RecordRow>(
+            "SELECT * FROM recording_records WHERE live_id = ? AND room_id = ? LIMIT 2",
+        )
+        .bind(live_id)
+        .bind(room_id)
+        .fetch_all(&self.pool)
+        .await?;
+        match records.len() {
+            1 => Ok(records.remove(0)),
+            _ => Err(DatabaseError::NotFound),
+        }
+    }
+
     pub async fn get_records(
         &self,
         room_id: &str,

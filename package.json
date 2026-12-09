@@ -10,7 +10,7 @@
     "icons": "node scripts/generate-icons.mjs",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "node --experimental-vm-modules --test \"scripts/tests/*.test.mjs\"",
-    "test:agent": "node --experimental-vm-modules --test scripts/tests/agent-attachments.test.mjs scripts/tests/agent-media-tools.test.mjs",
+    "test:agent": "node --experimental-vm-modules --test scripts/tests/agent-attachments.test.mjs scripts/tests/agent-media-tools.test.mjs scripts/tests/agent-openui.test.mjs scripts/tests/agent-stream.test.mjs",
     "test:state-refresh": "node --experimental-vm-modules --test scripts/tests/state-refresh.test.mjs scripts/tests/event-subscription.test.mjs",
     "test:live-preview": "node --experimental-vm-modules --test scripts/tests/live-preview-perf.test.mjs",
     "test:danmu-content": "node --experimental-vm-modules --test scripts/tests/danmu-content.test.mjs",
@@ -26,6 +26,7 @@
     "docs:check": "yarn --cwd docs run check"
   },
   "dependencies": {
+    "@openuidev/svelte-lang": "~1.3.0",
     "@tauri-apps/api": "^2.6.2",
     "@tauri-apps/plugin-autostart": "2.5.0",
     "@tauri-apps/plugin-deep-link": "~2",
@@ -42,7 +43,8 @@
     "lucide-svelte": "^0.479.0",
     "marked": "^16.1.1",
     "qrcode": "^1.5.4",
-    "socket.io-client": "^4.8.1"
+    "socket.io-client": "^4.8.1",
+    "zod": "^4"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^4.0.4",
