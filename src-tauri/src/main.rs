@@ -1016,6 +1016,7 @@ async fn setup_server_state(args: &Args) -> Result<State, Box<dyn std::error::Er
 
     let state = State {
         mcp_server: Arc::new(mcp::McpServer::default()),
+        agent_replay: Default::default(),
         temp_storage: temp_storage::TempStorage::new()?,
         db,
         config,
@@ -1168,6 +1169,7 @@ async fn setup_app_state(app: &tauri::App) -> Result<Option<State>, Box<dyn std:
 
     let state = State {
         mcp_server: Arc::new(mcp::McpServer::default()),
+        agent_replay: Default::default(),
         temp_storage,
         events,
         db,

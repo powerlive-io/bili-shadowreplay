@@ -2127,6 +2127,7 @@ mod queued_subtitle_tests {
         ));
         State {
             mcp_server: Arc::new(McpServer::default()),
+            agent_replay: Default::default(),
             temp_storage: crate::temp_storage::TempStorage::new().unwrap(),
             db,
             config,

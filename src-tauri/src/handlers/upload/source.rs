@@ -326,6 +326,7 @@ mod tests {
         ));
         let state = State {
             mcp_server: Arc::new(crate::mcp::McpServer::default()),
+            agent_replay: Default::default(),
             temp_storage: TempStorage::new().unwrap(),
             db,
             config,

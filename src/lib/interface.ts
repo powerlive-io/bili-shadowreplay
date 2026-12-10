@@ -523,8 +523,10 @@ export interface McpServerStatus {
   error: string | null;
 }
 
+export type LlmProvider = "glm" | "kimi" | "deepseek" | "openrouter" | "openai" | "ollama" | "custom";
+
 export interface LlmConfig {
-  provider: "openai" | "ollama";
+  provider: LlmProvider;
   endpoint: string;
   api_key: string;
   model: string;

@@ -86,16 +86,6 @@ pub struct CoverSuggestion {
     pub warning: Option<String>,
 }
 
-fn validate_llm_config(config: &LlmConfig) -> Result<(), String> {
-    if config.model.trim().is_empty() {
-        return Err("请先在设置中配置 AI 模型：未选择模型".to_string());
-    }
-    if config.provider == "openai" && config.api_key.trim().is_empty() {
-        return Err("请先在设置中配置 AI 模型：未配置 API Key".to_string());
-    }
-    Ok(())
-}
-
 /// The `[start, end]` material intervals a project actually keeps, in file
 /// time, sorted: the posted video renders only its timeline clips, so a
 /// candidate frame picked outside them would never appear in the upload.
@@ -184,7 +174,9 @@ pub async fn suggest_upload_cover(
         .ok_or_else(|| "没有可用于生成封面的视频画面".to_string())?;
 
     let config = state.config.read().await.llm.clone();
-    validate_llm_config(&config)?;
+    config
+        .model_connection()
+        .map_err(|error| format!("请先在设置中配置 AI 模型：{error}"))?;
 
     let metadata = ffmpeg_utils::extract_video_metadata(&video)
         .await
