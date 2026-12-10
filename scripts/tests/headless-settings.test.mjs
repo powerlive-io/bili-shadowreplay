@@ -14,14 +14,19 @@ before(async () => {
     resolve: { conditions: ["browser", "module", "svelte"] },
     plugins: [svelte(), {
       name: "settings-fixture", enforce: "pre",
-      resolveId(id) {
+      resolveId(id, importer) {
         if (id === entry || id === "socket.io-client") return `\0${id}`;
+        // Keep the real main window and settings, without loading unrelated pages.
+        if (importer?.endsWith("/src/App.svelte") && id.startsWith("./page/") && id !== "./page/Setting.svelte") {
+          return "\0empty-page";
+        }
       },
       load(id) {
         if (id === `\0${entry}`) return `
           import { mountPage } from "/src/lib/mount-page.ts";
-          mountPage(() => import("/src/page/Setting.svelte"));
+          mountPage(() => window.mainWindow ? import("/src/App.svelte") : import("/src/page/Setting.svelte"));
         `;
+        if (id === "\0empty-page") return "export default function EmptyPage() {}";
         if (id === "\0socket.io-client") return `
           export function io(url, options) {
             window.sockets.push([url, options.path]);
@@ -38,7 +43,7 @@ before(async () => {
 });
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
-async function page(t, { endpoint, desktop = false, offline = false } = {}) {
+async function page(t, { endpoint, desktop = false, offline = false, mainWindow = false } = {}) {
   const dom = new JSDOM('<!doctype html><div id="app"></div>', {
     url: "http://localhost:4321/", runScripts: "outside-only",
     // jsdom reports location.reload() as unimplemented; simulate a new visit
@@ -49,6 +54,7 @@ async function page(t, { endpoint, desktop = false, offline = false } = {}) {
   });
   t.after(() => dom.window.close());
   const w = dom.window;
+  w.mainWindow = mainWindow;
   w.sockets = [];
   const calls = [];
   const config = {
@@ -66,6 +72,7 @@ async function page(t, { endpoint, desktop = false, offline = false } = {}) {
       if (offline) throw new Error("offline");
       return config;
     }
+    if (name === "get_tasks") return [];
     if (name === "get_mcp_server_status") return { enabled: false, running: false, port: 23456, url: "http://127.0.0.1:23456/mcp" };
     if (name === "update_status_check_interval") config.status_check_interval = args.interval;
     if (name === "update_whisper_model") config.whisper_model = args.whisperModel;
@@ -80,7 +87,14 @@ async function page(t, { endpoint, desktop = false, offline = false } = {}) {
     const data = command(url.split("/").pop(), JSON.parse(options.body));
     return { ok: true, json: async () => w.JSON.parse(JSON.stringify({ code: 0, data })) };
   };
-  if (desktop) w.__TAURI_INTERNALS__ = { invoke: async (name, args) => command(name, args) };
+  if (desktop) {
+    w.__TAURI_OS_PLUGIN_INTERNALS__ = { platform: "macos" };
+    w.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+      transformCallback: () => 1,
+      invoke: async (name, args) => command(name, args),
+    };
+  }
   const modules = new Map();
   function requireChunk(path) {
     const name = path.replace(/^\.\//, "");
@@ -96,6 +110,29 @@ async function page(t, { endpoint, desktop = false, offline = false } = {}) {
   await settle();
   const row = id => w.document.querySelector(`[data-setting="${id}"]`);
   return { w, calls, config, row, reconnect: () => { offline = false; } };
+}
+
+function settingsSidebar(w) {
+  const nav = w.document.querySelector('nav[aria-label="主导航"]');
+  const disclosure = () => nav.querySelector('button[aria-controls]');
+  const menu = () => w.document.getElementById(disclosure().getAttribute("aria-controls"));
+  const buttons = () => [...menu().querySelectorAll("button")];
+  const titles = () => buttons().map(button => button.textContent.trim());
+  const pageButton = title => [...nav.querySelectorAll("button")].find(button => button.textContent.trim() === title);
+  const currentPage = () => nav.querySelector('[aria-current="page"]').textContent.trim();
+  return { disclosure, menu, buttons, titles, pageButton, currentPage };
+}
+
+function trackSettingsScroll(w, row) {
+  const scroller = row("theme").closest(".custom-scrollbar-light");
+  const scrolls = [];
+  w.CSS ??= { escape: id => id }; // The fixture only uses simple ids.
+  w.matchMedia = () => ({ matches: true });
+  scroller.scrollTo = ({ top, behavior }) => {
+    assert.ok(scroller.closest(".page").classList.contains("visible"));
+    scrolls.push([top, behavior]);
+  };
+  return scrolls;
 }
 
 test("first visit requires explicit configuration and does not start application requests or sockets", async t => {
@@ -259,11 +296,99 @@ test("switching servers verifies the candidate before replacing the working addr
 });
 
 test("desktop keeps native actions and uses IPC instead of HTTP", async t => {
-  const { calls, row } = await page(t, { desktop: true });
+  const { w, calls, row } = await page(t, { desktop: true, mainWindow: true });
   assert.deepEqual(calls, []);
   assert.equal(row("api-endpoint"), null);
   assert.ok(row("launch-at-login") && row("notify-live-start") && row("llm-model"));
   assert.ok(row("llm-model").querySelector('[title="获取模型列表"]'));
   for (const id of ["output-path", "log-folder", "whisper-model"]) assert.ok(row(id).querySelector("button"));
   assert.equal(row("whisper-model").querySelector("input"), null);
+  const sidebar = settingsSidebar(w);
+  sidebar.pageButton("设置").click();
+  await settle();
+  assert.equal(sidebar.menu().hidden, false);
+  assert.ok(sidebar.titles().includes("通知设置"));
+  assert.ok(!sidebar.titles().includes("API 服务器配置"));
+});
+
+test("the settings disclosure reveals tappable section headings without leaving the current page", async t => {
+  const { w, row } = await page(t, { endpoint: "http://localhost:4321", mainWindow: true });
+  const sidebar = settingsSidebar(w);
+  assert.equal(sidebar.disclosure().getAttribute("aria-expanded"), "false");
+  assert.equal(sidebar.menu().hidden, true);
+  sidebar.disclosure().click();
+  await settle();
+  assert.equal(sidebar.disclosure().getAttribute("aria-expanded"), "true");
+  assert.equal(sidebar.menu().hidden, false);
+  assert.equal(sidebar.currentPage(), "总览");
+
+  const anchors = [...w.document.querySelectorAll("[data-settings-section]")];
+  assert.deepEqual(sidebar.titles(), anchors.map(anchor =>
+    anchor.dataset.settingsSection === "powerlive" ? "PowerLive" : anchor.textContent.trim()
+  ));
+  const scrolls = trackSettingsScroll(w, row);
+  for (const [index, button] of sidebar.buttons().entries()) {
+    const top = 100 + index * 100;
+    anchors[index].getBoundingClientRect = () => ({ top });
+    button.click();
+    await settle();
+    assert.equal(sidebar.currentPage(), "设置");
+    assert.deepEqual(scrolls.at(-1), [top - 20, "auto"]);
+  }
+
+  sidebar.disclosure().click();
+  await settle();
+  assert.equal(sidebar.menu().hidden, true);
+  assert.equal(sidebar.currentPage(), "设置");
+  w.document.querySelector('button[aria-label="收起侧边栏"]').click();
+  await settle();
+  assert.equal(sidebar.disclosure(), null);
+  sidebar.pageButton("总览").click();
+  sidebar.pageButton("设置").click();
+  await settle();
+  assert.equal(sidebar.currentPage(), "设置");
+  w.document.querySelector('button[aria-label="展开侧边栏"]').click();
+  await settle();
+  assert.equal(sidebar.menu().hidden, false);
+});
+
+test("the sidebar adds server sections when settings are successfully retried", async t => {
+  const { w, reconnect } = await page(t, { endpoint: "http://localhost:4321", offline: true, mainWindow: true });
+  const sidebar = settingsSidebar(w);
+  sidebar.pageButton("设置").click();
+  await settle();
+  assert.deepEqual(sidebar.titles(), ["PowerLive", "基础设置", "API 服务器配置"]);
+  reconnect();
+  const error = w.document.querySelector('[role="alert"]');
+  error.parentElement.querySelector("button").click();
+  await settle();
+  assert.ok(sidebar.titles().includes("存储设置"));
+  assert.ok(sidebar.titles().includes("自动素材生成"));
+});
+
+test("the command palette and existing settings links still reveal individual options", async t => {
+  const { w, row } = await page(t, { endpoint: "http://localhost:4321", mainWindow: true });
+  const sidebar = settingsSidebar(w);
+  const scrolls = trackSettingsScroll(w, row);
+  row("llm").getBoundingClientRect = () => ({ top: 400 });
+  w.dispatchEvent(new w.CustomEvent("navigate-settings", { detail: "llm" }));
+  await settle();
+  assert.equal(sidebar.currentPage(), "设置");
+  assert.equal(sidebar.menu().hidden, false);
+  assert.deepEqual(scrolls.at(-1), [328, "auto"]);
+
+  sidebar.disclosure().click();
+  sidebar.pageButton("总览").click();
+  w.document.querySelector('button[title^="命令面板"]').click();
+  await settle();
+  const search = w.document.querySelector('input[role="combobox"]');
+  search.value = "弹幕样式 不透明度";
+  search.dispatchEvent(new w.Event("input", { bubbles: true }));
+  await settle();
+  row("danmu-opacity").getBoundingClientRect = () => ({ top: 800 });
+  w.document.querySelector('[role="option"]').click();
+  await settle();
+  assert.equal(sidebar.currentPage(), "设置");
+  assert.equal(sidebar.menu().hidden, false);
+  assert.deepEqual(scrolls.at(-1), [728, "auto"]);
 });
