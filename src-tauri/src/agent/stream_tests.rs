@@ -1,5 +1,5 @@
 use super::*;
-use axum::{body::Body, routing::post, Json, Router};
+use axum::{body::Body, http::HeaderMap, routing::post, Json, Router};
 use futures::stream;
 use std::{convert::Infallible, time::Duration};
 use tokio::sync::Notify;
@@ -40,11 +40,69 @@ async fn named_tools_share_trace_state_and_do_not_bypass_confirmation() {
     assert!(!traces[1].executed);
 }
 
+#[tokio::test]
+async fn llm_cloud_adapters_send_chat_completions_with_images_and_bearer_auth() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["authorization"], "Bearer fixture-key");
+            let model = &body["model"];
+            let user = &body["messages"][1];
+            assert_eq!(user["role"], "user");
+            assert_eq!(
+                user["content"][1]["image_url"]["url"],
+                "data:image/png;base64,AA=="
+            );
+            Json(json!({
+                "id":"fixture","object":"chat.completion","created":0,"model":model,
+                "choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"收到"}}],
+                "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    for provider in [
+        LlmProvider::Glm,
+        LlmProvider::Kimi,
+        LlmProvider::DeepSeek,
+        LlmProvider::OpenRouter,
+        LlmProvider::OpenAi,
+    ] {
+        let message = Message::User {
+            content: OneOrMany::many([
+                UserContent::text("候选画面".to_string()),
+                UserContent::image_base64("AA==", Some(ImageMediaType::PNG), None),
+            ])
+            .unwrap(),
+        };
+        let result = complete(
+            LlmConnection {
+                provider,
+                endpoint: &endpoint,
+                api_key: "fixture-key",
+            },
+            "fixture-model",
+            "挑选封面",
+            message,
+            Vec::new(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_or_else(|error| panic!("{provider:?}: {error}")),
+            "收到"
+        );
+    }
+    server.abort();
+}
+
 /// The provider cannot send its final chunk until our consumer sees the first
 /// delta. This catches accidental buffering in Rig or in the BSR adapter.
 #[tokio::test]
-async fn both_providers_stream_text_and_report_real_tool_lifecycle() {
-    for provider in ["openai", "ollama"] {
+async fn both_protocols_stream_text_and_report_real_tool_lifecycle() {
+    for provider in ["custom", "ollama"] {
         let release = Arc::new(Notify::new());
         let gate = release.clone();
         let app = Router::new().fallback(post(move |Json(body): Json<Value>| {

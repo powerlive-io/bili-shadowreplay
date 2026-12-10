@@ -343,12 +343,9 @@ pub async fn generate_archive_summary(
         }
     }
     let llm_config = state.config.read().await.llm.clone();
-    if llm_config.model.trim().is_empty() {
-        return Err("请先配置 Summary 使用的 LLM 模型".to_string());
-    }
-    if llm_config.provider == "openai" && llm_config.api_key.trim().is_empty() {
-        return Err("请先配置 LLM API Key".to_string());
-    }
+    llm_config
+        .model_connection()
+        .map_err(|error| format!("请先配置录播总结使用的模型：{error}"))?;
     if let Some(summary) = state
         .db
         .get_record_summary(&platform, &room_id, &live_id)

@@ -15,13 +15,13 @@ use std::{
 
 use futures::StreamExt;
 use rig_core::{
-    agent::{Agent, MultiTurnStreamItem},
+    agent::{Agent, AgentBuilder, MultiTurnStreamItem},
     client::{CompletionClient, Nothing},
-    completion::{Chat, CompletionModel, Message, Prompt, ToolDefinition},
+    completion::{Chat, CompletionModel, Message, ToolDefinition},
     message::{
         AssistantContent, ImageMediaType, ToolCall, ToolFunction, ToolResultContent, UserContent,
     },
-    providers::{ollama, openai},
+    providers::{ollama, openai, openrouter},
     streaming::{StreamedAssistantContent, StreamingChat},
     tool::{ToolDyn, ToolError},
     wasm_compat::WasmBoxedFuture,
@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use tauri::State as TauriState;
 
 use crate::{
-    config::LlmConfig,
+    config::{LlmConfig, LlmConnection, LlmProvider},
     database::{account::AccountRow, Database},
     recorder_manager::RecorderManager,
     state::State,
@@ -58,49 +58,7 @@ pub async fn llm_prompt(
     preamble: &str,
     prompt: &str,
 ) -> Result<String, String> {
-    if config.model.trim().is_empty() {
-        return Err("请选择模型".to_string());
-    }
-    match config.provider.as_str() {
-        "openai" => {
-            if config.api_key.trim().is_empty() {
-                return Err("请配置 API Key".to_string());
-            }
-            let client = openai::Client::builder()
-                .api_key(&config.api_key)
-                .base_url(&config.endpoint)
-                .build()
-                .map_err(|e| e.to_string())?
-                .completions_api();
-            client
-                .agent(&config.model)
-                .preamble(preamble)
-                .build()
-                .prompt(prompt)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        "ollama" => {
-            let endpoint = if config.endpoint.trim().is_empty() {
-                "http://localhost:11434"
-            } else {
-                &config.endpoint
-            };
-            let client = ollama::Client::builder()
-                .api_key(Nothing)
-                .base_url(endpoint)
-                .build()
-                .map_err(|e| e.to_string())?;
-            client
-                .agent(&config.model)
-                .preamble(preamble)
-                .build()
-                .prompt(prompt)
-                .await
-                .map_err(|e| e.to_string())
-        }
-        _ => Err("Unsupported AI provider".to_string()),
-    }
+    llm_prompt_with_images(config, preamble, prompt, &[]).await
 }
 
 /// An image attached to a one-shot prompt. `data` is raw base64 or a data URL.
@@ -118,9 +76,7 @@ pub async fn llm_prompt_with_images(
     prompt: &str,
     images: &[LlmImage],
 ) -> Result<String, String> {
-    if config.model.trim().is_empty() {
-        return Err("请选择模型".to_string());
-    }
+    let connection = config.model_connection()?;
     let mut contents = Vec::with_capacity(1 + images.len());
     contents.push(UserContent::text(prompt.to_string()));
     for image in images {
@@ -134,46 +90,15 @@ pub async fn llm_prompt_with_images(
     let message = Message::User {
         content: OneOrMany::many(contents).map_err(|e| e.to_string())?,
     };
-    match config.provider.as_str() {
-        "openai" => {
-            if config.api_key.trim().is_empty() {
-                return Err("请配置 API Key".to_string());
-            }
-            let client = openai::Client::builder()
-                .api_key(&config.api_key)
-                .base_url(&config.endpoint)
-                .build()
-                .map_err(|e| e.to_string())?
-                .completions_api();
-            client
-                .agent(&config.model)
-                .preamble(preamble)
-                .build()
-                .chat(message, &mut Vec::new())
-                .await
-                .map_err(|e| e.to_string())
-        }
-        "ollama" => {
-            let endpoint = if config.endpoint.trim().is_empty() {
-                "http://localhost:11434"
-            } else {
-                &config.endpoint
-            };
-            let client = ollama::Client::builder()
-                .api_key(Nothing)
-                .base_url(endpoint)
-                .build()
-                .map_err(|e| e.to_string())?;
-            client
-                .agent(&config.model)
-                .preamble(preamble)
-                .build()
-                .chat(message, &mut Vec::new())
-                .await
-                .map_err(|e| e.to_string())
-        }
-        _ => Err("Unsupported AI provider".to_string()),
-    }
+    complete(
+        connection,
+        &config.model,
+        preamble,
+        message,
+        Vec::new(),
+        None,
+    )
+    .await
 }
 
 static TOOL_CALL_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -1277,55 +1202,72 @@ async fn run_model<M: CompletionModel + 'static>(
     Err("模型响应意外中断".into())
 }
 
-async fn openai_chat(
-    config: &LlmConfig,
+async fn complete(
+    connection: LlmConnection<'_>,
+    model: &str,
     preamble: &str,
-    tool: BsrTool,
     prompt: Message,
     history: Vec<Message>,
+    tool: Option<BsrTool>,
 ) -> Result<String, String> {
-    let client = openai::Client::builder()
-        .api_key(&config.api_key)
-        .base_url(&config.endpoint)
-        .build()
-        .map_err(|e| e.to_string())?
-        // OpenAI-compatible gateways commonly implement Chat Completions, not Responses.
-        .completions_api();
-    let frames = tool.frames.clone();
-    let agent = client
-        .agent(&config.model)
-        .preamble(preamble)
-        .tools(tool.named_tools())
-        .default_max_turns(8)
-        .build();
-    run_model(agent, prompt, history, frames).await
+    let LlmConnection {
+        provider,
+        endpoint,
+        api_key,
+    } = connection;
+    match provider {
+        LlmProvider::Ollama => {
+            let client = ollama::Client::builder()
+                .api_key(Nothing)
+                .base_url(endpoint)
+                .build()
+                .map_err(|e| e.to_string())?;
+            complete_with(client.agent(model), preamble, prompt, history, tool).await
+        }
+        LlmProvider::OpenRouter => {
+            // The native adapter preserves OpenRouter's reasoning/tool wire format.
+            let client = openrouter::Client::builder()
+                .api_key(api_key)
+                .base_url(endpoint)
+                .build()
+                .map_err(|e| e.to_string())?;
+            complete_with(client.agent(model), preamble, prompt, history, tool).await
+        }
+        _ => {
+            let client = openai::CompletionsClient::builder()
+                .api_key(api_key)
+                .base_url(endpoint)
+                .build()
+                .map_err(|e| e.to_string())?;
+            let mut agent = client.agent(model);
+            if provider == LlmProvider::DeepSeek && tool.is_some() {
+                // DeepSeek requires private reasoning history for tool chats
+                // in thinking mode. BSR replays only the visible transcript.
+                agent = agent.additional_params(json!({"thinking": {"type": "disabled"}}));
+            }
+            complete_with(agent, preamble, prompt, history, tool).await
+        }
+    }
 }
 
-async fn ollama_chat(
-    config: &LlmConfig,
+async fn complete_with<M: CompletionModel + 'static>(
+    builder: AgentBuilder<M>,
     preamble: &str,
-    tool: BsrTool,
     prompt: Message,
     history: Vec<Message>,
+    tool: Option<BsrTool>,
 ) -> Result<String, String> {
-    let endpoint = if config.endpoint.trim().is_empty() {
-        "http://localhost:11434"
+    let builder = builder.preamble(preamble);
+    if let Some(tool) = tool {
+        let frames = tool.frames.clone();
+        let agent = builder
+            .tools(tool.named_tools())
+            .default_max_turns(8)
+            .build();
+        run_model(agent, prompt, history, frames).await
     } else {
-        &config.endpoint
-    };
-    let client = ollama::Client::builder()
-        .api_key(Nothing)
-        .base_url(endpoint)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let frames = tool.frames.clone();
-    let agent = client
-        .agent(&config.model)
-        .preamble(preamble)
-        .tools(tool.named_tools())
-        .default_max_turns(8)
-        .build();
-    run_model(agent, prompt, history, frames).await
+        run_model(builder.build(), prompt, history, None).await
+    }
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
@@ -1389,12 +1331,7 @@ async fn run_chat(
     frames: Option<FrameSender>,
 ) -> Result<AgentResponse, String> {
     let config = state.config.read().await.llm.clone();
-    if config.model.trim().is_empty() {
-        return Err("请选择模型".into());
-    }
-    if config.provider == "openai" && config.api_key.trim().is_empty() {
-        return Err("请配置 API Key".into());
-    }
+    let connection = config.model_connection()?;
     let tool = BsrTool {
         db: state.db.clone(),
         recorder_manager: state.recorder_manager.clone(),
@@ -1404,11 +1341,15 @@ async fn run_chat(
     let calls = tool.calls.clone();
     let (prompt, history) = prepare_chat(&request.messages)?;
     let preamble = request.preamble();
-    let result = match config.provider.as_str() {
-        "ollama" => ollama_chat(&config, &preamble, tool, prompt, history).await,
-        "openai" => openai_chat(&config, &preamble, tool, prompt, history).await,
-        _ => return Err("Unsupported AI provider".into()),
-    };
+    let result = complete(
+        connection,
+        &config.model,
+        &preamble,
+        prompt,
+        history,
+        Some(tool),
+    )
+    .await;
     let tool_calls = calls
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

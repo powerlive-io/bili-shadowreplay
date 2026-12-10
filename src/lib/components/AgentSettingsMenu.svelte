@@ -4,6 +4,7 @@
   import { clickOutside } from "../actions/clickOutside";
   import type { LlmConfig } from "../interface";
   import { invoke, TAURI_ENV } from "../invoker";
+  import { llmConnectionArgs, llmConnectionReady } from "../llm";
 
   let { settings, busy, canClear, onModelChange, onClear, onConfigure }: {
     settings: LlmConfig | null;
@@ -25,8 +26,7 @@
   let error = $state("");
   let discoveryId = 0;
   let currentModel = $derived(settings?.model ?? "");
-  let connectionReady = $derived(settings && (settings.provider === "ollama" ||
-    (settings.endpoint.trim() && settings.api_key.trim())));
+  let connectionReady = $derived(settings !== null && llmConnectionReady(settings));
   let matches = $derived(models.filter(model => draft === currentModel ||
     model.toLowerCase().includes(draft.trim().toLowerCase())));
 
@@ -53,12 +53,9 @@
     // Use the same desktop-only discovery as Settings. Web never proxies
     // model discovery through the BSR server.
     const request = ++discoveryId;
-    const { provider, endpoint, api_key } = settings;
     discovery = "loading";
     try {
-      const found = await invoke<string[]>("list_llm_models", {
-        provider, endpoint: endpoint.trim() || "http://localhost:11434", apiKey: api_key,
-      });
+      const found = await invoke<string[]>("list_llm_models", llmConnectionArgs(settings));
       if (request !== discoveryId || view !== "model") return;
       models = [...new Set(found)];
       discovery = models.length ? null : "unavailable";

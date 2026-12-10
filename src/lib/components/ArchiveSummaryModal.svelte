@@ -4,6 +4,7 @@
   import { renderSafeMarkdown } from "../safe-markdown";
   import { AlertCircle, Loader2, RefreshCw, Sparkles, X } from "lucide-svelte";
   import { invoke } from "../invoker";
+  import { llmMissingApiKey } from "../llm";
   import { archiveFilesAvailable, archiveStorageReason } from "../recording-storage";
   import { trapFocus } from "../focus-trap";
   import { pageVisibility } from "../page-visibility";
@@ -197,7 +198,7 @@
     return endSession;
   });
   let needsApiKey = $derived(
-    llmConfig?.provider === "openai" && !(llmConfig.api_key || "").trim()
+    llmConfig !== null && llmMissingApiKey(llmConfig)
   );
   let llmConfigUnavailable = $derived(llmConfigLoading || llmConfigError);
   let highlights = $derived(parseHighlights(summary?.highlights_json));

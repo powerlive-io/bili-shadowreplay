@@ -13,8 +13,10 @@ openai_api_key = ""
 clip_name_format = "[{room_id}][{live_id}][{title}][{created_at}].mp4"
 
 [llm]
+# glm, kimi, deepseek, openrouter and openai use their official API addresses.
+# Use custom for another OpenAI-compatible address, or ollama for a local server.
 provider = "openai"
-endpoint = "https://api.openai.com/v1"
+# endpoint = "https://example.com/v1" # Required for custom; optional for ollama.
 api_key = ""
 model = ""
 

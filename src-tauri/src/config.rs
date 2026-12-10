@@ -8,6 +8,9 @@ use std::sync::Arc;
 
 use crate::{danmu2ass::Danmu2AssOptions, recorder_manager::ClipRangeParams};
 
+mod llm;
+pub use llm::{LlmConfig, LlmConnection, LlmProvider};
+
 #[derive(Serialize, Clone)]
 pub struct Config {
     /// DB-hydrated DTO; TOML is only a one-time bootstrap source.
@@ -57,7 +60,7 @@ pub struct Config {
     pub danmu_ass_options: Danmu2AssOptions,
     #[serde(skip)]
     pub update_interval: Arc<AtomicU64>,
-    #[serde(default = "default_llm_config")]
+    #[serde(default)]
     pub llm: LlmConfig,
     #[serde(default)]
     pub mcp_enabled: bool,
@@ -251,7 +254,7 @@ impl<'de> Deserialize<'de> for Config {
             danmu_ass_options: Danmu2AssOptions,
             #[serde(skip)]
             update_interval: Arc<AtomicU64>,
-            #[serde(default = "default_llm_config")]
+            #[serde(default)]
             llm: LlmConfig,
             #[serde(default)]
             mcp_enabled: bool,
@@ -306,7 +309,9 @@ impl<'de> Deserialize<'de> for Config {
             "storage".into(),
             serde_json::to_value(storage).map_err(serde::de::Error::custom)?,
         );
-        Canonical::deserialize(value).map_err(serde::de::Error::custom)
+        let mut config = Canonical::deserialize(value).map_err(serde::de::Error::custom)?;
+        config.llm.normalize();
+        Ok(config)
     }
 }
 
@@ -341,14 +346,6 @@ fn update_mounted_config(path: &Path, content: &[u8]) -> io::Result<()> {
         return Err(error);
     }
     Ok(())
-}
-
-#[derive(Deserialize, Serialize, Clone, Debug)]
-pub struct LlmConfig {
-    pub provider: String,
-    pub endpoint: String,
-    pub api_key: String,
-    pub model: String,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
@@ -415,16 +412,17 @@ fn default_webhook_url() -> String {
     String::new()
 }
 
-fn default_llm_config() -> LlmConfig {
-    LlmConfig {
-        provider: "openai".to_string(),
-        endpoint: "https://api.openai.com/v1".to_string(),
-        api_key: String::new(),
-        model: String::new(),
-    }
-}
-
 impl Config {
+    pub fn set_llm_config(&mut self, mut llm: LlmConfig) -> Result<(), String> {
+        llm.normalize();
+        llm.provider()?.endpoint(&llm.endpoint)?;
+        let mut next = self.clone();
+        next.llm = llm;
+        next.try_save()?;
+        *self = next;
+        Ok(())
+    }
+
     /// Update one dictionary, returning its normalized words (not the merged list).
     /// Omitted scope selects global; a room scope requires both nonblank keys.
     pub fn set_powerlive_hotwords(
@@ -532,7 +530,7 @@ impl Config {
             webhook_url: default_webhook_url(),
             danmu_ass_options: default_danmu_ass_options(),
             update_interval: Arc::new(AtomicU64::new(default_status_check_interval())),
-            llm: default_llm_config(),
+            llm: LlmConfig::default(),
             mcp_enabled: false,
             mcp_port: default_mcp_port(),
         };
