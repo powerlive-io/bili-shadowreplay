@@ -505,27 +505,6 @@ async fn clip_range_inner(
     Ok(video)
 }
 
-/// A file name in the output directory that no existing file uses.
-fn unused_output_path(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
-    let stem = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("clip")
-        .to_string();
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or("mp4")
-        .to_string();
-    (1..)
-        .map(|index| path.with_file_name(format!("{stem}_{index}.{extension}")))
-        .find(|candidate| !candidate.exists())
-        .unwrap_or(path)
-}
-
 async fn material_playback_duration(file: &Path) -> Result<f64, String> {
     let probe = ffmpeg_utils::probe_media(file).await?;
     Ok(probe
@@ -549,7 +528,8 @@ pub(crate) async fn create_material(
         params.ranges,
     );
 
-    let clip_file = unused_output_path(state.config.read().await.generate_clip_name(params));
+    let clip_file =
+        crate::material::unused_output_path(state.config.read().await.generate_clip_name(params));
 
     let (file, covered) = state
         .recorder_manager

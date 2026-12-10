@@ -1,0 +1,125 @@
+use super::*;
+use crate::project::{RenderSettings, VideoCodec};
+use crate::state::{test_state, State};
+
+const PLATFORM: PlatformType = PlatformType::BiliBili;
+const ROOM: &str = "123";
+const PARENT: &str = "session";
+
+async fn archive(state: &State, live_id: &str, segment: &[u8], danmu_log: &[u8]) {
+    state
+        .db
+        .add_record(PLATFORM, PARENT, live_id, ROOM, "", None)
+        .await
+        .unwrap();
+    let storage = state
+        .recorder_manager
+        .recording_storage(PLATFORM, ROOM, live_id)
+        .await
+        .unwrap();
+    storage
+        .write(
+            "playlist.m3u8",
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nsegment.mp4\n#EXT-X-ENDLIST\n",
+        )
+        .await
+        .unwrap();
+    storage.write("segment.mp4", segment).await.unwrap();
+    storage.write("danmu.txt", danmu_log).await.unwrap();
+}
+
+#[tokio::test]
+async fn whole_clip_saves_external_danmu_on_the_joined_playback_timeline() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = test_state(directory.path()).await;
+    let media = directory.path().join("source.mp4");
+    let encoded = ffmpeg_utils::ffmpeg_command()
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=64x64:r=25:d=0.4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=1",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&media)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        encoded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&encoded.stderr)
+    );
+    // The audio keeps the container open past the 0.4 s video track. The
+    // playlist durations are intentionally wrong, as they can be for archives.
+    let segment = tokio::fs::read(&media).await.unwrap();
+    archive(&state, "100000", &segment, b"100200:joined second\n").await;
+    archive(&state, "200000", b"invalid media", b"200100:skipped\n").await;
+    archive(
+        &state,
+        "300000",
+        &segment,
+        b"299999:before start\n300100:joined first\n305000:after end\n",
+    )
+    .await;
+
+    for (render_settings, file) in [
+        (None, "full.mp4"),
+        (
+            Some(RenderSettings {
+                codec: VideoCodec::H264,
+                ..RenderSettings::default()
+            }),
+            "full_1.mp4",
+        ),
+    ] {
+        let old_videos = state.db.get_all_videos().await.unwrap();
+        state
+            .recorder_manager
+            .generate_whole_clip(
+                None,
+                GenerateWholeClipParams {
+                    encode_danmu: false,
+                    platform: PLATFORM.as_str().into(),
+                    room_id: ROOM.into(),
+                    parent_id: PARENT.into(),
+                    selected_live_ids: Some(vec![
+                        "300000".into(),
+                        "200000".into(),
+                        "100000".into(),
+                    ]),
+                    output_name: Some("full".into()),
+                    render_settings,
+                },
+            )
+            .await
+            .unwrap();
+        let videos = state.db.get_all_videos().await.unwrap();
+        assert_eq!(videos.len(), old_videos.len() + 1);
+        let video = videos.iter().find(|video| video.file == file).unwrap();
+        assert!(!video.danmu_embedded);
+        let danmus = crate::handlers::project::get_material_danmu(state.clone(), video.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            danmus
+                .iter()
+                .map(|d| d.content.as_str())
+                .collect::<Vec<_>>(),
+            ["joined first", "joined second"],
+        );
+        assert_eq!(danmus[0].ts, 100);
+        assert!((1180..=1240).contains(&danmus[1].ts), "{danmus:?}");
+    }
+}

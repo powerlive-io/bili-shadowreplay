@@ -390,16 +390,25 @@ fn recording_normalization_canvas(inputs: &[ffmpeg_utils::MediaProbe]) -> Option
     Some(crate::project::RenderResolution::Original.dimensions(largest.0, largest.1))
 }
 
+fn recording_join_span(probe: &ffmpeg_utils::MediaProbe, file: &Path) -> Result<f64, String> {
+    probe
+        .container_duration
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
+        .ok_or_else(|| format!("完整录播片段缺少有效容器时长: {}", file.display()))
+}
+
 /// Whole recordings use the largest source canvas for original resolution.
 /// Without settings, matching sizes use stream copy; explicit settings force
 /// encoding unless every source was already encoded with those settings.
+/// Returns the concat input spans in seconds for the external danmaku clock.
+/// Already encoded overlays do not need these spans and return an empty list.
 pub async fn concat_recordings_with_settings(
     reporter: Option<&impl ProgressReporterTrait>,
     videos: &[PathBuf],
     output_path: &Path,
     settings: Option<&crate::project::RenderSettings>,
     already_encoded: bool,
-) -> Result<(), String> {
+) -> Result<Vec<f64>, String> {
     if let Some(settings) = settings {
         settings.validate()?;
     }
@@ -409,11 +418,23 @@ pub async fn concat_recordings_with_settings(
     }
     let largest_canvas = recording_normalization_canvas(&inputs);
     if largest_canvas.is_none() && (settings.is_none() || already_encoded) {
-        return match settings {
+        // The concat demuxer places the next file after the entire container,
+        // which can extend past the video stream when there is an audio tail.
+        let spans = if already_encoded {
+            Vec::new()
+        } else {
+            inputs
+                .iter()
+                .zip(videos)
+                .map(|(probe, file)| recording_join_span(probe, file))
+                .collect::<Result<_, _>>()?
+        };
+        match settings {
             Some(settings) => concat_encoded_videos(reporter, videos, output_path, settings).await,
             None if already_encoded => concat_videos(reporter, videos, output_path).await,
             None => concat_copy_videos(reporter, videos, output_path).await,
-        };
+        }?;
+        return Ok(spans);
     }
     let first = inputs.first().ok_or("No videos to concatenate")?;
     let defaults = crate::project::RenderSettings::default();
@@ -447,6 +468,7 @@ pub async fn concat_recordings_with_settings(
         ..Default::default()
     };
     let mut normalized = Vec::with_capacity(videos.len());
+    let mut spans = Vec::new();
     for (index, (source, probe)) in videos.iter().zip(&inputs).enumerate() {
         let target = temp.path().join(format!("normalized-{index}.mov"));
         let mut plan = super::clip::single_input_plan(
@@ -501,6 +523,13 @@ pub async fn concat_recordings_with_settings(
             reporter,
         )
         .await?;
+        if !already_encoded {
+            // After normalization the MOV, not the input MP4, defines the join.
+            spans.push(recording_join_span(
+                &ffmpeg_utils::probe_media(&target).await?,
+                &target,
+            )?);
+        }
         normalized.push(target);
     }
     run_concat_demuxer(
@@ -512,7 +541,8 @@ pub async fn concat_recordings_with_settings(
         false,
         vec![ffmpeg_utils::MediaResourceLease::new(temp)],
     )
-    .await
+    .await?;
+    Ok(spans)
 }
 
 /// Join compatible complete files with the concat demuxer and copy streams.

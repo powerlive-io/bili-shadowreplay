@@ -50,6 +50,9 @@ use tokio::sync::RwLock;
 #[path = "recorder_manager/empty_recording.rs"]
 mod empty_recording;
 
+#[cfg(all(test, feature = "headless"))]
+mod whole_clip_tests;
+
 #[cfg(not(feature = "headless"))]
 use tauri::AppHandle;
 
@@ -2222,10 +2225,16 @@ impl RecorderManager {
             std::path::PathBuf::from(sanitized_filename)
         };
 
-        let cover_filename = output_filename.with_extension("jpg");
-
-        let output_path =
-            Path::new(&self.config.read().await.output.as_str()).join(&output_filename);
+        let output_path = crate::material::unused_output_path(
+            Path::new(&self.config.read().await.output).join(output_filename),
+        );
+        let output_filename =
+            output_path
+                .file_name()
+                .ok_or_else(|| RecorderManagerError::ClipError {
+                    err: format!("Invalid material path: {}", output_path.display()),
+                })?;
+        let cover_filename = Path::new(output_filename).with_extension("jpg");
 
         let playlists_refs: Vec<&Path> = playlists.iter().map(|p| p.path.as_path()).collect();
 
@@ -2235,7 +2244,7 @@ impl RecorderManager {
         log::info!("Concat playlists: {playlists_refs:?}");
         log::info!("Output path: {output_path:?}");
 
-        let danmu_embedded = match crate::ffmpeg::playlist::concat_playlists_to_video(
+        let concat = match crate::ffmpeg::playlist::concat_playlists_to_video(
             reporter,
             &playlists_refs,
             danmu_tracks,
@@ -2245,7 +2254,7 @@ impl RecorderManager {
         )
         .await
         {
-            Ok(burned) => burned,
+            Ok(concat) => concat,
             Err(e) => {
                 log::error!("Failed to concat playlists: {e}");
                 return Err(RecorderManagerError::HLSError {
@@ -2253,6 +2262,38 @@ impl RecorderManager {
                 });
             }
         };
+
+        if !encode_danmu {
+            let mut danmus = None::<Vec<DanmuEntry>>;
+            let total = concat.timeline.len();
+            for (index, (source, timing)) in concat.timeline.into_iter().enumerate() {
+                if let Some(reporter) = reporter {
+                    reporter
+                        .update(&format!("加载弹幕 {}/{total}", index + 1))
+                        .await;
+                }
+                let live_id = &playlists[source].live_id;
+                match self.load_archive_danmus(platform, &room_id, live_id).await {
+                    Ok(entries) => {
+                        danmus
+                            .get_or_insert_with(Vec::new)
+                            .extend(entries.into_iter().filter_map(|mut entry| {
+                                entry.ts = timing.map_millis(entry.ts)?;
+                                Some(entry)
+                            }));
+                    }
+                    // As with a range material, unreadable danmaku must not
+                    // discard the video or the other recordings' danmaku.
+                    Err(e) => log::warn!("Failed to load material danmaku from {live_id}: {e}"),
+                }
+            }
+            if let Some(mut danmus) = danmus {
+                danmus.sort_by_key(|entry| entry.ts);
+                crate::material::save_danmus(&output_path, &danmus)
+                    .await
+                    .map_err(|err| RecorderManagerError::ClipError { err })?;
+            }
+        }
 
         if let Some(reporter) = reporter {
             reporter.update("读取成品信息").await;
@@ -2302,7 +2343,7 @@ impl RecorderManager {
                 live_id: String::new(),
                 source: String::new(),
                 duration,
-                danmu_embedded,
+                danmu_embedded: concat.danmu_embedded,
             })
             .await?;
 
