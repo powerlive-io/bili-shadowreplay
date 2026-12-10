@@ -24,6 +24,7 @@
   import type { PageTitlebarContent } from "./lib/page-titlebar";
   import CommandPalette from "./lib/components/CommandPalette.svelte";
   import { pages } from "./lib/pages";
+  import type { SettingsTarget } from "./lib/settings-sections";
   import { registerCommands } from "./lib/stores/commands";
   import { openTaskCenter } from "./lib/stores/tasks";
   import { uploadRequest } from "./lib/uploads";
@@ -44,10 +45,16 @@
   }
 
   let settingPage: ReturnType<typeof Setting> | undefined = $state();
+  let settingsExpanded = $state(false);
 
-  /** Shows the settings page, optionally scrolled to one of its options. */
-  async function openSettings(target?: string) {
-    active = "设置";
+  function navigate(page: string) {
+    active = page;
+    if (page === "设置") settingsExpanded = true;
+  }
+
+  /** Shows the settings page, optionally scrolled to a section or option. */
+  async function openSettings(target?: SettingsTarget) {
+    navigate("设置");
     if (!target) return;
     await tick();
     settingPage?.reveal(target);
@@ -183,17 +190,19 @@
   );
 </script>
 
-<CommandPalette onNavigate={(page) => (active = page)} />
+<CommandPalette onNavigate={navigate} />
 <TaskCenter />
 
 <main class="wrap">
   <BSidebar
-    bind:activeUrl={active}
+    activeUrl={active}
     collapsed={sidebarCollapsed}
-    onActiveChange={(label) => {
-      active = label;
-    }}
+    {settingsExpanded}
+    settingsSectionIds={settingPage?.getSectionIds() ?? []}
+    onActiveChange={navigate}
     onToggleCollapsed={toggleSidebar}
+    onToggleSettings={() => (settingsExpanded = !settingsExpanded)}
+    onSelectSettingSection={(section) => openSettings({ section })}
   />
   <div class="main-column">
     <TitleBar

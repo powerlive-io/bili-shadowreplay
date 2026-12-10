@@ -5,23 +5,7 @@
   import { clickOutside } from "../lib/actions/clickOutside";
 
   import { DANMU_DISPLAY_AREAS, type Config, type McpServerStatus } from "../lib/interface";
-  import {
-    Bell,
-    HardDrive,
-    FileText,
-    Captions,
-    DiscAlbum,
-    SquareBottomDashedScissors,
-    Bot,
-    RefreshCw,
-    Plug,
-    Copy,
-    FolderOpen,
-    UserRound,
-    Sun,
-    Moon,
-    Monitor,
-  } from "lucide-svelte";
+  import { RefreshCw, Copy, FolderOpen, Sun, Moon, Monitor } from "lucide-svelte";
   import { onMount } from "svelte";
   import ApiEndpointForm from "../lib/components/ApiEndpointForm.svelte";
   import LlmSettings from "../lib/components/LlmSettings.svelte";
@@ -31,6 +15,12 @@
   import PageTitlebar from "../lib/components/PageTitlebar.svelte";
   import RenderSettingsFields from "../lib/components/RenderSettingsFields.svelte";
   import RecordingStorageSettings from "../lib/components/RecordingStorageSettings.svelte";
+  import {
+    settingsSections,
+    visibleSettingsSections,
+    type SettingsSectionId,
+    type SettingsTarget,
+  } from "../lib/settings-sections";
   import { normalizeRenderSettings } from "../lib/project-timeline";
   import { registerCommands } from "../lib/stores/commands";
   import {
@@ -48,123 +38,30 @@
     { value: "dark", label: "暗色" },
   ];
 
-  // Options the command palette can jump to, by section. Each id matches a
-  // `data-setting` anchor below; titles follow the labels there.
-  const paletteTargets = [
-    {
-      title: "PowerLive",
-      icon: UserRound,
-      options: [{ id: "powerlive", title: "PowerLive 账号", keywords: ["account", "credit"] }],
-    },
-    {
-      title: "基础设置",
-      icon: FileText,
-      options: [
-        { id: "theme", title: "外观主题", keywords: ["theme", "appearance", "dark", "light"] },
-        { id: "launch-at-login", title: "开机自动启动", keywords: ["autostart", "startup", "launch"] },
-        { id: "status-check-interval", title: "直播间状态检查间隔", keywords: ["interval", "status", "polling"] },
-        { id: "webhook", title: "Webhook URL", keywords: ["webhook"] },
-      ],
-    },
-    {
-      title: "API 服务器配置",
-      icon: FileText,
-      options: [{ id: "api-endpoint", title: "API 服务器地址", keywords: ["api", "server", "endpoint"] }],
-    },
-    {
-      title: "MCP Server",
-      icon: Plug,
-      options: [
-        { id: "mcp-enabled", title: "启用 MCP Server", keywords: ["mcp", "agent"] },
-        { id: "mcp-port", title: "MCP 端口", keywords: ["mcp", "port"] },
-        { id: "mcp-url", title: "连接地址（Streamable HTTP）", keywords: ["mcp", "url", "config"] },
-      ],
-    },
-    {
-      title: "存储设置",
-      icon: HardDrive,
-      options: [
-        { id: "recording-storage", title: "录制存储", keywords: ["recording", "storage", "backend", "default", "path", "录播", "默认"] },
-        { id: "output-path", title: "素材保存路径", keywords: ["output", "material", "path"] },
-        { id: "log-folder", title: "日志文件夹", keywords: ["log", "logs"] },
-      ],
-    },
-    {
-      title: "通知设置",
-      icon: Bell,
-      options: [
-        { id: "notify-live-start", title: "直播开始通知", keywords: ["notification", "live start"] },
-        { id: "notify-live-end", title: "下播通知", keywords: ["notification", "live end"] },
-        { id: "notify-clip", title: "素材生成通知", keywords: ["notification", "material"] },
-        { id: "notify-post", title: "投稿完成通知", keywords: ["notification", "upload", "post"] },
-      ],
-    },
-    {
-      title: "AI 模型",
-      icon: Bot,
-      options: [
-        { id: "llm-provider", title: "模型提供商", keywords: ["llm", "provider", "glm", "智谱", "kimi", "deepseek", "openrouter", "openai", "ollama", "自定义"] },
-        { id: "llm-endpoint", title: "API Endpoint", keywords: ["llm", "endpoint"] },
-        { id: "llm-api-key", title: "API Key", keywords: ["llm", "key", "token"] },
-        { id: "llm-model", title: "模型名称", keywords: ["llm", "model"] },
-      ],
-    },
-    {
-      title: "字幕生成",
-      icon: Captions,
-      options: [
-        { id: "auto-subtitle", title: "自动生成字幕", keywords: ["subtitle", "auto"] },
-        { id: "subtitle-generator", title: "字幕生成器类型", keywords: ["subtitle", "generator", "whisper"] },
-        { id: "powerlive-hotwords", title: "PowerLive 全局词库", keywords: ["powerlive", "hotword", "subtitle", "热词"] },
-        { id: "powerlive-sentence-length", title: "每条字幕最多字数", keywords: ["powerlive", "sentence", "length"] },
-        { id: "whisper-model", title: "Whisper 模型路径", keywords: ["whisper", "model"] },
-        { id: "whisper-endpoint", title: "OpenAI API 端点", keywords: ["whisper", "endpoint"] },
-        { id: "whisper-api-key", title: "OpenAI API 密钥", keywords: ["whisper", "key"] },
-        { id: "whisper-prompt", title: "Whisper 提示词", keywords: ["whisper", "prompt"] },
-        { id: "whisper-language", title: "Whisper 语言", keywords: ["whisper", "language"] },
-      ],
-    },
-    {
-      title: "素材文件名格式",
-      icon: DiscAlbum,
-      options: [{ id: "clip-name-format", title: "文件名格式", keywords: ["material", "filename", "format"] }],
-    },
-    {
-      title: "弹幕样式",
-      icon: Captions,
-      options: [
-        { id: "danmu-font-size", title: "字体大小", keywords: ["danmaku", "font", "size", "preview"] },
-        { id: "danmu-opacity", title: "不透明度", keywords: ["danmaku", "opacity", "preview"] },
-        { id: "danmu-display-area", title: "显示区域", keywords: ["danmaku", "area", "弹幕区域"] },
-      ],
-    },
-    {
-      title: "自动素材生成",
-      icon: SquareBottomDashedScissors,
-      options: [
-        { id: "auto-generate", title: "生成整场录播素材", keywords: ["auto", "material", "whole"] },
-        { id: "auto-generate-danmu", title: "整场生成时压制弹幕", keywords: ["auto", "material", "danmaku"] },
-        { id: "auto-generate-encoding", title: "自动生成编码设置", keywords: ["auto", "codec", "hevc", "h264", "bitrate", "resolution", "画质", "码率", "分辨率", "竖屏", "4k", "2k", "1080p"] },
-      ],
-    },
-  ];
-
   const themeIcons = { system: Monitor, light: Sun, dark: Moon };
 
   let scroller: HTMLElement | null = $state(null);
 
-  /** Scrolls to the option anchored as `data-setting={id}` and highlights it. */
-  export function reveal(id: string) {
-    const target = scroller?.querySelector<HTMLElement>(`[data-setting="${CSS.escape(id)}"]`);
+  export function getSectionIds() {
+    return visibleSettingsSections(TAURI_ENV, !configError && setting_model !== null);
+  }
+
+  /** Scrolls to a section heading or an individual setting and highlights it. */
+  export function reveal(destination: SettingsTarget) {
+    const isSection = typeof destination !== "string";
+    const attribute = isSection ? "data-settings-section" : "data-setting";
+    const id = isSection ? destination.section : destination;
+    const target = scroller?.querySelector<HTMLElement>(`[${attribute}="${CSS.escape(id)}"]`);
     if (!scroller || !target) return;
     const top =
       target.getBoundingClientRect().top -
       scroller.getBoundingClientRect().top +
       scroller.scrollTop;
-    // Centre the option, but keep the heading above a tall one in view.
-    const offset = Math.max(72, (scroller.clientHeight - target.offsetHeight) / 2);
+    // Align section headings with the page padding. Centre individual options.
+    const offset = isSection ? 20 : Math.max(72, (scroller.clientHeight - target.offsetHeight) / 2);
     const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
     scroller.scrollTo({ top: top - offset, behavior: reduceMotion ? "auto" : "smooth" });
+    if (reduceMotion) return;
     // Held until the page has slid in, then fades back to the option's own background.
     const accentSoft = getComputedStyle(target).getPropertyValue("--c-accent-soft");
     const highlight = { backgroundColor: `rgb(${accentSoft})` };
@@ -176,7 +73,7 @@
 
   onMount(() =>
     registerCommands([
-      ...paletteTargets.flatMap((section) =>
+      ...Object.values(settingsSections).flatMap((section) =>
         section.options.map((option) => ({
           id: `setting:${option.id}`,
           group: "setting" as const,
@@ -507,21 +404,26 @@
   });
 </script>
 
+{#snippet sectionHeading(id: SettingsSectionId)}
+  {@const { title, icon: Icon } = settingsSections[id]}
+  <h2 data-settings-section={id} class="flex items-center gap-2 rounded text-[14px] font-semibold text-fg">
+    <Icon class="h-4 w-4 text-fg-muted" />
+    <span>{title}</span>
+  </h2>
+{/snippet}
+
 <PageTitlebar title="设置" />
 
 <div bind:this={scroller} class="flex-1 overflow-auto custom-scrollbar-light bg-canvas">
   <div>
     <div class="p-5 space-y-5">
       <!-- Settings Sections -->
-      <div class="ui-card" data-setting="powerlive">
+      <div class="ui-card" data-setting="powerlive" data-settings-section="powerlive">
         <PowerLiveAccount {active} />
       </div>
       <div class="space-y-5 pb-6">
         <div class="space-y-3">
-          <h2 class="flex items-center gap-2 text-[14px] font-semibold text-fg">
-            <FileText class="h-4 w-4 text-fg-muted" />
-            <span>基础设置</span>
-          </h2>
+          {@render sectionHeading("general")}
           <div class="ui-card divide-y divide-line">
             <div class="px-4 py-3" data-setting="theme">
               <div class="flex items-center justify-between gap-6">
@@ -626,10 +528,7 @@
         <!-- API Server Settings -->
         {#if !TAURI_ENV}
           <div class="space-y-3">
-            <h2 class="flex items-center gap-2 text-[14px] font-semibold text-fg">
-              <FileText class="h-4 w-4 text-fg-muted" />
-              <span>API 服务器配置</span>
-            </h2>
+            {@render sectionHeading("api")}
             <div class="ui-card px-4 py-3" data-setting="api-endpoint">
               <ApiEndpointForm />
             </div>
@@ -646,10 +545,7 @@
         {:else}
           <!-- MCP Server Settings -->
           <div class="space-y-3">
-            <h2 class="flex items-center gap-2 text-[14px] font-semibold text-fg">
-              <Plug class="h-4 w-4 text-fg-muted" />
-              <span>MCP Server</span>
-            </h2>
+            {@render sectionHeading("mcp")}
             <div class="ui-card divide-y divide-line">
               <div class="px-4 py-3 space-y-3" data-setting="mcp-enabled">
                 <div class="flex items-center justify-between gap-6">
@@ -818,10 +714,7 @@
           </div>
           <!-- Storage Settings -->
           <div class="space-y-3">
-            <h2 class="flex items-center gap-2 text-[14px] font-semibold text-fg">
-              <HardDrive class="h-4 w-4 text-fg-muted" />
-              <span>存储设置</span>
-            </h2>
+            {@render sectionHeading("storage")}
             <div class="ui-card divide-y divide-line">
               <div class="px-4 py-3" data-setting="recording-storage">
                 <div class="flex items-center justify-between gap-6">
@@ -872,10 +765,7 @@
 
           <!-- Notification Settings -->
           <div class="space-y-3">
-            <h2 class="flex items-center gap-2 text-[14px] font-semibold text-fg">
-              <Bell class="h-4 w-4 text-fg-muted" />
-              <span>通知设置</span>
-            </h2>
+            {@render sectionHeading("notifications")}
             {#if !TAURI_ENV}
               <p class="ui-card ui-hint px-4 py-3">
                 系统通知仅在桌面版发送。要接收服务端事件，请在基础设置中配置
@@ -970,10 +860,7 @@
 
           <!-- Shared LLM Settings -->
           <div class="space-y-3">
-            <h2 class="flex items-center gap-2 text-[14px] font-semibold text-fg">
-              <Bot class="h-4 w-4 text-fg-muted" />
-              <span>AI 模型</span>
-            </h2>
+            {@render sectionHeading("llm")}
             {#key setting_model.llm}
               <LlmSettings initialConfig={setting_model.llm} />
             {/key}
@@ -981,10 +868,7 @@
 
           <!-- Subtitle Generation Settings -->
           <div class="space-y-3">
-            <h2 class="flex items-center gap-2 text-[14px] font-semibold text-fg">
-              <Captions class="h-4 w-4 text-fg-muted" />
-              <span>字幕生成</span>
-            </h2>
+            {@render sectionHeading("subtitles")}
             <div class="ui-card divide-y divide-line">
               <!-- Auto Subtitle Generation -->
               <div class="px-4 py-3" data-setting="auto-subtitle">
@@ -1223,10 +1107,7 @@
 
           <!-- Clip Name Format Settings -->
           <div class="space-y-3">
-            <h2 class="flex items-center gap-2 text-[14px] font-semibold text-fg">
-              <DiscAlbum class="h-4 w-4 text-fg-muted" />
-              <span>素材文件名格式</span>
-            </h2>
+            {@render sectionHeading("clip-naming")}
             <div class="ui-card divide-y divide-line">
               <div class="px-4 py-3" data-setting="clip-name-format">
                 <div class="flex items-center justify-between gap-6">
@@ -1300,10 +1181,7 @@
 
           <!-- Danmu Style Settings -->
           <div class="space-y-3">
-            <h2 class="flex items-center gap-2 text-[14px] font-semibold text-fg">
-              <Captions class="h-4 w-4 text-fg-muted" />
-              <span>弹幕样式</span>
-            </h2>
+            {@render sectionHeading("danmu")}
             <div class="ui-card divide-y divide-line">
               <!-- Font Size -->
               <div class="px-4 py-3" data-setting="danmu-font-size">
@@ -1390,10 +1268,7 @@
 
           <!-- Auto Clip Settings -->
           <div class="space-y-3">
-            <h2 class="flex items-center gap-2 text-[14px] font-semibold text-fg">
-              <SquareBottomDashedScissors class="h-4 w-4 text-fg-muted" />
-              <span>自动素材生成</span>
-            </h2>
+            {@render sectionHeading("auto-generate")}
             <fieldset class="ui-card min-w-0 overflow-hidden" disabled={autoGenerateSaving}>
               <!-- Auto Clip Generation -->
               <div class="px-4 py-3" data-setting="auto-generate">
