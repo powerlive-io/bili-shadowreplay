@@ -15,7 +15,7 @@ function contentText(message: ChatMessage): string {
 }
 
 /**
- * Sends the complete visible conversation to the stateless Rust agent.
+ * Sends the complete visible conversation and opaque provider continuation IDs.
  * Read-only tool traces are display-only; pending calls and their results are
  * retained as protocol messages so the model can continue after confirmation.
  */
@@ -66,6 +66,7 @@ export async function agentChat(
       return {
         role: "assistant",
         content: message.isError ? "" : contentText(message),
+        ...(message.continuationId ? { continuationId: message.continuationId } : {}),
         toolCalls: message.toolCalls
           .filter((call) => protocolToolCallIds.has(call.id))
           .map(({ id, name, args }) => ({ id, name, args })),
@@ -82,5 +83,6 @@ export async function agentChat(
     timestamp: new Date().toISOString(),
     toolCalls: normalizeToolCalls(response.toolCalls),
     isError: Boolean(response.error),
+    ...(response.continuationId ? { continuationId: response.continuationId } : {}),
   };
 }

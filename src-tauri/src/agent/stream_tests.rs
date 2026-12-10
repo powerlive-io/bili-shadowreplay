@@ -91,11 +91,154 @@ async fn llm_cloud_adapters_send_chat_completions_with_images_and_bearer_auth() 
         )
         .await;
         assert_eq!(
-            result.unwrap_or_else(|error| panic!("{provider:?}: {error}")),
+            result
+                .unwrap_or_else(|error| panic!("{provider:?}: {error}"))
+                .output,
             "收到"
         );
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn thinking_presets_replay_original_tool_turns_after_confirmation() {
+    for provider in [LlmProvider::Glm, LlmProvider::Kimi] {
+        for streaming in [true, false] {
+            let decision = if streaming {
+                r#"{"deleted":123}"#
+            } else {
+                r#"{"rejected":true}"#
+            };
+            let counter = Arc::new(AtomicU64::new(0));
+            let calls = counter.clone();
+            let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+                let call = calls.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    assert_eq!(body["stream"].as_bool().unwrap_or(false), streaming);
+                    let messages = body["messages"].as_array().unwrap();
+                    if (1..=3).contains(&call) {
+                        let prior = &messages[2];
+                        assert_eq!(prior["role"], "assistant");
+                        assert_eq!(prior["reasoning_content"], "private rationale for the call");
+                        assert_eq!(prior["tool_calls"][0]["id"], "provider-call");
+                        assert_eq!(messages[3]["role"], "tool");
+                        assert_eq!(messages[3]["tool_call_id"], "provider-call");
+                        let content = messages[3]["content"].as_str().unwrap();
+                        if call == 1 {
+                            assert_eq!(serde_json::from_str::<Value>(content).unwrap()["confirmation_required"], true);
+                        } else {
+                            assert_eq!(content, decision);
+                            assert!(!messages.iter().any(|m| m["reasoning_content"] == "private waiting rationale"));
+                        }
+                    }
+                    if call == 3 {
+                        assert_eq!(messages[4]["reasoning_content"], "private result rationale");
+                        assert_eq!(messages[5]["role"], "user");
+                    }
+                    if call == 4 {
+                        // A different credential must not receive the previous
+                        // session's reasoning, even for the same model name.
+                        assert!(!messages.iter().any(|m| m["reasoning_content"].is_string() || m["role"] == "tool"));
+                        let key = if streaming { "deleted" } else { "rejected" };
+                        assert!(messages.iter().any(|m| m["role"] == "user" && m["content"].to_string().contains(key)));
+                    }
+                    let (message, finish) = match call {
+                        0 => (json!({
+                            "role":"assistant", "content":"",
+                            "reasoning_content":"private rationale for the call",
+                            "tool_calls":[{"index":0,"id":"provider-call","type":"function","function":{"name":"delete_video","arguments":"{\"id\":123}"}}]
+                        }), "tool_calls"),
+                        1 => (json!({"role":"assistant","content":"等待确认","reasoning_content":"private waiting rationale"}), "stop"),
+                        2 => (json!({"role":"assistant","content":"已处理","reasoning_content":"private result rationale"}), "stop"),
+                        3 | 4 => (json!({"role":"assistant","content":"可以继续"}), "stop"),
+                        _ => panic!("unexpected provider request {call}"),
+                    };
+                    if streaming {
+                        let chunk = |delta, finish| json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+                        (
+                            [("content-type", "text/event-stream")],
+                            format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", chunk(message, Value::Null), chunk(json!({}), json!(finish))),
+                        )
+                    } else {
+                        (
+                            [("content-type", "application/json")],
+                            json!({"id":"fixture","object":"chat.completion","created":0,"model":"fixture",
+                                "choices":[{"index":0,"message":message,"finish_reason":finish}],
+                                "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+                            }).to_string(),
+                        )
+                    }
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+            let directory = tempfile::tempdir().unwrap();
+            let state = crate::state::test_state(directory.path()).await;
+            let chat = |messages, api_key| {
+                let state = &state;
+                let endpoint = &endpoint;
+                async move {
+                    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+                    let response = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        run_chat_with_model(
+                            state,
+                            serde_json::from_value(json!({"messages":messages})).unwrap(),
+                            streaming.then_some(tx),
+                            LlmConnection {
+                                provider,
+                                endpoint,
+                                api_key,
+                            },
+                            "fixture",
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert!(
+                        response.error.is_none(),
+                        "{provider:?}: {:?}",
+                        response.error
+                    );
+                    assert!(!serde_json::to_string(&response)
+                        .unwrap()
+                        .contains("private "));
+                    while let Ok(frame) = rx.try_recv() {
+                        assert!(!serde_json::to_string(&frame).unwrap().contains("private "));
+                    }
+                    response
+                }
+            };
+            let mut history = vec![json!({"role":"user","content":"删除素材 123"})];
+            let proposed = chat(history.clone(), "fixture-key").await;
+            assert_eq!(proposed.content, "等待确认");
+            assert_eq!(proposed.tool_calls.len(), 1);
+            let pending = &proposed.tool_calls[0];
+            assert!(!pending.executed);
+            assert_ne!(pending.id, "provider-call");
+            history.extend([
+                json!({"role":"assistant","content":proposed.content,
+                    "continuationId":proposed.continuation_id.unwrap(),
+                    "toolCalls":[{"id":pending.id,"name":pending.name,"args":pending.args}]}),
+                json!({"role":"tool","toolCallId":pending.id,"content":decision}),
+            ]);
+            let resolved = chat(history.clone(), "fixture-key").await;
+            assert_eq!(resolved.content, "已处理");
+            history.extend([
+                json!({"role":"assistant","content":resolved.content,"continuationId":resolved.continuation_id.unwrap()}),
+                json!({"role":"user","content":"下一步呢？"}),
+            ]);
+            assert_eq!(
+                chat(history.clone(), "fixture-key").await.content,
+                "可以继续"
+            );
+            assert_eq!(chat(history, "different-key").await.content, "可以继续");
+            assert_eq!(counter.load(Ordering::Relaxed), 5);
+            server.abort();
+        }
+    }
 }
 
 /// The provider cannot send its final chunk until our consumer sees the first

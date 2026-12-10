@@ -53,7 +53,7 @@ Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` �
 - `custom`（自定义）：用于 OpenAI Chat Completions 兼容网关、区域 API 或 Coding Plan 等其他地址。旧版 `openai` 配置如果使用自定义地址，会按 `custom` 读取，保留原地址、密钥和模型。
 - `ollama`：不需要 API Key。地址留空时使用 `http://localhost:11434`，也可以填写其他 Ollama 服务地址。
 
-桌面端可以获取服务商的模型列表；如果接口不提供列表，仍可手动填写。Web 端直接填写模型名称。助手顶栏的齿轮菜单可以在已保存的服务中快速切换模型；助手、录播总结和 AI 封面共用这份配置。请按功能选择支持工具调用或图像输入的模型。助手不会跨请求保存模型内部推理；DeepSeek 预设在助手对话中关闭思考模式，其他要求回传完整推理历史的模型可能不适用于多轮工具调用。
+桌面端可以获取服务商的模型列表；如果接口不提供列表，仍可手动填写。Web 端直接填写模型名称。助手顶栏的齿轮菜单可以在已保存的服务中快速切换模型；助手、录播总结和 AI 封面共用这份配置。请按功能选择支持工具调用或图像输入的模型。DeepSeek 预设在助手对话中关闭思考模式。GLM 和 Kimi 的推理上下文只保留在 BSR 进程内，仅对同一服务、模型和密钥复用，不发送到浏览器。
 
 Rust 根据已保存的提供商解析 API 地址，`agent_chat` 不需要前端重发密钥。密钥保存在运行 BSR 的机器上，不会作为工具结果返回；请限制对应用配置文件的访问，不要在共享设备上保存敏感密钥。
 
@@ -77,6 +77,7 @@ interface AgentRequest {
     content: string;
     toolCalls?: Array<{ id: string; name: string; args: object }>;
     toolCallId?: string;
+    continuationId?: string;
   }>;
 }
 ```
@@ -112,6 +113,8 @@ interface ToolCall {
 ```
 
 `executed: true` 表示工具已经在 Rust 端执行，仅用于展示，浏览器不会再次调用。`executed: false` 表示等待用户确认，前端只允许通过确认按钮执行。即使 Agent 在后续模型轮次中失败，已产生的工具轨迹也会随错误响应返回。
+
+GLM 和 Kimi 的回复可携带 `continuationId`。前端在后续请求中原样附上这个标识，Rust 用它取回该模型的原始工具调用，再用用户确认或拒绝后的结果替换等待确认的占位结果。上下文缓存有大小上限；当缓存失效或切换模型时，仍可使用可见对话和工具结果，但不会伪造原模型的工具协议消息。
 
 ## 错误处理
 

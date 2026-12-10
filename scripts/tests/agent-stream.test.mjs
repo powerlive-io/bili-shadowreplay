@@ -55,3 +55,31 @@ test("desktop progress is request-scoped and late channel messages cannot overwr
   ch.onmessage({ type: "nextTurn" });
   assert.deepEqual(frames, [{ type: "text", delta: "高" }]);
 });
+
+test("agent chat sends the opaque reference back alongside the visible tool resolution", async () => {
+  const requests = [];
+  const continuationId = "opaque-server-reference";
+  const { agentChat } = await loadLibModule("agent/agent", [], {
+    "./messages": await loadLibModule("agent/messages"),
+    "./attachments": { protocolPartsFromAttachments: () => [] },
+    "./stream": {
+      streamAgentChat: async request => {
+        requests.push(JSON.parse(JSON.stringify(request)));
+        return {
+          content: "等待确认",
+          toolCalls: [{ id: "operation-1", name: "delete_video", args: { id: 123 }, executed: false }],
+          continuationId,
+        };
+      },
+    },
+  });
+  const user = { kind: "human", content: "删除素材", attachments: [] };
+  const reply = await agentChat([user], () => {});
+  assert.equal(reply.continuationId, continuationId);
+  await agentChat([user, reply, { kind: "tool", toolCallId: "operation-1", content: "用户拒绝" }], () => {});
+  assert.deepEqual(requests[1].messages, [
+    { role: "user", content: "删除素材" },
+    { role: "assistant", content: "等待确认", continuationId, toolCalls: [{ id: "operation-1", name: "delete_video", args: { id: 123 } }] },
+    { role: "tool", toolCallId: "operation-1", content: "用户拒绝" },
+  ]);
+});

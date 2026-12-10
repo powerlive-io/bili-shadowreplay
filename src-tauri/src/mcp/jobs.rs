@@ -209,6 +209,7 @@ mod tests {
         State {
             temp_storage: crate::temp_storage::TempStorage::new().unwrap(),
             mcp_server: Arc::new(McpServer::default()),
+            agent_replay: Default::default(),
             db,
             config,
             webhook_poster,
