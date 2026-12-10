@@ -43,7 +43,11 @@ before(async () => {
 });
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
-async function page(t, { endpoint, desktop = false, offline = false, mainWindow = false } = {}) {
+async function page(t, {
+  endpoint, desktop = false, offline = false, mainWindow = false,
+  llm = { provider: "openai", endpoint: "", api_key: "", model: "" },
+  listModels = () => [],
+} = {}) {
   const dom = new JSDOM('<!doctype html><div id="app"></div>', {
     url: "http://localhost:4321/", runScripts: "outside-only",
     // jsdom reports location.reload() as unimplemented; simulate a new visit
@@ -57,13 +61,15 @@ async function page(t, { endpoint, desktop = false, offline = false, mainWindow 
   w.mainWindow = mainWindow;
   w.sockets = [];
   const calls = [];
+  const commands = [];
   const config = {
     status_check_interval: 42, output: "./output", whisper_model: "old.bin", subtitle_generator_type: "whisper",
-    auto_generate: { enabled: false }, llm: { provider: "openai", endpoint: "https://example.test/v1", api_key: "", model: "" },
+    auto_generate: { enabled: false }, llm,
     danmu_ass_options: { font_size: 36, opacity: 0.8 },
   };
   if (endpoint) w.localStorage.setItem("endpoint", endpoint);
   function command(name, args) {
+    commands.push([name, { ...args }]);
     if (name === "get_account_count") {
       if (offline) throw new Error("offline");
       return 0;
@@ -79,7 +85,10 @@ async function page(t, { endpoint, desktop = false, offline = false, mainWindow 
     if (name === "update_danmu_ass_options") config.danmu_ass_options = {
       font_size: args.fontSize, opacity: args.opacity, display_area: args.displayArea,
     };
-    if (name === "update_llm_config") config.llm.model = args.model;
+    if (name === "update_llm_config") config.llm = {
+      provider: args.provider, endpoint: args.endpoint ?? "", api_key: args.apiKey, model: args.model,
+    };
+    if (name === "list_llm_models") return listModels(args);
     if (name === "get_powerlive_status") return { logged_in: false, pending: false };
   }
   w.fetch = async (url, options) => {
@@ -109,7 +118,12 @@ async function page(t, { endpoint, desktop = false, offline = false, mainWindow 
   requireChunk("entry.js");
   await settle();
   const row = id => w.document.querySelector(`[data-setting="${id}"]`);
-  return { w, calls, config, row, reconnect: () => { offline = false; } };
+  return { w, calls, commands, config, row, reconnect: () => { offline = false; } };
+}
+
+function editInput(w, input, value) {
+  input.value = value;
+  input.dispatchEvent(new w.Event("input", { bubbles: true }));
 }
 
 function settingsSidebar(w) {
@@ -187,10 +201,9 @@ for (const endpoint of ["http://localhost:4321", "https://bsr.example/base/"]) {
     assert.equal(row("notify-live-start"), null);
     const model = row("llm-model");
     assert.equal(model.querySelector("button"), null);
-    const modelInput = model.querySelector("input");
-    modelInput.value = "test-model";
-    modelInput.dispatchEvent(new w.Event("input", { bubbles: true }));
-    modelInput.dispatchEvent(new w.Event("blur"));
+    editInput(w, model.querySelector("input"), "test-model");
+    await settle();
+    row("llm").querySelector("button[type=submit]").click();
     await settle();
     assert.equal(calls.at(-1), api + "update_llm_config");
     assert.equal(config.llm.model, "test-model");
@@ -213,6 +226,98 @@ test("the model field reflects a quick switch from the assistant without saving 
   await settle();
   assert.equal(row("llm-model").querySelector("input").value, "qwen3:14b");
   assert.equal(calls.length, previousCalls);
+});
+
+test("cloud providers have local logos and save without an endpoint or another provider's credentials", async t => {
+  const original = { provider: "custom", endpoint: "https://proxy.test/v1", api_key: "old-key", model: "old-model" };
+  const { w, commands, config, row } = await page(t, { endpoint: "http://localhost:4321", llm: original });
+  const providers = row("llm-provider");
+  assert.equal(row("llm-endpoint").querySelector("input").value, original.endpoint);
+  for (const id of ["glm", "kimi", "deepseek", "openrouter", "openai"]) {
+    const radio = providers.querySelector(`input[value="${id}"]`);
+    assert.equal(radio.closest("label").querySelector("img").getAttribute("src"), `/imgs/model-providers/${id}.svg`);
+    const previous = config.llm;
+    radio.click();
+    await settle();
+    assert.ok(radio.checked);
+    assert.equal(config.llm, previous);
+    assert.equal(row("llm-endpoint"), null);
+    const key = row("llm-api-key").querySelector("input");
+    const model = row("llm-model").querySelector("input");
+    assert.equal(key.value, "");
+    assert.equal(model.value, "");
+    editInput(w, key, `${id}-key`);
+    editInput(w, model, `${id}-model`);
+    await settle();
+    row("llm").querySelector("button[type=submit]").click();
+    await settle();
+    assert.deepEqual(commands.at(-1), ["update_llm_config", {
+      provider: id, apiKey: `${id}-key`, model: `${id}-model`,
+    }]);
+    assert.match(row("llm").querySelector('[role="status"]').textContent, /已保存/);
+  }
+});
+
+test("custom and Ollama keep editable addresses; changing a custom destination clears its saved key", async t => {
+  const { w, commands, row } = await page(t, {
+    endpoint: "http://localhost:4321",
+    llm: { provider: "custom", endpoint: "https://proxy.test/v1", api_key: "original-key", model: "a-model" },
+  });
+  const endpoint = () => row("llm-endpoint").querySelector("input");
+  const key = () => row("llm-api-key").querySelector("input");
+  editInput(w, endpoint(), "https://new.test/v1/");
+  await settle();
+  assert.equal(key().value, "");
+  row("llm").querySelector("button[type=button]").click(); // Revert.
+  await settle();
+  assert.equal(endpoint().value, "https://proxy.test/v1");
+  assert.equal(key().value, "original-key");
+  assert.equal(commands.some(([name]) => name === "update_llm_config"), false);
+
+  row("llm-provider").querySelector('input[value="ollama"]').click();
+  await settle();
+  assert.equal(endpoint().value, "");
+  assert.equal(endpoint().required, false);
+  assert.equal(row("llm-api-key"), null);
+  editInput(w, row("llm-model").querySelector("input"), "qwen3");
+  await settle();
+  row("llm").querySelector("button[type=submit]").click();
+  await settle();
+  assert.deepEqual(commands.at(-1), ["update_llm_config", {
+    provider: "ollama", endpoint: "", apiKey: "", model: "qwen3",
+  }]);
+});
+
+test("desktop discovery works with preset endpoints and discards results from a previous provider", async t => {
+  let resolveOpenAi;
+  const { w, commands, row } = await page(t, {
+    desktop: true,
+    llm: { provider: "openai", endpoint: "", api_key: "test-openai-key", model: "" },
+    listModels: ({ provider }) => provider === "openai"
+      ? new Promise(resolve => { resolveOpenAi = resolve; })
+      : ["deepseek-flash"],
+  });
+  const discover = row("llm-model").querySelector("button");
+  discover.click();
+  await settle();
+  assert.deepEqual(commands.at(-1), ["list_llm_models", { provider: "openai", apiKey: "test-openai-key" }]);
+  row("llm-provider").querySelector('input[value="deepseek"]').click();
+  await settle();
+  assert.equal(discover.disabled, true);
+  resolveOpenAi(["gpt-4.1-mini"]);
+  await settle();
+  assert.equal(row("llm-model").querySelector("select"), null);
+  editInput(w, row("llm-api-key").querySelector("input"), "test-deepseek-key");
+  await settle();
+  discover.click();
+  await settle();
+  assert.deepEqual(commands.at(-1), ["list_llm_models", { provider: "deepseek", apiKey: "test-deepseek-key" }]);
+  const select = row("llm-model").querySelector("select");
+  select.value = "deepseek-flash";
+  select.dispatchEvent(new w.Event("change", { bubbles: true }));
+  await settle();
+  assert.equal(row("llm-model").querySelector("input").value, "deepseek-flash");
+  assert.equal(commands.some(([name]) => name === "update_llm_config"), false);
 });
 
 test("the display area slider defaults to full height and saves each percentage, not its index", async t => {
@@ -377,18 +482,21 @@ test("the command palette and existing settings links still reveal individual op
   assert.equal(sidebar.menu().hidden, false);
   assert.deepEqual(scrolls.at(-1), [328, "auto"]);
 
-  sidebar.disclosure().click();
-  sidebar.pageButton("总览").click();
-  w.document.querySelector('button[title^="命令面板"]').click();
-  await settle();
-  const search = w.document.querySelector('input[role="combobox"]');
-  search.value = "弹幕样式 不透明度";
-  search.dispatchEvent(new w.Event("input", { bubbles: true }));
-  await settle();
-  row("danmu-opacity").getBoundingClientRect = () => ({ top: 800 });
-  w.document.querySelector('[role="option"]').click();
-  await settle();
-  assert.equal(sidebar.currentPage(), "设置");
-  assert.equal(sidebar.menu().hidden, false);
-  assert.deepEqual(scrolls.at(-1), [728, "auto"]);
+  for (const [query, id, top] of [
+    ["弹幕样式 不透明度", "danmu-opacity", 800],
+    ["deepseek", "llm-provider", 500],
+  ]) {
+    sidebar.disclosure().click();
+    sidebar.pageButton("总览").click();
+    w.document.querySelector('button[title^="命令面板"]').click();
+    await settle();
+    editInput(w, w.document.querySelector('input[role="combobox"]'), query);
+    await settle();
+    row(id).getBoundingClientRect = () => ({ top });
+    w.document.querySelector('[role="option"]').click();
+    await settle();
+    assert.equal(sidebar.currentPage(), "设置");
+    assert.equal(sidebar.menu().hidden, false);
+    assert.deepEqual(scrolls.at(-1), [top - 72, "auto"]);
+  }
 });

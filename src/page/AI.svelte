@@ -7,6 +7,7 @@
   import { invokeToolByName } from "../lib/agent/tools";
   import { invoke } from "../lib/invoker";
   import type { LlmConfig } from "../lib/interface";
+  import { llmConnectionArgs, llmConnectionReady } from "../lib/llm";
   import type { ChatMessage, AssistantMessage, ToolMessage, ToolCall, MessageAttachment } from "../lib/agent/messages";
   import AgentComposer from "../lib/components/AgentComposer.svelte";
   import HumanMessage from "../lib/components/HumanMessage.svelte";
@@ -26,8 +27,7 @@
   let restoring = $state(false);
   let storageError = $state("");
   let settings = $state<LlmConfig | null>(null);
-  let configured = $derived(Boolean(settings?.model?.trim() && (settings.provider === "ollama" ||
-    (settings.endpoint?.trim() && settings.api_key?.trim()))));
+  let configured = $derived(Boolean(settings?.model.trim() && llmConnectionReady(settings)));
   let starting = $derived(loaded && !messages.length);
   let viewport: HTMLDivElement;
   let transcript: HTMLDivElement;
@@ -67,9 +67,7 @@
     switchingModel = true;
     try {
       const current = await invoke<LlmConfig>("get_llm_config");
-      await invoke("update_llm_config", {
-        provider: current.provider, endpoint: current.endpoint, apiKey: current.api_key, model,
-      });
+      await invoke("update_llm_config", { ...llmConnectionArgs(current), model });
       settings = { ...current, model };
       window.dispatchEvent(new CustomEvent("llm-config-updated", { detail: { model } }));
     } finally {

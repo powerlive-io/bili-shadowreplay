@@ -4,6 +4,9 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { recordingStorage } from "./recording-storage-fixture.mjs";
+import { loadLibModule } from "./ts-module-fixture.mjs";
+
+const llm = await loadLibModule("llm");
 
 function deferred() {
   let resolve, reject;
@@ -55,6 +58,7 @@ async function fixture({ commands = {} } = {}) {
       },
     },
     "../archives": { archiveKey: (a) => `${a.platform}:${a.room_id}:${a.live_id}` },
+    "../llm": llm,
     "../recording-storage": recordingStorage,
     "../interface": {
       generateEventId: () => `llm-clip-${++nextId}`,

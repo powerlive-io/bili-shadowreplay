@@ -6,6 +6,7 @@ export interface AgentChatResponse {
   content: string;
   toolCalls?: ToolCall[];
   error?: string | null;
+  continuationId?: string;
 }
 
 export type AgentProgress =

@@ -8,6 +8,7 @@
   import { RefreshCw, Copy, FolderOpen, Sun, Moon, Monitor } from "lucide-svelte";
   import { onMount } from "svelte";
   import ApiEndpointForm from "../lib/components/ApiEndpointForm.svelte";
+  import LlmSettings from "../lib/components/LlmSettings.svelte";
   import PowerLiveAccount from "../lib/components/PowerLiveAccount.svelte";
   import PowerLiveHotwords from "../lib/components/PowerLiveHotwords.svelte";
   import PowerLiveSentenceLength from "../lib/components/PowerLiveSentenceLength.svelte";
@@ -121,13 +122,6 @@
   let whisperModelDraft = $derived(setting_model?.whisper_model ?? "");
   let whisperModelSaving = $state(false);
   let whisperModelError = $state("");
-  let llmModels: string[] = $state([]);
-  let llmModelsLoading = $state(false);
-  let llmSaving = $state(false);
-  let llmSaveMessage = $state("");
-  let llmError = $state("");
-  let showModelList = $state(false);
-  let llmSaveChain: Promise<void> = Promise.resolve();
   let autoGenerateSaving = $state(false);
   let autoGenerateError = $state("");
   let launchAtLogin = $state(false);
@@ -381,95 +375,6 @@
     });
   }
 
-  function handleLlmProviderChange() {
-    const endpoint = setting_model.llm.endpoint.trim();
-    if (
-      !endpoint ||
-      endpoint === "https://api.openai.com/v1" ||
-      endpoint === "http://localhost:11434"
-    ) {
-      setting_model.llm.endpoint =
-        setting_model.llm.provider === "ollama"
-          ? "http://localhost:11434"
-          : "https://api.openai.com/v1";
-    }
-    llmModels = [];
-    llmSaveMessage = "";
-    llmError = "";
-    void saveLlmConfig();
-  }
-
-  async function loadLlmModels() {
-    if (!setting_model.llm.endpoint.trim()) return;
-    llmModelsLoading = true;
-    llmError = "";
-    try {
-      llmModels = await invoke<string[]>("list_llm_models", {
-        provider: setting_model.llm.provider,
-        endpoint: setting_model.llm.endpoint,
-        apiKey: setting_model.llm.api_key,
-      });
-      if (llmModels.length === 0) {
-        llmError = "未获取到可用模型，也可以手动输入模型名称";
-      }
-    } catch (error) {
-      llmError = String(error);
-    } finally {
-      llmModelsLoading = false;
-    }
-  }
-
-  async function toggleModelList() {
-    if (!setting_model.llm.endpoint.trim()) return;
-    if (!llmModels.length) {
-      await loadLlmModels();
-    }
-    if (!llmError) {
-      showModelList = !showModelList;
-      llmSaveMessage = "";
-    }
-  }
-
-  function selectModel(model: string) {
-    setting_model.llm.model = model;
-    showModelList = false;
-    void saveLlmConfig();
-  }
-
-  async function saveLlmConfig() {
-    llmSaving = true;
-    llmError = "";
-    llmSaveMessage = "";
-    // endpoint/provider 任一变化都可能指向不同服务商，旧的模型列表立即失效
-    llmModels = [];
-    showModelList = false;
-    // 串行保存：blur 触发与下拉选择触发的保存排队执行，
-    // payload 在真正调用时读取最新状态，避免旧值覆盖新选中的模型
-    const run = llmSaveChain.then(async () => {
-      setting_model.llm.endpoint =
-        setting_model.llm.endpoint.trim() ||
-        (setting_model.llm.provider === "ollama"
-          ? "http://localhost:11434"
-          : "https://api.openai.com/v1");
-      const payload = {
-        provider: setting_model.llm.provider,
-        endpoint: setting_model.llm.endpoint,
-        apiKey: setting_model.llm.api_key,
-        model: setting_model.llm.model,
-      };
-      try {
-        await invoke("update_llm_config", payload);
-        llmSaveMessage = "模型配置已保存，助手和 Summary 将共用此配置";
-        window.dispatchEvent(new CustomEvent("llm-config-updated"));
-      } catch (error) {
-        llmError = String(error);
-      }
-    });
-    llmSaveChain = run;
-    await run;
-    llmSaving = false;
-  }
-
   async function loadLaunchAtLogin() {
     if (!TAURI_ENV) return;
     try {
@@ -496,13 +401,6 @@
   onMount(() => {
     void loadSettings();
     void loadLaunchAtLogin();
-    // A quick switch in the assistant title bar only changes the model name.
-    function syncModel(event: Event) {
-      const model = (event as CustomEvent<{ model?: string }>).detail?.model;
-      if (setting_model && typeof model === "string") setting_model.llm.model = model;
-    }
-    window.addEventListener("llm-config-updated", syncModel);
-    return () => window.removeEventListener("llm-config-updated", syncModel);
   });
 </script>
 
@@ -963,178 +861,9 @@
           <!-- Shared LLM Settings -->
           <div class="space-y-3">
             {@render sectionHeading("llm")}
-            <div class="ui-card divide-y divide-line" data-setting="llm">
-              <div class="px-4 py-3" data-setting="llm-provider">
-                <div class="flex items-center justify-between gap-6">
-                  <div>
-                    <h3 class="ui-label">
-                      模型提供商
-                    </h3>
-                    <p class="ui-hint mt-0.5">
-                      此模型配置由 AI 助手和录播 Summary 共用
-                    </p>
-                  </div>
-                  <select
-                    class="ui-input w-96"
-                    bind:value={setting_model.llm.provider}
-                    onchange={handleLlmProviderChange}
-                  >
-                    <option value="openai">OpenAI 兼容 API</option>
-                    <option value="ollama">Ollama</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="px-4 py-3" data-setting="llm-endpoint">
-                <div class="flex items-center justify-between gap-6">
-                  <div>
-                    <h3 class="ui-label">
-                      API Endpoint
-                    </h3>
-                    <p class="ui-hint mt-0.5">
-                      {setting_model.llm.provider === "ollama"
-                        ? "Ollama 服务地址"
-                        : "兼容 OpenAI Chat Completions 的 API 地址"}
-                    </p>
-                  </div>
-                  <input
-                    type="text"
-                    class="ui-input w-96"
-                    bind:value={setting_model.llm.endpoint}
-                    onblur={saveLlmConfig}
-                    placeholder={setting_model.llm.provider === "ollama"
-                      ? "http://localhost:11434"
-                      : "https://api.openai.com/v1"}
-                  />
-                </div>
-              </div>
-
-              {#if setting_model.llm.provider === "openai"}
-                <div class="px-4 py-3" data-setting="llm-api-key">
-                  <div class="flex items-center justify-between gap-6">
-                    <div>
-                      <h3 class="ui-label">
-                        API Key
-                      </h3>
-                      <p class="ui-hint mt-0.5">
-                        密钥保存在 BSR 本地配置文件中
-                      </p>
-                    </div>
-                    <input
-                      type="password"
-                      class="ui-input w-96"
-                      bind:value={setting_model.llm.api_key}
-                      onblur={saveLlmConfig}
-                      placeholder="sk-..."
-                    />
-                  </div>
-                </div>
-              {/if}
-
-              <div class="px-4 py-3" data-setting="llm-model">
-                <div class="flex items-center justify-between gap-6">
-                  <div>
-                    <h3 class="ui-label">
-                      模型名称
-                    </h3>
-                    <p class="ui-hint mt-0.5">
-                      {TAURI_ENV ? "可以刷新模型列表或直接输入模型名称" : "请直接输入服务端使用的模型名称"}
-                    </p>
-                  </div>
-                  <div class="relative flex w-96 flex-col">
-                    <div class="flex items-center gap-2">
-                      <input
-                        type="text"
-                        class="ui-input min-w-0 flex-1"
-                        bind:value={setting_model.llm.model}
-                        onblur={saveLlmConfig}
-                        list={TAURI_ENV ? "llm-model-options" : undefined}
-                        placeholder={setting_model.llm.provider === "ollama"
-                          ? "qwen3, llama3.2..."
-                          : "gpt-4.1-mini..."}
-                      />
-                      {#if TAURI_ENV}
-                        <datalist id="llm-model-options">
-                          {#each llmModels as model}
-                            <option value={model}>{model}</option>
-                          {/each}
-                        </datalist>
-                        <button
-                          class="ui-btn ui-btn-icon"
-                          onclick={toggleModelList}
-                          disabled={llmModelsLoading ||
-                            !setting_model.llm.endpoint.trim() ||
-                            (setting_model.llm.provider === "openai" &&
-                              !setting_model.llm.api_key.trim())}
-                          title="获取模型列表"
-                        >
-                          <RefreshCw
-                            class="h-4 w-4 {llmModelsLoading
-                              ? 'animate-spin'
-                              : ''}"
-                          />
-                        </button>
-                      {/if}
-                    </div>
-                    {#if showModelList}
-                      <div
-                        use:clickOutside={() => (showModelList = false)}
-                        role="listbox"
-                        class="ui-menu absolute right-0 top-full z-20 mt-1 w-96 overflow-hidden"
-                      >
-                        {#if llmModelsLoading}
-                          <div
-                            class="flex items-center justify-center gap-2 px-2.5 py-2.5 text-[12px] text-fg-muted"
-                          >
-                            <RefreshCw class="h-3.5 w-3.5 animate-spin" />
-                            获取中...
-                          </div>
-                        {:else if llmModels.length === 0}
-                          <div
-                            class="px-2.5 py-2.5 text-[12px] text-fg-muted"
-                          >
-                            未获取到可用模型，也可以手动输入模型名称
-                          </div>
-                        {:else}
-                          <ul class="max-h-60 overflow-auto">
-                            {#each llmModels as model}
-                              <li role="presentation">
-                                <button
-                                  type="button"
-                                  class="ui-menu-item whitespace-normal break-all"
-                                  onclick={() => selectModel(model)}
-                                >
-                                  {model}
-                                </button>
-                              </li>
-                            {/each}
-                          </ul>
-                        {/if}
-                      </div>
-                    {/if}
-                  </div>
-                </div>
-                {#if llmError}
-                  <div class="mt-2 min-h-[1.25rem] text-right">
-                    <span class="text-[11px] text-danger-fg">
-                      {llmError}
-                    </span>
-                  </div>
-                {:else if llmSaving}
-                  <div class="mt-2 min-h-[1.25rem] text-right">
-                    <span class="text-[11px] text-fg-muted">
-                      保存中...
-                    </span>
-                  </div>
-                {:else if llmSaveMessage}
-                  <div class="mt-2 min-h-[1.25rem] text-right">
-                    <span class="text-[11px] text-success-fg">
-                      {llmSaveMessage}
-                    </span>
-                  </div>
-                {/if}
-              </div>
-            </div>
+            {#key setting_model.llm}
+              <LlmSettings initialConfig={setting_model.llm} />
+            {/key}
           </div>
 
           <!-- Subtitle Generation Settings -->

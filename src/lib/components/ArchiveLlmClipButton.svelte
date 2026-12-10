@@ -4,6 +4,7 @@
   import type { RecordItem, RecordSummary, SummaryHighlight } from "../db";
   import { generateEventId, generateMaterials, type ClipRangeParams, type LlmConfig, type RenderSettings } from "../interface";
   import { invoke } from "../invoker";
+  import { llmMissingApiKey } from "../llm";
   import { archiveFilesAvailable } from "../recording-storage";
   import { announceTask, openTaskCenter, settleTask, wasCancelled } from "../stores/tasks";
 
@@ -111,7 +112,7 @@
           if (!(llmConfig.model || "").trim()) {
             throw new Error("请先在设置中配置 Summary 使用的 LLM 模型");
           }
-          if (llmConfig.provider === "openai" && !(llmConfig.api_key || "").trim()) {
+          if (llmMissingApiKey(llmConfig)) {
             throw new Error("请先在设置中配置 LLM API Key");
           }
 

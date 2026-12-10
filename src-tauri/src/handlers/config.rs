@@ -1,3 +1,5 @@
+#[cfg(feature = "gui")]
+use crate::config::LlmProvider;
 use crate::config::{Config, LlmConfig, StorageConfig};
 #[cfg(feature = "headless")]
 use crate::constants::API_PORT;
@@ -137,22 +139,16 @@ pub async fn get_llm_config(state: state_type!()) -> Result<LlmConfig, ()> {
 pub async fn update_llm_config(
     state: state_type!(),
     provider: String,
-    endpoint: String,
+    endpoint: Option<String>,
     api_key: String,
     model: String,
 ) -> Result<(), String> {
-    if !matches!(provider.as_str(), "openai" | "ollama") {
-        return Err("Unsupported AI provider".to_string());
-    }
-    let mut config = state.config.write().await;
-    config.llm = LlmConfig {
+    state.config.write().await.set_llm_config(LlmConfig {
         provider,
-        endpoint: endpoint.trim_end_matches('/').to_string(),
-        api_key,
+        endpoint: endpoint.unwrap_or_default(),
+        api_key: api_key.trim().to_string(),
         model: model.trim().to_string(),
-    };
-    config.save();
-    Ok(())
+    })
 }
 
 #[cfg(feature = "gui")]
@@ -186,27 +182,20 @@ struct OllamaModel {
 #[tauri::command]
 pub async fn list_llm_models(
     provider: String,
-    endpoint: String,
+    endpoint: Option<String>,
     api_key: String,
 ) -> Result<Vec<String>, String> {
-    let endpoint = endpoint.trim_end_matches('/');
+    let config = LlmConfig {
+        provider,
+        endpoint: endpoint.unwrap_or_default(),
+        api_key,
+        model: String::new(),
+    };
+    let connection = config.connection()?;
+    let endpoint = connection.endpoint;
     let client = reqwest::Client::new();
-    let mut models: Vec<String> = match provider.as_str() {
-        "openai" => {
-            let response = client
-                .get(format!("{endpoint}/models"))
-                .bearer_auth(api_key)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-                .error_for_status()
-                .map_err(|e| e.to_string())?
-                .json::<OpenAiModelList>()
-                .await
-                .map_err(|e| e.to_string())?;
-            response.data.into_iter().map(|model| model.id).collect()
-        }
-        "ollama" => {
+    let mut models: Vec<String> = match connection.provider {
+        LlmProvider::Ollama => {
             let response = client
                 .get(format!("{endpoint}/api/tags"))
                 .send()
@@ -223,9 +212,23 @@ pub async fn list_llm_models(
                 .map(|model| model.name)
                 .collect()
         }
-        _ => return Err("Unsupported AI provider".to_string()),
+        _ => {
+            let response = client
+                .get(format!("{endpoint}/models"))
+                .bearer_auth(connection.api_key)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?
+                .error_for_status()
+                .map_err(|e| e.to_string())?
+                .json::<OpenAiModelList>()
+                .await
+                .map_err(|e| e.to_string())?;
+            response.data.into_iter().map(|model| model.id).collect()
+        }
     };
     models.sort();
+    models.dedup();
     Ok(models)
 }
 

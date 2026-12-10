@@ -196,6 +196,22 @@ test("large image and text attachments survive save and reload outside localStor
   assert.equal(JSON.stringify(await reloaded.loadConversation()), JSON.stringify(messages));
 });
 
+test("the opaque provider continuation reference survives a conversation reload", async () => {
+  const { api, indexedDB, localStorage } = await storage();
+  const message = {
+    kind: "assistant",
+    content: "Waiting for confirmation",
+    timestamp: "2026-09-07T00:00:00.000Z",
+    toolCalls: [],
+    continuationId: "opaque-server-reference",
+  };
+  await api.saveConversation([message]);
+  const reloaded = await loadModule("conversation-store", { indexedDB, localStorage });
+  const [restored] = await reloaded.loadConversation();
+  assert.equal(restored.continuationId, message.continuationId);
+  assert.equal(restored.content, message.content);
+});
+
 test("legacy conversation migrates once and only disappears after commit", async () => {
   const legacy = [human()];
   const { api, values } = await storage(legacy);

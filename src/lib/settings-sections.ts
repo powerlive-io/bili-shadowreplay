@@ -75,7 +75,7 @@ export const settingsSections = {
     title: "AI 模型",
     icon: Bot,
     options: [
-      { id: "llm-provider", title: "模型提供商", keywords: ["llm", "provider", "openai", "ollama"] },
+      { id: "llm-provider", title: "模型提供商", keywords: ["llm", "provider", "glm", "智谱", "kimi", "deepseek", "openrouter", "openai", "ollama", "自定义"] },
       { id: "llm-endpoint", title: "API Endpoint", keywords: ["llm", "endpoint"] },
       { id: "llm-api-key", title: "API Key", keywords: ["llm", "key", "token"] },
       { id: "llm-model", title: "模型名称", keywords: ["llm", "model"] },

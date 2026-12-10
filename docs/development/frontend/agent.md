@@ -17,7 +17,7 @@ Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` �
 
 ### OpenUI 分析结果
 
-桌面和 Web 聊天界面在请求中发送 `supportsOpenUI: true`。Rust 为 OpenAI 和 Ollama 附加同一份展示约定（`src-tauri/src/agent/openui.md`）；不声明此能力的客户端继续收到 Markdown 格式提示。
+桌面和 Web 聊天界面在请求中发送 `supportsOpenUI: true`。Rust 为所有模型服务附加同一份展示约定（`src-tauri/src/agent/openui.md`）；不声明此能力的客户端继续收到 Markdown 格式提示。
 
 例如，问小轴「按时长列出最近三场录播」或「根据字幕和弹幕，按录播时间列出高光片段和依据」。模型可以在 Markdown 段落之间插入完整的 `openui` 代码块：`Report` 展示标题和结论，`ResultTable` 展示对比表，`Timeline` 展示时间线。报告前后的说明、追问和其他代码块保留原有顺序。模型漏标语言时，以 `root = Report(` 开头的独立无语言代码块也会被识别。
 
@@ -40,14 +40,22 @@ Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` �
 
 ## 模型配置
 
-UI 支持以下 Provider：
+在「设置 → AI 模型」选择提供商。GLM、Kimi、DeepSeek、OpenRouter 和 OpenAI 使用下列官方 API，只需填写 API Key 和模型名称，再点击「保存配置」。
 
-- `openai`：使用 OpenAI Chat Completions 兼容接口，需要 endpoint、API Key 和模型名。
-- `ollama`：使用 Ollama 接口；endpoint 为空时默认使用 `http://localhost:11434`。
+| 提供商 ID | API 地址 |
+| --- | --- |
+| `glm` | `https://open.bigmodel.cn/api/paas/v4`（智谱开放平台通用 API） |
+| `kimi` | `https://api.moonshot.cn/v1`（Kimi 国内开放平台） |
+| `deepseek` | `https://api.deepseek.com` |
+| `openrouter` | `https://openrouter.ai/api/v1` |
+| `openai` | `https://api.openai.com/v1` |
 
-可从助手窗口顶栏的齿轮菜单快速选择模型，或清空当前对话上下文。快速切换仍使用已配置的模型服务，也会更新录播总结共用的模型。桌面端可从服务返回的列表选择，Web 端直接填写模型名称。
+- `custom`（自定义）：用于 OpenAI Chat Completions 兼容网关、区域 API 或 Coding Plan 等其他地址。旧版 `openai` 配置如果使用自定义地址，会按 `custom` 读取，保留原地址、密钥和模型。
+- `ollama`：不需要 API Key。地址留空时使用 `http://localhost:11434`，也可以填写其他 Ollama 服务地址。
 
-Rust 从 BSR 已保存的模型设置中读取 Provider、endpoint、API Key 和模型名，`agent_chat` 不需要前端重发密钥。密钥保存在运行 BSR 的机器上，不会作为工具结果返回；请限制对应用配置文件的访问，不要在共享设备上保存敏感密钥。
+桌面端可以获取服务商的模型列表；如果接口不提供列表，仍可手动填写。Web 端直接填写模型名称。助手顶栏的齿轮菜单可以在已保存的服务中快速切换模型；助手、录播总结和 AI 封面共用这份配置。请按功能选择支持工具调用或图像输入的模型。DeepSeek 预设在助手对话中关闭思考模式。GLM 和 Kimi 的推理上下文只保留在 BSR 进程内，仅对同一服务、模型和密钥复用，不发送到浏览器。
+
+Rust 根据已保存的提供商解析 API 地址，`agent_chat` 不需要前端重发密钥。密钥保存在运行 BSR 的机器上，不会作为工具结果返回；请限制对应用配置文件的访问，不要在共享设备上保存敏感密钥。
 
 ## 请求流程
 
@@ -69,6 +77,7 @@ interface AgentRequest {
     content: string;
     toolCalls?: Array<{ id: string; name: string; args: object }>;
     toolCallId?: string;
+    continuationId?: string;
   }>;
 }
 ```
@@ -104,6 +113,8 @@ interface ToolCall {
 ```
 
 `executed: true` 表示工具已经在 Rust 端执行，仅用于展示，浏览器不会再次调用。`executed: false` 表示等待用户确认，前端只允许通过确认按钮执行。即使 Agent 在后续模型轮次中失败，已产生的工具轨迹也会随错误响应返回。
+
+GLM 和 Kimi 的回复可携带 `continuationId`。前端在后续请求中原样附上这个标识，Rust 用它取回该模型的原始工具调用，再用用户确认或拒绝后的结果替换等待确认的占位结果。上下文缓存有大小上限；当缓存失效或切换模型时，仍可使用可见对话和工具结果，但不会伪造原模型的工具协议消息。
 
 ## 错误处理
 

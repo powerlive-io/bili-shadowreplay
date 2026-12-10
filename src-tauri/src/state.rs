@@ -15,6 +15,7 @@ use crate::events::EventBus;
 #[derive(Clone)]
 pub struct State {
     pub mcp_server: Arc<crate::mcp::McpServer>,
+    pub(crate) agent_replay: crate::agent::ReplayCache,
     pub db: Arc<Database>,
     pub config: Arc<RwLock<Config>>,
     pub temp_storage: crate::temp_storage::TempStorage,
@@ -70,6 +71,7 @@ pub(crate) async fn test_state(directory: &std::path::Path) -> State {
     ));
     State {
         mcp_server: Arc::new(crate::mcp::McpServer::default()),
+        agent_replay: Default::default(),
         temp_storage: crate::temp_storage::TempStorage::new().unwrap(),
         db,
         config,

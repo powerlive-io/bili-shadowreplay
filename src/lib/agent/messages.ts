@@ -44,6 +44,8 @@ export interface AssistantMessage {
   timestamp: string;
   toolCalls: ToolCall[];
   isError?: boolean;
+  /** Opaque reference to a server-side provider turn, not display content. */
+  continuationId?: string;
 }
 
 export interface ToolMessage {
@@ -342,6 +344,7 @@ export function deserializeMessages(stored: unknown): ChatMessage[] {
           fields.toolCalls ?? raw.toolCalls ?? fields.tool_calls ?? raw.tool_calls,
         ),
         isError: fields.isError === true || raw.isError === true || additional.isError === true,
+        ...(typeof fields.continuationId === "string" ? { continuationId: fields.continuationId } : {}),
       }];
     }
 

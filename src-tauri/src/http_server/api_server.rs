@@ -330,7 +330,7 @@ async fn handler_get_llm_config(
 #[serde(rename_all = "camelCase")]
 struct UpdateLlmConfigRequest {
     provider: String,
-    endpoint: String,
+    endpoint: Option<String>,
     api_key: String,
     model: String,
 }
@@ -3259,6 +3259,43 @@ mod headless_http_tests {
             request = request.header(header::ORIGIN, origin);
         }
         request.body(Body::from("{}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn llm_presets_can_be_saved_without_an_endpoint_and_reloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(dir.path()).await;
+        let api = api_router(state, ApiAccess::for_test(&[])).await;
+        let mut req = request(
+            Method::POST,
+            "/api/update_llm_config",
+            "localhost:3000",
+            None,
+        );
+        *req.body_mut() = Body::from(
+            serde_json::json!({"provider":"kimi","apiKey":"test-key","model":" test-model "})
+                .to_string(),
+        );
+        let response = api.oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(decoded["code"], 0, "{decoded}");
+
+        let config = Config::load(
+            &dir.path().join("config.toml"),
+            &dir.path().join("recordings"),
+            &dir.path().join("output"),
+        )
+        .unwrap();
+        assert_eq!(config.llm.provider, "kimi");
+        assert!(config.llm.endpoint.is_empty());
+        assert_eq!(config.llm.model, "test-model");
+        assert_eq!(
+            config.llm.model_connection().unwrap().endpoint,
+            "https://api.moonshot.cn/v1"
+        );
     }
 
     #[tokio::test]
