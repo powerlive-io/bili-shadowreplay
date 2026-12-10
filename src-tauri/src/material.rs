@@ -17,6 +17,26 @@ pub fn danmu_path(video: &Path) -> PathBuf {
     video.with_extension("danmu.json")
 }
 
+/// Pick an unused material name so a new video can't inherit another's danmaku.
+pub(crate) fn unused_output_path(path: PathBuf) -> PathBuf {
+    let unused = |path: &Path| !path.exists() && !danmu_path(path).exists();
+    if unused(&path) {
+        return path;
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("clip");
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("mp4");
+    (1..)
+        .map(|index| path.with_file_name(format!("{stem}_{index}.{extension}")))
+        .find(|candidate| unused(candidate))
+        .unwrap_or(path)
+}
+
 pub fn peaks_path(video: &Path) -> PathBuf {
     video.with_extension("peaks.json")
 }

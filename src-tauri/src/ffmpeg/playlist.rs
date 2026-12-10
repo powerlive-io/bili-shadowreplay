@@ -380,9 +380,17 @@ async fn replace_output(
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct ConcatenatedPlaylists {
+    pub danmu_embedded: bool,
+    /// Successful inputs in playback order, indexed into the original playlist slice.
+    /// The timeline is not needed when encoding overlays.
+    pub timeline: Vec<(usize, ClipTiming)>,
+}
+
 /// Concatenate `playlists` into `output_path`, burning each one's danmaku
-/// track when it has one. Returns whether any danmaku made it into the video;
-/// a playlist that fails to cut is left out.
+/// track when it has one. A playlist that fails to cut is left out of both
+/// the output video and its timeline.
 pub async fn concat_playlists_to_video(
     reporter: Option<&impl ProgressReporterTrait>,
     playlists: &[&Path],
@@ -390,7 +398,7 @@ pub async fn concat_playlists_to_video(
     danmu_options: &crate::danmu2ass::Danmu2AssOptions,
     output_path: &Path,
     settings: Option<&crate::project::RenderSettings>,
-) -> Result<bool, String> {
+) -> Result<ConcatenatedPlaylists, String> {
     if let Some(settings) = settings {
         settings.validate()?;
     }
@@ -402,6 +410,7 @@ pub async fn concat_playlists_to_video(
     let temp_dir = tempdir_in(output_dir)
         .map_err(|e| format!("Failed to create playlist concat directory: {e}"))?;
     let mut segments = Vec::new();
+    let mut sources = Vec::new();
     let mut failures = Vec::new();
     let mut burned = false;
     // If any source needs burning, encode all sources through the same overlay
@@ -448,6 +457,7 @@ pub async fn concat_playlists_to_video(
             burned |= danmus.iter().any(recorder::danmu::DanmuEntry::is_danmu);
         }
         segments.push(video_path);
+        sources.push(i);
     }
 
     if segments.is_empty() && !failures.is_empty() {
@@ -457,7 +467,7 @@ pub async fn concat_playlists_to_video(
         ));
     }
 
-    super::general::concat_recordings_with_settings(
+    let spans = super::general::concat_recordings_with_settings(
         reporter,
         &segments,
         output_path,
@@ -465,7 +475,25 @@ pub async fn concat_playlists_to_video(
         encode_segments || burned,
     )
     .await?;
-    Ok(burned)
+    let mut offset = 0.0;
+    let mut timeline = Vec::new();
+    for (source, span) in sources.into_iter().zip(spans) {
+        timeline.push((
+            source,
+            ClipTiming {
+                source: Range {
+                    start: 0.0,
+                    end: span,
+                },
+                offset,
+            },
+        ));
+        offset += span;
+    }
+    Ok(ConcatenatedPlaylists {
+        danmu_embedded: burned,
+        timeline,
+    })
 }
 
 #[cfg(test)]
@@ -942,7 +970,7 @@ seg-3.mp4
         }
         for count in [1, 2] {
             let output = first.path().join(format!("copy-{count}.mp4"));
-            assert!(!concat_playlists_to_video(
+            let concat = concat_playlists_to_video(
                 None::<&Reporter>,
                 &playlists[..count]
                     .iter()
@@ -954,7 +982,8 @@ seg-3.mp4
                 None,
             )
             .await
-            .unwrap());
+            .unwrap();
+            assert!(!concat.danmu_embedded);
             let hashes = packet_hashes(&output).await;
             assert!(!hashes.is_empty());
             let oracle = first.path().join(format!("cli-copy-{count}.mp4"));
@@ -1021,7 +1050,8 @@ seg-3.mp4
                 settings,
             )
             .await
-            .unwrap();
+            .unwrap()
+            .danmu_embedded;
             assert_eq!(embedded, burn);
             let metadata = ffmpeg_utils::extract_video_metadata(&output).await.unwrap();
             assert_eq!((metadata.width, metadata.height), (360, 640));
@@ -1122,7 +1152,8 @@ seg-3.mp4
                         Some(&settings),
                     )
                     .await
-                    .unwrap();
+                    .unwrap()
+                    .danmu_embedded;
                     assert_eq!(embedded, burn);
                     let metadata = ffmpeg_utils::extract_video_metadata(&output).await.unwrap();
                     assert_eq!(metadata.video_codec, name);
@@ -1147,7 +1178,7 @@ seg-3.mp4
             }
         }
         let legacy = dir.path().join("legacy.mp4");
-        assert!(!concat_playlists_to_video(
+        let concat = concat_playlists_to_video(
             None::<&Reporter>,
             &[playlist.as_path()],
             vec![None],
@@ -1156,7 +1187,8 @@ seg-3.mp4
             None,
         )
         .await
-        .unwrap());
+        .unwrap();
+        assert!(!concat.danmu_embedded);
         let metadata = ffmpeg_utils::extract_video_metadata(&legacy).await.unwrap();
         assert_eq!(metadata.video_codec, "h264");
         assert_eq!((metadata.width, metadata.height), (320, 180));
@@ -1206,7 +1238,7 @@ seg-3.mp4
                 .iter()
                 .map(|&i| playlists[i].as_path())
                 .collect::<Vec<_>>();
-            assert!(!concat_playlists_to_video(
+            let concat = concat_playlists_to_video(
                 None::<&Reporter>,
                 &sources,
                 vec![None; sources.len()],
@@ -1215,7 +1247,8 @@ seg-3.mp4
                 Some(&settings),
             )
             .await
-            .unwrap());
+            .unwrap();
+            assert!(!concat.danmu_embedded);
             let (stream, frames) = video_timeline(&output).await;
             assert_eq!(stream["width"], width);
             assert_eq!(stream["height"], height);
