@@ -139,7 +139,8 @@ struct TimedSegment {
 }
 
 impl TimedTranscript {
-    pub fn into_subtitles(self, kind: Kind) -> Result<GenerateResult, String> {
+    pub fn into_subtitles(mut self, kind: Kind) -> Result<GenerateResult, String> {
+        self.segments.retain(|s| !s.text.trim().is_empty());
         if self.segments.is_empty() && !self.text.trim().is_empty() {
             return Err("转写服务返回了文本但没有字幕时间轴".into());
         }
@@ -169,6 +170,7 @@ mod tests {
     fn seconds_to_srt_preserves_overlapping_speakers_and_chronological_order() {
         let transcript: TimedTranscript = serde_json::from_str(
             r#"{"segments":[
+            {"start":0,"end":0,"text":" \n "},
             {"start":1.75,"end":2,"text":"乙","speaker":"S02"},
             {"start":1.125,"end":1.875,"text":"甲","speaker":"S01"}]}"#,
         )
@@ -181,12 +183,22 @@ mod tests {
 
     #[test]
     fn missing_timeline_is_not_silence() {
-        let parse = |json| {
+        let parse = |json: &str| {
             serde_json::from_str::<TimedTranscript>(json)
                 .unwrap()
                 .into_subtitles(Kind::Moss)
         };
         assert!(parse(r#"{"text":"speech","segments":[]}"#).is_err());
+        let blanks = |text| {
+            parse(
+                &serde_json::json!({
+                    "text": text, "segments": [{"start": 0, "end": 0, "text": " \t "}]
+                })
+                .to_string(),
+            )
+        };
+        assert!(blanks("speech").is_err());
+        assert!(blanks("").unwrap().to_srt().is_empty());
         assert!(parse(r#"{"text":"","segments":[]}"#)
             .unwrap()
             .to_srt()

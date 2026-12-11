@@ -69,7 +69,8 @@ impl Transcript {
             return Err(format!("腾讯云转写失败：错误码 {}", self.code));
         }
         let mut cues = vec![];
-        for channel in self.flash_result.ok_or("腾讯云响应缺少 flash_result")? {
+        for mut channel in self.flash_result.ok_or("腾讯云响应缺少 flash_result")? {
+            channel.sentence_list.retain(|s| !s.text.trim().is_empty());
             if channel.sentence_list.is_empty() && !channel.text.trim().is_empty() {
                 return Err("腾讯云返回了文本但没有字幕时间轴".into());
             }
@@ -132,8 +133,8 @@ mod tests {
 
     #[test]
     fn reads_millisecond_sentences_and_rejects_application_errors() {
-        let parse = |json| serde_json::from_str::<Transcript>(json).unwrap().into_srt();
-        let result = parse(r#"{"code":0,"flash_result":[{"text":"你好","sentence_list":[{"start_time":42,"end_time":1099,"text":"你好"}]}]}"#).unwrap();
+        let parse = |json: &str| serde_json::from_str::<Transcript>(json).unwrap().into_srt();
+        let result = parse(r#"{"code":0,"flash_result":[{"text":"你好","sentence_list":[{"start_time":0,"end_time":0,"text":" \n "},{"start_time":42,"end_time":1099,"text":"你好"}]}]}"#).unwrap();
         assert_eq!(
             result.to_srt(),
             "1\n00:00:00,042 --> 00:00:01,099\n你好\n\n"
@@ -146,5 +147,18 @@ mod tests {
             r#"{"code":0,"flash_result":[{"text":"missing timeline","sentence_list":[]}]}"#
         )
         .is_err());
+        let blanks = |text| {
+            parse(
+                &serde_json::json!({
+                    "code": 0, "flash_result": [{
+                        "text": text,
+                        "sentence_list": [{"start_time": 0, "end_time": 0, "text": " \t "}]
+                    }]
+                })
+                .to_string(),
+            )
+        };
+        assert!(blanks("speech").is_err());
+        assert!(blanks("").unwrap().to_srt().is_empty());
     }
 }
