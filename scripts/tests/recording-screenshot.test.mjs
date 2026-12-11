@@ -32,11 +32,13 @@ async function fixture(t, { desktop = false, save, pick } = {}) {
     delete globalThis.window;
   });
   const write = t.mock.fn();
+  const invoke = t.mock.fn();
   const { saveRecordingScreenshot } = await loadLibModule("recording-screenshot", [], {
     "./time-format": timeFormat, "./web-endpoint": { TAURI_ENV: desktop },
+    "./invoker": { invoke },
     "@tauri-apps/plugin-dialog": { save }, "@tauri-apps/plugin-fs": { writeFile: write },
   });
-  return { video, canvas, link, write, run: () => saveRecordingScreenshot(video, "17", "a/b:c") };
+  return { video, canvas, link, write, invoke, run: quick => saveRecordingScreenshot(video, "17", "a/b:c", quick) };
 }
 
 test("desktop writes the click-time, full-size frame to the path chosen by the user", async t => {
@@ -70,6 +72,25 @@ test("web opens the picker in the click, then writes and closes the selected fil
 });
 
 for (const desktop of [true, false]) {
+  test(`quick save on ${desktop ? "desktop" : "web"} bypasses the picker and targets the material directory`, async t => {
+    const f = await fixture(t, { desktop, save: assert.fail, pick: assert.fail });
+    globalThis.FileReader = class {
+      async readAsDataURL(blob) {
+        this.result = `data:${blob.type};base64,${Buffer.from(await blob.arrayBuffer()).toString("base64")}`;
+        this.onload();
+      }
+    };
+    t.after(() => delete globalThis.FileReader);
+    const saving = f.run(true);
+    f.video.currentTime += 10;
+    await saving;
+    assert.deepEqual(f.invoke.mock.calls[0].arguments, ["save_recording_screenshot", {
+      name, image: `data:image/png;base64,${Buffer.from("62.345").toString("base64")}`,
+    }]);
+    assert.equal(f.write.mock.callCount(), 0);
+    assert.equal(f.link.click.mock.callCount(), 0);
+  });
+
   test(`cancelling the ${desktop ? "desktop" : "web"} dialog does not write or download`, async t => {
     const f = await fixture(t, { desktop, save: () => null,
       pick: () => { throw new DOMException("cancelled", "AbortError"); } });

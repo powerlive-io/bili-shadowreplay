@@ -2,6 +2,7 @@
   import {
     Camera,
     Diamond,
+    Loader2,
     MessageCircle,
     Pause,
     Play,
@@ -35,6 +36,7 @@
     duration?: number;
     selectedRangeIndex?: number;
     onSeek?: (seconds: number) => void;
+    onSeekKey?: (event: KeyboardEvent, start: number, end: number) => void;
     onAddRange?: () => void;
     onAddMarker?: () => void;
     onRangeDragStart?: () => void;
@@ -51,6 +53,9 @@
     danmuAccountUid?: string;
     onTogglePlayback?: () => void;
     onSaveScreenshot?: () => void;
+    screenshotFeedback?: boolean;
+    quickSave?: boolean;
+    onQuickSaveChange?: (enabled: boolean) => void;
     onSeekLive?: () => void;
     onVolumeChange?: (volume: number) => void;
     onToggleMute?: () => void;
@@ -75,6 +80,7 @@
     duration = 0,
     selectedRangeIndex = $bindable(-1),
     onSeek,
+    onSeekKey,
     onAddRange,
     onAddMarker,
     onRangeDragStart,
@@ -91,6 +97,9 @@
     danmuAccountUid = "",
     onTogglePlayback,
     onSaveScreenshot,
+    screenshotFeedback = false,
+    quickSave = false,
+    onQuickSaveChange,
     onSeekLive,
     onVolumeChange,
     onToggleMute,
@@ -291,16 +300,31 @@
       >
         <MessageCircle size={15} />
       </button>
-      <button
-        type="button"
-        class="control-icon"
-        title="保存截图（不含播放器弹幕）"
-        aria-label="保存截图"
-        disabled={!onSaveScreenshot}
-        onclick={onSaveScreenshot}
-      >
-        <Camera size={15} />
-      </button>
+      <div class="screenshot-control" data-screenshot-control>
+        <button
+          type="button"
+          class="control-icon"
+          title="保存截图 (S) · 不含播放器弹幕"
+          aria-label="保存截图"
+          aria-keyshortcuts="S"
+          disabled={!onSaveScreenshot}
+          onclick={onSaveScreenshot}
+        >
+          {#if screenshotFeedback}
+            <Loader2 size={15} class="motion-safe:animate-spin" style="animation-duration: 0.5s" />
+          {:else}
+            <Camera size={15} />
+          {/if}
+        </button>
+        <div class="screenshot-menu" role="group" aria-label="截图设置">
+          <button type="button" role="switch" aria-checked={quickSave}
+            onclick={() => onQuickSaveChange?.(!quickSave)}>
+            快速保存
+            <span class="ui-switch" aria-hidden="true"><span></span></span>
+          </button>
+          <span>保存到素材目录下的 screenshots/</span>
+        </div>
+      </div>
       {#if canSendDanmaku}
         <div
           class="danmu-sender"
@@ -498,11 +522,7 @@
         aria-valuenow={currentTime}
         tabindex="0"
         onclick={handleTrackClick}
-        onkeydown={(event) => {
-          if (event.key === "ArrowLeft") onSeek?.(Math.max(0, currentTime - 3));
-          if (event.key === "ArrowRight")
-            onSeek?.(Math.min(duration, currentTime + 3));
-        }}
+        onkeydown={(event) => onSeekKey?.(event, timelineStart, timelineEnd)}
       >
         <span class="heat-label">{keywordFiltered ? "关键词热度" : "弹幕热度"}</span>
         <div class="heat-bars" aria-hidden="true">
@@ -545,11 +565,7 @@
         aria-valuenow={currentTime}
         tabindex="0"
         onclick={handleTrackClick}
-        onkeydown={(event) => {
-          if (event.key === "ArrowLeft") onSeek?.(Math.max(timelineStart, currentTime - 3));
-          if (event.key === "ArrowRight")
-            onSeek?.(Math.min(timelineEnd, currentTime + 3));
-        }}
+        onkeydown={(event) => onSeekKey?.(event, timelineStart, timelineEnd)}
       >
         {#each visibleRanges as item}
           {@const range = item.range}
@@ -617,25 +633,14 @@
         aria-hidden="true"
       ></span>
     </div>
-
-    <div class="shortcut-hint" aria-label="快捷键说明">
-      <span>快捷键</span>
-      <kbd>Space</kbd><span>播放/暂停</span>
-      <kbd>[</kbd><span>当前时间 → 后 10 秒</span>
-      <kbd>]</kbd><span>前 10 秒 → 当前时间</span>
-      <kbd>Q</kbd>/<kbd>E</kbd><span>跳转选区起点/终点</span>
-      <kbd>Backspace</kbd><span>删除选区</span>
-      <kbd>P</kbd><span>添加标记</span>
-      <kbd>←</kbd>/<kbd>→</kbd><span>前后跳转 3 秒</span>
-    </div>
   </div>
 </section>
 
 <style>
   .timeline-panel {
     display: flex;
-    height: 192px;
-    flex: 0 0 192px;
+    height: 168px;
+    flex: 0 0 168px;
     flex-direction: column;
     gap: 8px;
     border-top: 1px solid #2b3340;
@@ -741,10 +746,52 @@
     appearance: none;
   }
 
+  .screenshot-control,
   .volume-control {
     position: relative;
     display: flex;
     align-items: center;
+  }
+
+  .screenshot-menu {
+    --menu-gap: 10px;
+    position: absolute;
+    z-index: 20;
+    bottom: calc(100% + var(--menu-gap));
+    left: 50%;
+    transform: translateX(-50%);
+    visibility: hidden;
+    width: max-content;
+    border: 1px solid #303947;
+    border-radius: 10px;
+    background: #202733;
+    padding: 10px 12px;
+    color: #aeb9c9;
+    font-size: 11px;
+    box-shadow: 0 8px 20px rgb(0 0 0 / 35%);
+  }
+
+  /* Keep the menu hovered while the pointer crosses the gap from the camera. */
+  .screenshot-menu::after {
+    content: "";
+    position: absolute;
+    inset: 100% 0 auto;
+    height: calc(var(--menu-gap) + 1px);
+  }
+
+  .screenshot-control:hover .screenshot-menu,
+  .screenshot-control:has(:focus-visible) .screenshot-menu {
+    visibility: visible;
+  }
+
+  .screenshot-menu button {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+    color: #e9eef8;
+    font-size: 13px;
   }
 
   .volume-popover {
@@ -1034,47 +1081,6 @@
     padding: 8px 20px 12px;
   }
 
-  .shortcut-hint {
-    box-sizing: border-box;
-    width: calc(100% - 8px);
-    min-width: 0;
-    overflow-x: auto;
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    margin: 0 4px;
-    padding: 6px 16px 0;
-    color: #687589;
-    font-size: 9px;
-    line-height: 14px;
-    white-space: nowrap;
-    scrollbar-width: none;
-  }
-
-  .shortcut-hint kbd {
-    display: inline-flex;
-    min-width: 18px;
-    height: 17px;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid #465469;
-    border-radius: 4px;
-    background: #202733;
-    padding: 0 4px;
-    color: #cbd7e8;
-    font-family: inherit;
-    font-size: 9px;
-    line-height: 1;
-  }
-
-  .shortcut-hint > span {
-    flex: 0 0 auto;
-  }
-
-  .shortcut-hint::-webkit-scrollbar {
-    display: none;
-  }
-
   .time-grid {
     position: relative;
   }
@@ -1288,8 +1294,8 @@
 
   @media (max-height: 680px) {
     .timeline-panel {
-      height: 150px;
-      flex-basis: 150px;
+      height: 138px;
+      flex-basis: 138px;
     }
 
     .heat-row {

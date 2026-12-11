@@ -1,6 +1,7 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
 import { formatTimecode } from "./time-format";
+import { invoke } from "./invoker";
 import { TAURI_ENV } from "./web-endpoint";
 
 interface ScreenshotWindow extends Window {
@@ -11,7 +12,7 @@ interface ScreenshotWindow extends Window {
   }): Promise<FileSystemFileHandle>;
 }
 
-export async function saveRecordingScreenshot(video: HTMLVideoElement, roomId: string, liveId: string) {
+export async function saveRecordingScreenshot(video: HTMLVideoElement, roomId: string, liveId: string, quickSave = false) {
   if (!video || video.seeking || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA
       || !video.videoWidth || !video.videoHeight) {
     throw new Error("当前没有可截取的视频画面，请等画面加载后重试");
@@ -28,6 +29,20 @@ export async function saveRecordingScreenshot(video: HTMLVideoElement, roomId: s
   const source = `${roomId}_${liveId}`.replace(/[^\p{L}\p{N}_-]/gu, "_").slice(0, 120);
   const time = formatTimecode(video.currentTime, 3).replaceAll(":", "-");
   const name = `录播截图_${source}_${time}.png`;
+  const encode = () => new Promise<Blob>((resolve, reject) =>
+    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("无法生成 PNG 图片")), "image/png"));
+
+  if (quickSave) {
+    const png = await encode();
+    const image = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(png);
+    });
+    await invoke("save_recording_screenshot", { name, image });
+    return;
+  }
 
   // Ask before awaiting PNG encoding: the browser picker needs the original click.
   const browser = window as ScreenshotWindow;
@@ -51,8 +66,7 @@ export async function saveRecordingScreenshot(video: HTMLVideoElement, roomId: s
     }
   }
 
-  const png = await new Promise<Blob>((resolve, reject) =>
-    canvas.toBlob(blob => blob ? resolve(blob) : reject(new Error("无法生成 PNG 图片")), "image/png"));
+  const png = await encode();
   if (path) {
     await writeFile(path, new Uint8Array(await png.arrayBuffer()));
   } else if (handle) {

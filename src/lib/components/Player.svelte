@@ -17,6 +17,7 @@
   import { createDanmuHistoryLoader, type DanmuHistoryState } from "../danmu-history";
   import { PLAYBACK_RATES } from "../playback-rates";
   import { saveRecordingScreenshot } from "../recording-screenshot";
+  import { estimateFrameDuration, frameStepSeconds } from "../archive-frame-step";
   import { createFloatingOverlay, observeResize } from "../floating-overlay";
   import { createDanmakuFeed, startDanmakuRendering } from "../danmaku-feed";
   import {
@@ -85,6 +86,9 @@
     platform: string;
     room_id: string;
     live_id: string;
+    shortcutsBlocked?: boolean;
+    quickSave?: boolean;
+    onScreenshotStart?: () => void;
     ranges?: Range[];
     global_offset?: number;
     markers?: Marker[];
@@ -110,6 +114,9 @@
     platform,
     room_id,
     live_id,
+    shortcutsBlocked = false,
+    quickSave = false,
+    onScreenshotStart,
     ranges = $bindable([]),
     global_offset = $bindable(0),
     markers = [],
@@ -136,6 +143,51 @@
 
   export function seek(offset: number) {
     video.currentTime = offset;
+  }
+  export function handleSeekKey(event: KeyboardEvent, start = 0, end = Infinity) {
+    if (shortcutsBlocked || event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey) return;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    if (!shaka_player || !video?.readyState) return;
+    const range = shaka_player.seekRange();
+    // A zoomed timeline can exclude the playhead. Frame stepping must never
+    // snap it several seconds to the edge of the visible timeline.
+    const min = event.shiftKey ? range.start : Math.max(start, range.start);
+    const max = event.shiftKey ? range.end : Math.min(end, range.end);
+    if (!(min <= max)) return;
+
+    event.preventDefault();
+    let step = 3;
+    if (event.shiftKey) {
+      if (event.repeat || !video.videoWidth) return;
+      const fps = shaka_player.getVariantTracks().find((track) => track.active)?.frameRate;
+      step = frameStepSeconds(fps, measuredFrameDuration);
+      video.pause();
+    }
+    seek(Math.min(max, Math.max(min, video.currentTime + (event.key === "ArrowLeft" ? -step : step))));
+  }
+
+  // Media playlists do not always declare a frame rate. Sample consecutive
+  // frames during playback, not wall time (which changes with playback speed).
+  let measuredFrameDuration: number | undefined;
+  function sampleFrameDuration() {
+    if (!video.requestVideoFrameCallback) return;
+    const samples: number[] = [];
+    let previous: VideoFrameCallbackMetadata | undefined;
+    const sample: VideoFrameRequestCallback = (_, frame) => {
+      if (destroyed) return;
+      const sampling = !video.paused && !video.seeking && video.playbackRate <= 1;
+      if (sampling && previous && frame.presentedFrames === previous.presentedFrames + 1) {
+        const delta = frame.mediaTime - previous.mediaTime;
+        if (delta >= 1 / 240 && delta <= 1 / 5) {
+          samples.push(delta);
+          if (samples.length >= 3) measuredFrameDuration = estimateFrameDuration(samples);
+          if (samples.length >= 12) return;
+        }
+      }
+      previous = sampling ? frame : undefined;
+      video.requestVideoFrameCallback(sample);
+    };
+    video.requestVideoFrameCallback(sample);
   }
   export function seekLive() {
     const liveEdge = shaka_player?.seekRange?.().end;
@@ -200,7 +252,8 @@
     if (!canSaveScreenshot()) return;
     savingScreenshot = true;
     try {
-      await saveRecordingScreenshot(video, room_id, live_id);
+      onScreenshotStart?.();
+      await saveRecordingScreenshot(video, room_id, live_id, quickSave);
     } catch (error) {
       alert(`保存截图失败：${error instanceof Error ? error.message : error}`);
     } finally {
@@ -659,6 +712,7 @@ ${mediaPlaylistUrl}`;
     }
 
     if (destroyed) return;
+    sampleFrameDuration();
     // init video volume from localStorage
     let localVolume = localStorage.getItem(`volume:${room_id}`);
     if (localVolume != undefined) {
@@ -1167,14 +1221,16 @@ ${mediaPlaylistUrl}`;
     // 加载区间数据
     loadRanges();
 
-    // add keydown event listener for '[' and ']' to control range
+    // Recording preview shortcuts; leave keyboard input to the focused control.
     document.addEventListener("keydown", async (e) => {
       const target = e.target as HTMLInputElement;
       if (
+        e.defaultPrevented || shortcutsBlocked || target.isContentEditable ||
         target.tagName.toLowerCase() === "input" ||
         target.tagName.toLowerCase() === "textarea" ||
         target.tagName.toLowerCase() === "select" ||
-        target.closest("button")
+        target.closest('dialog, [role="dialog"]') ||
+        (target.closest("button") && !(e.key.toLowerCase() === "s" && target.closest("[data-screenshot-control]")))
       ) {
         return;
       }
@@ -1327,6 +1383,12 @@ ${mediaPlaylistUrl}`;
             video.pause();
           }
           break;
+        case "s":
+        case "S":
+          if (e.repeat || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) break;
+          e.preventDefault();
+          await saveScreenshot();
+          break;
         case "p":
           e.preventDefault();
           if (e.repeat) {
@@ -1339,12 +1401,8 @@ ${mediaPlaylistUrl}`;
           });
           break;
         case "ArrowLeft":
-          e.preventDefault();
-          video.currentTime -= 3;
-          break;
         case "ArrowRight":
-          e.preventDefault();
-          video.currentTime += 3;
+          handleSeekKey(e);
           break;
         case "q":
           e.preventDefault();
@@ -1392,7 +1450,7 @@ ${mediaPlaylistUrl}`;
           }
           break;
       }
-    });
+    }, { signal: danmuSubscription.signal });
 
     const seekbarContainer = selfSeekbar.querySelector(
       ".shaka-seek-bar-container.self-defined"

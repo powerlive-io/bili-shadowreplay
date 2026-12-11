@@ -14,7 +14,9 @@
   import { createStateRefresh, watchStateChanges } from "./lib/state-refresh";
   import ArchiveStorageBadge from "./lib/components/ArchiveStorageBadge.svelte";
   import ArchiveSummaryModal from "./lib/components/ArchiveSummaryModal.svelte";
+  import ShortcutHelpModal from "./lib/components/ShortcutHelpModal.svelte";
   import {
+    CircleHelp,
     Maximize,
     Minimize,
     PanelRightClose,
@@ -41,6 +43,7 @@
 
   interface PlayerHandle {
     seek(offset: number): void;
+    handleSeekKey(event: KeyboardEvent, start: number, end: number): void;
     togglePlayback(): void;
     setVolume(volume: number): void;
     toggleMute(): void;
@@ -505,6 +508,20 @@
   }
 
   let player: PlayerHandle = $state();
+  let showShortcutHelp = $state(false);
+  let screenshotFeedback = $state(false);
+  let screenshotFeedbackTimer: ReturnType<typeof setTimeout>;
+  function flashScreenshotButton() {
+    clearTimeout(screenshotFeedbackTimer);
+    screenshotFeedback = true;
+    screenshotFeedbackTimer = setTimeout(() => (screenshotFeedback = false), 500);
+  }
+  const quickSaveKey = "recording-screenshot-quick-save";
+  let quickSave = $state(localStorage.getItem(quickSaveKey) === "true");
+  function setQuickSave(enabled: boolean) {
+    quickSave = enabled;
+    localStorage.setItem(quickSaveKey, String(enabled));
+  }
   let rpanel_collapsed = $state(false);
   let video_stage = $state<HTMLDivElement>();
   let is_fullscreen = $state(false);
@@ -612,6 +629,7 @@
   });
   onDestroy(() => {
     schedulePeakDetect.cancel();
+    clearTimeout(screenshotFeedbackTimer);
   });
   // 监听 ranges 变化，更新峰值的添加状态
   $effect(() => {
@@ -644,7 +662,9 @@
 </script>
 
 <svelte:document onfullscreenchange={syncFullscreen} />
-<svelte:window onkeydowncapture={onFullscreenKeydown} />
+<svelte:window onkeydowncapture={onFullscreenKeydown} onstorage={(event) => {
+  if (event.key === quickSaveKey || event.key === null) quickSave = event.newValue === "true";
+}} />
 <TaskCenter />
 
 <main>
@@ -655,6 +675,18 @@
     {/if}
     {#snippet actions()}
       <TaskCenterButton tone="dark" />
+      {#if archive && archiveFilesAvailable(archive)}
+        <button
+          type="button"
+          class="titlebar-icon-button"
+          title="快捷键说明"
+          aria-label="快捷键说明"
+          aria-haspopup="dialog"
+          onclick={() => (showShortcutHelp = true)}
+        >
+          <CircleHelp size={16} />
+        </button>
+      {/if}
       <button
         type="button"
         class="titlebar-icon-button"
@@ -698,6 +730,7 @@
     </div>
     <ArchiveSummaryModal bind:showModal={showSavedSummary} {archive} />
   {:else}
+  <ShortcutHelpModal mode="archive" bind:show={showShortcutHelp} />
   <div class="preview-workspace">
     <div class="preview-main">
       <div
@@ -706,6 +739,9 @@
         bind:this={video_stage}
       >
         <Player
+          shortcutsBlocked={showShortcutHelp}
+          onScreenshotStart={flashScreenshotButton}
+          {quickSave}
           bind:ranges
           bind:global_offset
           bind:this={player}
@@ -774,10 +810,14 @@
         danmuAccountUid={danmu_account_uid}
         bind:selectedRangeIndex={selected_range_index}
         onSeek={(seconds) => player?.seek(seconds)}
+        onSeekKey={(event, start, end) => player?.handleSeekKey(event, start, end)}
         onAddRange={addRangeAtCurrentTime}
         onAddMarker={addMarkerAtCurrentTime}
         onTogglePlayback={() => player?.togglePlayback()}
         onSaveScreenshot={player?.canSaveScreenshot() ? player.saveScreenshot : undefined}
+        {screenshotFeedback}
+        {quickSave}
+        onQuickSaveChange={setQuickSave}
         onSeekLive={() => player?.seekLive()}
         onVolumeChange={(value) => player?.setVolume(value)}
         onToggleMute={() => player?.toggleMute()}

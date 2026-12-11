@@ -1683,6 +1683,42 @@ async fn handler_get_cover_stickers(
     Ok(Json(ApiResponse::success(stickers)))
 }
 
+#[derive(Deserialize)]
+struct SaveScreenshotRequest {
+    name: String,
+    image: String,
+}
+
+async fn handler_list_recording_screenshots(
+    state: axum::extract::State<State>,
+) -> Result<Json<ApiResponse<Vec<String>>>, ApiError> {
+    Ok(Json(ApiResponse::success(
+        crate::handlers::screenshot::list_recording_screenshots(state.0).await?,
+    )))
+}
+
+#[derive(Deserialize)]
+struct DeleteScreenshotRequest {
+    name: String,
+}
+
+async fn handler_delete_recording_screenshot(
+    state: axum::extract::State<State>,
+    Json(param): Json<DeleteScreenshotRequest>,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    crate::handlers::screenshot::delete_recording_screenshot(state.0, param.name).await?;
+    Ok(Json(ApiResponse::success(())))
+}
+
+async fn handler_save_recording_screenshot(
+    state: axum::extract::State<State>,
+    Json(param): Json<SaveScreenshotRequest>,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    crate::handlers::screenshot::save_recording_screenshot(state.0, param.name, param.image)
+        .await?;
+    Ok(Json(ApiResponse::success(())))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AddCoverStickerRequest {
@@ -3128,6 +3164,15 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
                 post(handler_update_upload_danmu),
             )
             .route("/api/delete_upload", post(handler_delete_upload))
+            .route(
+                "/api/delete_recording_screenshot",
+                post(handler_delete_recording_screenshot),
+            )
+            .route(
+                "/api/save_recording_screenshot",
+                post(handler_save_recording_screenshot)
+                    .layer(DefaultBodyLimit::max(97 * 1024 * 1024)),
+            )
             .route("/api/add_cover_sticker", post(handler_add_cover_sticker))
             .route("/api/import_audio_file", post(handler_import_audio_file))
             .route("/api/rename_audio_file", post(handler_rename_audio_file))
@@ -3227,6 +3272,10 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
         .route("/api/get_uploads", post(handler_get_uploads))
         .route("/api/get_upload", post(handler_get_upload))
         .route("/api/get_cover_stickers", post(handler_get_cover_stickers))
+        .route(
+            "/api/list_recording_screenshots",
+            post(handler_list_recording_screenshots),
+        )
         .route("/api/get_material_usage", post(handler_get_material_usage))
         .route("/api/get_material_peaks", post(handler_get_material_peaks))
         .route("/api/get_audio_files", post(handler_get_audio_files))
@@ -3315,6 +3364,72 @@ mod headless_http_tests {
             request = request.header(header::ORIGIN, origin);
         }
         request.body(Body::from("{}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn quick_save_writes_only_on_a_writable_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::state::test_state(dir.path()).await;
+        let png = std::path::PathBuf::from(&state.config.read().await.output)
+            .join("screenshots/录播截图_17_0-00.000.png");
+        for readonly in [true, false] {
+            state.readonly = readonly;
+            let api = api_router(state.clone(), ApiAccess::for_test(&[])).await;
+            let mut req = request(
+                Method::POST,
+                "/api/save_recording_screenshot",
+                "localhost:3000",
+                None,
+            );
+            *req.body_mut() = Body::from(
+                r#"{"name":"录播截图_17_0-00.000.png","image":"data:image/png;base64,iVBORw0KGgo="}"#,
+            );
+            let response = api.oneshot(req).await.unwrap();
+            if readonly {
+                assert!(!response.status().is_success());
+                assert!(!png.exists());
+            } else {
+                assert!(response.status().is_success());
+                assert_eq!(std::fs::read(&png).unwrap(), b"\x89PNG\r\n\x1a\n");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn screenshot_gallery_is_readable_but_not_deletable_in_readonly_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = crate::state::test_state(root.path()).await;
+        let dir = std::path::Path::new(&state.config.read().await.output).join("screenshots");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\n").unwrap();
+        for readonly in [true, false] {
+            state.readonly = readonly;
+            let api = api_router(state.clone(), ApiAccess::for_test(&[])).await;
+            let req = request(
+                Method::POST,
+                "/api/list_recording_screenshots",
+                "localhost:3000",
+                None,
+            );
+            let response = api.clone().oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(result["data"], serde_json::json!(["sample.png"]));
+
+            let mut req = request(
+                Method::POST,
+                "/api/delete_recording_screenshot",
+                "localhost:3000",
+                None,
+            );
+            *req.body_mut() = Body::from(r#"{"name":"sample.png"}"#);
+            let response = api.oneshot(req).await.unwrap();
+            assert_eq!(response.status().is_success(), !readonly);
+            assert_eq!(file.exists(), readonly);
+        }
     }
 
     #[tokio::test]

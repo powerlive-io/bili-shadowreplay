@@ -3,6 +3,9 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import { loadLibModule } from "./ts-module-fixture.mjs";
+
+const { estimateFrameDuration, frameStepSeconds } = await loadLibModule("archive-frame-step");
 
 const presets = await readFile(new URL("../../src/lib/playback-rates.ts", import.meta.url), "utf8");
 const player = await readFile(new URL("../../src/lib/components/Player.svelte", import.meta.url), "utf8");
@@ -57,7 +60,7 @@ test("speed changes before the video is ready are harmless", () => {
   assert.equal(f.context.playback_rate, 1);
 });
 
-test("player shortcuts do not steal keyboard events from settings buttons", async () => {
+function playerKeydown(bindings = {}) {
   let handler;
   function visit(node) {
     if (
@@ -74,16 +77,84 @@ test("player shortcuts do not steal keyboard events from settings buttons", asyn
   const handlerCode = ts.transpileModule(`const keydown = ${handler.getText(parsed)}`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  const context = vm.createContext({
-    target: {
-      tagName: "BUTTON",
-      closest(selector) { return selector === "button" ? this : null; },
-    },
-    preventDefault() { assert.fail("Native button keys must not be prevented"); },
-  });
-  vm.runInContext(handlerCode, context);
-  for (const key of ["Tab", "Enter", " ", "[", "]", "Backspace"]) {
-    context.key = key;
-    await vm.runInContext("keydown({ key, target, preventDefault })", context);
+  return vm.runInNewContext(`${handlerCode}\nkeydown`, { shortcutsBlocked: false, ...bindings });
+}
+
+test("player shortcuts do not steal keyboard events from settings buttons", async () => {
+  const keydown = playerKeydown();
+  const target = { tagName: "BUTTON", closest: selector => selector.split(", ").includes("button") };
+  for (const key of ["Tab", "Enter", " ", "[", "]", "Backspace", "s"]) {
+    await keydown({ key, target, preventDefault: assert.fail });
   }
+});
+
+test("only a plain S in the preview invokes the screenshot action once", async t => {
+  const saveScreenshot = t.mock.fn();
+  const keydown = playerKeydown({ saveScreenshot });
+  const target = { tagName: "DIV", closest: () => null };
+  const event = { key: "s", target, preventDefault() {} };
+  await keydown(event);
+  for (const prop of ["repeat", "isComposing", "shiftKey", "metaKey", "ctrlKey", "altKey", "defaultPrevented"]) {
+    await keydown({ ...event, [prop]: true, preventDefault: assert.fail });
+  }
+  for (const tagName of ["INPUT", "TEXTAREA", "SELECT"]) {
+    await keydown({ ...event, target: { ...target, tagName }, preventDefault: assert.fail });
+  }
+  await playerKeydown({ saveScreenshot, shortcutsBlocked: true })(event);
+  assert.equal(saveScreenshot.mock.callCount(), 1);
+});
+
+test("preview arrow keys use one bounded seek, pausing only for frame steps", () => {
+  const functions = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
+    ["seek", "handleSeekKey"].includes(node.name?.text));
+  const video = { currentTime: 2, videoWidth: 640, readyState: 4, paused: false,
+    pause() { this.paused = true; } };
+  let frameRate = 60;
+  const context = vm.createContext({
+    video, frameStepSeconds, measuredFrameDuration: 1 / 25, shortcutsBlocked: false,
+    shaka_player: {
+      seekRange: () => ({ start: 1, end: 10 }),
+      getVariantTracks: () => [{ active: true, frameRate }],
+    },
+  });
+  vm.runInContext(ts.transpileModule(functions.map(node => node.getText(parsed)).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  }).outputText.replace(/^export /gm, ""), context);
+  function press(key, shiftKey, bounds = [], repeat = false) {
+    const event = { key, shiftKey, repeat, preventDefault() { this.defaultPrevented = true; } };
+    context.handleSeekKey(event, ...bounds);
+    context.handleSeekKey(event); // Same event bubbles from timeline to document.
+  }
+  press("ArrowRight", false);
+  assert.equal(video.currentTime, 5);
+  assert.equal(video.paused, false);
+  press("ArrowLeft", true, [7, 9]); // The playhead is outside the zoomed timeline.
+  assert.equal(video.currentTime, 5 - 1 / 60);
+  assert.equal(video.paused, true);
+  press("ArrowLeft", true, [], true);
+  assert.equal(video.currentTime, 5 - 1 / 60);
+  frameRate = NaN;
+  press("ArrowRight", true);
+  assert.equal(video.currentTime, 5 - 1 / 60 + 1 / 25);
+  press("ArrowRight", false, [4, 6], true); // Plain arrows still repeat.
+  assert.equal(video.currentTime, 6);
+  video.currentTime = 1;
+  press("ArrowLeft", true);
+  assert.equal(video.currentTime, 1);
+  video.videoWidth = 0;
+  press("ArrowRight", true);
+  assert.equal(video.currentTime, 1);
+  context.shortcutsBlocked = true;
+  press("ArrowRight", false);
+  assert.equal(video.currentTime, 1);
+});
+
+test("frame step ignores startup gaps and a TS rate inferred from non-adjacent frames", () => {
+  const measured = estimateFrameDuration([0.2, 0.1, 1/60, 1/60, 2/60, 1/60, 1/60]);
+  assert.equal(measured, 1 / 60);
+  assert.equal(frameStepSeconds(15, measured), 1 / 60);
+  assert.equal(frameStepSeconds(60, 1 / 30), 1 / 60);
+  assert.equal(frameStepSeconds(60000 / 1001, 0.017), 1001 / 60000);
+  assert.equal(frameStepSeconds(undefined, 1 / 25), 1 / 25);
+  assert.equal(frameStepSeconds(0), 1 / 30);
 });

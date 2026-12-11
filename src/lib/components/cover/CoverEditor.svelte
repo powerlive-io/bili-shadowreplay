@@ -2,6 +2,8 @@
   import {
     ArrowDown,
     ArrowUp,
+    Camera,
+    ChevronDown,
     Copy,
     Film,
     ImageUp,
@@ -50,6 +52,8 @@
     type TextStyle,
   } from "../../cover-elements";
   import { trapFocus } from "../../focus-trap";
+  import { pageVisibility } from "../../page-visibility";
+  import ScreenshotGallery from "../ScreenshotGallery.svelte";
   import { invoke, log } from "../../invoker";
   import { packProject } from "./project";
   import ElementToolbar from "./ElementToolbar.svelte";
@@ -136,6 +140,10 @@
   let surface: HTMLDivElement = $state();
   let previews: Partial<Record<Ratio, HTMLCanvasElement>> = $state({});
   let fileInput: HTMLInputElement = $state();
+  let otherImagesOpen = $state(false);
+  let pickingScreenshot = $state(false);
+  const pageVisible = pageVisibility();
+  let otherImagesButton: HTMLButtonElement;
   let stageSize = $state({ width: 0, height: 0 });
 
   let size = $derived(COVER_SIZES[ratio]);
@@ -711,7 +719,13 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    if (!show || saving || restoring || event.defaultPrevented) return;
+    if (!show || saving || restoring || pickingScreenshot || event.defaultPrevented) return;
+    if (event.key === "Escape" && otherImagesOpen) {
+      event.preventDefault();
+      otherImagesOpen = false;
+      otherImagesButton.focus();
+      return;
+    }
     const target = event.target as HTMLElement | null;
     const typing = Boolean(target?.closest?.("input, textarea, select, [contenteditable]"));
     if (event.key === "Escape") {
@@ -1149,15 +1163,39 @@
                 原封面
               </button>
             {/if}
-            <button
-              type="button"
-              class="ui-btn ui-btn-sm {backgroundKind === 'upload' ? 'ui-btn-active' : ''}"
-              title="上传录播截图或其他图片作为封面背景"
-              onclick={() => fileInput.click()}
-            >
-              <ImageUp class="h-3.5 w-3.5" />
-              上传图片
-            </button>
+            <div class="relative" role="group" aria-label="背景图片来源"
+              onpointerenter={() => (otherImagesOpen = true)}
+              onpointerleave={(event) => {
+                if (!event.currentTarget.contains(document.activeElement)) otherImagesOpen = false;
+              }}
+              onfocusout={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget as Node)) otherImagesOpen = false;
+              }}>
+              <button
+                bind:this={otherImagesButton}
+                type="button"
+                class="ui-btn ui-btn-sm {backgroundKind === 'upload' ? 'ui-btn-active' : ''}"
+                aria-expanded={otherImagesOpen}
+                onclick={() => (otherImagesOpen = true)}
+              >
+                <ImageUp size={14} /> 其他图片 <ChevronDown size={12} />
+              </button>
+              {#if otherImagesOpen}
+                <div class="absolute bottom-full right-0 z-20 w-max pb-2">
+                  <div class="ui-menu">
+                    <button class="ui-menu-item" onclick={() => {
+                      otherImagesOpen = false;
+                      fileInput.click();
+                    }}><ImageUp size={14} /> 上传本地文件</button>
+                    <button class="ui-menu-item" onclick={() => {
+                      otherImagesButton.focus();
+                      otherImagesOpen = false;
+                      pickingScreenshot = true;
+                    }}><Camera size={14} /> 选择截图素材</button>
+                  </div>
+                </div>
+              {/if}
+            </div>
             <input bind:this={fileInput} type="file" accept="image/*" class="hidden" onchange={handleUpload} />
           </div>
           <!-- svelte-ignore a11y_media_has_caption -->
@@ -1219,6 +1257,14 @@
     </div>
   </div>
 </div>
+
+{#if show && pickingScreenshot && pageVisible()}
+  <ScreenshotGallery onclose={() => (pickingScreenshot = false)} onpick={(url) => {
+    backgroundChosen = true;
+    void useImage(url, "upload");
+    pickingScreenshot = false;
+  }} />
+{/if}
 
 <style>
   .toolbar-separator {
