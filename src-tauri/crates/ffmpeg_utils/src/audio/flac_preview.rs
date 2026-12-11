@@ -39,7 +39,6 @@ pub async fn encode_flac_preview(
     range: AudioRange,
     pre_roll: f64,
 ) -> Result<(), String> {
-    let filters = preview_filters(timing, range)?;
     if !pre_roll.is_finite() || pre_roll < 0.0 {
         return Err("无效音频前滚时间".into());
     }
@@ -61,14 +60,19 @@ pub async fn encode_flac_preview(
     let output = output.to_path_buf();
     let publish = output.clone();
     let temporary =
-        run_media(move |cancelled| encode_sync(&input, &output, &filters, seek, cancelled)).await?;
+        run_media(move |cancelled| encode_sync(&input, &output, timing, range, seek, cancelled))
+            .await?;
     temporary
         .persist(publish)
         .map_err(|error| native_error("发布 FLAC 预览失败", error.error))?;
     Ok(())
 }
 
-fn preview_filters(timing: AudioTiming, range: AudioRange) -> Result<String, String> {
+fn preview_filters(
+    timing: AudioTiming,
+    range: AudioRange,
+    container_start_us: i64,
+) -> Result<String, String> {
     let rate = timing.sample_rate;
     if rate == 0 || rate > i32::MAX as u32 {
         return Err("音频采样率无效".into());
@@ -90,17 +94,39 @@ fn preview_filters(timing: AudioTiming, range: AudioRange) -> Result<String, Str
     } else {
         format!("round(STARTPTS)-({origin})")
     };
-    // Repair gaps before counting samples on the editor's AAC grid. Do not
-    // pad to zero here: the player separately applies the first audio offset.
+    // The AAC grid is anchored to the audio stream, but Web Audio schedules
+    // these chunks from the start of the file. Moving the grid itself would
+    // round the leading silence to an AAC frame.
+    let delay = if container_start_us == ffi::AV_NOPTS_VALUE {
+        0
+    } else {
+        let container_start = unsafe {
+            ffi::av_rescale(
+                container_start_us,
+                i64::from(rate),
+                i64::from(ffi::AV_TIME_BASE),
+            )
+        };
+        origin.saturating_sub(container_start)
+    };
+    // Pad only the missing part of this chunk, even when the first audio
+    // starts several chunks into the file.
+    let silence = delay.saturating_sub(from).clamp(0, to - from);
+    let pad = if silence > 0 {
+        format!("adelay={silence}S:all=1,")
+    } else {
+        String::new()
+    };
     let timeline = super::timeline_resample(Some(rate), None);
     // aformat is output negotiation, after the fixed-size preview blocks.
-    Ok(format!("asettb=1/{rate},{timeline},asetpts='{first}+N',atrim=start_pts={from}:end_pts={to},asetpts=PTS-STARTPTS,aresample={RATE},asetnsamples=n=4096:p=0,aformat=sample_fmts=s16:sample_rates={RATE}:channel_layouts=stereo"))
+    Ok(format!("asettb=1/{rate},{timeline},asetpts='{first}+N+({delay})',atrim=start_pts={from}:end_pts={to},asetpts=PTS-STARTPTS,{pad}aresample={RATE},asetnsamples=n=4096:p=0,aformat=sample_fmts=s16:sample_rates={RATE}:channel_layouts=stereo"))
 }
 
 fn encode_sync(
     input_path: &Path,
     output_path: &Path,
-    filters: &str,
+    timing: AudioTiming,
+    range: AudioRange,
     seek: Option<i64>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<NamedTempFile, String> {
@@ -120,8 +146,9 @@ fn encode_sync(
         .find(|stream| stream.parameters().medium() == media::Type::Audio)
         .map(|stream| stream.index())
         .ok_or("FLAC 预览输入没有音轨")?;
+    let origin = unsafe { (*input.as_ptr()).start_time };
+    let filters = preview_filters(timing, range, origin)?;
     if let Some(seek) = seek {
-        let origin = unsafe { (*input.as_ptr()).start_time };
         let target = seek
             .checked_add(if origin == ffi::AV_NOPTS_VALUE {
                 0
@@ -182,7 +209,7 @@ fn encode_sync(
         .map_err(|error| native_error("创建 FLAC 预览临时输出失败", error))?;
     let mut output = PreviewOutput::new(
         temporary.path(),
-        filters,
+        &filters,
         global,
         metadata,
         cancelled.clone(),

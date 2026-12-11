@@ -222,9 +222,6 @@ impl AudioSink for WavChunkSink {
     }
 }
 
-#[cfg(test)]
-pub(crate) const AAC_FRAME_SAMPLES: i64 = 1024;
-
 /// The timing of a file's first sound stream; `None` without one.
 pub(crate) async fn probe_audio_timing(file: &Path) -> Result<Option<AudioTiming>, String> {
     Ok(probe_media(file)
@@ -247,35 +244,7 @@ fn audio_timing(audio: &AudioStreamMetadata) -> Option<AudioTiming> {
     })
 }
 
-/// The filters cutting `duration` seconds from `start`, counted from the
-/// first sample a decode of the whole file has, as 48 kHz in frames of 4096
-/// samples.
-///
-/// The input keeps its timestamps (`-copyts`) and is decoded from a whole
-/// frame (`-noaccurate_seek`). Its first frame is placed by its timestamp,
-/// on its grid for AAC, the rest counted on from it, so `atrim` cuts at the
-/// very sample a decode of the whole file has there, and chunks cut next to
-/// each other join sample for sample. Frames of a fixed size, whatever the
-/// decoder gave, keep the FLAC encoder from writing a stream of varying block
-/// sizes, which Apple's decoder, and so WebKit's, cannot read.
-#[cfg(test)]
-fn preview_audio_filters(timing: AudioTiming, start: f64, duration: f64) -> String {
-    let rate = timing.sample_rate;
-    let origin = timing.start;
-    let first = if timing.aac {
-        format!("round((STARTPTS-({origin}))/{AAC_FRAME_SAMPLES})*{AAC_FRAME_SAMPLES}")
-    } else {
-        format!("round(STARTPTS)-({origin})")
-    };
-    let from = (start * f64::from(rate)).round() as i64;
-    let to = from + (duration * f64::from(rate)).round() as i64;
-    format!(
-        "asettb=1/{rate},aresample={rate}:async=1:min_hard_comp=0.001,asetpts='{first}+N',atrim=start_pts={from}:end_pts={to},\
-         asetpts=PTS-STARTPTS,aresample=48000,asetnsamples=n=4096:p=0"
-    )
-}
-
-/// Cut `duration` seconds of a file's sound from `start` as 48 kHz stereo
+/// Cut `duration` seconds from file playback time `start` as 48 kHz stereo
 /// 16-bit FLAC for the editor's preview, decoded from up to `pre_roll`
 /// seconds before so that its first samples are as in the whole file.
 pub(crate) async fn extract_preview_audio(
@@ -311,7 +280,7 @@ mod preview_audio_tests {
     use super::*;
 
     #[test]
-    fn sound_is_counted_from_its_first_sample_and_aac_put_on_its_frame_grid() {
+    fn audio_timing_identifies_the_first_sample_and_aac_frame_grid() {
         let aac = audio_timing(&AudioStreamMetadata {
             codec: "aac".to_string(),
             sample_rate: 48000,
@@ -348,15 +317,6 @@ mod preview_audio_tests {
             }),
             None
         );
-
-        assert_eq!(
-            preview_audio_filters(aac.unwrap(), 50.0, 10.0),
-            "asettb=1/48000,aresample=48000:async=1:min_hard_comp=0.001,asetpts='round((STARTPTS-(0))/1024)*1024+N',\
-             atrim=start_pts=2400000:end_pts=2880000,asetpts=PTS-STARTPTS,\
-             aresample=48000,asetnsamples=n=4096:p=0"
-        );
-        assert!(preview_audio_filters(mp3, 10.0, 10.0)
-            .starts_with("asettb=1/44100,aresample=44100:async=1:min_hard_comp=0.001,asetpts='round(STARTPTS)-(1105)+N',atrim=start_pts=441000:end_pts=882000"));
     }
 
     #[tokio::test]

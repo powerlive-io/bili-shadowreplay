@@ -42,15 +42,16 @@ async fn preview_keeps_internal_gaps_before_sample_grid_trimming() {
         duration: 4.0,
     };
     let native = directory.path().join("native.flac");
-    let oracle = directory.path().join("oracle.flac");
     encode_flac_preview(&source, &native, timing, range, 0.2)
         .await
         .unwrap();
-    cli_preview(&source, &oracle, timing, range, 0.2, Some(4096));
     let actual = snapshot(&native);
-    assert_eq!(actual, snapshot(&oracle));
-    assert!(actual.samples.len() as f64 / (48_000.0 * 2.0) > 3.38);
-    assert!(actual.samples[115_200..124_800]
+    assert!((actual.samples.len() as f64 / (48_000.0 * 2.0) - 3.65).abs() < 0.03);
+    assert!(actual.samples[..19_200].iter().all(|sample| *sample == 0));
+    assert!(actual.samples[48_000..96_000]
+        .iter()
+        .any(|sample| *sample != 0));
+    assert!(actual.samples[139_200..148_800]
         .iter()
         .all(|sample| *sample == 0));
 }
@@ -685,35 +686,6 @@ async fn flac_preview_matches_cli_first_audio_track_metadata_and_container_origi
         &[(0.0, 0.777), (1.25, 1.123)],
     )
     .await;
-    let delayed = directory.path().join("delayed.mp4");
-    cli(
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "color=size=16x16:rate=10:duration=4",
-            "-itsoffset",
-            "1",
-            "-i",
-            first.to_str().unwrap(),
-            "-map",
-            "0:v",
-            "-map",
-            "1:a",
-            "-c:v",
-            "mpeg4",
-            "-c:a",
-            "aac",
-        ],
-        &delayed,
-    );
-    assert_cli(
-        &delayed,
-        directory.path(),
-        "delayed AAC",
-        &[(0.0, 0.777), (1.25, 1.123), (2.95, 0.777)],
-    )
-    .await;
     let shifted = directory.path().join("shifted.m4a");
     cli(
         &[
@@ -733,6 +705,64 @@ async fn flac_preview_matches_cli_first_audio_track_metadata_and_container_origi
         &[(0.0, 0.777), (1.25, 1.123)],
     )
     .await;
+}
+
+#[tokio::test]
+async fn delayed_audio_chunks_match_file_playback_before_across_and_after_onset() {
+    if !has_cli() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("delayed.mp4");
+    cli(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=16x16:r=2:d=32",
+            "-itsoffset",
+            "12.4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=48000:duration=18",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+        ],
+        &input,
+    );
+    // Decode once from the container origin, independent of the chunk filter.
+    let oracle = directory.path().join("playback.pcm");
+    cli(
+        &[
+            "-i",
+            input.to_str().unwrap(),
+            "-vn",
+            "-af",
+            "aresample=48000:async=1:min_hard_comp=0.001:first_pts=0",
+            "-ac",
+            "2",
+            "-f",
+            "s16le",
+        ],
+        &oracle,
+    );
+    let pcm = fs::read(oracle).unwrap();
+    let expected: Vec<_> = pcm
+        .chunks_exact(2)
+        .map(|sample| i16::from_le_bytes(sample.try_into().unwrap()))
+        .collect();
+    let output = directory.path().join("preview.flac");
+    for index in 0..3 {
+        let chunk = native(&input, &output, index as f64 * 10.0, 10.0, 1.0).await;
+        assert_samples(
+            &chunk.samples,
+            &expected[index * 960_000..(index + 1) * 960_000],
+            "delayed AAC",
+        );
+    }
 }
 
 #[tokio::test]

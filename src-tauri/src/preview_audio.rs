@@ -25,9 +25,8 @@ use crate::safe_path::join_relative;
 
 pub const CHUNK_SECONDS: f64 = 10.0;
 /// Changed when chunks are cut otherwise, so those cut before are not used.
-/// 2: frames of a fixed size, which WebKit decodes, at the samples a decode of
-/// the whole file has.
-const CHUNK_FORMAT: u8 = 2;
+/// 3: chunks use file playback time, including silence before the first audio.
+const CHUNK_FORMAT: u8 = 3;
 /// Decoded before each chunk and dropped, so it starts as in the whole file.
 const PRE_ROLL_SECONDS: f64 = 1.0;
 /// Beyond about 11 days into a file.
