@@ -216,11 +216,13 @@
     @apply absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform content-[''];
   }
 
-  .ui-switch input:checked + span {
+  .ui-switch input:checked + span,
+  button[role="switch"][aria-checked="true"] > .ui-switch > span {
     @apply bg-accent;
   }
 
-  .ui-switch input:checked + span::before {
+  .ui-switch input:checked + span::before,
+  button[role="switch"][aria-checked="true"] > .ui-switch > span::before {
     @apply translate-x-[14px];
   }
 

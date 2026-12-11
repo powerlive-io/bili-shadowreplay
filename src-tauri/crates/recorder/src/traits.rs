@@ -16,6 +16,7 @@ use tokio::{
 
 #[allow(dead_code)]
 pub trait RecorderBasicTrait {
+    fn recording_mode(&self) -> &crate::RecordingMode;
     fn platform(&self) -> PlatformType;
     fn room_id(&self) -> String;
     fn account(&self) -> &Account;
@@ -116,6 +117,7 @@ pub trait RecorderTrait: RecorderBasicTrait {
             live_id: self.live_id().read().await.clone(),
             recording: is_recording,
             enabled: self.enabled().load(atomic::Ordering::Relaxed),
+            audio_only: self.recording_mode().audio_only(),
             storage_id: self.storage().identity().map(str::to_owned),
             room_info: RoomInfo {
                 platform: self.platform().as_str().to_string(),

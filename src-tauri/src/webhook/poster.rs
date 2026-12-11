@@ -300,6 +300,7 @@ mod tests {
             id: "test".to_string(),
             event: "test.event".to_string(),
             payload: crate::webhook::events::Payload::Room(recorder::RecorderInfo {
+                audio_only: false,
                 room_info: recorder::RoomInfo::default(),
                 user_info: recorder::UserInfo::default(),
                 platform_live_id: "".to_string(),

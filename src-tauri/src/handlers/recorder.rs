@@ -236,6 +236,24 @@ pub async fn add_recorder(
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
+pub async fn set_recorder_audio_only(
+    state: state_type!(),
+    platform: String,
+    room_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    #[cfg(feature = "headless")]
+    if state.readonly {
+        return Err("只读模式不能修改录制模式".into());
+    }
+    state
+        .recorder_manager
+        .set_recorder_audio_only(PlatformType::from_str(&platform)?, &room_id, enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg_attr(feature = "gui", tauri::command)]
 pub async fn set_recorder_storage(
     state: state_type!(),
     platform: String,

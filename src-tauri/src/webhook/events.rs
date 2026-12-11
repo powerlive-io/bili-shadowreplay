@@ -83,6 +83,7 @@ mod tests {
     #[test]
     fn test_new_webhook_event() {
         let payload = Payload::Room(RecorderInfo {
+            audio_only: false,
             storage_id: None,
             room_info: recorder::RoomInfo::default(),
             user_info: recorder::UserInfo::default(),
@@ -100,6 +101,7 @@ mod tests {
     #[test]
     fn test_webhook_event_unique_ids() {
         let payload1 = Payload::Room(RecorderInfo {
+            audio_only: false,
             storage_id: None,
             room_info: recorder::RoomInfo::default(),
             user_info: recorder::UserInfo::default(),
@@ -109,6 +111,7 @@ mod tests {
             enabled: false,
         });
         let payload2 = Payload::Room(RecorderInfo {
+            audio_only: false,
             storage_id: None,
             room_info: recorder::RoomInfo::default(),
             user_info: recorder::UserInfo::default(),
@@ -125,6 +128,7 @@ mod tests {
     #[test]
     fn test_webhook_event_serialization() {
         let payload = Payload::Room(RecorderInfo {
+            audio_only: false,
             storage_id: None,
             room_info: recorder::RoomInfo::default(),
             user_info: recorder::UserInfo::default(),
@@ -150,6 +154,7 @@ mod tests {
             ..RtmpConfig::default()
         };
         let stored = RecorderRow {
+            audio_only: false,
             storage_backend_id: None,
             room_id: "rtmp-obs".into(),
             created_at: "2026-11-02T00:00:00Z".into(),
@@ -184,6 +189,7 @@ mod tests {
         let event = new_webhook_event(
             RECORDER_ADDED,
             Payload::Recorder(RecorderRow {
+                audio_only: false,
                 storage_backend_id: None,
                 room_id: "rtmp-obs".into(),
                 created_at: String::new(),
@@ -199,6 +205,7 @@ mod tests {
     #[test]
     fn ordinary_recorder_notifications_preserve_platform_metadata() {
         let row = RecorderRow {
+            audio_only: false,
             storage_backend_id: None,
             room_id: "room".into(),
             created_at: String::new(),

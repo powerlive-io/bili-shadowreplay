@@ -422,7 +422,9 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
         if self.should_continue().swap(false, Ordering::Relaxed) {
             let previous = self.pre_live_id().read().await.clone();
             if let Some(previous) = previous {
-                if self.should_resume_same_recording().await {
+                if self.should_resume_same_recording().await
+                    && !self.recording_mode().needs_restart()
+                {
                     return previous;
                 }
             }
@@ -435,6 +437,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
         }
 
         let live_id = crate::new_recording_id();
+        self.recording_mode().begin_archive();
         *self.pre_live_id().write().await = Some(live_id.clone());
         live_id
     }
@@ -523,7 +526,8 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                             trace.clone(),
                         ),
                     )
-                    .await?;
+                    .await?
+                    .with_mode(self.recording_mode().archive_watch());
 
                 trace
                     .stage("media_pull", hls_recorder.start_with_policy(startup))
@@ -544,7 +548,8 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                     self.event_channel().clone(),
                     live_id.to_string(),
                 )
-                .with_trace(trace.clone());
+                .with_trace(trace.clone())
+                .with_mode(self.recording_mode().archive_watch());
                 if let Some(timeout) = read_timeout {
                     flv_recorder = flv_recorder.with_read_timeout(timeout);
                 }
@@ -679,6 +684,10 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                     let live_id = recorder.next_live_id().await;
                     let trace = RecordingTrace::new(platform, &room_id, &live_id);
                     let immediate = record_and_finalize(&recorder, &live_id, &trace).await;
+                    if recorder.recording_mode().needs_restart() && recorder.should_record().await {
+                        backoff = ReconnectBackoff::default();
+                        continue;
+                    }
                     (trace.has_media(), immediate)
                 } else {
                     (false, false)
@@ -855,6 +864,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audio_only_change_interrupts_the_archive_and_prevents_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let (tx, _rx) = recorder_event_channel(4);
+        let recorder = Recorder::with_extra(
+            PlatformType::BiliBili,
+            "room",
+            &Account::default(),
+            recording_storage::RecordingStore::local(directory.path()),
+            tx,
+            Arc::new(AtomicU64::new(30)),
+            true,
+            Metadata::default(),
+        );
+        recorder.recording_mode.set_preference(true);
+        let first = recorder.next_live_id().await;
+        recorder.recording_mode.set_preference(true);
+        recorder.should_continue.store(true, Ordering::Relaxed);
+        assert_eq!(recorder.next_live_id().await, first);
+        recorder.recording_mode.set_preference(false);
+        assert!(recorder.recording_mode.needs_restart());
+        recorder.should_continue.store(true, Ordering::Relaxed);
+        assert_ne!(recorder.next_live_id().await, first);
+        assert!(!recorder.recording_mode.needs_restart());
+        assert!(!recorder.recording_mode.audio_only());
+    }
+
+    #[tokio::test]
     async fn reset_and_stop_flush_partial_event_batches_without_delaying_preview() {
         use crate::danmu::DanmuStorage;
         use crate::traits::RecorderBasicTrait;
@@ -955,20 +991,114 @@ mod tests {
     #[async_trait]
     impl PlatformApi for Recorder<StartupPull> {
         async fn poll_room(&self) -> Result<RoomPoll, RecorderError> {
-            unreachable!()
+            Ok(RoomPoll {
+                live: true,
+                room_title: "test".into(),
+                room_cover: String::new(),
+                user: None,
+                platform_live_id: Some("broadcast".into()),
+            })
         }
         async fn poll_stream(&self) -> bool {
             true
         }
-        async fn open_pull(&self, _: &str) -> Result<StreamPull, RecorderError> {
-            Ok(StreamPull::Hls {
-                stream: self.extra.0.clone(),
-                startup: HlsStartup::Direct,
-                cookies: None,
-                variant_selection: HlsVariantSelection::First,
-            })
+        async fn open_pull(&self, live_id: &str) -> Result<StreamPull, RecorderError> {
+            StreamPull::hls(live_id, &self.extra.0.index(), None).await
         }
         async fn clear_stream(&self) {}
+    }
+
+    #[tokio::test]
+    async fn switching_mode_rotates_a_live_hls_pull_in_both_directions() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/video");
+        Mock::given(path("/live.m3u8")).respond_with(ResponseTemplate::new(200).set_body_string(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-MAP:URI=\"init.m4s\"\n#EXTINF:1.25,\nsegment.m4s\n"
+        )).mount(&server).await;
+        for name in ["init.m4s", "segment.m4s"] {
+            Mock::given(path(format!("/{name}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(std::fs::read(fixtures.join(name)).unwrap()),
+                )
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut events) = recorder_event_channel(32);
+        let recorder = Recorder::with_extra(
+            PlatformType::BiliBili,
+            "room",
+            &Account::default(),
+            dir.path().to_owned(),
+            tx,
+            Arc::new(AtomicU64::new(60)),
+            true,
+            StartupPull(Arc::new(HlsStream::new(
+                "test".into(),
+                server.uri(),
+                "/live.m3u8".into(),
+                String::new(),
+                Format::FMP4,
+                Codec::Avc,
+                0,
+            ))),
+        );
+        recorder.run_recording_loop().await;
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let mut previous = String::new();
+            for (index, audio_only) in [false, true, false].into_iter().enumerate() {
+                let mut id = String::new();
+                loop {
+                    match events.recv().await.unwrap() {
+                        RecorderEvent::RecordStart { recorder } => {
+                            assert!(id.is_empty());
+                            assert_eq!(recorder.audio_only, audio_only);
+                            id = recorder.live_id;
+                            assert_ne!(id, previous);
+                        }
+                        RecorderEvent::RecordUpdate { live_id, .. } => {
+                            assert_eq!(live_id, id);
+                            let storage = recorder.recording_storage(&id).await.unwrap();
+                            assert!(storage
+                                .exists(if audio_only {
+                                    "segment-1.ts"
+                                } else {
+                                    "segment-1.m4s"
+                                })
+                                .await
+                                .unwrap());
+                            if index == 2 {
+                                recorder.disable().await;
+                            } else {
+                                recorder.recording_mode.set_preference(!audio_only);
+                            }
+                        }
+                        RecorderEvent::RecordEnd { recorder: ended } => {
+                            assert_eq!(ended.live_id, id);
+                            if index < 2 {
+                                let storage = recorder.recording_storage(&id).await.unwrap();
+                                assert!(String::from_utf8(
+                                    storage.read("playlist.m3u8").await.unwrap()
+                                )
+                                .unwrap()
+                                .contains("#EXT-X-ENDLIST"));
+                            }
+                            break;
+                        }
+                        RecorderEvent::LiveEnd { .. } => {
+                            panic!("a mode change must not end the broadcast")
+                        }
+                        _ => {}
+                    }
+                }
+                previous = id;
+            }
+        })
+        .await
+        .unwrap();
+        recorder.stop().await;
     }
 
     #[tokio::test]

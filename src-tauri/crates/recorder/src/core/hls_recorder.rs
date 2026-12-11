@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 #[cfg(test)]
@@ -75,7 +76,7 @@ pub struct HlsRecorder {
     playlist: Arc<Mutex<HlsPlaylist>>,
     headers: HeaderMap,
 
-    enabled: Arc<AtomicBool>,
+    control: super::PullControl,
 
     sequence: Arc<AtomicU64>,
     sequence_write: Arc<Mutex<()>>,
@@ -86,6 +87,8 @@ pub struct HlsRecorder {
     /// fragmented MP4 instead of MPEG-TS. Twitch (and some Bilibili HEVC
     /// streams) require this before media segments can be probed or played.
     fmp4_init: Arc<RwLock<Option<Fmp4Init>>>,
+    /// In audio mode source maps are demuxer inputs, never archive objects.
+    audio_capture: Option<Arc<RwLock<AudioSourceInit>>>,
     ad_ranges: Arc<Mutex<Vec<AdTimeRange>>>,
     skipped_ad_ranges: Arc<Mutex<Vec<AdTimeRange>>>,
     trace: RecordingTrace,
@@ -96,6 +99,12 @@ struct Fmp4Init {
     /// Absolute source URL, used to reuse the same init across playlist reloads.
     source_url: String,
     local_uri: String,
+}
+
+#[derive(Default)]
+struct AudioSourceInit {
+    url: String,
+    bytes: Vec<u8>,
 }
 
 struct DownloadedSegment {
@@ -506,11 +515,12 @@ impl HlsRecorder {
             storage,
             playlist: Arc::new(Mutex::new(playlist)),
             headers,
-            enabled,
+            control: enabled.into(),
             sequence: Arc::new(AtomicU64::new(sequence)),
             updated_at: Arc::new(AtomicI64::new(chrono::Utc::now().timestamp_millis())),
             pre_metadata: Arc::new(RwLock::new(pre_metadata)),
             fmp4_init: Arc::new(RwLock::new(fmp4_init)),
+            audio_capture: None,
             ad_ranges: Arc::new(Mutex::new(Vec::new())),
             skipped_ad_ranges: Arc::new(Mutex::new(skipped_ad_ranges)),
             trace,
@@ -525,16 +535,38 @@ impl HlsRecorder {
         self.record(None).await
     }
 
+    pub(crate) fn with_audio_only(mut self, enabled: bool) -> Self {
+        self.audio_capture = enabled.then(Default::default);
+        self
+    }
+
+    pub(crate) fn with_mode(mut self, mode: tokio::sync::watch::Receiver<bool>) -> Self {
+        let audio_only = *mode.borrow();
+        self.control.mode = Some(mode);
+        self.with_audio_only(audio_only)
+    }
+
     pub(crate) async fn start_with_policy(
         mut self,
         startup: HlsStartup,
     ) -> Result<(), RecorderError> {
+        let result = self.run_with_policy(startup).await;
+        if self.control.mode_changed() {
+            self.playlist.lock().await.close().await?;
+        }
+        match result {
+            Err(RecorderError::ModeChanged) => Ok(()),
+            other => other,
+        }
+    }
+
+    async fn run_with_policy(&mut self, startup: HlsStartup) -> Result<(), RecorderError> {
         let HlsStartup::RankedCdns { fallbacks } = startup else {
             return self.start().await;
         };
 
         let mut remaining = fallbacks.into_iter();
-        while self.enabled.load(Ordering::Relaxed) {
+        while self.control.running() {
             let error = match tokio::time::timeout(CDN_OPEN_TIMEOUT, self.query_media_playlist())
                 .await
             {
@@ -576,13 +608,14 @@ impl HlsRecorder {
     }
 
     async fn record(&self, mut first_playlist: Option<MediaPlaylist>) -> Result<(), RecorderError> {
-        while self.enabled.load(Ordering::Relaxed) {
+        while self.control.running() {
             let result = match first_playlist.take() {
                 Some(playlist) => self.record_media_playlist(playlist).await,
                 None => self.update_entries().await,
             };
             if let Err(e) = result {
                 match e {
+                    RecorderError::ModeChanged => return Err(e),
                     RecorderError::ResolutionChanged { .. } => {
                         log::error!("Resolution changed: {}", e);
                         self.playlist.lock().await.close().await?;
@@ -618,26 +651,31 @@ impl HlsRecorder {
     }
 
     pub async fn stop(&self) {
-        self.enabled.store(false, Ordering::Relaxed);
+        self.control.enabled.store(false, Ordering::Relaxed);
     }
 
     async fn query_playlist(&self, stream: &HlsStream) -> Result<Playlist, RecorderError> {
         let url = stream.index();
-        let response = self
-            .client
-            .get(url)
-            .headers(self.headers.clone())
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(RecorderError::InvalidResponseStatus { status });
-        }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(reqwest::Error::without_url)?;
+        let bytes = self
+            .control
+            .read(async {
+                let response = self
+                    .client
+                    .get(url)
+                    .headers(self.headers.clone())
+                    .send()
+                    .await
+                    .map_err(reqwest::Error::without_url)?;
+                let status = response.status();
+                if !status.is_success() {
+                    return Err(RecorderError::InvalidResponseStatus { status });
+                }
+                Ok(response
+                    .bytes()
+                    .await
+                    .map_err(reqwest::Error::without_url)?)
+            })
+            .await?;
         self.observe_ad_ranges(&bytes).await?;
         let (_, playlist) =
             m3u8_rs::parse_playlist(&bytes).map_err(|_| RecorderError::M3u8ParseFailed {
@@ -902,6 +940,32 @@ impl HlsRecorder {
         sequence: u64,
     ) -> Result<DownloadedSegment, RecorderError> {
         let mut segment = source_segment.clone();
+        if let Some(init) = &self.audio_capture {
+            if segment.byte_range.is_some() {
+                // Demuxing the entire shared object would duplicate audio in
+                // every output segment. Do not publish a misleading timeline.
+                return Err(RecorderError::FfmpegError(
+                    "纯音频录制暂不支持按字节范围引用的 HLS 分片".into(),
+                ));
+            }
+            let url = source_stream.ts_url(&segment.uri);
+            let bytes = self
+                .control
+                .read(fetch_source_bytes(&self.client, &url))
+                .await?;
+            let init = init.read().await.bytes.clone();
+            let audio = ffmpeg_utils::audio_segment_ts(init, bytes)
+                .await
+                .map_err(RecorderError::FfmpegError)?;
+            segment.uri = format!("segment-{sequence}.ts");
+            segment.map = None;
+            self.storage.write(&segment.uri, &audio).await?;
+            return Ok(DownloadedSegment {
+                segment,
+                size: audio.len() as u64,
+                init_size: 0,
+            });
+        }
         let (local_map, init_size) = self
             .map_for_recorded_segment(source_stream, segment.map.as_ref())
             .await?;
@@ -917,6 +981,7 @@ impl HlsRecorder {
         );
         let size = download(
             &self.client,
+            &self.control,
             &source_url,
             &self.storage,
             &local_uri,
@@ -1031,6 +1096,7 @@ impl HlsRecorder {
         let local_uri = local_init_filename(&source_map.uri);
         let init_size = download(
             &self.client,
+            &self.control,
             &source_url,
             &self.storage,
             &local_uri,
@@ -1098,9 +1164,11 @@ impl HlsRecorder {
         if is_twitch_ad_segment(segment, ad_ranges) {
             // Keep the init even when the media is discarded: Twitch attaches
             // `#EXT-X-MAP` to the first ad segment of a stitched window.
-            let _ = self
-                .ensure_fmp4_init(source_stream, segment.map.as_ref())
-                .await?;
+            if self.audio_capture.is_none() {
+                let _ = self
+                    .ensure_fmp4_init(source_stream, segment.map.as_ref())
+                    .await?;
+            }
             log::info!("Skipping Twitch ad segment at sequence {sequence}");
             if let Some(range) = ad_range_for_segment(segment, ad_ranges) {
                 self.persist_skipped_ad_range(&range).await?;
@@ -1174,14 +1242,35 @@ impl HlsRecorder {
             .await
             .clone()
             .unwrap_or_else(|| (*self.stream).clone());
-        self.observe_fmp4_maps(&selected_stream, &media_playlist)
-            .await?;
+        if self.audio_capture.is_none() {
+            self.observe_fmp4_maps(&selected_stream, &media_playlist)
+                .await?;
+        }
         let playlist_sequence = media_playlist.media_sequence;
         let last_sequence = self.sequence.load(Ordering::Relaxed);
         let ad_ranges = self.ad_ranges_for_playlist(&media_playlist).await;
         let mut last_metadata = self.pre_metadata.read().await.clone();
         for (i, segment) in media_playlist.segments.iter().enumerate() {
+            if self.control.mode_changed() {
+                break;
+            }
             let segment_sequence = playlist_sequence + i as u64;
+            // Maps also apply when attached to already recorded or skipped ads.
+            if let (Some(cache), Some(map)) = (&self.audio_capture, &segment.map) {
+                if map.byte_range.is_some() {
+                    return Err(RecorderError::FfmpegError(
+                        "纯音频录制暂不支持按字节范围引用的 HLS 初始化段".into(),
+                    ));
+                }
+                let url = selected_stream.ts_url(&map.uri);
+                if cache.read().await.url != url {
+                    let bytes = self
+                        .control
+                        .read(fetch_source_bytes(&self.client, &url))
+                        .await?;
+                    *cache.write().await = AudioSourceInit { url, bytes };
+                }
+            }
             if segment_sequence <= last_sequence {
                 continue;
             }
@@ -1192,6 +1281,7 @@ impl HlsRecorder {
             {
                 Ok(Some(downloaded)) => downloaded,
                 Ok(None) => continue,
+                Err(error @ RecorderError::ModeChanged) => return Err(error),
                 Err(error) => {
                     log::error!(
                         "Failed to download HLS segment at sequence {segment_sequence}: {error}"
@@ -1209,8 +1299,12 @@ impl HlsRecorder {
 
             // check if the stream is changed
             let segment_metadata = self.probe_segment_metadata(&segment.uri).await?;
-            let duration_secs =
-                Self::segment_duration_secs(&segment, &segment_metadata, using_fmp4);
+            let duration_secs = if self.audio_capture.is_some() {
+                // Retain the source timeline used by preview and event offsets.
+                f64::from(segment.duration)
+            } else {
+                Self::segment_duration_secs(&segment, &segment_metadata, using_fmp4)
+            };
 
             // IMPORTANT: This handles bilibili ts stream segment, which might lack of SPS/PPS and need to be appended behind last segment
             if segment_metadata.seems_corrupted() {
@@ -1368,20 +1462,36 @@ async fn persist_sequence(storage: &RecordingStorage, sequence: u64) -> std::io:
         .await
 }
 
-/// Download and persist a complete media object before probing it.
-async fn download_inner(
+async fn segment_response(
     client: &reqwest::Client,
     url: &str,
-    storage: &RecordingStorage,
-    key: &str,
-) -> Result<u64, RecorderError> {
+) -> Result<reqwest::Response, RecorderError> {
     let response = client.get(url).send().await?;
     if !response.status().is_success() {
         let status = response.status();
         log::warn!("Download segment failed: {status}");
         return Err(RecorderError::InvalidResponseStatus { status });
     }
-    let bytes = response.bytes().await?;
+    Ok(response)
+}
+
+async fn fetch_source_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, RecorderError> {
+    retry_download(DOWNLOAD_RETRY, || async {
+        Ok(segment_response(client, url).await?.bytes().await?.to_vec())
+    })
+    .await
+}
+
+async fn download_inner(
+    client: &reqwest::Client,
+    control: &super::PullControl,
+    url: &str,
+    storage: &RecordingStorage,
+    key: &str,
+) -> Result<u64, RecorderError> {
+    let bytes = control
+        .read(async { Ok(segment_response(client, url).await?.bytes().await?) })
+        .await?;
     let size = bytes.len() as u64;
     storage.write(key, &bytes).await?;
     Ok(size)
@@ -1389,21 +1499,29 @@ async fn download_inner(
 
 async fn download(
     client: &reqwest::Client,
+    control: &super::PullControl,
     url: &str,
     storage: &RecordingStorage,
     key: &str,
     retry: u32,
 ) -> Result<u64, RecorderError> {
-    for i in 0..retry {
-        let result = download_inner(client, url, storage, key).await;
-        if let Ok(size) = result {
-            return Ok(size);
+    retry_download(retry, || download_inner(client, control, url, storage, key)).await
+}
+
+async fn retry_download<T, F: Future<Output = Result<T, RecorderError>>>(
+    attempts: u32,
+    mut operation: impl FnMut() -> F,
+) -> Result<T, RecorderError> {
+    for i in 1..=attempts {
+        match operation().await {
+            Ok(value) => return Ok(value),
+            Err(error @ RecorderError::ModeChanged) => return Err(error),
+            Err(_) if i == attempts => break,
+            Err(_) => log::warn!("Segment download failed, retry {i}"),
         }
-        log::error!("Download failed, retry: {}", i);
-        // sleep for 500 ms
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-
+    // Request errors may include signed source URLs; do not expose them.
     Err(RecorderError::IoError(std::io::Error::other(
         "Download failed",
     )))
@@ -1969,6 +2087,41 @@ mod tests {
             Err(RecorderError::IoError(error))
                 if error.kind() == std::io::ErrorKind::PermissionDenied
         ));
+    }
+
+    #[tokio::test]
+    async fn audio_only_fmp4_publishes_only_self_contained_audio_and_counts_stored_bytes() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/video");
+        let server = MockServer::start().await;
+        for (url, file) in [("/init.mp4", "init.m4s"), ("/first.m4s", "segment.m4s")] {
+            Mock::given(method("GET"))
+                .and(path(url))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_bytes(fs::read(fixtures.join(file)).unwrap()),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let (recorder, _directory, mut events) = native_probe_recorder(&server).await;
+        let recorder = recorder.with_audio_only(true);
+        let (_, playlist) = m3u8_rs::parse_media_playlist(
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.5,\nfirst.m4s\n"
+        ).unwrap();
+        recorder.record_media_playlist(playlist).await.unwrap();
+        let playlist = recorder.playlist.lock().await.playlist.clone();
+        let segment = &playlist.segments[0];
+        assert!(segment.map.is_none());
+        assert!(segment.uri.ends_with(".ts"));
+        let bytes = recorder.storage.read(&segment.uri).await.unwrap();
+        let size = bytes.len() as u64;
+        let meta = extract_video_metadata_from_bytes(bytes).await.unwrap();
+        assert!(meta.is_audio_only() && !meta.seems_corrupted());
+        assert!(
+            matches!(events.try_recv().unwrap(), RecorderEvent::RecordUpdate { duration_secs: 2.5, cached_size_bytes, .. } if cached_size_bytes == size)
+        );
+        server.verify().await;
     }
 
     #[tokio::test]

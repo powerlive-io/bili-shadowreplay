@@ -263,6 +263,22 @@
     });
   }
 
+  let savingMode = $state<Record<string, boolean>>({});
+  async function toggleRecordingMode(room: RecorderInfo) {
+    const { platform, room_id } = room.room_info;
+    const key = `${platform}:${room_id}`;
+    if (savingMode[key]) return;
+    savingMode[key] = true;
+    try {
+      await invoke("set_recorder_audio_only", { platform, roomId: room_id, enabled: !room.audio_only });
+      await stateRefresh.run();
+    } catch (error) {
+      alert(`纯音频录制设置失败：${error}`);
+    } finally {
+      delete savingMode[key];
+    }
+  }
+
   function openUserUrl(room: RecorderInfo) {
     if (room.room_info.platform === "bilibili") {
       open("https://space.bilibili.com/" + room.user_info.user_id);
@@ -561,6 +577,19 @@
                   <input type="checkbox" checked={room.enabled} />
                   <span></span>
                 </label>
+              </button>
+              <button
+                class="ui-menu-item cursor-pointer justify-between gap-4 disabled:opacity-50"
+                role="switch"
+                aria-checked={room.audio_only}
+                title="仅保存音频。切换时会结束当前录播，并按新模式开始一份录播。"
+                disabled={savingMode[`${room.room_info.platform}:${room.room_info.room_id}`]}
+                onclick={() => toggleRecordingMode(room)}
+              >
+                <span class="font-medium">纯音频录制</span>
+                <span aria-hidden="true" class="ui-switch">
+                  <span></span>
+                </span>
               </button>
               <DropdownItem
                 defaultClass="ui-menu-item"

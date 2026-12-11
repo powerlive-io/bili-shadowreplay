@@ -819,6 +819,28 @@ async fn handler_set_storage_config(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RecorderAudioOnlyRequest {
+    platform: String,
+    room_id: String,
+    enabled: bool,
+}
+
+async fn handler_set_recorder_audio_only(
+    state: axum::extract::State<State>,
+    Json(request): Json<RecorderAudioOnlyRequest>,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    crate::handlers::recorder::set_recorder_audio_only(
+        state.0,
+        request.platform,
+        request.room_id,
+        request.enabled,
+    )
+    .await?;
+    Ok(Json(ApiResponse::success(())))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RecorderStorageRequest {
     platform: String,
     room_id: String,
@@ -2946,6 +2968,10 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
             .route(
                 "/api/set_recorder_storage",
                 post(handler_set_recorder_storage),
+            )
+            .route(
+                "/api/set_recorder_audio_only",
+                post(handler_set_recorder_audio_only),
             )
             // Sends the operator's logs, so viewers of a readonly server cannot.
             .route("/api/submit_feedback", post(handler_submit_feedback))

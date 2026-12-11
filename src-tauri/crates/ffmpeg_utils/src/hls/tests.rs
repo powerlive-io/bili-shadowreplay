@@ -74,6 +74,31 @@ async fn record(directory: &Path) {
 }
 
 #[tokio::test]
+async fn audio_only_ts_segments_preserve_source_audio_packets_and_clock() {
+    let directory = tempfile::tempdir().unwrap();
+    record(directory.path()).await;
+    let (_, segments, _) = playlist(directory.path());
+    assert!(segments.len() > 1);
+    for path in segments {
+        let expected: Vec<_> = packets(&path)
+            .into_iter()
+            .filter(|p| p.codec == codec::Id::AAC)
+            .collect();
+        let bytes = audio_segment_ts(Vec::new(), fs::read(&path).unwrap())
+            .await
+            .unwrap();
+        fs::write(&path, bytes).unwrap();
+        assert!(!expected.is_empty());
+        assert_eq!(packets(&path), expected);
+    }
+    let video_only =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../recorder/tests/fixtures/probe-h264.ts");
+    assert!(audio_segment_ts(Vec::new(), fs::read(video_only).unwrap())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn finite_live_input_records_video_audio_and_appends_without_a_cli() {
     let directory = tempfile::tempdir().unwrap();
     record(directory.path()).await;
@@ -279,6 +304,7 @@ fn options(timeout: Option<Duration>) -> HlsRecordingOptions {
         user_agent: Some("native-record-test".into()),
         http_headers: vec![("X-Record-Test".into(), "included".into())],
         read_timeout: timeout,
+        ..Default::default()
     }
 }
 

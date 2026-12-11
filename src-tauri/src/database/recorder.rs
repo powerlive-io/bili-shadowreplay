@@ -15,6 +15,9 @@ pub struct RecorderRow {
     pub created_at: String,
     pub platform: String,
     pub auto_start: bool,
+    #[serde(default)]
+    #[sqlx(default)]
+    pub audio_only: bool,
     pub extra: String,
     #[serde(default)]
     #[sqlx(default)]
@@ -35,6 +38,7 @@ impl Database {
             created_at: Utc::now().to_rfc3339(),
             platform: platform.as_str().to_string(),
             auto_start: true,
+            audio_only: false,
             extra: extra.to_string(),
             storage_backend_id: storage_backend_id.map(str::to_owned),
         };
@@ -125,6 +129,42 @@ impl Database {
         .bind(room_id)
         .fetch_one(&self.pool)
         .await?)
+    }
+
+    pub async fn recorder_audio_only(
+        &self,
+        platform: &str,
+        room_id: &str,
+    ) -> Result<bool, DatabaseError> {
+        // Newly added rooms may start before the initial row is inserted.
+        Ok(
+            sqlx::query_scalar("SELECT audio_only FROM recorders WHERE platform=? AND room_id=?")
+                .bind(platform)
+                .bind(room_id)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or(false),
+        )
+    }
+
+    pub async fn set_recorder_audio_only(
+        &self,
+        platform: &str,
+        room_id: &str,
+        enabled: bool,
+    ) -> Result<(), DatabaseError> {
+        let result =
+            sqlx::query("UPDATE recorders SET audio_only=? WHERE platform=? AND room_id=?")
+                .bind(enabled)
+                .bind(platform)
+                .bind(room_id)
+                .execute(&self.pool)
+                .await?;
+        if result.rows_affected() == 0 {
+            return Err(DatabaseError::NotFound);
+        }
+        self.notify_change(DataChange::Recorders);
+        Ok(())
     }
 
     pub async fn recorder_storage_id(
@@ -248,6 +288,29 @@ mod tests {
             CredentialCipher::new(&[0; 32]).unwrap(),
             EventBus::new(),
         )
+    }
+
+    #[tokio::test]
+    async fn audio_only_is_opt_in_per_platform_and_room() {
+        let db = database().await;
+        for platform in [PlatformType::BiliBili, PlatformType::Douyu] {
+            db.add_recorder_with_storage(platform, "6", "", None)
+                .await
+                .unwrap();
+            assert!(!db
+                .recorder_audio_only(platform.as_str(), "6")
+                .await
+                .unwrap());
+        }
+        db.set_recorder_audio_only("douyu", "6", true)
+            .await
+            .unwrap();
+        assert!(db.recorder_audio_only("douyu", "6").await.unwrap());
+        assert!(!db.recorder_audio_only("bilibili", "6").await.unwrap());
+        assert!(db
+            .set_recorder_audio_only("douyu", "missing", true)
+            .await
+            .is_err());
     }
 
     #[tokio::test]

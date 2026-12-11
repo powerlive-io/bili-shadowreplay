@@ -228,6 +228,7 @@ mod tests {
 
     fn snapshot(id: &str) -> RecorderInfo {
         RecorderInfo {
+            audio_only: false,
             room_info: RoomInfo::default(),
             user_info: UserInfo::default(),
             platform_live_id: "session".into(),

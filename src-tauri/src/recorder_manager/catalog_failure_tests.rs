@@ -319,6 +319,7 @@ async fn end_recording(manager: &RecorderManager, live: &str) {
         .event_tx
         .send(RecorderEvent::RecordEnd {
             recorder: RecorderInfo {
+                audio_only: false,
                 room_info: RoomInfo {
                     platform: "bilibili".into(),
                     room_id: "room".into(),

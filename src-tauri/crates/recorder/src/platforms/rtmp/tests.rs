@@ -227,6 +227,12 @@ impl Publisher {
     }
 
     async fn fixture(&mut self) {
+        self.fixture_at(0).await;
+    }
+
+    /// Later batches continue the same publishing session, without resending
+    /// the AAC/AVC sequence headers.
+    async fn fixture_at(&mut self, start_ms: u32) {
         let flv = include_bytes!("../../../../ffmpeg_utils/src/hls/fixtures/live.flv");
         let mut offset = 13;
         while offset + 11 <= flv.len() {
@@ -237,7 +243,11 @@ impl Publisher {
                 flv[offset + 4],
                 flv[offset + 5],
                 flv[offset + 6],
-            ]);
+            ]) + start_ms;
+            if start_ms != 0 && matches!(flv[offset], 8 | 9) && flv[offset + 12] == 0 {
+                offset += 15 + size;
+                continue;
+            }
             let data = flv[offset + 11..offset + 11 + size].to_vec().into();
             let result = match flv[offset] {
                 8 => self
@@ -298,6 +308,73 @@ async fn ended(rx: &mut broadcast::Receiver<RecorderEvent>) -> (String, f64, u64
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn switching_mode_splits_the_recording_without_reconnecting_the_publisher() {
+    let directory = tempfile::tempdir().unwrap();
+    let (recorder, address, mut events) = recorder(directory.path()).await;
+    let mut publisher = Publisher::connect(address, "live", &recorder.config().stream_key)
+        .await
+        .unwrap();
+    let mut parent = String::new();
+    let mut previous = String::new();
+    for (batch, audio_only) in [false, true, false].into_iter().enumerate() {
+        let started = timeout(DEADLINE, async {
+            loop {
+                match events.recv().await.unwrap() {
+                    RecorderEvent::LiveStart { recorder } => {
+                        assert!(parent.is_empty());
+                        parent = recorder.platform_live_id;
+                    }
+                    RecorderEvent::RecordStart { recorder } => break recorder,
+                    event => panic!("unexpected event before start: {event:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_ne!(started.live_id, previous);
+        assert_eq!(started.platform_live_id, parent);
+        assert_eq!(started.audio_only, audio_only);
+        publisher.fixture_at(3_600_000 * batch as u32).await;
+        publisher.ping().await; // all submitted tags reached the FLV bridge
+        if batch < 2 {
+            recorder.recording_mode.set_preference(!audio_only);
+        } else {
+            publisher.socket.shutdown().await.unwrap();
+        }
+        timeout(DEADLINE, async {
+            loop {
+                match events.recv().await.unwrap() {
+                    RecorderEvent::RecordUpdate { live_id, .. } => {
+                        assert_eq!(live_id, started.live_id)
+                    }
+                    RecorderEvent::RecordEnd { recorder } => {
+                        assert_eq!(recorder.live_id, started.live_id);
+                        break;
+                    }
+                    event => panic!("unexpected event before end: {event:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let path = recorder
+            .work_dir(&started.live_id)
+            .await
+            .full_path()
+            .join("playlist.m3u8");
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("#EXT-X-ENDLIST"));
+        let meta = ffmpeg_utils::extract_video_metadata(&path).await.unwrap();
+        assert_eq!(meta.audio_codec, "aac");
+        assert_eq!(meta.video_codec, if audio_only { "" } else { "h264" });
+        assert!((meta.duration - 6.0).abs() < 0.25, "{}", meta.duration);
+        previous = started.live_id;
+    }
+    recorder.stop().await;
 }
 
 #[tokio::test]

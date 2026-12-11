@@ -1,4 +1,55 @@
 use std::fmt;
+use std::future::Future;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use tokio::sync::watch;
+
+/// Stopping a single pull must not disable the room or skip the worker's
+/// final segment/progress flush. A mode change invalidates the archive even
+/// if the operator switches back before the worker checks again.
+#[derive(Clone)]
+pub(crate) struct PullControl {
+    enabled: Arc<AtomicBool>,
+    mode: Option<watch::Receiver<bool>>,
+}
+
+impl From<Arc<AtomicBool>> for PullControl {
+    fn from(enabled: Arc<AtomicBool>) -> Self {
+        Self {
+            enabled,
+            mode: None,
+        }
+    }
+}
+
+impl PullControl {
+    fn running(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed) && !self.mode_changed()
+    }
+
+    fn mode_changed(&self) -> bool {
+        self.mode
+            .as_ref()
+            .is_some_and(|rx| rx.has_changed().unwrap_or(false))
+    }
+
+    /// Only race cancel-safe reads, never a storage commit or RecordUpdate.
+    async fn read<T>(
+        &self,
+        operation: impl Future<Output = Result<T, crate::errors::RecorderError>>,
+    ) -> Result<T, crate::errors::RecorderError> {
+        let Some(mut mode) = self.mode.clone() else {
+            return operation.await;
+        };
+        tokio::select! {
+            biased;
+            _ = mode.changed() => Err(crate::errors::RecorderError::ModeChanged),
+            result = operation => result,
+        }
+    }
+}
 pub mod flv_recorder;
 pub mod hls_recorder;
 pub mod playlist;

@@ -33,6 +33,7 @@ export interface UserInfo {
 }
 
 export interface RecorderInfo {
+  audio_only: boolean;
   room_info: RoomInfo;
   user_info: UserInfo;
   platform_live_id: string;
@@ -44,6 +45,7 @@ export interface RecorderInfo {
 }
 
 export interface RecorderRow {
+  audio_only: boolean;
   platform: string;
   room_id: string;
   created_at: string;
@@ -60,6 +62,7 @@ export interface RoomCheckSample {
 
 export interface RecorderStatus {
   recorder: RecorderInfo;
+  audio_only: boolean;
   /** Configured override; null means inherit the application default. */
   storage_backend_id: string | null;
   active: boolean;
