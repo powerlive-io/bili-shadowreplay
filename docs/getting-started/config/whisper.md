@@ -6,7 +6,7 @@ title: "Whisper 配置"
 要用 Whisper 生成字幕，请先在设置页选择本地模型或在线 Whisper 服务。在线服务通常需要付费获取 API Key。
 
 > [!NOTE]
-> 有些服务的中文识别效果更好，但通常需要先把文件上传到对象存储，再异步获取结果。BSR 采用本地或在线 Whisper，可以直接从请求响应中取得字幕，无需额外实现上传和轮询流程。
+> 不使用 Whisper 时，也可以选择[国内云转写或 PowerLive](../../usage/features/subtitle.md)。这些服务直接接收音频，不要求提供公网文件地址。
 
 ## 本地运行 Whisper 模型
 

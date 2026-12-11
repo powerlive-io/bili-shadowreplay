@@ -6,7 +6,6 @@ use crate::handlers::utils::{decode_data_url, get_disk_info_inner};
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
 use crate::recorder_manager::ClipRangeParams;
 use crate::subtitle_generator::{
-    item_to_srt,
     powerlive::{PowerLiveOptions, PowerLiveOverrides},
     SubtitleGeneratorType,
 };
@@ -1225,30 +1224,11 @@ async fn generate_video_subtitle_inner(
     // Copy the settings out so no config guard is held across the subtitle
     // job, and resolve them before the task row exists so a bad setting or
     // missing video does not leave the task pending.
-    let (
-        generator_type,
-        whisper_model,
-        whisper_prompt,
-        openai_api_key,
-        openai_api_endpoint,
-        language_hint,
-        output,
-        powerlive,
-    ) = {
-        let config = state.config.read().await;
-        (
-            SubtitleGeneratorType::parse(&config.subtitle_generator_type)?,
-            config.whisper_model.clone(),
-            config.whisper_prompt.clone(),
-            config.openai_api_key.clone(),
-            config.openai_api_endpoint.clone(),
-            config.whisper_language.clone(),
-            config.output.clone(),
-            PowerLiveOptions::for_room(&state.db, &config, &video.platform, &video.room_id)
-                .with_overrides(overrides),
-        )
-    };
-    let filepath = Path::new(&output).join(&video.file);
+    let config = state.config.read().await.clone();
+    let generator_type = SubtitleGeneratorType::parse(&config.subtitle_generator_type)?;
+    let powerlive = PowerLiveOptions::for_room(&state.db, &config, &video.platform, &video.room_id)
+        .with_overrides(overrides);
+    let filepath = Path::new(&config.output).join(&video.file);
     let file = Path::new(&filepath);
 
     let reporter = ProgressReporter::new(state.db.clone(), &state.events, &event_id).await?;
@@ -1271,11 +1251,7 @@ async fn generate_video_subtitle_inner(
         file,
         generator_type,
         &state.resource_dir,
-        &whisper_model,
-        &whisper_prompt,
-        &openai_api_key,
-        &openai_api_endpoint,
-        &language_hint,
+        &config,
         Some(powerlive),
     )
     .await
@@ -1300,11 +1276,7 @@ async fn generate_video_subtitle_inner(
                 )
                 .await?;
 
-            let subtitle = result
-                .subtitle_content
-                .iter()
-                .map(item_to_srt)
-                .collect::<String>();
+            let subtitle = result.to_srt();
 
             let result = update_video_subtitle_inner(state, id, subtitle.clone()).await;
             if let Err(e) = result {

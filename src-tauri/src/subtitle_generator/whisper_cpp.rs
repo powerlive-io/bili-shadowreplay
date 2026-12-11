@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
 use crate::{
-    progress::progress_reporter::ProgressReporterTrait,
+    progress::progress_reporter::{ProgressReporter, ProgressReporterTrait},
     subtitle_generator::{GenerateResult, SubtitleGeneratorType},
 };
 use std::path::Path;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use whisper_cpp_rs::{FullParams, SamplingStrategy, WhisperContext};
 
-use super::SubtitleGenerator;
+use super::{time_from_millis, TranscribeService};
 
 const ROLLING_CONTEXT_MAX_CHARS: usize = 200;
 const SUBTITLE_MAX_CHARS: usize = 15;
@@ -47,8 +47,6 @@ impl ConfidenceMetrics {
 pub struct WhisperGenerateResult {
     pub result: GenerateResult,
     pub confidence: ConfidenceMetrics,
-    pub retried: bool,
-    pub eligible_for_prompt: bool,
 }
 
 struct TranscriptionCandidate {
@@ -139,15 +137,6 @@ fn split_subtitle_text(text: &str, max_chars: usize) -> Vec<String> {
     }
 
     parts
-}
-
-fn time_from_millis(total_ms: u64) -> srtparse::Time {
-    srtparse::Time {
-        hours: total_ms / 3_600_000,
-        minutes: (total_ms / 60_000) % 60,
-        seconds: (total_ms / 1_000) % 60,
-        milliseconds: total_ms % 1_000,
-    }
 }
 
 fn audio_duration_timestamp(sample_count: usize) -> i64 {
@@ -284,9 +273,10 @@ pub struct WhisperCPP {
     ctx: Arc<Mutex<WhisperContext>>,
     base_prompt: String,
     previous_context: String,
+    language: String,
 }
 
-pub async fn new(model: &Path, prompt: &str) -> Result<WhisperCPP, String> {
+pub async fn new(model: &Path, prompt: &str, language: &str) -> Result<WhisperCPP, String> {
     let model_path = model.to_string_lossy().into_owned();
     let ctx = tokio::task::spawn_blocking(move || WhisperContext::new(&model_path))
         .await
@@ -296,18 +286,11 @@ pub async fn new(model: &Path, prompt: &str) -> Result<WhisperCPP, String> {
         ctx: Arc::new(Mutex::new(ctx)),
         base_prompt: prompt.to_string(),
         previous_context: String::new(),
+        language: language.into(),
     })
 }
 
 impl WhisperCPP {
-    pub fn with_previous_context(&self, previous_context: &str) -> Self {
-        Self {
-            ctx: self.ctx.clone(),
-            base_prompt: self.base_prompt.clone(),
-            previous_context: previous_context.to_string(),
-        }
-    }
-
     async fn transcribe_samples(
         &self,
         samples: Arc<Vec<f32>>,
@@ -504,23 +487,25 @@ impl WhisperCPP {
         Ok(WhisperGenerateResult {
             result: selected.result,
             confidence: selected.confidence,
-            retried,
-            eligible_for_prompt,
         })
     }
 }
 
 #[async_trait]
-impl SubtitleGenerator for WhisperCPP {
-    async fn generate_subtitle(
-        &self,
-        reporter: Option<&(impl ProgressReporterTrait + 'static)>,
+impl TranscribeService for WhisperCPP {
+    async fn transcribe(
+        &mut self,
+        reporter: Option<&ProgressReporter>,
         audio_path: &Path,
-        language_hint: &str,
     ) -> Result<GenerateResult, String> {
-        self.generate_subtitle_with_confidence(reporter, audio_path, language_hint)
-            .await
-            .map(|generated| generated.result)
+        let generated = self
+            .generate_subtitle_with_confidence(reporter, audio_path, &self.language)
+            .await?;
+        if !generated.confidence.is_low_confidence() {
+            self.previous_context =
+                update_rolling_context(&self.previous_context, &generated.result);
+        }
+        Ok(generated.result)
     }
 }
 
@@ -637,7 +622,9 @@ mod tests {
         assert!(model_path.exists(), "Model not found");
         assert!(audio_path.exists(), "Test audio not found");
 
-        let whisper = new(model_path, "").await.expect("Failed to create whisper");
+        let whisper = new(model_path, "", "auto")
+            .await
+            .expect("Failed to create whisper");
         let generated = whisper
             .generate_subtitle_with_confidence(None::<&ProgressReporter>, audio_path, "auto")
             .await

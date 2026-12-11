@@ -23,6 +23,7 @@ pub async fn get_config(state: state_type!()) -> Result<Config, ()> {
         })?;
     let mut config = state.config.read().await.clone();
     config.storage = storage;
+    config.transcribe = config.transcribe.redacted();
     Ok(config)
 }
 
@@ -979,18 +980,33 @@ pub async fn update_powerlive_sentence_max_length(
 pub async fn update_subtitle_generator_type(
     state: state_type!(),
     subtitle_generator_type: String,
-) -> Result<(), ()> {
-    let generator_type =
-        SubtitleGeneratorType::parse(&subtitle_generator_type).map_err(|error| {
-            log::warn!("Rejecting unsupported subtitle generator type: {error}");
-        })?;
+) -> Result<(), String> {
+    let generator_type = SubtitleGeneratorType::parse(&subtitle_generator_type)?;
+    if generator_type.is_powerlive() {
+        crate::powerlive::require_login(&state.db).await?;
+    }
     log::info!(
         "Updating subtitle generator type to {}",
         generator_type.as_str()
     );
     let mut config = state.config.write().await;
-    config.subtitle_generator_type = generator_type.as_str().to_string();
-    config.save();
+    let mut next = config.clone();
+    next.subtitle_generator_type = generator_type.as_str().to_string();
+    next.try_save()?;
+    *config = next;
+    Ok(())
+}
+
+#[cfg_attr(feature = "gui", tauri::command)]
+pub async fn update_transcribe_credentials(
+    state: state_type!(),
+    credentials: crate::config::TranscribeCredentials,
+) -> Result<(), String> {
+    let mut config = state.config.write().await;
+    let mut next = config.clone();
+    next.transcribe.update(credentials)?;
+    next.try_save()?;
+    *config = next;
     Ok(())
 }
 

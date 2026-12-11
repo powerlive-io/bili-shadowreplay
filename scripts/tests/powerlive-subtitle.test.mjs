@@ -173,6 +173,7 @@ test("the AI dialog loads both dictionaries and sends their current merged value
         powerlive_room_hotwords: { bilibili: { "1": ["主播甲", "共用词"] }, douyu: { "1": ["主播乙"] } },
       };
       if (command === "get_video_subtitle") return "";
+      if (command === "get_powerlive_status") return { logged_in: true };
       assert.equal(command, "generate_video_subtitle");
       requests.push(JSON.parse(JSON.stringify(args)));
       return "";

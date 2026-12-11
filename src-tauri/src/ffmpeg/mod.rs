@@ -397,6 +397,9 @@ mod tests {
     #[tokio::test]
     async fn test_generate_video_subtitle_errors() {
         let test_file = Path::new("tests/video/test.mp4");
+        let mut config: crate::config::Config =
+            toml::from_str(include_str!("../../config.example.toml")).unwrap();
+        config.whisper_model.clear();
 
         // 测试 Whisper 类型 - 模型未配置
         let result = generate_video_subtitle(
@@ -404,11 +407,7 @@ mod tests {
             test_file,
             SubtitleGeneratorType::Whisper,
             Path::new(""),
-            "",
-            "",
-            "",
-            "",
-            "zh",
+            &config,
             None,
         )
         .await;
@@ -421,11 +420,7 @@ mod tests {
             test_file,
             SubtitleGeneratorType::WhisperOnline,
             Path::new(""),
-            "",
-            "",
-            "",
-            "",
-            "zh",
+            &config,
             None,
         )
         .await;
@@ -437,11 +432,7 @@ mod tests {
             test_file,
             SubtitleGeneratorType::PowerLive,
             Path::new(""),
-            "",
-            "",
-            "",
-            "",
-            "zh",
+            &config,
             None,
         )
         .await;

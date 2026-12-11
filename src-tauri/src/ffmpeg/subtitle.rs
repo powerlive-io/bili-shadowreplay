@@ -2,7 +2,10 @@ use std::path::Path;
 
 use crate::constants;
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
-use crate::subtitle_generator::{GenerateResult, SubtitleGenerator, SubtitleGeneratorType};
+use crate::subtitle_generator::{
+    transcribe::{AudioPreparation, Transcriber},
+    GenerateResult, SubtitleGeneratorType,
+};
 #[cfg(test)]
 use ffmpeg_utils::ffmpeg_command;
 
@@ -236,17 +239,12 @@ fn speech_chunks(
 }
 
 /// Generate subtitles through one of the configured subtitle services.
-#[allow(clippy::too_many_arguments)]
 pub async fn generate_video_subtitle(
     reporter: Option<&ProgressReporter>,
     file: &Path,
     generator_type: SubtitleGeneratorType,
     resource_dir: &Path,
-    whisper_model: &str,
-    whisper_prompt: &str,
-    openai_api_key: &str,
-    openai_api_endpoint: &str,
-    language_hint: &str,
+    config: &crate::config::Config,
     powerlive: Option<crate::subtitle_generator::powerlive::PowerLiveOptions<'_>>,
 ) -> Result<GenerateResult, String> {
     generate_video_subtitle_with_resources(
@@ -254,11 +252,7 @@ pub async fn generate_video_subtitle(
         file,
         generator_type,
         resource_dir,
-        whisper_model,
-        whisper_prompt,
-        openai_api_key,
-        openai_api_endpoint,
-        language_hint,
+        config,
         powerlive,
         Vec::new(),
     )
@@ -287,25 +281,23 @@ where
 
 /// As above, but retain materialized archive assets during each native-only
 /// operation. The caller still owns/cancels the transcription pipeline.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn generate_video_subtitle_with_resources(
     reporter: Option<&ProgressReporter>,
     file: &Path,
     generator_type: SubtitleGeneratorType,
     resource_dir: &Path,
-    whisper_model: &str,
-    whisper_prompt: &str,
-    openai_api_key: &str,
-    openai_api_endpoint: &str,
-    language_hint: &str,
+    config: &crate::config::Config,
     powerlive: Option<crate::subtitle_generator::powerlive::PowerLiveOptions<'_>>,
     resources: Vec<ffmpeg_utils::MediaResourceLease>,
 ) -> Result<GenerateResult, String> {
-    match generator_type {
-        SubtitleGeneratorType::Whisper => {
-            if whisper_model.is_empty() {
-                return Err("Whisper model not configured".to_string());
-            }
+    let mut transcriber = Transcriber::new(generator_type, config, powerlive).await?;
+    let mut full_result = GenerateResult {
+        subtitle_id: String::new(),
+        subtitle_content: vec![],
+        generator_type,
+    };
+    match transcriber.audio {
+        AudioPreparation::SpeechSegments => {
             let vad_model = resource_dir.join("silero_vad.onnx");
             if !vad_model.is_file() {
                 return Err(format!(
@@ -313,13 +305,6 @@ pub(crate) async fn generate_video_subtitle_with_resources(
                     vad_model.display()
                 ));
             }
-            let generator = crate::subtitle_generator::whisper_cpp::new(
-                Path::new(whisper_model),
-                whisper_prompt,
-            )
-            .await
-            .map_err(|error| format!("Failed to initialize Whisper model: {error}"))?;
-
             if let Some(reporter) = reporter {
                 reporter.update("提取完整音频中").await;
             }
@@ -352,9 +337,6 @@ pub(crate) async fn generate_video_subtitle_with_resources(
             .await
             .map_err(|e| format!("Silero VAD worker failed: {e}"))??;
 
-            // Process each chunk
-            let mut results = Vec::new();
-            let mut rolling_context = String::new();
             let temp_dir =
                 std::sync::Arc::new(tempfile::tempdir().map_err(|error| error.to_string())?);
             let chunk_padding = 0.35;
@@ -378,92 +360,24 @@ pub(crate) async fn generate_video_subtitle_with_resources(
                 extraction_resources.push(ffmpeg_utils::MediaResourceLease::new(temp_dir.clone()));
                 let input = file.to_path_buf();
                 let output = segment_path.clone();
-                match run_native_with_resources(extraction_resources, async move {
+                run_native_with_resources(extraction_resources, async move {
                     super::audio::extract_audio_segment(&input, padded_start, duration, &output)
                         .await
                 })
-                .await
-                {
-                    Ok(()) => {
-                        let chunk_generator = generator.with_previous_context(&rolling_context);
-                        let result = chunk_generator
-                            .generate_subtitle_with_confidence(
-                                reporter,
-                                &segment_path,
-                                language_hint,
-                            )
-                            .await;
-                        if let Ok(generated) = &result {
-                            log::info!(
-                                "Whisper chunk {} quality: confidence={:.3}, low_token_ratio={:.1}%, retried={}, eligible_for_prompt={}",
-                                i,
-                                generated.confidence.geometric_mean,
-                                generated.confidence.low_token_ratio * 100.0,
-                                generated.retried,
-                                generated.eligible_for_prompt
-                            );
-                            if generated.eligible_for_prompt {
-                                rolling_context =
-                                    crate::subtitle_generator::whisper_cpp::update_rolling_context(
-                                        &rolling_context,
-                                        &generated.result,
-                                    );
-                                log::debug!(
-                                    "Whisper rolling context updated to {} characters",
-                                    rolling_context.chars().count()
-                                );
-                            } else {
-                                log::warn!(
-                                    "Whisper chunk {} excluded from rolling prompt: confidence={:.3}, low_token_ratio={:.1}%",
-                                    i,
-                                    generated.confidence.geometric_mean,
-                                    generated.confidence.low_token_ratio * 100.0
-                                );
-                            }
-                        }
-                        results.push((
-                            (padded_start * 1000.0).round() as u64,
-                            result.map(|generated| generated.result),
-                        ));
-                    }
-                    Err(error) => {
-                        log::error!("Failed to extract segment {i}: {error}");
-                        continue;
-                    }
-                }
-            }
-            // The chunk directory is removed by its guard, including on the
-            // early returns above.
-            drop(temp_dir);
-
-            let mut full_result = GenerateResult {
-                subtitle_id: String::new(),
-                subtitle_content: vec![],
-                generator_type: SubtitleGeneratorType::Whisper,
-            };
-            for (offset_ms, result) in &results {
-                if let Ok(result) = result {
-                    full_result.subtitle_id = result.subtitle_id.clone();
-                    full_result.concat_with_offset_ms(result, *offset_ms);
-                }
+                .await?;
+                let part = transcriber
+                    .service
+                    .transcribe(reporter, &segment_path)
+                    .await?;
+                full_result.concat_with_offset_ms(&part, (padded_start * 1000.).round() as u64);
             }
             full_result.clamp_overlaps();
             Ok(full_result)
         }
-        SubtitleGeneratorType::WhisperOnline => {
-            if openai_api_key.is_empty() {
-                return Err("API key not configured".to_string());
-            }
-            let generator = crate::subtitle_generator::whisper_online::new(
-                Some(openai_api_endpoint),
-                Some(openai_api_key),
-                Some(whisper_prompt),
-            )
-            .await
-            .map_err(|_| "Failed to initialize Whisper Online".to_string())?;
+        AudioPreparation::WavChunks { seconds } => {
             let input = file.to_path_buf();
             let chunk_dir = run_native_with_resources(resources.clone(), async move {
-                super::audio::extract_audio_chunks_guarded(&input).await
+                super::audio::extract_audio_chunks_guarded(&input, seconds).await
             })
             .await?;
             let mut chunk_paths = std::fs::read_dir(chunk_dir.path())
@@ -477,25 +391,24 @@ pub(crate) async fn generate_video_subtitle_with_resources(
                     .unwrap_or_default()
             });
 
-            let mut full_result = GenerateResult {
-                subtitle_id: String::new(),
-                subtitle_content: vec![],
-                generator_type: SubtitleGeneratorType::WhisperOnline,
-            };
             for (i, path) in chunk_paths.iter().enumerate() {
-                if let Ok(result) = generator
-                    .generate_subtitle(reporter, path, language_hint)
-                    .await
-                {
-                    full_result.subtitle_id = result.subtitle_id.clone();
-                    full_result.concat(&result, 30 * i as u64);
+                if let Some(reporter) = reporter {
+                    reporter
+                        .update(&format!("音频转写中 ({}/{})", i + 1, chunk_paths.len()))
+                        .await;
                 }
+                let part = transcriber
+                    .service
+                    .transcribe(reporter, path)
+                    .await
+                    .map_err(|e| {
+                        format!("{} 转写第 {} 段失败：{e}", generator_type.as_str(), i + 1)
+                    })?;
+                full_result.concat(&part, u64::from(seconds) * i as u64);
             }
             Ok(full_result)
         }
-        SubtitleGeneratorType::PowerLive => {
-            let options = powerlive.ok_or("请先在设置中登录 PowerLive 账号")?;
-            let generator = crate::subtitle_generator::powerlive::new(options).await?;
+        AudioPreparation::WholeAudio => {
             let extension = file
                 .extension()
                 .and_then(|extension| extension.to_str())
@@ -517,9 +430,7 @@ pub(crate) async fn generate_video_subtitle_with_resources(
                 _extracted = guard;
                 path
             };
-            generator
-                .generate_subtitle(reporter, &audio_file, language_hint)
-                .await
+            transcriber.service.transcribe(reporter, &audio_file).await
         }
     }
 }
@@ -527,6 +438,44 @@ pub(crate) async fn generate_video_subtitle_with_resources(
 #[cfg(test)]
 mod subtitle_tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "runs the local Whisper model and bundled Silero VAD"]
+    async fn local_whisper_service_produces_srt_from_recorded_audio() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut config: crate::config::Config =
+            toml::from_str(include_str!("../../config.example.toml")).unwrap();
+        config.whisper_model = root
+            .join("tests/model/ggml-tiny-q5_1.bin")
+            .display()
+            .to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.wav");
+        crate::ffmpeg::audio::extract_audio_segment(
+            &root.join("tests/audio/test.wav"),
+            0.0,
+            12.0,
+            &clip,
+        )
+        .await
+        .unwrap();
+        let result = generate_video_subtitle(
+            None,
+            &clip,
+            SubtitleGeneratorType::Whisper,
+            root,
+            &config,
+            None,
+        )
+        .await
+        .unwrap();
+        let cues = srtparse::from_str(result.to_srt()).unwrap();
+        assert!(!cues.is_empty());
+        assert!(cues.iter().all(
+            |c| c.end_time.into_duration() > c.start_time.into_duration()
+                && !c.text.trim().is_empty()
+        ));
+    }
 
     #[tokio::test]
     async fn cancelled_caller_keeps_native_assets_but_does_not_continue_pipeline() {

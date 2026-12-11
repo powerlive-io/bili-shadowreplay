@@ -11,6 +11,92 @@ use crate::{danmu2ass::Danmu2AssOptions, recorder_manager::ClipRangeParams};
 mod llm;
 pub use llm::{LlmConfig, LlmConnection, LlmProvider};
 
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TranscribeConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moss: Option<MossCredentials>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tencent: Option<TencentCredentials>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct MossCredentials {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub api_key: String,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TencentCredentials {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub app_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub secret_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub secret_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "provider", rename_all = "snake_case")]
+pub enum TranscribeCredentials {
+    Moss(MossCredentials),
+    Tencent(TencentCredentials),
+}
+
+impl TranscribeConfig {
+    /// Settings clients only need to know whether each provider is configured.
+    pub fn redacted(&self) -> Self {
+        Self {
+            moss: self
+                .moss
+                .as_ref()
+                .filter(|c| !c.api_key.trim().is_empty())
+                .map(|_| MossCredentials::default()),
+            tencent: self
+                .tencent
+                .as_ref()
+                .filter(|c| c.validate().is_ok())
+                .map(|_| TencentCredentials::default()),
+        }
+    }
+
+    pub fn update(&mut self, credentials: TranscribeCredentials) -> Result<(), String> {
+        match credentials {
+            TranscribeCredentials::Moss(mut c) => {
+                c.api_key = c.api_key.trim().into();
+                if c.api_key.is_empty() {
+                    return Err("请填写 MOSS API Key".into());
+                }
+                self.moss = Some(c);
+            }
+            TranscribeCredentials::Tencent(mut c) => {
+                c.app_id = c.app_id.trim().into();
+                c.secret_id = c.secret_id.trim().into();
+                c.secret_key = c.secret_key.trim().into();
+                c.validate()?;
+                self.tencent = Some(c);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl TencentCredentials {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.app_id.is_empty()
+            || !self.app_id.bytes().all(|b| b.is_ascii_digit())
+            || self.secret_id.is_empty()
+            || !self.secret_id.bytes().all(|b| b.is_ascii_alphanumeric())
+            || self.secret_key.trim().is_empty()
+        {
+            return Err("请填写有效的腾讯云 AppID、SecretID 和 SecretKey".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct Config {
     /// DB-hydrated DTO; TOML is only a one-time bootstrap source.
@@ -27,6 +113,8 @@ pub struct Config {
     pub auto_subtitle: bool,
     #[serde(default = "default_subtitle_generator_type")]
     pub subtitle_generator_type: String,
+    #[serde(default)]
+    pub transcribe: TranscribeConfig,
     #[serde(default = "default_whisper_model")]
     pub whisper_model: String,
     #[serde(default = "default_whisper_prompt")]
@@ -224,6 +312,8 @@ impl<'de> Deserialize<'de> for Config {
             auto_subtitle: bool,
             #[serde(default = "default_subtitle_generator_type")]
             subtitle_generator_type: String,
+            #[serde(default)]
+            transcribe: TranscribeConfig,
             #[serde(default = "default_whisper_model")]
             whisper_model: String,
             #[serde(default = "default_whisper_prompt")]
@@ -515,6 +605,7 @@ impl Config {
             post_notify: true,
             auto_subtitle: false,
             subtitle_generator_type: default_subtitle_generator_type(),
+            transcribe: TranscribeConfig::default(),
             whisper_model: default_whisper_model(),
             whisper_prompt: default_whisper_prompt(),
             powerlive_hotwords: Vec::new(),
@@ -809,7 +900,7 @@ mod recording_storage_tests {
 }
 
 #[cfg(test)]
-mod powerlive_config_tests {
+mod subtitle_config_tests {
     use super::*;
 
     fn config() -> Config {
@@ -818,6 +909,39 @@ mod powerlive_config_tests {
 
     fn words(values: &[&str]) -> Vec<String> {
         values.iter().map(|word| word.to_string()).collect()
+    }
+
+    #[test]
+    fn transcribe_credentials_are_independent_persisted_and_write_only_to_clients() {
+        let mut config = config();
+        assert!(config.transcribe.moss.is_none() && config.transcribe.tencent.is_none());
+        for input in [
+            r#"{"provider":"moss","api_key":" moss-fixture "}"#,
+            r#"{"provider":"tencent","app_id":"123","secret_id":"ExampleId","secret_key":"tencent-fixture"}"#,
+        ] {
+            config
+                .transcribe
+                .update(serde_json::from_str(input).unwrap())
+                .unwrap();
+        }
+        let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            restored.transcribe.moss.as_ref().unwrap().api_key,
+            "moss-fixture"
+        );
+        assert_eq!(
+            restored.transcribe.tencent.as_ref().unwrap().secret_key,
+            "tencent-fixture"
+        );
+        let redacted = serde_json::to_string(&restored.transcribe.redacted()).unwrap();
+        assert!(!redacted.contains("fixture") && !redacted.contains("ExampleId"));
+        let bad =
+            r#"{"provider":"tencent","app_id":"not-numeric","secret_id":"id","secret_key":"new"}"#;
+        assert!(config
+            .transcribe
+            .update(serde_json::from_str(bad).unwrap())
+            .is_err());
+        assert_eq!(config.transcribe.tencent.as_ref().unwrap().app_id, "123");
     }
 
     #[test]

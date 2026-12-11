@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Check, List, Plug, RefreshCw } from "lucide-svelte";
+  import { List, RefreshCw } from "lucide-svelte";
+  import ProviderPicker from "./ProviderPicker.svelte";
   import { onMount, untrack } from "svelte";
   import type { LlmConfig, LlmProvider } from "../interface";
   import { invoke, TAURI_ENV } from "../invoker";
@@ -19,6 +20,12 @@
   };
 
   const initial = untrack(() => normalize(initialConfig));
+  function pickerOption(value: LlmProvider, detail?: string) {
+    const { name, logo } = providers[value];
+    return { value, name, logo: logo && `imgs/model-providers/${logo}.svg`, detail };
+  }
+  const presets = cloudProviders.map(value => pickerOption(value));
+  const other = [pickerOption("ollama", "本地服务"), pickerOption("custom", "OpenAI 兼容")];
   let saved = $state.raw(initial);
   let draft = $state({ ...initial });
   let next = $derived(normalize(draft));
@@ -151,55 +158,9 @@
   });
 </script>
 
-{#snippet providerOption(value: LlmProvider, compact: boolean)}
-  {@const option = providers[value]}
-  <label class="block min-w-0">
-    <input
-      class="peer sr-only"
-      type="radio"
-      name="{id}-provider"
-      {value}
-      checked={draft.provider === value}
-      onchange={() => chooseProvider(value)}
-    />
-    <span class="relative flex h-full min-w-0 cursor-pointer rounded-[8px] border border-line bg-surface text-fg hover:border-line-strong hover:bg-control peer-checked:border-accent peer-checked:bg-accent-soft peer-focus:outline peer-focus:outline-2 peer-focus:outline-offset-2 peer-focus:outline-accent peer-disabled:cursor-default peer-disabled:opacity-60 {compact
-      ? 'items-center gap-2 py-1.5 pl-2.5 pr-7'
-      : 'min-h-[76px] flex-col items-start justify-center gap-1.5 px-2 py-2'}">
-      {#if option.logo}
-        <span class="inline-flex shrink-0 items-center justify-center rounded-[7px] border border-slate-200 bg-white {compact ? 'h-6 w-6' : 'h-8 w-8'}">
-          <img src="{import.meta.env.BASE_URL}imgs/model-providers/{option.logo}.svg" alt="" width={compact ? 15 : 21} height={compact ? 15 : 21} class="block" />
-        </span>
-      {:else}
-        <Plug class="mx-1 h-4 w-4 shrink-0 text-fg-muted" aria-hidden="true" />
-      {/if}
-      <span class="text-xs font-semibold">{option.name}</span>
-      {#if compact}
-        <span class="text-[11px] text-fg-muted">{value === "ollama" ? "本地服务" : "OpenAI 兼容"}</span>
-      {/if}
-      {#if draft.provider === value}
-        <span class="absolute right-2 grid h-4 w-4 place-items-center rounded-full bg-accent-fg text-surface {compact ? '' : 'top-2'}" aria-hidden="true">
-          <Check size={11} strokeWidth={3} />
-        </span>
-      {/if}
-    </span>
-  </label>
-{/snippet}
-
 <form class="ui-card divide-y divide-line" data-setting="llm" onsubmit={save} autocomplete="off">
-  <fieldset class="min-w-0 px-4 py-3" data-setting="llm-provider" disabled={saving}>
-    <legend class="sr-only">模型提供商</legend>
-    <h3 class="ui-label">模型提供商</h3>
-    <p class="ui-hint mt-0.5">AI 助手、录播总结和 AI 封面共用此配置。</p>
-    <div class="mt-3 grid max-w-[45rem] grid-cols-[repeat(auto-fit,minmax(min(100%,5.4rem),1fr))] gap-2">
-      {#each cloudProviders as value (value)}
-        {@render providerOption(value, false)}
-      {/each}
-    </div>
-    <div class="mt-2 flex flex-wrap gap-2">
-      {@render providerOption("ollama", true)}
-      {@render providerOption("custom", true)}
-    </div>
-  </fieldset>
+  <ProviderPicker setting="llm-provider" title="模型提供商" hint="AI 助手、录播总结和 AI 封面共用此配置。"
+    {presets} {other} selected={draft.provider} disabled={saving} onchoose={chooseProvider} />
 
   <fieldset class="min-w-0 px-4 py-3" disabled={saving}>
     <legend class="sr-only">{provider.name} 连接设置</legend>

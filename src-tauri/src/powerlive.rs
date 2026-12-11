@@ -70,6 +70,21 @@ async fn load(db: &Database) -> Result<Option<Session>, String> {
         Err(error) => Err(error.into()),
     }
 }
+
+/// Selection only needs a local login. Token refresh and remote authorization
+/// still happen on authenticated requests, not when opening settings.
+pub async fn is_logged_in(db: &Database) -> Result<bool, String> {
+    Ok(load(db).await?.is_some())
+}
+
+pub async fn require_login(db: &Database) -> Result<(), String> {
+    if is_logged_in(db).await? {
+        Ok(())
+    } else {
+        Err("请先在桌面版设置中登录 PowerLive 账号".into())
+    }
+}
+
 async fn save(db: &Database, session: &Session) -> Result<(), String> {
     db.save_powerlive_session(&serde_json::to_string(session).map_err(|e| e.to_string())?)
         .await?;

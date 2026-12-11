@@ -238,6 +238,17 @@ async fn handler_get_config(
     Ok(Json(ApiResponse::success(config)))
 }
 
+/// Web clients can select a signed-in backend, but cannot manage its
+/// PowerLive login or inspect the account identity, credit or credentials.
+async fn handler_get_powerlive_status(
+    state: axum::extract::State<State>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, ApiError> {
+    let logged_in = crate::powerlive::is_logged_in(&state.db).await?;
+    Ok(Json(ApiResponse::success(
+        serde_json::json!({ "logged_in": logged_in }),
+    )))
+}
+
 #[derive(Deserialize)]
 struct CatalogStatusRequest {
     refresh: Option<bool>,
@@ -556,9 +567,20 @@ async fn handler_update_subtitle_generator_type(
     state: axum::extract::State<State>,
     Json(param): Json<UpdateSubtitleGeneratorTypeRequest>,
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
-    update_subtitle_generator_type(state.0, param.subtitle_generator_type)
-        .await
-        .map_err(|_| ApiError::from("Failed to update subtitle generator type"))?;
+    update_subtitle_generator_type(state.0, param.subtitle_generator_type).await?;
+    Ok(Json(ApiResponse::success(())))
+}
+
+#[derive(Deserialize)]
+struct TranscribeCredentialsRequest {
+    credentials: crate::config::TranscribeCredentials,
+}
+
+async fn handler_update_transcribe_credentials(
+    state: axum::extract::State<State>,
+    Json(param): Json<TranscribeCredentialsRequest>,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    crate::handlers::config::update_transcribe_credentials(state.0, param.credentials).await?;
     Ok(Json(ApiResponse::success(())))
 }
 
@@ -2989,6 +3011,10 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
                 post(handler_update_subtitle_generator_type),
             )
             .route(
+                "/api/update_transcribe_credentials",
+                post(handler_update_transcribe_credentials),
+            )
+            .route(
                 "/api/update_powerlive_hotwords",
                 post(handler_update_powerlive_hotwords),
             )
@@ -3099,6 +3125,10 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
     app = app
         // Config commands
         .route("/api/get_config", post(handler_get_config))
+        .route(
+            "/api/get_powerlive_status",
+            post(handler_get_powerlive_status),
+        )
         .route(
             "/api/get_storage_initialization_status",
             post(handler_get_storage_initialization_status),
@@ -3259,6 +3289,73 @@ mod headless_http_tests {
             request = request.header(header::ORIGIN, origin);
         }
         request.body(Body::from("{}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn powerlive_selection_requires_a_saved_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(dir.path()).await;
+        let original = state.config.read().await.subtitle_generator_type.clone();
+        let path = dir.path().join("config.toml");
+        let original_file = std::fs::read(&path).unwrap();
+        let api = api_router(state.clone(), ApiAccess::for_test(&[])).await;
+        let post = |path: &'static str, body: &'static str| {
+            let api = api.clone();
+            async move {
+                let mut req = request(Method::POST, path, "localhost:3000", None);
+                *req.body_mut() = Body::from(body);
+                let response = api.oneshot(req).await.unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+        let select = || {
+            post(
+                "/api/update_subtitle_generator_type",
+                r#"{"subtitleGeneratorType":"powerlive"}"#,
+            )
+        };
+        let status = || post("/api/get_powerlive_status", "{}");
+        assert_eq!(
+            status().await["data"],
+            serde_json::json!({"logged_in":false})
+        );
+        assert!(select().await["message"]
+            .as_str()
+            .unwrap()
+            .contains("登录 PowerLive"));
+        assert_eq!(state.config.read().await.subtitle_generator_type, original);
+        assert_eq!(std::fs::read(&path).unwrap(), original_file);
+        state.db.save_powerlive_session(r#"{"access_token":"a","refresh_token":"r","expires_at":100,"name":"Alice","subject":"subject"}"#).await.unwrap();
+        assert_eq!(
+            status().await["data"],
+            serde_json::json!({"logged_in":true})
+        );
+        assert_eq!(select().await["code"], 0);
+        assert_eq!(
+            state.config.read().await.subtitle_generator_type,
+            "powerlive"
+        );
+        state
+            .db
+            .remove_account("powerlive", "session")
+            .await
+            .unwrap();
+        assert_eq!(
+            status().await["data"],
+            serde_json::json!({"logged_in":false})
+        );
+        assert_ne!(select().await["code"], 0);
+        assert_eq!(
+            post(
+                "/api/update_subtitle_generator_type",
+                r#"{"subtitleGeneratorType":"whisper"}"#
+            )
+            .await["code"],
+            0
+        );
     }
 
     #[tokio::test]

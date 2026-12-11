@@ -47,6 +47,7 @@ async function page(t, {
   endpoint, desktop = false, offline = false, mainWindow = false,
   llm = { provider: "openai", endpoint: "", api_key: "", model: "" },
   listModels = () => [],
+  powerLiveStatus = () => ({ logged_in: false, pending: false }),
 } = {}) {
   const dom = new JSDOM('<!doctype html><div id="app"></div>', {
     url: "http://localhost:4321/", runScripts: "outside-only",
@@ -64,6 +65,7 @@ async function page(t, {
   const commands = [];
   const config = {
     status_check_interval: 42, output: "./output", whisper_model: "old.bin", subtitle_generator_type: "whisper",
+    powerlive_hotwords: [], powerlive_sentence_max_length: 10,
     auto_generate: { enabled: false }, llm,
     danmu_ass_options: { font_size: 36, opacity: 0.8 },
   };
@@ -76,12 +78,15 @@ async function page(t, {
     }
     if (name === "get_config") {
       if (offline) throw new Error("offline");
-      return config;
+      // IPC, like HTTP, deserializes into the webview's JS realm. Returning
+      // Node's object here prevents Svelte from making nested fields reactive.
+      return w.JSON.parse(JSON.stringify(config));
     }
     if (name === "get_tasks") return [];
     if (name === "get_mcp_server_status") return { enabled: false, running: false, port: 23456, url: "http://127.0.0.1:23456/mcp" };
     if (name === "update_status_check_interval") config.status_check_interval = args.interval;
     if (name === "update_whisper_model") config.whisper_model = args.whisperModel;
+    if (name === "update_subtitle_generator_type") config.subtitle_generator_type = args.subtitleGeneratorType;
     if (name === "update_danmu_ass_options") config.danmu_ass_options = {
       font_size: args.fontSize, opacity: args.opacity, display_area: args.displayArea,
     };
@@ -89,7 +94,8 @@ async function page(t, {
       provider: args.provider, endpoint: args.endpoint ?? "", api_key: args.apiKey, model: args.model,
     };
     if (name === "list_llm_models") return listModels(args);
-    if (name === "get_powerlive_status") return { logged_in: false, pending: false };
+    if (name === "get_powerlive_status") return powerLiveStatus();
+    if (name === "get_powerlive_account") return { subject: "fixture", name: "Fixture", credit: 0 };
   }
   w.fetch = async (url, options) => {
     calls.push(url);
@@ -125,6 +131,115 @@ function editInput(w, input, value) {
   input.value = value;
   input.dispatchEvent(new w.Event("input", { bubbles: true }));
 }
+
+for (const desktop of [false, true]) {
+  test(`${desktop ? "desktop" : "web"} subtitles keep cloud credentials separate from each other and Whisper`, async t => {
+    const { w, row, commands } = await page(t, { desktop, endpoint: "http://localhost:8888",
+      powerLiveStatus: () => ({ logged_in: true, subject: "fixture" }),
+    });
+    const picker = row("subtitle-generator");
+    const radio = value => picker.querySelector(`input[type="radio"][value="${value}"]`);
+    assert.equal(picker.querySelectorAll('input[type="radio"]').length, 5);
+    assert.ok(radio("whisper").checked);
+    assert.notEqual(radio("whisper").name, row("llm-provider").querySelector("input").name);
+    async function choose(provider) {
+      radio(provider).click();
+      await settle();
+      assert.deepEqual(commands.at(-1), ["update_subtitle_generator_type", { subtitleGeneratorType: provider }]);
+      assert.ok(radio(provider).checked);
+      assert.equal(picker.querySelectorAll(":checked").length, 1);
+    }
+    const form = () => row("transcribe-credentials");
+    async function save(values) {
+      const inputs = [...form().querySelectorAll("input")];
+      values.forEach((value, i) => editInput(w, inputs[i], value));
+      await settle();
+      form().querySelector("button").click();
+      await settle();
+      assert.equal(commands.at(-1)[0], "update_transcribe_credentials");
+      return JSON.parse(JSON.stringify(commands.at(-1)[1].credentials));
+    }
+    await choose("moss");
+    assert.equal(row("whisper-prompt"), null);
+    assert.deepEqual(await save(["fixture"]), { provider: "moss", api_key: "fixture" });
+    assert.equal(form().querySelector("input").value, "");
+    assert.match(form().textContent, /已配置/);
+    await choose("tencent");
+    assert.match(form().textContent, /未配置/);
+    assert.deepEqual(await save(["123", "ExampleId", "other-fixture"]), {
+      provider: "tencent", app_id: "123", secret_id: "ExampleId", secret_key: "other-fixture",
+    });
+    await choose("whisper");
+    assert.equal(form(), null);
+    assert.ok(row("whisper-model"));
+    await choose("whisper_online");
+    assert.ok(row("whisper-endpoint"));
+    await choose("powerlive");
+    assert.ok(row("powerlive-hotwords"));
+    assert.equal(row("whisper-endpoint"), null);
+    await choose("moss");
+    assert.match(form().textContent, /已配置/);
+  });
+
+  test(`${desktop ? "desktop" : "web"} can select PowerLive only after the backend confirms login`, async t => {
+    let loggedIn = false;
+    const { w, row, commands } = await page(t, {
+      desktop, endpoint: "http://localhost:8888",
+      powerLiveStatus: () => ({ logged_in: loggedIn, pending: !loggedIn, subject: loggedIn ? "fixture" : "" }),
+    });
+    Object.defineProperty(w.document, "visibilityState", { configurable: true, value: "visible" });
+    const card = row("subtitle-generator").querySelector('input[value="powerlive"]');
+    assert.ok(card.disabled);
+    assert.match(card.closest("label").textContent, /需先登录/);
+    card.click();
+    assert.ok(!commands.some(([name]) => name === "update_subtitle_generator_type"));
+    loggedIn = true;
+    w.dispatchEvent(new w.Event("focus"));
+    await settle();
+    assert.equal(card.disabled, false);
+    card.click();
+    await settle();
+    assert.ok(card.checked && row("powerlive-hotwords"));
+    loggedIn = false;
+    w.dispatchEvent(new w.Event("focus"));
+    await settle();
+    assert.ok(card.disabled);
+    assert.equal(row("powerlive-hotwords"), null);
+    const local = row("subtitle-generator").querySelector('input[value="whisper"]');
+    local.click();
+    await settle();
+    assert.ok(local.checked && row("whisper-model"));
+    if (!desktop) assert.ok(!commands.some(([name]) => name === "get_powerlive_account"));
+  });
+}
+
+test("a rejected subtitle provider switch restores the checked card and its settings", async t => {
+  const { w, row } = await page(t, { endpoint: "http://localhost:4321" });
+  const picker = row("subtitle-generator");
+  const moss = picker.querySelector('[value="moss"]');
+  const fetch = w.fetch;
+  let rejectSave;
+  w.fetch = () => new Promise(resolve => {
+    rejectSave = () => resolve({ ok: true, json: async () => ({ code: 1, message: "disk full" }) });
+  });
+  moss.click();
+  await settle();
+  assert.equal(picker.disabled, true);
+  assert.ok(moss.checked);
+  rejectSave();
+  await settle();
+  assert.equal(picker.disabled, false);
+  assert.equal(picker.querySelector(":checked").value, "whisper");
+  assert.match(picker.parentElement.querySelector('[role="alert"]').textContent, /disk full/);
+  assert.ok(row("whisper-model"));
+  assert.equal(row("transcribe-credentials"), null);
+  w.fetch = fetch;
+  moss.click();
+  await settle();
+  assert.ok(moss.checked);
+  assert.ok(row("transcribe-credentials"));
+  assert.equal(picker.parentElement.querySelector('[role="alert"]'), null);
+});
 
 function settingsSidebar(w) {
   const nav = w.document.querySelector('nav[aria-label="主导航"]');
@@ -187,7 +302,7 @@ for (const endpoint of ["http://localhost:4321", "https://bsr.example/base/"]) {
   test(`configured web settings load, show MCP status and save against ${endpoint}`, async t => {
     const { w, calls, config, row } = await page(t, { endpoint });
     const api = endpoint.replace(/\/$/, "") + "/api/";
-    assert.deepEqual(calls, [api + "get_config", api + "get_mcp_server_status"]);
+    assert.deepEqual([...calls].sort(), ["get_config", "get_mcp_server_status", "get_powerlive_status"].map(name => api + name));
     const url = new URL(endpoint);
     assert.deepEqual(Array.from(w.sockets[0]), [url.origin + "/ws", url.pathname.replace(/\/$/, "") + "/socket.io"]);
     for (const id of ["recording-storage", "llm-model", "auto-subtitle", "clip-name-format", "danmu-opacity", "auto-generate"]) {
@@ -375,7 +490,7 @@ test("an unreachable API leaves connection settings available without editable s
   error.parentElement.querySelector("button").click();
   await settle();
   assert.ok(row("webhook") && row("auto-generate"));
-  assert.deepEqual(calls, ["get_config", "get_config", "get_mcp_server_status"].map(name => `${endpoint}/api/${name}`));
+  assert.deepEqual([...calls].sort(), ["get_config", "get_config", "get_mcp_server_status", "get_powerlive_status"].map(name => `${endpoint}/api/${name}`));
   row("api-endpoint").querySelector("[type=button]").click();
   assert.equal(w.localStorage.getItem("endpoint"), null);
 });

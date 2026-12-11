@@ -1455,10 +1455,9 @@
     aiContext = "";
     try {
       const config = await invoke<Config>("get_config");
-      // The web build has no PowerLive sign-in to check; its backend reports a missing one.
       aiPowerLive =
         config.subtitle_generator_type === "powerlive" &&
-        (!TAURI_ENV || (await invoke<{ logged_in: boolean }>("get_powerlive_status")).logged_in);
+        (await invoke<{ logged_in: boolean }>("get_powerlive_status")).logged_in;
       aiGlobalHotwords = config.powerlive_hotwords ?? [];
       aiRoom = project?.platform && roomId ? { platform: project.platform, roomId } : undefined;
       aiRoomHotwords = aiRoom ? roomHotwords(config.powerlive_room_hotwords, aiRoom) : [];

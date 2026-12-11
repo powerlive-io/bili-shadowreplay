@@ -86,7 +86,8 @@ export const settingsSections = {
     icon: Captions,
     options: [
       { id: "auto-subtitle", title: "自动生成字幕", keywords: ["subtitle", "auto"] },
-      { id: "subtitle-generator", title: "字幕生成器类型", keywords: ["subtitle", "generator", "whisper"] },
+      { id: "subtitle-generator", title: "字幕服务提供商", keywords: ["字幕生成器类型", "subtitle", "provider", "generator", "whisper", "PowerLive", "MOSS", "腾讯云"] },
+      { id: "transcribe-credentials", title: "云转写凭据", keywords: ["字幕", "MOSS", "腾讯云", "API Key"] },
       { id: "powerlive-hotwords", title: "PowerLive 全局词库", keywords: ["powerlive", "hotword", "subtitle", "热词"] },
       { id: "powerlive-sentence-length", title: "每条字幕最多字数", keywords: ["powerlive", "sentence", "length"] },
       { id: "whisper-model", title: "Whisper 模型路径", keywords: ["whisper", "model"] },
