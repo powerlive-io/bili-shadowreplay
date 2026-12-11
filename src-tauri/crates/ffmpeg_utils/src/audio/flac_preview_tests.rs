@@ -757,11 +757,19 @@ async fn delayed_audio_chunks_match_file_playback_before_across_and_after_onset(
     let output = directory.path().join("preview.flac");
     for index in 0..3 {
         let chunk = native(&input, &output, index as f64 * 10.0, 10.0, 1.0).await;
-        assert_samples(
-            &chunk.samples,
-            &expected[index * 960_000..(index + 1) * 960_000],
-            "delayed AAC",
-        );
+        let reference = &expected[index * 960_000..(index + 1) * 960_000];
+        assert_eq!(chunk.samples.len(), reference.len());
+        // Require exact leading silence (including the entirely silent chunk).
+        let onset = |samples: &[i16]| samples.iter().position(|&sample| sample != 0);
+        assert_eq!(onset(&chunk.samples), onset(reference), "chunk {index}");
+        // The two filter graphs can round float AAC to stereo s16 one LSB
+        // apart. Check every sample without allowing a time shift.
+        for (i, (&got, &want)) in chunk.samples.iter().zip(reference).enumerate() {
+            assert!(
+                got.abs_diff(want) <= 1,
+                "chunk {index} sample {i}: {got} vs {want}"
+            );
+        }
     }
 }
 
