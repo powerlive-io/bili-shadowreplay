@@ -17,12 +17,13 @@ use crate::events::RecorderEvent;
 use crate::startup::RecordingTrace;
 
 pub struct FlvRecorder {
+    audio_only: bool,
     url: String,
     user_agent: Option<String>,
     http_headers: Vec<(String, String)>,
     read_timeout: Option<Duration>,
     storage: RecordingStorage,
-    enabled: Arc<AtomicBool>,
+    control: super::PullControl,
     event_channel: crate::events::RecorderEventSender,
     live_id: String,
     trace: Option<RecordingTrace>,
@@ -39,12 +40,13 @@ impl FlvRecorder {
         live_id: String,
     ) -> Self {
         Self {
+            audio_only: false,
             url,
             user_agent,
             http_headers,
             read_timeout: None,
             storage: work_dir.into(),
-            enabled,
+            control: enabled.into(),
             event_channel: event_channel.into(),
             live_id,
             trace: None,
@@ -56,6 +58,17 @@ impl FlvRecorder {
         self
     }
 
+    pub(crate) fn with_audio_only(mut self, audio_only: bool) -> Self {
+        self.audio_only = audio_only;
+        self
+    }
+
+    pub(crate) fn with_mode(mut self, mode: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.audio_only = *mode.borrow();
+        self.control.mode = Some(mode);
+        self
+    }
+
     pub(crate) fn with_trace(mut self, trace: RecordingTrace) -> Self {
         self.trace = Some(trace);
         self
@@ -63,6 +76,7 @@ impl FlvRecorder {
 
     fn input_options(&self) -> HlsRecordingOptions {
         HlsRecordingOptions {
+            audio_only: self.audio_only,
             user_agent: self.user_agent.clone(),
             http_headers: self.http_headers.clone(),
             read_timeout: self.read_timeout,
@@ -90,7 +104,7 @@ impl FlvRecorder {
 
         // Storage failure stops this native worker, not the user's persistent
         // enabled flag shared by the platform recorder and its retry loop.
-        let worker_enabled = Arc::new(AtomicBool::new(self.enabled.load(Ordering::Relaxed)));
+        let worker_enabled = Arc::new(AtomicBool::new(self.control.running()));
         let native_storage =
             Arc::new(NativeHlsStorage::new(self.storage.clone()).with_trace(trace));
         let recording = record_to_hls_objects(
@@ -122,7 +136,7 @@ impl FlvRecorder {
             // Observe user cancellation even while publishing or delivering an
             // update is pending. No detached monitor may outlive this worker.
             let user_disabled = async {
-                while self.enabled.load(Ordering::Relaxed) {
+                while self.control.running() {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             };

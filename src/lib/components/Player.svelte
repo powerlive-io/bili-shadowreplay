@@ -190,10 +190,11 @@
   }
   let video: HTMLVideoElement;
   let readyState = $state(0);
+  let videoWidth = $state(0);
   let seeking = $state(false);
   let savingScreenshot = $state(false);
   export function canSaveScreenshot() {
-    return readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !seeking && !savingScreenshot;
+    return videoWidth > 0 && readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !seeking && !savingScreenshot;
   }
   export async function saveScreenshot() {
     if (!canSaveScreenshot()) return;
@@ -1720,6 +1721,7 @@ ${mediaPlaylistUrl}`;
       autoplay
       bind:this={video}
       bind:readyState
+      bind:videoWidth
       bind:seeking
       crossorigin="anonymous"
       id="video"
@@ -1728,6 +1730,9 @@ ${mediaPlaylistUrl}`;
       playsinline
       onratechange={(event) => (playback_rate = event.currentTarget.playbackRate)}
     ></video>
+    {#if readyState >= 2 && !videoWidth}
+      <div class="audio-only-notice">纯音频录播</div>
+    {/if}
   </div>
   {#if danmuHistoryState === "loading"}
     <div class="danmu-history-status" role="status">正在加载历史弹幕…</div>
@@ -1739,6 +1744,13 @@ ${mediaPlaylistUrl}`;
   {/if}
 </section>
 <style>
+  .audio-only-notice {
+    position: absolute;
+    inset: 45% 0 auto;
+    text-align: center;
+    color: #aaa;
+    pointer-events: none;
+  }
   :global(.shaka-controls-container) {
     display: none !important;
   }

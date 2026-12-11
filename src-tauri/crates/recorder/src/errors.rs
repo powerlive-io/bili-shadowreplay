@@ -35,6 +35,8 @@ pub enum RecorderError {
     InvalidStream { stream: Stream },
     #[error("Stream is too slow: {stream:#?}")]
     SlowStream { stream: Stream },
+    #[error("Recording mode changed")]
+    ModeChanged,
     #[error("Header url is empty")]
     EmptyHeader,
     #[error("Header timestamp is invalid")]

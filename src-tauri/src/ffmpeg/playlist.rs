@@ -53,7 +53,7 @@ pub async fn clip_multiple_with_settings(
             "提取片段".to_string()
         };
         let extracting = reporter.map(|reporter| reporter.stage(&stage));
-        let retained_start = clip_from_playlist_with_timing(
+        let clip = materialize_playlist_clip(
             extracting.as_ref(),
             playlist_path,
             &video_path,
@@ -87,7 +87,7 @@ pub async fn clip_multiple_with_settings(
                 .ok_or("复制片段缺少有效容器时长")?;
             let video_start = probe.video_start_time.ok_or("复制片段缺少视频起点")?;
             let container_start = probe.container_start_time.ok_or("复制片段缺少容器起点")?;
-            let origin = retained_start.ok_or("无法确定复制片段的录播起点")?
+            let origin = clip.retained_start.ok_or("无法确定复制片段的录播起点")?
                 - (video_start - container_start);
             // Audio can precede the first picture. Do not label negative
             // recording time as source content; preserve its output delay.
@@ -155,18 +155,48 @@ pub async fn clip_from_playlist(
     output_path: &Path,
     range: Option<Range>,
 ) -> Result<(), String> {
-    clip_from_playlist_with_timing(reporter, playlist_path, output_path, range)
+    materialize_playlist_clip(reporter, playlist_path, output_path, range)
         .await
         .map(|_| ())
 }
 
-/// Return the recording timestamp of the first retained video packet, rather
-/// than assuming every extra output millisecond belongs before the selection.
-async fn clip_from_playlist_with_timing(
+struct MaterialClip {
+    retained_start: Option<f64>,
+    generated_picture: bool,
+}
+
+async fn materialize_playlist_clip(
     reporter: Option<&impl ProgressReporterTrait>,
     playlist_path: &Path,
     output_path: &Path,
     range: Option<Range>,
+) -> Result<MaterialClip, String> {
+    let start =
+        extract_playlist_media(reporter, playlist_path, output_path, range.as_ref()).await?;
+    // A copy cut with a retained video packet already has a picture.
+    if range.is_none() || start.is_none() {
+        let metadata = ffmpeg_utils::extract_video_metadata(output_path).await?;
+        if metadata.is_audio_only() {
+            add_black_picture(reporter, output_path, metadata.duration).await?;
+            return Ok(MaterialClip {
+                retained_start: Some(range.as_ref().map_or(0.0, |r| r.start)),
+                generated_picture: true,
+            });
+        }
+    }
+    Ok(MaterialClip {
+        retained_start: start,
+        generated_picture: false,
+    })
+}
+
+/// Assemble and trim source tracks without synthesizing video. Subtitle
+/// recognition can consume this output directly, including audio-only MP4s.
+pub(crate) async fn extract_playlist_media(
+    reporter: Option<&impl ProgressReporterTrait>,
+    playlist_path: &Path,
+    output_path: &Path,
+    range: Option<&Range>,
 ) -> Result<Option<f64>, String> {
     let playlist_bytes = tokio::fs::read(playlist_path)
         .await
@@ -174,7 +204,7 @@ async fn clip_from_playlist_with_timing(
     let playlist = parse_media_playlist(&playlist_bytes, playlist_path)?;
     let mut start_offset = None;
     let mut segments = Vec::new();
-    if let Some(range) = &range {
+    if let Some(range) = range {
         let mut duration = 0.0;
         for s in playlist.segments.clone() {
             if range.intersects_segment(duration, duration + s.duration as f64) {
@@ -253,8 +283,9 @@ async fn clip_from_playlist_with_timing(
         replace_output(output_path, tmp_output_path).await?;
     }
 
-    // Trim for the precise requested duration.
-    if let (Some(start_offset), Some(range)) = (start_offset, range.as_ref()) {
+    // Trim audio before synthesizing frames: only encode the requested span,
+    // without a video keyframe moving the start of an audio selection.
+    if let (Some(start_offset), Some(range)) = (start_offset, range) {
         let tmp_output_path = temporary_output_path(output_path)?;
         let result = super::clip::trim_video_with_timing(
             reporter,
@@ -271,6 +302,80 @@ async fn clip_from_playlist_with_timing(
     }
 
     Ok(Some(0.0))
+}
+
+/// Material consumers expect a conventional video. Generate a bounded picture
+/// track at this common boundary (selection, merged ranges and whole archive),
+/// leaving the archived audio and the recording timeline untouched.
+async fn add_black_picture(
+    reporter: Option<&impl ProgressReporterTrait>,
+    path: &Path,
+    duration: f64,
+) -> Result<(), String> {
+    use ffmpeg_utils::*;
+    if !duration.is_finite() || duration <= 0.0 {
+        return Err("纯音频素材缺少有效时长".into());
+    }
+    let tmp = temporary_output_path(path)?;
+    let mut picture = MediaInput::generated_video(ColorSource {
+        color: "black".into(),
+        width: 1280,
+        height: 720,
+        frame_rate_num: 25,
+        frame_rate_den: 1,
+    });
+    picture.duration = Some(duration);
+    let plan = MediaPlan {
+        inputs: vec![picture, MediaInput::file(path)],
+        outputs: vec![MediaOutput::file(&*tmp)],
+        routes: vec![
+            StreamRoute {
+                source: StreamSource::Filter {
+                    label: "picture".into(),
+                },
+                output: 0,
+                required: true,
+                mode: StreamMode::Video(VideoEncodeOptions {
+                    options: [
+                        ("preset".into(), "veryfast".into()),
+                        ("bf".into(), "0".into()),
+                    ]
+                    .into(),
+                    gop: Some(50),
+                    ..Default::default()
+                }),
+            },
+            StreamRoute {
+                source: StreamSource::Input {
+                    input: 1,
+                    selector: StreamSelector::FirstAudio,
+                },
+                output: 0,
+                required: true,
+                mode: StreamMode::Copy,
+            },
+        ],
+        filter_graph: Some(FilterGraphPlan {
+            spec: "[0:v]null[picture]".into(),
+            inputs: super::runner::first_stream_graph_inputs("[0:v]null[picture]", 1),
+            outputs: vec![GraphOutput {
+                label: "picture".into(),
+                kind: MediaKind::Video,
+            }],
+        }),
+        ..Default::default()
+    };
+    super::runner::run_native_media(
+        plan,
+        super::runner::ProgressMode::stage(
+            "生成纯音频素材画面",
+            super::runner::ProgressTotal::Known(duration),
+        ),
+        "生成纯音频素材画面",
+        reporter,
+    )
+    .await?;
+    replace_output(path, tmp).await
 }
 
 fn parse_media_playlist(bytes: &[u8], playlist_path: &Path) -> Result<MediaPlaylist, String> {
@@ -413,6 +518,7 @@ pub async fn concat_playlists_to_video(
     let mut sources = Vec::new();
     let mut failures = Vec::new();
     let mut burned = false;
+    let mut generated_pictures = 0;
     // If any source needs burning, encode all sources through the same overlay
     // path (including empty tracks) so matching outputs can be joined by copy.
     // Otherwise defer encoding to the final join, including single-input jobs.
@@ -425,14 +531,17 @@ pub async fn concat_playlists_to_video(
 
     for (i, playlist) in playlists.iter().enumerate() {
         let mut video_path = temp_dir.path().join(format!("playlist-{i}.mp4"));
-        if let Err(e) = clip_from_playlist(reporter, playlist, &video_path, None).await {
-            let error = format!(
-                "Failed to generate playlist video '{}': {e}",
-                playlist.display()
-            );
-            log::error!("{error}");
-            failures.push(error);
-            continue;
+        match materialize_playlist_clip(reporter, playlist, &video_path, None).await {
+            Ok(clip) => generated_pictures += usize::from(clip.generated_picture),
+            Err(e) => {
+                let error = format!(
+                    "Failed to generate playlist video '{}': {e}",
+                    playlist.display()
+                );
+                log::error!("{error}");
+                failures.push(error);
+                continue;
+            }
         }
         let track = danmu_tracks.get(i).and_then(Option::as_ref);
         if encode_segments || (settings.is_none() && track.is_some()) {
@@ -467,11 +576,15 @@ pub async fn concat_playlists_to_video(
         ));
     }
 
+    // A camera track and a generated track may have incompatible codecs or
+    // time bases even at the same resolution. Normalize a mixed whole archive.
+    let mixed_defaults = (generated_pictures != 0 && generated_pictures != segments.len())
+        .then(crate::project::RenderSettings::default);
     let spans = super::general::concat_recordings_with_settings(
         reporter,
         &segments,
         output_path,
-        settings,
+        settings.or(mixed_defaults.as_ref()),
         encode_segments || burned,
     )
     .await?;
@@ -726,6 +839,89 @@ seg-3.mp4
             "CLI copy reference failed: {}",
             String::from_utf8_lossy(&result.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn audio_only_recording_exports_selections_and_whole_archive_with_picture() {
+        use crate::progress::progress_reporter::ProgressReporter;
+        let dir = tempfile::tempdir().unwrap();
+        let playlist = dir.path().join("playlist.m3u8");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("crates/ffmpeg_utils/src/hls/fixtures/live.flv");
+        ffmpeg_utils::record_to_hls(
+            source.to_str().unwrap(),
+            &playlist,
+            &dir.path().join("%d.ts"),
+            ffmpeg_utils::HlsRecordingOptions {
+                audio_only: true,
+                ..Default::default()
+            },
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+        .await
+        .unwrap();
+        let original = ffmpeg_utils::extract_video_metadata(&dir.path().join("0.ts"))
+            .await
+            .unwrap();
+        assert!(original.is_audio_only());
+        let subtitle_input = dir.path().join("subtitle-input.mp4");
+        extract_playlist_media(None::<&ProgressReporter>, &playlist, &subtitle_input, None)
+            .await
+            .unwrap();
+        assert!(ffmpeg_utils::extract_video_metadata(&subtitle_input)
+            .await
+            .unwrap()
+            .is_audio_only());
+        let ranges = [
+            Range {
+                start: 0.65,
+                end: 1.65,
+            },
+            Range {
+                start: 4.5,
+                end: 5.5,
+            },
+        ];
+        for count in [1, 2] {
+            let out = dir.path().join(format!("material-{count}.mp4"));
+            let covered = clip_multiple_with_settings(
+                None::<&ProgressReporter>,
+                &playlist,
+                &out,
+                &ranges[..count],
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(covered.len(), count);
+            for (timing, range) in covered.iter().zip(&ranges) {
+                assert!((timing.source.start - range.start).abs() < 0.05);
+            }
+            let meta = ffmpeg_utils::extract_video_metadata(&out).await.unwrap();
+            assert_eq!((meta.width, meta.height), (1280, 720));
+            assert_eq!((&*meta.video_codec, &*meta.audio_codec), ("h264", "aac"));
+            assert!(
+                (meta.duration - count as f64).abs() < 0.15,
+                "{}",
+                meta.duration
+            );
+        }
+        let whole = dir.path().join("whole.mp4");
+        concat_playlists_to_video(
+            None::<&ProgressReporter>,
+            &[&playlist],
+            vec![None],
+            &Default::default(),
+            &whole,
+            None,
+        )
+        .await
+        .unwrap();
+        let meta = ffmpeg_utils::extract_video_metadata(&whole).await.unwrap();
+        assert_eq!((&*meta.video_codec, &*meta.audio_codec), ("h264", "aac"));
+        assert!((meta.duration - 6.0).abs() < 0.15);
     }
 
     #[tokio::test]

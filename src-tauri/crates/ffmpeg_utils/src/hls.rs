@@ -24,8 +24,63 @@ use crate::{
 mod objects;
 pub use objects::HlsObjectStore;
 
+/// Remux one downloaded TS or initialized fMP4 fragment before it reaches the
+/// recording backend. Keep the source packet clock across segment boundaries.
+pub async fn audio_segment_ts(init: Vec<u8>, media: Vec<u8>) -> Result<Vec<u8>, String> {
+    run_media(move |cancelled| {
+        let mut input = crate::metadata::open_segment_bytes(init, media, cancelled.clone())?;
+        let index = crate::audio::audio_stream(&input).ok_or("纯音频录制需要输入包含音轨")?;
+        let stream = input.stream(index).ok_or("找不到录制音轨")?;
+        let base = stream.time_base();
+        let temp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+        let mut mux = NativeOutput::new(temp.path(), "mpegts", cancelled.clone())?;
+        let mut out = mux
+            .output
+            .add_stream(ffmpeg::encoder::find(codec::Id::None))
+            .map_err(|e| e.to_string())?;
+        out.set_parameters(stream.parameters());
+        out.set_time_base(base);
+        unsafe { (*(*out.as_mut_ptr()).codecpar).codec_tag = 0 };
+        let mut options = Dictionary::new();
+        options.set("mpegts_copyts", "1");
+        mux.output
+            .write_header_with(options)
+            .map_err(|e| e.to_string())?;
+        let out_base = mux.output.stream(0).ok_or("找不到输出音轨")?.time_base();
+        let mut wrote_audio = false;
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("录制已取消".into());
+            }
+            let mut packet = Packet::empty();
+            match packet.read(&mut input) {
+                Ok(()) => (),
+                Err(ffmpeg::Error::Eof) => break,
+                Err(e) => return Err(e.to_string()),
+            }
+            if packet.stream() == index {
+                packet.rescale_ts(base, out_base);
+                packet.set_stream(0);
+                packet.set_position(-1);
+                packet
+                    .write_interleaved(&mut mux.output)
+                    .map_err(|e| e.to_string())?;
+                wrote_audio = true;
+            }
+        }
+        if !wrote_audio {
+            return Err("录制分片没有音频数据".into());
+        }
+        mux.output.write_trailer().map_err(|e| e.to_string())?;
+        mux.close()?;
+        std::fs::read(temp.path()).map_err(|e| e.to_string())
+    })
+    .await
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HlsRecordingOptions {
+    pub audio_only: bool,
     pub user_agent: Option<String>,
     pub http_headers: Vec<(String, String)>,
     pub read_timeout: Option<Duration>,
@@ -133,7 +188,18 @@ fn record_sync(
         }
         Err(error) => return Err(format!("打开录制输入失败: {error}")),
     };
-    let chosen = [select_video(&input), crate::audio::audio_stream(&input)];
+    let audio = crate::audio::audio_stream(&input);
+    if options.audio_only && audio.is_none() {
+        return Err("纯音频录制需要输入包含音轨".into());
+    }
+    let chosen = [
+        if options.audio_only {
+            None
+        } else {
+            select_video(&input)
+        },
+        audio,
+    ];
     let origin = unsafe { (*input.as_ptr()).start_time };
     let (playlist, segment_pattern, store) = match destination {
         Destination::Files(playlist, pattern) => (playlist, path_str(pattern)?, None),

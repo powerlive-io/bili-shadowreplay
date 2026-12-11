@@ -68,6 +68,7 @@ pub struct RecorderStatus {
     pub active: bool,
     pub check: RoomCheckStatus,
     pub check_interval_secs: u64,
+    pub audio_only: bool,
     pub current_record: Option<RecordRow>,
     /// Preference for the next recording; None inherits the DB default.
     /// `current_record.storage_backend_id` identifies an existing archive.
@@ -357,6 +358,7 @@ fn offline_recorder(recorder: RecorderRow) -> RecorderInfo {
         storage_id: None,
         recording: false,
         enabled: false,
+        audio_only: recorder.audio_only,
         room_info: RoomInfo {
             platform: recorder.platform,
             status: false,
@@ -1053,6 +1055,11 @@ impl RecorderManager {
                     room_id: room_id.to_string(),
                 });
             }
+            recorder.recording_mode().set_preference(
+                self.db
+                    .recorder_audio_only(platform.as_str(), room_id)
+                    .await?,
+            );
             recorders.insert(recorder_id.clone(), recorder.clone());
         }
         // Run without holding the map's read lock: run() awaits internal locks.
@@ -1697,6 +1704,7 @@ impl RecorderManager {
             None
         };
         Ok(RecorderStatus {
+            audio_only: info.audio_only,
             recorder: info,
             active,
             check,
@@ -1791,13 +1799,14 @@ impl RecorderManager {
         let output = clip_file_path.clone();
         if let Err(e) =
             crate::ffmpeg::subtitle::run_native_with_resources(resources.clone(), async move {
-                crate::ffmpeg::playlist::clip_from_playlist(
+                crate::ffmpeg::playlist::extract_playlist_media(
                     None::<&crate::progress::progress_reporter::ProgressReporter>,
                     &m3u8_index_file_path,
                     &output,
                     None,
                 )
                 .await
+                .map(|_| ())
             })
             .await
         {
@@ -2043,6 +2052,23 @@ impl RecorderManager {
                 .read(&remaining_path)
                 .await?)
         }
+    }
+
+    pub async fn set_recorder_audio_only(
+        &self,
+        platform: PlatformType,
+        room_id: &str,
+        enabled: bool,
+    ) -> Result<(), RecorderManagerError> {
+        // Serialize with recorder insertion and concurrent preference updates.
+        let recorders = self.recorders.write().await;
+        self.db
+            .set_recorder_audio_only(platform.as_str(), room_id, enabled)
+            .await?;
+        if let Some(recorder) = recorders.get(&format!("{}:{room_id}", platform.as_str())) {
+            recorder.recording_mode().set_preference(enabled);
+        }
+        Ok(())
     }
 
     pub async fn set_recorder_storage(
@@ -2471,6 +2497,7 @@ mod live_end_tests {
     fn ended_recorder(parent_id: &str, live_id: &str) -> RecorderInfo {
         RecorderInfo {
             platform_live_id: parent_id.into(),
+            audio_only: false,
             live_id: live_id.into(),
             storage_id: None,
             room_info: RoomInfo::default(),
@@ -2723,6 +2750,7 @@ mod recorder_catalog_tests {
     fn loaded(platform: &str, room_id: &str) -> RecorderInfo {
         RecorderInfo {
             platform_live_id: "live".into(),
+            audio_only: false,
             live_id: "archive".into(),
             storage_id: None,
             recording: true,
@@ -2745,6 +2773,7 @@ mod recorder_catalog_tests {
     fn stored(platform: &str, room_id: &str) -> RecorderRow {
         RecorderRow {
             room_id: room_id.into(),
+            audio_only: false,
             created_at: String::new(),
             platform: platform.into(),
             auto_start: true,
@@ -2838,7 +2867,7 @@ mod archive_storage_tests {
             CREATE TABLE record_summaries (platform TEXT, room_id TEXT, live_id TEXT);
             CREATE TABLE recorders (
                 room_id TEXT NOT NULL, platform TEXT NOT NULL, created_at TEXT,
-                auto_start BOOLEAN, extra TEXT, storage_backend_id TEXT,
+                auto_start BOOLEAN, extra TEXT, storage_backend_id TEXT, audio_only INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (platform, room_id)
             );",
         )

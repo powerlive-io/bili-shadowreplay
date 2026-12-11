@@ -49,6 +49,8 @@ pub struct RecorderInfo {
     pub live_id: String,
     pub recording: bool,
     pub enabled: bool,
+    #[serde(default)]
+    pub audio_only: bool,
     /// Backend captured for RecordStart after resolving this recording attempt.
     /// Other snapshots may omit it; archive bindings, not recorder identity,
     /// are authoritative for playback and resumed recording.
@@ -129,15 +131,57 @@ pub struct UserInfo {
     pub user_avatar: String,
 }
 
-/// `Recorder` is the base struct for all recorders
-/// It contains the basic information for a recorder
-/// and the extra information for the recorder
+pub struct RecordingMode {
+    preference: tokio::sync::watch::Sender<bool>,
+    // All reconnect attempts for an archive observe the same watch version.
+    archive: std::sync::Mutex<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl Default for RecordingMode {
+    fn default() -> Self {
+        let (preference, archive) = tokio::sync::watch::channel(false);
+        Self {
+            preference,
+            archive: archive.into(),
+        }
+    }
+}
+
+impl RecordingMode {
+    pub fn set_preference(&self, audio_only: bool) {
+        self.preference.send_if_modified(|value| {
+            if *value == audio_only {
+                return false;
+            }
+            *value = audio_only;
+            true
+        });
+    }
+
+    fn begin_archive(&self) {
+        *self.archive.lock().unwrap() = self.preference.subscribe();
+    }
+
+    fn audio_only(&self) -> bool {
+        *self.preference.borrow()
+    }
+
+    fn archive_watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.archive.lock().unwrap().clone()
+    }
+
+    fn needs_restart(&self) -> bool {
+        self.archive.lock().unwrap().has_changed().unwrap_or(false)
+    }
+}
+
 #[derive(Clone)]
 pub struct Recorder<T>
 where
     T: Send + Sync,
 {
     platform: PlatformType,
+    recording_mode: Arc<RecordingMode>,
     room_id: String,
     /// The account for the recorder
     account: Account,
@@ -204,6 +248,7 @@ impl<T: Send + Sync> Recorder<T> {
     ) -> Self {
         Self {
             platform,
+            recording_mode: Default::default(),
             room_id: room_id.to_string(),
             account: account.clone(),
             client: reqwest::Client::new(),
@@ -233,6 +278,10 @@ impl<T: Send + Sync> Recorder<T> {
 }
 
 impl<T: Send + Sync> traits::RecorderBasicTrait for Recorder<T> {
+    fn recording_mode(&self) -> &RecordingMode {
+        &self.recording_mode
+    }
+
     fn platform(&self) -> PlatformType {
         self.platform
     }

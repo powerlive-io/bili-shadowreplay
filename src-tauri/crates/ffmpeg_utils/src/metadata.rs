@@ -39,7 +39,11 @@ impl VideoMetadata {
     /// A TS segment missing SPS/PPS still has a stream, but no dimensions.
     /// The recorder appends it behind the previous segment rather than failing.
     pub fn seems_corrupted(&self) -> bool {
-        self.width == 0 && self.height == 0
+        self.width == 0 && self.height == 0 && !self.is_audio_only()
+    }
+
+    pub fn is_audio_only(&self) -> bool {
+        self.video_codec.is_empty() && !self.audio_codec.is_empty()
     }
 
     /// Resolution and codecs determine stream compatibility; duration, frame
@@ -188,13 +192,15 @@ pub(crate) fn open_bytes(
     data: Vec<u8>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<format::context::Input, String> {
-    open_source(
-        ProbeSource::Bytes {
-            init: data,
-            media: Vec::new(),
-        },
-        cancelled,
-    )
+    open_segment_bytes(Vec::new(), data, cancelled)
+}
+
+pub(crate) fn open_segment_bytes(
+    init: Vec<u8>,
+    media: Vec<u8>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<format::context::Input, String> {
+    open_source(ProbeSource::Bytes { init, media }, cancelled)
 }
 
 fn open_source(

@@ -745,6 +745,12 @@ fn get_migrations() -> Vec<Migration> {
                   DROP INDEX recording_storage_bindings_live;",
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 42,
+            description: "per_room_audio_only_recording",
+            sql: "ALTER TABLE recorders ADD COLUMN audio_only INTEGER NOT NULL DEFAULT 0;",
+            kind: MigrationKind::Up,
+        },
     ]
 }
 
@@ -883,7 +889,7 @@ mod storage_migration_tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(version, 41);
+        assert_eq!(version, 42);
         let legacy_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM records")
             .fetch_one(&pool)
             .await
@@ -1348,6 +1354,7 @@ fn setup_invoke_handlers(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         crate::handlers::recorder::get_rtmp_ingest,
         crate::handlers::recorder::add_recorder,
         crate::handlers::recorder::set_recorder_storage,
+        crate::handlers::recorder::set_recorder_audio_only,
         crate::handlers::recorder::remove_recorder,
         crate::handlers::recorder::get_room_info,
         crate::handlers::recorder::get_recorder_status,
