@@ -19,6 +19,7 @@ mod http_server;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod legacy_dirs;
 mod material;
+mod material_assets;
 mod mcp;
 mod migration;
 mod powerlive;

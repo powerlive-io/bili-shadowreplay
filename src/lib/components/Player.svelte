@@ -17,7 +17,7 @@
   import { createDanmuHistoryLoader, type DanmuHistoryState } from "../danmu-history";
   import { PLAYBACK_RATES } from "../playback-rates";
   import { saveRecordingScreenshot } from "../recording-screenshot";
-  import { estimateFrameDuration, frameStepSeconds } from "../archive-frame-step";
+  import { estimateFrameDuration, frameStepSeconds, tsFrameDuration } from "../archive-frame-step";
   import { createFloatingOverlay, observeResize } from "../floating-overlay";
   import { createDanmakuFeed, startDanmakuRendering } from "../danmaku-feed";
   import {
@@ -160,7 +160,8 @@
     if (event.shiftKey) {
       if (event.repeat || !video.videoWidth) return;
       const fps = shaka_player.getVariantTracks().find((track) => track.active)?.frameRate;
-      step = frameStepSeconds(fps, measuredFrameDuration);
+      const timing = recentSegmentTimings.find(t => t.start <= video.currentTime && video.currentTime < t.end);
+      step = timing?.duration ?? frameStepSeconds(fps, measuredFrameDuration ?? initialFrameDuration);
       video.pause();
     }
     seek(Math.min(max, Math.max(min, video.currentTime + (event.key === "ArrowLeft" ? -step : step))));
@@ -169,6 +170,34 @@
   // Media playlists do not always declare a frame rate. Sample consecutive
   // frames during playback, not wall time (which changes with playback speed).
   let measuredFrameDuration: number | undefined;
+  let initialFrameDuration: number | undefined;
+  const recentSegmentTimings: { start: number; end: number; duration: number }[] = [];
+  function inspectFrameTiming(type: number, response: { data: ArrayBuffer }, context?: {
+    segment?: { getStartTime(): number; getEndTime(): number };
+  }) {
+    if (type !== shaka.net.NetworkingEngine.RequestType.SEGMENT) return;
+    const ref = context?.segment;
+    // The manifest probe may fetch media before there is a SegmentReference.
+    if (!ref && initialFrameDuration) return;
+    const Parser = shaka.util.TsParser;
+    // A short prefix normally suffices; avoid demuxing the whole segment twice.
+    const bytes = new Uint8Array(response.data);
+    const prefix = bytes.subarray(0, 1024 * 1024);
+    if (!Parser.probe(prefix)) return;
+    try {
+      const probe = (data: Uint8Array) => tsFrameDuration(new Parser().parse(data).getVideoData(false));
+      // A large opening keyframe may occupy the whole prefix.
+      const duration = probe(prefix) ?? (!initialFrameDuration && prefix.length < bytes.length ? probe(bytes) : undefined);
+      if (!duration) return;
+      initialFrameDuration ??= duration;
+      if (ref) {
+        recentSegmentTimings.unshift({ start: ref.getStartTime(), end: ref.getEndTime(), duration });
+        if (recentSegmentTimings.length > 64) recentSegmentTimings.pop();
+      }
+    } catch {
+      // Timing is optional: never reject a playable segment from a response filter.
+    }
+  }
   function sampleFrameDuration() {
     if (!video.requestVideoFrameCallback) return;
     const samples: number[] = [];
@@ -637,6 +666,7 @@ ${mediaPlaylistUrl}`;
     const controls = ui.getControls();
     const player = controls.getPlayer();
     shaka_player = player;
+    player.getNetworkingEngine().registerResponseFilter(inspectFrameTiming);
 
     const config = {
       enableKeyboardPlaybackControls: false,

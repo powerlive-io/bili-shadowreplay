@@ -5,7 +5,7 @@ import vm from "node:vm";
 import ts from "typescript";
 import { loadLibModule } from "./ts-module-fixture.mjs";
 
-const { estimateFrameDuration, frameStepSeconds } = await loadLibModule("archive-frame-step");
+const { estimateFrameDuration, frameStepSeconds, tsFrameDuration } = await loadLibModule("archive-frame-step");
 
 const presets = await readFile(new URL("../../src/lib/playback-rates.ts", import.meta.url), "utf8");
 const player = await readFile(new URL("../../src/lib/components/Player.svelte", import.meta.url), "utf8");
@@ -106,12 +106,13 @@ test("only a plain S in the preview invokes the screenshot action once", async t
 
 test("preview arrow keys use one bounded seek, pausing only for frame steps", () => {
   const functions = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
-    ["seek", "handleSeekKey"].includes(node.name?.text));
+    ["seek", "handleSeekKey", "inspectFrameTiming"].includes(node.name?.text));
   const video = { currentTime: 2, videoWidth: 640, readyState: 4, paused: false,
     pause() { this.paused = true; } };
   let frameRate = 60;
   const context = vm.createContext({
-    video, frameStepSeconds, measuredFrameDuration: 1 / 25, shortcutsBlocked: false,
+    video, frameStepSeconds, tsFrameDuration, initialFrameDuration: undefined, recentSegmentTimings: [],
+    measuredFrameDuration: 1 / 25, shortcutsBlocked: false,
     shaka_player: {
       seekRange: () => ({ start: 1, end: 10 }),
       getVariantTracks: () => [{ active: true, frameRate }],
@@ -147,6 +148,35 @@ test("preview arrow keys use one bounded seek, pausing only for frame steps", ()
   context.shortcutsBlocked = true;
   press("ArrowRight", false);
   assert.equal(video.currentTime, 1);
+
+  // Cold start: playback never produced a compositor callback. As in a 60 fps
+  // TS with three B-frames, the first two PES are four frames apart.
+  context.shortcutsBlocked = false;
+  context.measuredFrameDuration = undefined;
+  frameRate = 15;
+  video.paused = true;
+  video.videoWidth = 640;
+  context.shaka = {
+    net: { NetworkingEngine: { RequestType: { SEGMENT: 1 } } },
+    util: { TsParser: class {
+      static probe() { return true; }
+      parse() { return this; }
+      getVideoData() { return [0, 4, 2, 1, 3, 8, 6, 5, 7].map(i => ({ pts: i * 1500 })); }
+    } },
+  };
+  context.inspectFrameTiming(1, { data: new ArrayBuffer(0) });
+  // A prefetched 25 fps segment must not change the step at the playhead.
+  context.shaka.util.TsParser.prototype.getVideoData = () => [0, 1, 2, 3].map(i => ({ pts: i * 3600 }));
+  context.inspectFrameTiming(1, { data: new ArrayBuffer(0) }, {
+    segment: { getStartTime: () => 2, getEndTime: () => 4 },
+  });
+  press("ArrowRight", true);
+  assert.equal(video.currentTime, 1 + 1 / 60);
+  press("ArrowLeft", true);
+  assert.equal(video.currentTime, 1);
+  video.currentTime = 2;
+  press("ArrowRight", true);
+  assert.equal(video.currentTime, 2 + 1 / 25);
 });
 
 test("frame step ignores startup gaps and a TS rate inferred from non-adjacent frames", () => {

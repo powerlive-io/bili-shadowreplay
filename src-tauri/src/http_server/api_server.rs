@@ -2957,24 +2957,7 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
     // In headless/Docker mode, serve cache and output from the same port (3000) so they are
     // reachable when only one port is exposed. These routes must be registered before "/".
     //
-    let output_path = state.config.read().await.output.clone();
-    let preview_output = output_path.clone();
-    let preview_temp = state.temp_storage.clone();
-    let mut app = Router::new()
-        .route(
-            "/preview_audio",
-            get(
-                move |Query(query): Query<crate::preview_audio::ChunkQuery>| async move {
-                    crate::preview_audio::respond(
-                        std::path::Path::new(&preview_output),
-                        preview_temp.root(),
-                        query,
-                    )
-                    .await
-                },
-            ),
-        )
-        .nest_service("/output", ServeDir::new(output_path))
+    let mut app = crate::material_assets::router(state.config.clone(), state.temp_storage.clone())
         .nest_service(
             "/cache",
             crate::recording_assets::cache_router(
@@ -3393,6 +3376,64 @@ mod headless_http_tests {
                 assert_eq!(std::fs::read(&png).unwrap(), b"\x89PNG\r\n\x1a\n");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn gallery_reads_follow_output_changes_on_the_running_server() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(root.path()).await;
+        let old = std::path::PathBuf::from(&state.config.read().await.output);
+        let new = root.path().join("second");
+        for (dir, name, data) in [(&old, "old.png", "old"), (&new, "new.png", "new")] {
+            std::fs::create_dir_all(dir.join("screenshots")).unwrap();
+            for file in [name, "same.png"] {
+                std::fs::write(dir.join("screenshots").join(file), data).unwrap();
+            }
+        }
+        let api = api_router(state.clone(), ApiAccess::for_test(&[])).await;
+        for (dir, name, data) in [(&old, "old.png", "old"), (&new, "new.png", "new")] {
+            state.config.write().await.output = dir.to_string_lossy().into_owned();
+            let req = request(
+                Method::POST,
+                "/api/list_recording_screenshots",
+                "localhost:3000",
+                None,
+            );
+            let response = api.clone().oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let names = list["data"].as_array().unwrap();
+            assert_eq!(names.len(), 2);
+            assert!(names.contains(&serde_json::json!(name)));
+            for file in names {
+                let path = format!("/output/screenshots/{}", file.as_str().unwrap());
+                let response = api
+                    .clone()
+                    .oneshot(request(Method::GET, &path, "localhost:3000", None))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), 4096)
+                        .await
+                        .unwrap(),
+                    data
+                );
+            }
+        }
+        let req = request(
+            Method::GET,
+            "/output/screenshots/old.png",
+            "localhost:3000",
+            None,
+        );
+        assert_eq!(
+            api.oneshot(req).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
