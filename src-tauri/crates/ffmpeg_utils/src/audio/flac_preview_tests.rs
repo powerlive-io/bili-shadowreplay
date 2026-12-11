@@ -774,6 +774,80 @@ async fn delayed_audio_chunks_match_file_playback_before_across_and_after_onset(
 }
 
 #[tokio::test]
+async fn delayed_audio_keeps_one_prefix_when_channel_layout_changes_mid_chunk() {
+    if !has_cli() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let part = directory.path().join("part.aac");
+    let mut audio = Vec::new();
+    let mut frames = 0;
+    for channels in ["1", "2"] {
+        cli(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=sample_rate=48000:duration=0.32",
+                "-ac",
+                channels,
+                "-c:a",
+                "aac",
+                "-f",
+                "adts",
+            ],
+            &part,
+        );
+        let pcm = directory.path().join("part.pcm");
+        cli(
+            &["-i", part.to_str().unwrap(), "-ac", "2", "-f", "s16le"],
+            &pcm,
+        );
+        frames += fs::metadata(pcm).unwrap().len() as usize / 4;
+        audio.extend(fs::read(&part).unwrap());
+    }
+    let changing = directory.path().join("changing.aac");
+    fs::write(&changing, audio).unwrap();
+    let input = directory.path().join("delayed.ts");
+    // ADTS inside MPEG-TS preserves the per-frame channel configuration.
+    cli(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=16x16:r=4:d=2",
+            "-itsoffset",
+            "0.15",
+            "-i",
+            changing.to_str().unwrap(),
+            "-c:v",
+            "mpeg2video",
+            "-c:a",
+            "copy",
+            "-muxdelay",
+            "0",
+        ],
+        &input,
+    );
+    let preview = native(
+        &input,
+        &directory.path().join("preview.flac"),
+        0.0,
+        2.0,
+        1.0,
+    )
+    .await;
+    let silence = 7200; // 150 ms, deliberately not a whole FLAC block.
+    assert_eq!(preview.samples.len(), (frames + silence) * 2);
+    assert!(preview.samples[..silence * 2].iter().all(|&s| s == 0));
+    // A tone must still be audible just after the layout switch.
+    let after_switch = (silence + frames / 2 + 1024) * 2;
+    assert!(preview.samples[after_switch..after_switch + 1024]
+        .iter()
+        .any(|&s| s != 0));
+}
+
+#[tokio::test]
 async fn flac_preview_matches_cli_when_aac_rate_and_layout_reinitialize_the_graph() {
     if !has_cli() {
         return;

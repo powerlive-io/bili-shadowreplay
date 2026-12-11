@@ -12,7 +12,8 @@ use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, media, Dict
 use tempfile::NamedTempFile;
 
 use super::{
-    again, check_cancelled, decode_frames, native_error, range::AudioClock, AudioFormat, AudioRange,
+    again, check_cancelled, decode_frames, native_error, range::AudioClock, AudioFormat,
+    AudioFrameQueue, AudioRange,
 };
 use crate::metadata::{open_input, run_media};
 use crate::output::NativeOutput;
@@ -68,11 +69,16 @@ pub async fn encode_flac_preview(
     Ok(())
 }
 
+struct PreviewFilters {
+    trim: String,
+    leading_silence: i64,
+}
+
 fn preview_filters(
     timing: AudioTiming,
     range: AudioRange,
     container_start_us: i64,
-) -> Result<String, String> {
+) -> Result<PreviewFilters, String> {
     let rate = timing.sample_rate;
     if rate == 0 || rate > i32::MAX as u32 {
         return Err("音频采样率无效".into());
@@ -111,15 +117,11 @@ fn preview_filters(
     };
     // Pad only the missing part of this chunk, even when the first audio
     // starts several chunks into the file.
-    let silence = delay.saturating_sub(from).clamp(0, to - from);
-    let pad = if silence > 0 {
-        format!("adelay={silence}S:all=1,")
-    } else {
-        String::new()
-    };
     let timeline = super::timeline_resample(Some(rate), None);
-    // aformat is output negotiation, after the fixed-size preview blocks.
-    Ok(format!("asettb=1/{rate},{timeline},asetpts='{first}+N+({delay})',atrim=start_pts={from}:end_pts={to},asetpts=PTS-STARTPTS,{pad}aresample={RATE},asetnsamples=n=4096:p=0,aformat=sample_fmts=s16:sample_rates={RATE}:channel_layouts=stereo"))
+    Ok(PreviewFilters {
+        trim: format!("asettb=1/{rate},{timeline},asetpts='{first}+N+({delay})',atrim=start_pts={from}:end_pts={to},asetpts=PTS-STARTPTS"),
+        leading_silence: delay.saturating_sub(from).clamp(0, to - from),
+    })
 }
 
 fn encode_sync(
@@ -209,7 +211,7 @@ fn encode_sync(
         .map_err(|error| native_error("创建 FLAC 预览临时输出失败", error))?;
     let mut output = PreviewOutput::new(
         temporary.path(),
-        &filters,
+        filters,
         global,
         metadata,
         cancelled.clone(),
@@ -236,7 +238,10 @@ struct PreviewOutput {
     graph: Option<filter::Graph>,
     format: Option<AudioFormat>,
     metadata: Option<Dictionary<'static>>,
-    filters: String,
+    filters: PreviewFilters,
+    // Padded chunks must keep partial FLAC blocks across input graph changes.
+    padded_blocks: Option<AudioFrameQueue>,
+    next_sample: i64,
     clock: AudioClock,
     complete: bool,
     cancelled: Arc<AtomicBool>,
@@ -245,7 +250,7 @@ struct PreviewOutput {
 impl PreviewOutput {
     fn new(
         path: &Path,
-        filters: &str,
+        filters: PreviewFilters,
         global: Dictionary<'static>,
         metadata: Dictionary<'static>,
         cancelled: Arc<AtomicBool>,
@@ -258,7 +263,9 @@ impl PreviewOutput {
             graph: None,
             format: None,
             metadata: Some(metadata),
-            filters: filters.to_string(),
+            padded_blocks: (filters.leading_silence > 0).then(AudioFrameQueue::default),
+            filters,
+            next_sample: 0,
             clock: AudioClock::new(),
             complete: false,
             cancelled,
@@ -335,13 +342,29 @@ impl PreviewOutput {
             .as_ref()
             .is_some_and(|previous| !previous.matches(&format))
         {
-            // The CLI drops the old graph after pulling ready frames, without
-            // flushing its delayed resampling samples on input reconfiguration.
+            // A padded graph owns part of this chunk's prefix: drain it before
+            // changing formats. Unpadded chunks retain CLI reinit semantics.
+            if self.padded_blocks.is_some() {
+                self.flush_graph()?;
+                self.complete = false; // Only the old graph reached EOF.
+            }
             self.graph = None;
             self.format = None;
         }
         if self.graph.is_none() {
-            self.graph = Some(make_graph(frame, &format, &self.filters)?);
+            let silence = std::mem::take(&mut self.filters.leading_silence);
+            let pad = if silence > 0 {
+                format!("adelay={silence}S:all=1,")
+            } else {
+                String::new()
+            };
+            let blocks = if self.padded_blocks.is_some() {
+                ""
+            } else {
+                "asetnsamples=n=4096:p=0,"
+            };
+            let filters = format!("{},{pad}aresample={RATE},{blocks}aformat=sample_fmts=s16:sample_rates={RATE}:channel_layouts=stereo", self.filters.trim);
+            self.graph = Some(make_graph(frame, &format, &filters)?);
             self.format = Some(format);
         }
         unsafe {
@@ -417,23 +440,43 @@ impl PreviewOutput {
                 (*frame.as_mut_ptr()).time_base = SAMPLE_BASE;
                 (*frame.as_mut_ptr()).duration = frame.samples() as i64;
             }
-            if self.encoder.is_none() {
-                self.open_encoder(frame.samples())?;
+            if let Some(queue) = &mut self.padded_blocks {
+                frame.set_pts(Some(self.next_sample));
+                self.next_sample += frame.samples() as i64;
+                queue.push(frame)?;
+                self.drain_blocks(false)?;
+                frame = frame::Audio::empty();
+            } else {
+                self.encode_frame(&frame)?;
             }
-            match self.encoder.as_mut().unwrap().send_frame(&frame) {
-                Ok(()) => (),
-                Err(error) if again(error) => {
-                    self.packets()?;
-                    self.encoder
-                        .as_mut()
-                        .unwrap()
-                        .send_frame(&frame)
-                        .map_err(|error| native_error("提交 FLAC 编码帧失败", error))?;
-                }
-                Err(error) => return Err(native_error("提交 FLAC 编码帧失败", error)),
-            }
-            self.packets()?;
         }
+        Ok(())
+    }
+
+    fn drain_blocks(&mut self, eof: bool) -> Result<(), String> {
+        while let Some(frame) = self.padded_blocks.as_mut().unwrap().pop(4096, eof)? {
+            self.encode_frame(&frame)?;
+        }
+        Ok(())
+    }
+
+    fn encode_frame(&mut self, frame: &frame::Audio) -> Result<(), String> {
+        if self.encoder.is_none() {
+            self.open_encoder(frame.samples())?;
+        }
+        match self.encoder.as_mut().unwrap().send_frame(frame) {
+            Ok(()) => (),
+            Err(error) if again(error) => {
+                self.packets()?;
+                self.encoder
+                    .as_mut()
+                    .unwrap()
+                    .send_frame(frame)
+                    .map_err(|error| native_error("提交 FLAC 编码帧失败", error))?;
+            }
+            Err(error) => return Err(native_error("提交 FLAC 编码帧失败", error)),
+        }
+        self.packets()?;
         Ok(())
     }
 
@@ -464,17 +507,25 @@ impl PreviewOutput {
         }
     }
 
+    fn flush_graph(&mut self) -> Result<(), String> {
+        if let Some(graph) = self.graph.as_mut() {
+            graph
+                .get("in")
+                .ok_or("FLAC 滤镜输入不存在")?
+                .source()
+                .flush()
+                .map_err(|error| native_error("结束 FLAC 滤镜失败", error))?;
+            self.pull()?;
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<(), String> {
         if !self.complete {
-            if let Some(graph) = self.graph.as_mut() {
-                graph
-                    .get("in")
-                    .ok_or("FLAC 滤镜输入不存在")?
-                    .source()
-                    .flush()
-                    .map_err(|error| native_error("结束 FLAC 滤镜失败", error))?;
-                self.pull()?;
-            }
+            self.flush_graph()?;
+        }
+        if self.padded_blocks.is_some() {
+            self.drain_blocks(true)?;
         }
         if self.encoder.is_none() {
             self.open_encoder(0)?;
