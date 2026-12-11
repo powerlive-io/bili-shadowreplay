@@ -51,7 +51,7 @@ simplelog = "0.12.2"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
 rand = { workspace = true }
 base64 = { workspace = true }
-ring = { version = "0.17", optional = true }
+ring = "0.17"
 keyring = { version = "4.2", optional = true }
 async-trait = { workspace = true }
 whisper-cpp-rs = { path = "crates/whisper-cpp-rs" }
@@ -106,7 +106,7 @@ custom-protocol = ["tauri/custom-protocol"]
 cuda = ["whisper-cpp-rs/cuda"]
 headless = []
 default = ["gui", "credential-encryption"]
-credential-encryption = ["dep:keyring", "dep:ring"]
+credential-encryption = ["dep:keyring"]
 gui = [
     "tauri",
     "tauri-plugin-single-instance",

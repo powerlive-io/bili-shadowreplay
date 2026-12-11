@@ -8,7 +8,7 @@ use crate::database::{Database, DatabaseError};
 use crate::events::{DataChange, EventBus};
 use crate::ffmpeg::{transcode, ClipTiming, Range};
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
-use crate::subtitle_generator::{item_to_srt, powerlive::PowerLiveOptions, SubtitleGeneratorType};
+use crate::subtitle_generator::{powerlive::PowerLiveOptions, SubtitleGeneratorType};
 use crate::task::{Task, TaskManager, TaskPriority};
 use crate::webhook::events::{self, Payload};
 use crate::webhook::poster::WebhookPoster;
@@ -1813,27 +1813,10 @@ impl RecorderManager {
 
         // Copy the settings out so no config guard is held across the ffmpeg
         // and subtitle jobs below.
-        let (
-            generator_type,
-            whisper_model,
-            whisper_prompt,
-            openai_api_key,
-            openai_api_endpoint,
-            whisper_language,
-            powerlive,
-        ) = {
-            let config = self.config.read().await;
-            (
-                SubtitleGeneratorType::parse(&config.subtitle_generator_type)
-                    .map_err(|error| RecorderManagerError::SubtitleGenerationFailed { error })?,
-                config.whisper_model.clone(),
-                config.whisper_prompt.clone(),
-                config.openai_api_key.clone(),
-                config.openai_api_endpoint.clone(),
-                config.whisper_language.clone(),
-                PowerLiveOptions::for_room(&self.db, &config, platform.as_str(), room_id),
-            )
-        };
+        let config = self.config.read().await.clone();
+        let generator_type = SubtitleGeneratorType::parse(&config.subtitle_generator_type)
+            .map_err(|error| RecorderManagerError::SubtitleGenerationFailed { error })?;
+        let powerlive = PowerLiveOptions::for_room(&self.db, &config, platform.as_str(), room_id);
 
         // For third-party services (powerlive), extract opus audio from mp4
         let media_file_path = if generator_type.is_powerlive() {
@@ -1857,7 +1840,6 @@ impl RecorderManager {
             );
             opus_file_path
         } else {
-            // For whisper/whisper_online, use mp4 directly
             clip_file_path
         };
 
@@ -1868,11 +1850,7 @@ impl RecorderManager {
             &media_file_path,
             generator_type,
             &resource_dir,
-            &whisper_model,
-            &whisper_prompt,
-            &openai_api_key,
-            &openai_api_endpoint,
-            &whisper_language,
+            &config,
             Some(powerlive),
             resources,
         )
@@ -1887,11 +1865,7 @@ impl RecorderManager {
             }
         };
         log::info!("[{room_id}]Subtitle generated");
-        let subtitle_content = result
-            .subtitle_content
-            .iter()
-            .map(item_to_srt)
-            .collect::<String>();
+        let subtitle_content = result.to_srt();
         storage
             .write("subtitle.srt", subtitle_content.as_bytes())
             .await?;

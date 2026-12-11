@@ -5,10 +5,12 @@
   import { clickOutside } from "../lib/actions/clickOutside";
 
   import { DANMU_DISPLAY_AREAS, type Config, type McpServerStatus } from "../lib/interface";
-  import { RefreshCw, Copy, FolderOpen, Sun, Moon, Monitor } from "lucide-svelte";
+  import { AudioLines, Cloud, Cpu, RefreshCw, Copy, FolderOpen, Sun, Moon, Monitor } from "lucide-svelte";
   import { onMount } from "svelte";
   import ApiEndpointForm from "../lib/components/ApiEndpointForm.svelte";
   import LlmSettings from "../lib/components/LlmSettings.svelte";
+  import ProviderPicker from "../lib/components/ProviderPicker.svelte";
+  import TranscribeCredentials from "../lib/components/TranscribeCredentials.svelte";
   import PowerLiveAccount from "../lib/components/PowerLiveAccount.svelte";
   import PowerLiveHotwords from "../lib/components/PowerLiveHotwords.svelte";
   import PowerLiveSentenceLength from "../lib/components/PowerLiveSentenceLength.svelte";
@@ -122,6 +124,24 @@
   let whisperModelDraft = $derived(setting_model?.whisper_model ?? "");
   let whisperModelSaving = $state(false);
   let whisperModelError = $state("");
+  let pendingGenerator = $state<string | null>(null);
+  let powerLiveLoggedIn = $state(false);
+  let generatorError = $state("");
+
+  async function chooseSubtitleProvider(provider: string) {
+    if (!setting_model || pendingGenerator || provider === setting_model.subtitle_generator_type) return;
+    if (provider === "powerlive" && !powerLiveLoggedIn) return;
+    pendingGenerator = provider;
+    generatorError = "";
+    try {
+      await invoke("update_subtitle_generator_type", { subtitleGeneratorType: provider });
+      setting_model.subtitle_generator_type = provider;
+    } catch (error) {
+      generatorError = `字幕服务未切换：${error}`;
+    } finally {
+      pendingGenerator = null;
+    }
+  }
   let autoGenerateSaving = $state(false);
   let autoGenerateError = $state("");
   let launchAtLogin = $state(false);
@@ -419,7 +439,7 @@
     <div class="p-5 space-y-5">
       <!-- Settings Sections -->
       <div class="ui-card" data-setting="powerlive" data-settings-section="powerlive">
-        <PowerLiveAccount {active} />
+        <PowerLiveAccount active={active && (TAURI_ENV || !!setting_model)} onloginchange={(loggedIn) => powerLiveLoggedIn = loggedIn} />
       </div>
       <div class="space-y-5 pb-6">
         <div class="space-y-3">
@@ -891,45 +911,34 @@
                   </label>
                 </div>
               </div>
-              <!-- Subtitle Generator Type -->
-              <div class="px-4 py-3" data-setting="subtitle-generator">
-                <div class="flex items-center justify-between gap-6">
-                  <div>
-                    <h3 class="ui-label">
-                      字幕生成器类型
-                    </h3>
-                    <p class="ui-hint mt-0.5">
-                      选择字幕生成的方式：本地模型，OpenAI 服务或 <a
-                        href="https://www.powerlive.io/"
-                        class="text-accent-fg hover:underline"
-                        target="_blank"
-                        rel="noopener noreferrer">PowerLive</a
-                      > 服务（按量付费）
-                    </p>
-                  </div>
-                  <div class="flex items-center space-x-2">
-                    <select
-                      class="ui-input"
-                      bind:value={setting_model.subtitle_generator_type}
-                      onchange={async () => {
-                        try {
-                          await invoke("update_subtitle_generator_type", {
-                            subtitleGeneratorType:
-                              setting_model.subtitle_generator_type,
-                          });
-                        } catch (error) {
-                          console.error(error);
-                        }
-                      }}
-                    >
-                      <option value="whisper">本地 Whisper</option>
-                      <option value="whisper_online">在线 Whisper API</option>
-                      <option value="powerlive">PowerLive</option>
-                    </select>
-                  </div>
-                </div>
-              </div>
-              {#if setting_model.subtitle_generator_type === "powerlive"}
+              <ProviderPicker
+                setting="subtitle-generator"
+                title="字幕服务提供商"
+                hint="切换后立即生效。本地 Whisper 不上传音频；选择云服务后，生成字幕时会上传音频，并可能产生费用。"
+                presets={[
+                  { value: "moss", name: "MOSS Pro", icon: AudioLines, detail: "多人转写" },
+                  { value: "tencent", name: "腾讯云", icon: Cloud, detail: "录音文件识别极速版" },
+                  { value: "powerlive", name: "PowerLive", logo: "powerlive.svg", disabled: !powerLiveLoggedIn,
+                    detail: powerLiveLoggedIn ? "使用账号额度" : "需先登录" },
+                ]}
+                other={[
+                  { value: "whisper", name: "本地 Whisper", icon: Cpu, detail: "离线识别" },
+                  { value: "whisper_online", name: "在线 Whisper", detail: "兼容 API" },
+                ]}
+                selected={pendingGenerator ?? setting_model.subtitle_generator_type}
+                disabled={pendingGenerator !== null}
+                onchoose={chooseSubtitleProvider}
+              />
+              {#if generatorError}<p class="px-4 py-2 text-sm text-danger-fg" role="alert">{generatorError}</p>{/if}
+              {#if setting_model.subtitle_generator_type === "moss" || setting_model.subtitle_generator_type === "tencent"}
+                {@const provider = setting_model.subtitle_generator_type}
+                {#key provider}
+                  <TranscribeCredentials {provider} configured={!!setting_model.transcribe?.[provider]} onsaved={() => {
+                    setting_model.transcribe ??= {};
+                    setting_model.transcribe[provider] = {};
+                  }} />
+                {/key}
+              {:else if setting_model.subtitle_generator_type === "powerlive" && powerLiveLoggedIn}
                 <div class="px-4 py-3" data-setting="powerlive-hotwords">
                   <h3 class="ui-label">PowerLive 全局词库</h3>
                   <p class="ui-hint mt-0.5 mb-2">
@@ -950,7 +959,7 @@
                 </div>
               {/if}
               <!-- Whisper Model Path -->
-              {#if setting_model.subtitle_generator_type !== "powerlive"}
+              {#if setting_model.subtitle_generator_type === "whisper" || setting_model.subtitle_generator_type === "whisper_online"}
                 {#if setting_model.subtitle_generator_type === "whisper"}
                   <div class="px-4 py-3" data-setting="whisper-model">
                     <div class="flex flex-wrap items-center justify-between gap-4">
@@ -1050,7 +1059,6 @@
                     </div>
                   </div>
                 {/if}
-                {#if setting_model.subtitle_generator_type !== "powerlive"}
                   <div class="px-4 py-3" data-setting="whisper-prompt">
                     <div class="flex items-center justify-between gap-6">
                       <div>
@@ -1075,7 +1083,6 @@
                       </div>
                     </div>
                   </div>
-                {/if}
                 <!-- Whisper Language -->
                 <div class="px-4 py-3" data-setting="whisper-language">
                   <div class="flex items-center justify-between gap-6">

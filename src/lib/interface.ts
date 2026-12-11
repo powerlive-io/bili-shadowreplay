@@ -499,6 +499,8 @@ export interface Config {
   mcp_enabled: boolean;
   mcp_port: number;
   subtitle_generator_type: string;
+  // Only presence is public: a configured service returns {}, never its secrets.
+  transcribe: Partial<Record<"moss" | "tencent", Record<string, never>>>;
   whisper_model: string;
   whisper_prompt: string;
   powerlive_hotwords: string[];

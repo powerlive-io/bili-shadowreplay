@@ -6,6 +6,8 @@ post_notify = true
 auto_subtitle = false
 mcp_enabled = false
 mcp_port = 18763
+# whisper (local), whisper_online, powerlive, moss, or tencent.
+# Configure each cloud provider's credentials in Settings > Subtitles.
 subtitle_generator_type = "whisper_online"
 whisper_model = "./whisper_model.bin"
 whisper_prompt = "这是一段中文 你们好"

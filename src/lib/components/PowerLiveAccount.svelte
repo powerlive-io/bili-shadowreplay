@@ -4,8 +4,9 @@
   import { invoke, open, TAURI_ENV } from "../invoker";
   import { createStateRefresh } from "../state-refresh";
 
-  let { active = true }: { active?: boolean } = $props();
-  type Status = { logged_in: boolean; name: string; subject: string; pending: boolean; error: string | null };
+  let { active = true, onloginchange }: { active?: boolean; onloginchange?: (loggedIn: boolean) => void } = $props();
+  // Only the desktop IPC response includes account details and OAuth flow state.
+  type Status = { logged_in: boolean; name?: string; subject?: string; pending?: boolean; error?: string | null };
   type AccountInfo = { subject: string; name: string; credit: number };
   const creditFormat = new Intl.NumberFormat("zh-CN");
   const creditRefreshMs = 60_000;
@@ -62,13 +63,14 @@
         logoutFailed = false;
       }
       status = result;
+      onloginchange?.(result.logged_in);
       loading = false;
       statusError = "";
-      if (active && document.visibilityState !== "hidden" && Date.now() - lastCreditAttempt >= creditRefreshMs) {
+      if (TAURI_ENV && active && document.visibilityState !== "hidden" && Date.now() - lastCreditAttempt >= creditRefreshMs) {
         void refreshCredit();
       }
     } catch (e) {
-      if (mounted) { statusError = String(e); loading = false; }
+      if (mounted) { onloginchange?.(false); statusError = String(e); loading = false; }
     }
   }
   const stateRefresh = createStateRefresh(refreshStatus);
@@ -105,21 +107,20 @@
   }
 
   $effect(() => {
-    if (TAURI_ENV && active) void refreshAccount();
+    if (active) void refreshAccount();
   });
   onMount(() => {
     mounted = true;
-    if (!TAURI_ENV) { loading = false; return; }
-    void stateRefresh.run();
     const resync = () => {
       if (active && !busy && document.visibilityState !== "hidden") void refreshAccount();
     };
     const timer = setInterval(() => {
       if (busy || document.visibilityState === "hidden") return;
-      if (status.pending || (active && status.logged_in && !creditLoading && Date.now() - lastCreditAttempt >= creditRefreshMs)) {
+      const refreshDue = active && (!TAURI_ENV || (status.logged_in && !creditLoading && Date.now() - lastCreditAttempt >= creditRefreshMs));
+      if (status.pending || refreshDue) {
         void stateRefresh.run();
       }
-    }, 1000);
+    }, TAURI_ENV ? 1000 : creditRefreshMs);
     window.addEventListener("focus", resync);
     window.addEventListener("online", resync);
     document.addEventListener("visibilitychange", resync);
@@ -156,7 +157,7 @@
     {/if}
   </header>
 
-  {#if status.logged_in && !status.pending}
+  {#if TAURI_ENV && status.logged_in && !status.pending}
     <div class="account-summary">
       <div class="identity">
         <img class="powerlive-logo" src="/powerlive.svg" alt="PowerLive" width="36" height="36" />
@@ -185,8 +186,10 @@
     <div class="empty-state" aria-live="polite">
       <div class="empty-icon" aria-hidden="true"><UserRound size={20} /></div>
       <p>
-        {#if !TAURI_ENV}请在桌面版设置中登录 PowerLive 账号。
+        {#if !TAURI_ENV && loading && !active}连接服务端后可查看 PowerLive 登录状态。
         {:else if loading}正在读取登录状态…
+        {:else if !TAURI_ENV && status.logged_in && !statusError}服务端已登录 PowerLive 账号。
+        {:else if !TAURI_ENV}请在桌面版设置中登录 PowerLive 账号。
         {:else if status.pending}请在浏览器中完成登录，完成后将自动返回软件。
         {:else}连接 PowerLive 账号，使用账号额度生成字幕。{/if}
       </p>

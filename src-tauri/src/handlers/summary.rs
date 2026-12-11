@@ -9,7 +9,7 @@ use crate::handlers::utils::parse_json_response;
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
 use crate::state::State;
 use crate::state_type;
-use crate::subtitle_generator::{item_to_srt, powerlive::PowerLiveOptions, SubtitleGeneratorType};
+use crate::subtitle_generator::{powerlive::PowerLiveOptions, SubtitleGeneratorType};
 use crate::task::{Task, TaskPriority};
 
 #[cfg(feature = "gui")]
@@ -236,11 +236,7 @@ async fn run_summary(
             &audio_path,
             generator_type,
             &state.resource_dir,
-            &config.whisper_model,
-            &config.whisper_prompt,
-            &config.openai_api_key,
-            &config.openai_api_endpoint,
-            &config.whisper_language,
+            &config,
             Some(PowerLiveOptions::for_room(
                 &state.db, &config, &platform, &room_id,
             )),
@@ -251,11 +247,7 @@ async fn run_summary(
         if generated.subtitle_content.is_empty() {
             return Err("未识别出有效语音内容".to_string());
         }
-        let subtitle_srt = generated
-            .subtitle_content
-            .iter()
-            .map(item_to_srt)
-            .collect::<String>();
+        let subtitle_srt = generated.to_srt();
         let subtitle_text = subtitle_for_llm(&generated.subtitle_content);
         let duration = generated
             .subtitle_content

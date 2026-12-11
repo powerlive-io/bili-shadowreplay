@@ -107,7 +107,7 @@ src-tauri/
 - **Recorder Manager**: 协调录制任务的创建、启动、停止和监控
 - **Database**: SQLite 数据库操作，使用 sqlx 提供异步接口
 - **FFmpeg**: 视频处理和转码，支持切片生成、字幕压制等
-- **Subtitle Generator**: 基于 Whisper 的语音识别和字幕生成
+- **TranscribeService**：本地/在线 Whisper、PowerLive、MOSS Pro 和腾讯云极速版共享音频到 SRT 字幕段的接口。`subtitle_generator/transcribe.rs` 按配置创建单次任务的服务，并指定所需的音频准备方式；媒体层负责提取、分片与时间偏移。
 - **HTTP Server**: 提供流媒体服务和 Web 控制界面
 
 ### 自定义 Crate

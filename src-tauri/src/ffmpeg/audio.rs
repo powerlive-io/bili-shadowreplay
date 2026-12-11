@@ -13,13 +13,18 @@ use ffmpeg_utils::{
 };
 
 const TRANSCRIPTION_SAMPLE_RATE: u32 = 16_000;
-const CHUNK_SAMPLES: usize = TRANSCRIPTION_SAMPLE_RATE as usize * 30;
 
 /// Extract 16 kHz mono WAV chunks into an RAII-managed temporary directory.
 ///
 /// The directory is deleted when the returned [`TempDir`] is dropped, so a
 /// failed or cancelled transcription cannot leave chunk files behind.
-pub(crate) async fn extract_audio_chunks_guarded(file: &Path) -> Result<TempDir, String> {
+pub(crate) async fn extract_audio_chunks_guarded(
+    file: &Path,
+    seconds: u32,
+) -> Result<TempDir, String> {
+    if seconds == 0 {
+        return Err("Audio chunk length must be positive".into());
+    }
     log::info!("Extract audio task start: {}", file.display());
     let output_path = file.with_extension("wav");
     let output_dir = output_path
@@ -46,6 +51,7 @@ pub(crate) async fn extract_audio_chunks_guarded(file: &Path) -> Result<TempDir,
             stem: stem.to_string(),
             index: 0,
             samples_in_chunk: 0,
+            chunk_samples: TRANSCRIPTION_SAMPLE_RATE as usize * seconds as usize,
         },
     )
     .await?;
@@ -178,6 +184,7 @@ struct WavChunkSink {
     stem: String,
     index: usize,
     samples_in_chunk: usize,
+    chunk_samples: usize,
 }
 
 impl WavChunkSink {
@@ -188,7 +195,7 @@ impl WavChunkSink {
                 &self
                     .directory
                     .path()
-                    .join(format!("{}_{:03}.wav", self.stem, self.index)),
+                    .join(format!("{}_{:012}.wav", self.stem, self.index)),
             )?;
             self.index += 1;
             self.samples_in_chunk = 0;
@@ -203,14 +210,16 @@ impl AudioSink for WavChunkSink {
             if self.current.is_none() {
                 self.current = Some(WavSink::new(self.directory.path())?);
             }
-            let count = samples.len().min(CHUNK_SAMPLES - self.samples_in_chunk);
+            let count = samples
+                .len()
+                .min(self.chunk_samples - self.samples_in_chunk);
             self.current
                 .as_mut()
                 .ok_or("Missing WAV chunk writer")?
                 .write(&samples[..count])?;
             self.samples_in_chunk += count;
             samples = &samples[count..];
-            if self.samples_in_chunk == CHUNK_SAMPLES {
+            if self.samples_in_chunk == self.chunk_samples {
                 self.publish_current()?;
             }
         }
@@ -425,6 +434,7 @@ mod native_wav_tests {
 
     #[tokio::test]
     async fn native_wav_chunks_join_to_the_complete_audio_without_losing_boundary_samples() {
+        const CHUNK_SAMPLES: usize = TRANSCRIPTION_SAMPLE_RATE as usize * 30;
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.wav");
         let expected = (0..CHUNK_SAMPLES + 11)
@@ -439,7 +449,7 @@ mod native_wav_tests {
 
         let full = extract_full_audio(&source).await.unwrap();
         assert_eq!(read_wav(&full), expected);
-        let chunks = extract_audio_chunks_guarded(&source).await.unwrap();
+        let chunks = extract_audio_chunks_guarded(&source, 30).await.unwrap();
         let chunk_dir = chunks.path().to_path_buf();
         let mut files = std::fs::read_dir(&chunk_dir)
             .unwrap()

@@ -1,38 +1,27 @@
+use super::transcribe::{send_audio, TimedTranscript};
 use async_trait::async_trait;
 use reqwest::Client;
-use serde::Deserialize;
 use std::path::Path;
 use tokio::fs;
 
 use crate::{
-    progress::progress_reporter::ProgressReporterTrait,
-    subtitle_generator::{GenerateResult, SubtitleGenerator, SubtitleGeneratorType},
+    progress::progress_reporter::{ProgressReporter, ProgressReporterTrait},
+    subtitle_generator::{GenerateResult, SubtitleGeneratorType, TranscribeService},
 };
 
-#[derive(Debug, Clone)]
 pub struct WhisperOnline {
     client: Client,
     api_url: String,
     api_key: Option<String>,
     prompt: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WhisperResponse {
-    segments: Vec<WhisperSegment>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WhisperSegment {
-    start: f64,
-    end: f64,
-    text: String,
+    language: String,
 }
 
 pub async fn new(
     api_url: Option<&str>,
     api_key: Option<&str>,
     prompt: Option<&str>,
+    language: &str,
 ) -> Result<WhisperOnline, String> {
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(300)) // 5 minutes timeout
@@ -40,26 +29,25 @@ pub async fn new(
         .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
 
     let api_url = api_url.unwrap_or("https://api.openai.com/v1");
-    let api_url = api_url.to_string() + "/audio/transcriptions";
+    let api_url = format!("{}/audio/transcriptions", api_url.trim_end_matches('/'));
 
     Ok(WhisperOnline {
         client,
-        api_url: api_url.to_string(),
+        api_url,
         api_key: api_key.map(std::string::ToString::to_string),
         prompt: prompt.map(std::string::ToString::to_string),
+        language: language.into(),
     })
 }
 
 #[async_trait]
-impl SubtitleGenerator for WhisperOnline {
-    async fn generate_subtitle(
-        &self,
-        reporter: Option<&(impl ProgressReporterTrait + 'static)>,
+impl TranscribeService for WhisperOnline {
+    async fn transcribe(
+        &mut self,
+        reporter: Option<&ProgressReporter>,
         audio_path: &Path,
-        language_hint: &str,
     ) -> Result<GenerateResult, String> {
         log::info!("Generating subtitle online for {:?}", audio_path);
-        let start_time = std::time::Instant::now();
 
         // Read audio file
         if let Some(reporter) = reporter {
@@ -101,7 +89,9 @@ impl SubtitleGenerator for WhisperOnline {
             .text("response_format", "verbose_json")
             .text("temperature", "0.0");
 
-        form = form.text("language", language_hint.to_string());
+        if !self.language.is_empty() && self.language != "auto" {
+            form = form.text("language", self.language.clone());
+        }
 
         if let Some(prompt) = self.prompt.clone() {
             form = form.text("prompt", prompt);
@@ -117,125 +107,102 @@ impl SubtitleGenerator for WhisperOnline {
         if let Some(reporter) = reporter {
             reporter.update("上传音频中").await;
         }
-        let response = req_builder
-            .timeout(std::time::Duration::from_secs(3 * 60)) // 3 minutes timeout
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| format!("HTTP request failed: {e}"))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            log::error!("API request failed with status {status}: {error_text}");
-            return Err(format!(
-                "API request failed with status {status}: {error_text}"
-            ));
-        }
-
-        // Get the raw response text first for debugging
-        let response_text = response
-            .text()
-            .await
-            .map_err(|e| format!("Failed to get response text: {e}"))?;
-
-        // Try to parse as JSON
-        let whisper_response: WhisperResponse =
-            serde_json::from_str(&response_text).map_err(|e| {
-                println!("{response_text}");
-                log::error!("Failed to parse JSON response. Raw response: {response_text}");
-                format!("Failed to parse response: {e}")
-            })?;
-
-        // Generate SRT format subtitle
-        let mut subtitle = String::new();
-        for (i, segment) in whisper_response.segments.iter().enumerate() {
-            let format_time = |timestamp: f64| {
-                let hours = (timestamp / 3600.0).floor();
-                let minutes = ((timestamp - hours * 3600.0) / 60.0).floor();
-                let seconds = (timestamp - hours * 3600.0 - minutes * 60.0).floor();
-                let milliseconds = ((timestamp - hours * 3600.0 - minutes * 60.0 - seconds)
-                    * 1000.0)
-                    .floor() as u32;
-                format!("{hours:02}:{minutes:02}:{seconds:02},{milliseconds:03}")
-            };
-
-            let line = format!(
-                "{}\n{} --> {}\n{}\n\n",
-                i + 1,
-                format_time(segment.start),
-                format_time(segment.end),
-                segment.text.trim(),
-            );
-
-            subtitle.push_str(&line);
-        }
-
-        log::info!("Time taken: {} seconds", start_time.elapsed().as_secs_f64());
-
-        let subtitle_content =
-            srtparse::from_str(&subtitle).map_err(|e| format!("Failed to parse subtitle: {e}"))?;
-
-        Ok(GenerateResult {
-            generator_type: SubtitleGeneratorType::WhisperOnline,
-            subtitle_id: String::new(),
-            subtitle_content,
-        })
+        send_audio(
+            req_builder
+                .timeout(std::time::Duration::from_secs(3 * 60)) // 3 minutes timeout
+                .multipart(form),
+        )
+        .await?
+        .json::<TimedTranscript>()
+        .await
+        .map_err(|e| format!("Whisper 响应格式错误：{}", e.without_url()))?
+        .into_subtitles(SubtitleGeneratorType::WhisperOnline)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
+    use axum::{extract::Multipart, http::StatusCode, routing::post, Json, Router};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
-    // Mock reporter for testing
-    #[derive(Clone)]
-    struct MockReporter {}
-
-    #[async_trait]
-    impl ProgressReporterTrait for MockReporter {
-        async fn update(&self, message: &str) {
-            println!("Mock update: {message}");
-        }
-
-        async fn finish(&self, success: bool, message: &str) {
-            if success {
-                println!("Mock finish: {message}");
-            } else {
-                println!("Mock error: {message}");
-            }
-        }
-    }
-
-    impl MockReporter {
-        fn new() -> Self {
-            MockReporter {}
-        }
-    }
-
+    /// Exercises media preparation, provider selection, offset stitching and
+    /// fail-closed semantics without sending the recording to any cloud.
     #[tokio::test]
-    async fn test_create_whisper_online() {
-        let result = new(Some("https://api.openai.com/v1"), Some("test-key"), None).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    #[ignore = "requres api key"]
-    async fn test_generate_subtitle() {
-        let result = new(Some("https://api.openai.com/v1"), Some("sk-****"), None).await;
-        assert!(result.is_ok());
-        let result = result.unwrap();
-        let result = result
-            .generate_subtitle(
-                Some(&MockReporter::new()),
-                Path::new("tests/audio/test.wav"),
-                "auto",
+    async fn transcribes_multiple_audio_chunks_or_fails_the_job() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let router = Router::new().route(
+            "/v1/audio/transcriptions",
+            post(move |mut form: Multipart| {
+                let calls = calls.clone();
+                async move {
+                    let mut audio = false;
+                    while let Some(field) = form.next_field().await.unwrap() {
+                        match field.name().unwrap() {
+                            "file" => {
+                                assert!(field.bytes().await.unwrap().starts_with(b"RIFF"));
+                                audio = true;
+                            }
+                            "model" => assert_eq!(field.text().await.unwrap(), "whisper-1"),
+                            "response_format" => {
+                                assert_eq!(field.text().await.unwrap(), "verbose_json")
+                            }
+                            "temperature" | "prompt" => (),
+                            name => panic!("unexpected field {name}"),
+                        }
+                    }
+                    assert!(audio);
+                    if calls.fetch_add(1, Ordering::SeqCst) == 3 {
+                        return Err(StatusCode::TOO_MANY_REQUESTS);
+                    }
+                    Ok(Json(
+                        serde_json::json!({"segments":[{"start":0.1,"end":0.5,"text":"你好"}]}),
+                    ))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config: crate::config::Config =
+            toml::from_str(include_str!("../../config.example.toml")).unwrap();
+        config.openai_api_endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
+        config.openai_api_key = "fixture".into();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("speech.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..31 * 16000 {
+            writer.write_sample(0_i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let run = || {
+            crate::ffmpeg::generate_video_subtitle(
+                None,
+                &path,
+                SubtitleGeneratorType::WhisperOnline,
+                dir.path(),
+                &config,
+                None,
             )
-            .await;
-        println!("{result:?}");
-        assert!(result.is_ok());
-        let result = result.unwrap();
-        println!("{:?}", result.subtitle_content);
+        };
+        assert_eq!(
+            run().await.unwrap().to_srt(),
+            "1\n00:00:00,100 --> 00:00:00,500\n你好\n\n2\n00:00:30,100 --> 00:00:30,500\n你好\n\n"
+        );
+        assert!(run().await.unwrap_err().contains("429"));
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        server.abort();
     }
 }

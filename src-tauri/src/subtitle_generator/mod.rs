@@ -2,9 +2,12 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use crate::progress::progress_reporter::ProgressReporterTrait;
+use crate::progress::progress_reporter::ProgressReporter;
 
+mod moss;
 pub mod powerlive;
+mod tencent;
+pub mod transcribe;
 pub mod whisper_cpp;
 pub mod whisper_online;
 
@@ -17,6 +20,10 @@ pub enum SubtitleGeneratorType {
     WhisperOnline,
     #[serde(rename = "powerlive")]
     PowerLive,
+    #[serde(rename = "moss")]
+    Moss,
+    #[serde(rename = "tencent")]
+    Tencent,
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +34,10 @@ pub struct GenerateResult {
 }
 
 impl GenerateResult {
+    pub fn to_srt(&self) -> String {
+        self.subtitle_content.iter().map(item_to_srt).collect()
+    }
+
     pub fn concat(&mut self, other: &GenerateResult, offset_seconds: u64) {
         self.concat_with_offset_ms(other, offset_seconds * 1000);
     }
@@ -86,18 +97,15 @@ fn add_offset_ms(item: &srtparse::Time, offset_ms: u64) -> srtparse::Time {
     let total_ms = (((item.hours * 60 + item.minutes) * 60 + item.seconds) * 1000)
         + item.milliseconds
         + offset_ms;
-    let total_seconds = total_ms / 1000;
-    let milliseconds = total_ms % 1000;
-    let total_minutes = total_seconds / 60;
-    let seconds = total_seconds % 60;
-    let hours = total_minutes / 60;
-    let minutes = total_minutes % 60;
+    time_from_millis(total_ms)
+}
 
+fn time_from_millis(total_ms: u64) -> srtparse::Time {
     srtparse::Time {
-        hours,
-        minutes,
-        seconds,
-        milliseconds,
+        hours: total_ms / 3_600_000,
+        minutes: (total_ms / 60_000) % 60,
+        seconds: (total_ms / 1_000) % 60,
+        milliseconds: total_ms % 1_000,
     }
 }
 
@@ -135,6 +143,8 @@ impl SubtitleGeneratorType {
             Self::Whisper => "whisper",
             Self::WhisperOnline => "whisper_online",
             Self::PowerLive => "powerlive",
+            Self::Moss => "moss",
+            Self::Tencent => "tencent",
         }
     }
 
@@ -144,6 +154,8 @@ impl SubtitleGeneratorType {
             "whisper" => Some(Self::Whisper),
             "whisper_online" => Some(Self::WhisperOnline),
             "powerlive" => Some(Self::PowerLive),
+            "moss" => Some(Self::Moss),
+            "tencent" => Some(Self::Tencent),
             _ => None,
         }
     }
@@ -160,12 +172,13 @@ impl SubtitleGeneratorType {
 // async_trait generates #[must_use] on methods returning an already must-use Future.
 #[allow(clippy::double_must_use)]
 #[async_trait]
-pub trait SubtitleGenerator {
-    async fn generate_subtitle(
-        &self,
-        reporter: Option<&(impl ProgressReporterTrait + 'static)>,
+pub trait TranscribeService: Send {
+    /// Transcribe one prepared audio file to SRT cues. One service instance
+    /// handles a job, so local Whisper can retain context between VAD segments.
+    async fn transcribe(
+        &mut self,
+        reporter: Option<&ProgressReporter>,
         audio_path: &Path,
-        language_hint: &str,
     ) -> Result<GenerateResult, String>;
 }
 
@@ -219,6 +232,8 @@ mod tests {
             SubtitleGeneratorType::Whisper,
             SubtitleGeneratorType::WhisperOnline,
             SubtitleGeneratorType::PowerLive,
+            SubtitleGeneratorType::Moss,
+            SubtitleGeneratorType::Tencent,
         ] {
             assert_eq!(SubtitleGeneratorType::from_str(t.as_str()), Some(t));
         }

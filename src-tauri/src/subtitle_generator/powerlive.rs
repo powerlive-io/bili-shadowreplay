@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use crate::{
-    progress::progress_reporter::ProgressReporterTrait,
-    subtitle_generator::{GenerateResult, SubtitleGenerator, SubtitleGeneratorType},
+    progress::progress_reporter::ProgressReporter,
+    subtitle_generator::{GenerateResult, SubtitleGeneratorType, TranscribeService},
 };
 
 /// The service uses only the first hotwords it is sent.
@@ -113,6 +113,7 @@ pub struct PowerLive<'a> {
 }
 
 pub async fn new(options: PowerLiveOptions<'_>) -> Result<PowerLive<'_>, String> {
+    crate::powerlive::require_login(options.db).await?;
     let client = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(600))
@@ -136,12 +137,11 @@ pub async fn new(options: PowerLiveOptions<'_>) -> Result<PowerLive<'_>, String>
 }
 
 #[async_trait]
-impl SubtitleGenerator for PowerLive<'_> {
-    async fn generate_subtitle(
-        &self,
-        _reporter: Option<&(impl ProgressReporterTrait + 'static)>,
+impl TranscribeService for PowerLive<'_> {
+    async fn transcribe(
+        &mut self,
+        _reporter: Option<&ProgressReporter>,
         audio_path: &Path,
-        _language_hint: &str,
     ) -> Result<GenerateResult, String> {
         let audio_data = tokio::fs::read(audio_path)
             .await
@@ -425,10 +425,9 @@ mod tests {
         .unwrap();
         generator.api_base = endpoint;
         let result = generator
-            .generate_subtitle(
+            .transcribe(
                 None::<&crate::progress::progress_reporter::ProgressReporter>,
                 &audio,
-                "zh",
             )
             .await
             .unwrap();
@@ -486,10 +485,9 @@ mod tests {
         .unwrap();
         generator.api_base = endpoint;
         let result = generator
-            .generate_subtitle(
+            .transcribe(
                 None::<&crate::progress::progress_reporter::ProgressReporter>,
                 &audio,
-                "zh",
             )
             .await
             .unwrap();
