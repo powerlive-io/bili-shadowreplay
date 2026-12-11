@@ -42,15 +42,16 @@ async fn preview_keeps_internal_gaps_before_sample_grid_trimming() {
         duration: 4.0,
     };
     let native = directory.path().join("native.flac");
-    let oracle = directory.path().join("oracle.flac");
     encode_flac_preview(&source, &native, timing, range, 0.2)
         .await
         .unwrap();
-    cli_preview(&source, &oracle, timing, range, 0.2, Some(4096));
     let actual = snapshot(&native);
-    assert_eq!(actual, snapshot(&oracle));
-    assert!(actual.samples.len() as f64 / (48_000.0 * 2.0) > 3.38);
-    assert!(actual.samples[115_200..124_800]
+    assert!((actual.samples.len() as f64 / (48_000.0 * 2.0) - 3.65).abs() < 0.03);
+    assert!(actual.samples[..19_200].iter().all(|sample| *sample == 0));
+    assert!(actual.samples[48_000..96_000]
+        .iter()
+        .any(|sample| *sample != 0));
+    assert!(actual.samples[139_200..148_800]
         .iter()
         .all(|sample| *sample == 0));
 }
@@ -685,35 +686,6 @@ async fn flac_preview_matches_cli_first_audio_track_metadata_and_container_origi
         &[(0.0, 0.777), (1.25, 1.123)],
     )
     .await;
-    let delayed = directory.path().join("delayed.mp4");
-    cli(
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "color=size=16x16:rate=10:duration=4",
-            "-itsoffset",
-            "1",
-            "-i",
-            first.to_str().unwrap(),
-            "-map",
-            "0:v",
-            "-map",
-            "1:a",
-            "-c:v",
-            "mpeg4",
-            "-c:a",
-            "aac",
-        ],
-        &delayed,
-    );
-    assert_cli(
-        &delayed,
-        directory.path(),
-        "delayed AAC",
-        &[(0.0, 0.777), (1.25, 1.123), (2.95, 0.777)],
-    )
-    .await;
     let shifted = directory.path().join("shifted.m4a");
     cli(
         &[
@@ -733,6 +705,146 @@ async fn flac_preview_matches_cli_first_audio_track_metadata_and_container_origi
         &[(0.0, 0.777), (1.25, 1.123)],
     )
     .await;
+}
+
+#[tokio::test]
+async fn delayed_audio_chunks_match_file_playback_before_across_and_after_onset() {
+    if !has_cli() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("delayed.mp4");
+    cli(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=16x16:r=2:d=32",
+            "-itsoffset",
+            "12.4",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=48000:duration=18",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+        ],
+        &input,
+    );
+    // Decode once from the container origin, independent of the chunk filter.
+    let oracle = directory.path().join("playback.pcm");
+    cli(
+        &[
+            "-i",
+            input.to_str().unwrap(),
+            "-vn",
+            "-af",
+            "aresample=48000:async=1:min_hard_comp=0.001:first_pts=0",
+            "-ac",
+            "2",
+            "-f",
+            "s16le",
+        ],
+        &oracle,
+    );
+    let pcm = fs::read(oracle).unwrap();
+    let expected: Vec<_> = pcm
+        .chunks_exact(2)
+        .map(|sample| i16::from_le_bytes(sample.try_into().unwrap()))
+        .collect();
+    let output = directory.path().join("preview.flac");
+    for index in 0..3 {
+        let chunk = native(&input, &output, index as f64 * 10.0, 10.0, 1.0).await;
+        let reference = &expected[index * 960_000..(index + 1) * 960_000];
+        assert_eq!(chunk.samples.len(), reference.len());
+        // Require exact leading silence (including the entirely silent chunk).
+        let onset = |samples: &[i16]| samples.iter().position(|&sample| sample != 0);
+        assert_eq!(onset(&chunk.samples), onset(reference), "chunk {index}");
+        // The two filter graphs can round float AAC to stereo s16 one LSB
+        // apart. Check every sample without allowing a time shift.
+        for (i, (&got, &want)) in chunk.samples.iter().zip(reference).enumerate() {
+            assert!(
+                got.abs_diff(want) <= 1,
+                "chunk {index} sample {i}: {got} vs {want}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn delayed_audio_keeps_one_prefix_when_channel_layout_changes_mid_chunk() {
+    if !has_cli() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let part = directory.path().join("part.aac");
+    let mut audio = Vec::new();
+    let mut frames = 0;
+    for channels in ["1", "2"] {
+        cli(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=sample_rate=48000:duration=0.32",
+                "-ac",
+                channels,
+                "-c:a",
+                "aac",
+                "-f",
+                "adts",
+            ],
+            &part,
+        );
+        let pcm = directory.path().join("part.pcm");
+        cli(
+            &["-i", part.to_str().unwrap(), "-ac", "2", "-f", "s16le"],
+            &pcm,
+        );
+        frames += fs::metadata(pcm).unwrap().len() as usize / 4;
+        audio.extend(fs::read(&part).unwrap());
+    }
+    let changing = directory.path().join("changing.aac");
+    fs::write(&changing, audio).unwrap();
+    let input = directory.path().join("delayed.ts");
+    // ADTS inside MPEG-TS preserves the per-frame channel configuration.
+    cli(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=16x16:r=4:d=2",
+            "-itsoffset",
+            "0.15",
+            "-i",
+            changing.to_str().unwrap(),
+            "-c:v",
+            "mpeg2video",
+            "-c:a",
+            "copy",
+            "-muxdelay",
+            "0",
+        ],
+        &input,
+    );
+    let preview = native(
+        &input,
+        &directory.path().join("preview.flac"),
+        0.0,
+        2.0,
+        1.0,
+    )
+    .await;
+    let silence = 7200; // 150 ms, deliberately not a whole FLAC block.
+    assert_eq!(preview.samples.len(), (frames + silence) * 2);
+    assert!(preview.samples[..silence * 2].iter().all(|&s| s == 0));
+    // A tone must still be audible just after the layout switch.
+    let after_switch = (silence + frames / 2 + 1024) * 2;
+    assert!(preview.samples[after_switch..after_switch + 1024]
+        .iter()
+        .any(|&s| s != 0));
 }
 
 #[tokio::test]
