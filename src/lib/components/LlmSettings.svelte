@@ -28,10 +28,19 @@
   const other = [pickerOption("ollama", "本地服务"), pickerOption("custom", "OpenAI 兼容")];
   let saved = $state.raw(initial);
   let draft = $state({ ...initial });
-  let next = $derived(normalize(draft));
+  let keyInput = $state("");
+  let clearKey = $state(false);
+  let apiKey = $derived(clearKey ? "" : keyInput.trim() || undefined);
+  let sameConnection = $derived(
+    draft.provider === saved.provider && cleanEndpoint(draft.endpoint) === saved.endpoint,
+  );
+  let hasSavedKey = $derived(sameConnection && saved.api_key_configured);
+  let next = $derived({
+    ...normalize(draft),
+    api_key_configured: apiKey === undefined ? hasSavedKey : !!apiKey,
+  });
   let dirty = $derived(
-    saved.provider !== next.provider || saved.endpoint !== next.endpoint ||
-    saved.api_key !== next.api_key || saved.model !== next.model,
+    !sameConnection || apiKey !== undefined || saved.model !== next.model,
   );
   let provider = $derived(providers[draft.provider] ?? providers.custom);
   let saving = $state(false);
@@ -51,7 +60,7 @@
     return {
       provider: config.provider,
       endpoint: llmUsesEndpoint(config.provider) ? cleanEndpoint(config.endpoint) : "",
-      api_key: llmRequiresApiKey(config.provider) ? config.api_key.trim() : "",
+      api_key_configured: config.api_key_configured,
       model: config.model.trim(),
     };
   }
@@ -76,17 +85,16 @@
   function chooseProvider(provider: LlmProvider) {
     draft = provider === saved.provider
       ? { ...saved }
-      : { provider, endpoint: "", api_key: "", model: "" };
+      : { provider, endpoint: "", api_key_configured: false, model: "" };
+    keyInput = "";
+    clearKey = false;
     connectionChanged();
   }
 
   function editEndpoint(value: string) {
-    if (
-      draft.provider === "custom" && saved.provider === "custom" &&
-      cleanEndpoint(value) !== saved.endpoint && draft.api_key === saved.api_key
-    ) {
-      // Do not send a saved key to a new custom destination by accident.
-      draft.api_key = "";
+    if (cleanEndpoint(value) !== cleanEndpoint(draft.endpoint)) {
+      keyInput = "";
+      clearKey = false;
     }
     draft.endpoint = value;
     connectionChanged();
@@ -102,7 +110,7 @@
     discovering = true;
     discoveryError = "";
     try {
-      const list = await invoke<string[]>("list_llm_models", llmConnectionArgs(next));
+      const list = await invoke<string[]>("list_llm_models", llmConnectionArgs(next, apiKey));
       if (request !== discoveryId) return;
       if (list.length) models = list;
       else discoveryError = "未获取到可用模型，请直接输入模型名称。";
@@ -131,9 +139,11 @@
     clearSaveStatus();
     closeDiscovery();
     try {
-      await invoke("update_llm_config", { ...llmConnectionArgs(config), model: config.model });
+      await invoke("update_llm_config", { ...llmConnectionArgs(config, apiKey), model: config.model });
       saved = config;
       draft = { ...config };
+      keyInput = "";
+      clearKey = false;
       saveNotice = "模型配置已保存";
       window.dispatchEvent(new CustomEvent("llm-config-updated"));
     } catch (error) {
@@ -192,12 +202,20 @@
             class="ui-input mt-1.5 w-full"
             type="password"
             autocomplete="new-password"
-            bind:value={draft.api_key}
+            bind:value={keyInput}
             oninput={connectionChanged}
-            placeholder="输入 API Key"
+            disabled={clearKey}
+            required={saved.api_key_configured && !sameConnection}
+            placeholder={hasSavedKey ? "已配置，留空保留原密钥" : "未配置，请输入 API Key"}
             aria-describedby="{id}-key-help"
           />
-          <p id="{id}-key-help" class="ui-hint mt-1.5">密钥保存在运行 BSR 的机器上。</p>
+          <p id="{id}-key-help" class="ui-hint mt-1.5">密钥保存在运行 BSR 的机器上，不会回显。</p>
+          {#if hasSavedKey}
+            <label class="ui-hint mt-1.5 flex items-center gap-1.5">
+              <input type="checkbox" bind:checked={clearKey} onchange={connectionChanged} />
+              保存时清除密钥
+            </label>
+          {/if}
         </div>
       {/if}
       <div class="min-w-0" data-setting="llm-model">

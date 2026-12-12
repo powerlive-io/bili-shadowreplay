@@ -24,6 +24,7 @@ pub async fn get_config(state: state_type!()) -> Result<Config, ()> {
     let mut config = state.config.read().await.clone();
     config.storage = storage;
     config.transcribe = config.transcribe.redacted();
+    config.llm = config.llm.redacted();
     Ok(config)
 }
 
@@ -133,7 +134,7 @@ pub async fn update_mcp_server(
 
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn get_llm_config(state: state_type!()) -> Result<LlmConfig, ()> {
-    Ok(state.config.read().await.llm.clone())
+    Ok(state.config.read().await.llm.redacted())
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
@@ -141,15 +142,14 @@ pub async fn update_llm_config(
     state: state_type!(),
     provider: String,
     endpoint: Option<String>,
-    api_key: String,
+    api_key: Option<String>,
     model: String,
 ) -> Result<(), String> {
-    state.config.write().await.set_llm_config(LlmConfig {
-        provider,
-        endpoint: endpoint.unwrap_or_default(),
-        api_key: api_key.trim().to_string(),
-        model: model.trim().to_string(),
-    })
+    state
+        .config
+        .write()
+        .await
+        .set_llm_config(provider, endpoint, api_key, model)
 }
 
 #[cfg(feature = "gui")]
@@ -182,16 +182,18 @@ struct OllamaModel {
 #[cfg(feature = "gui")]
 #[tauri::command]
 pub async fn list_llm_models(
+    state: state_type!(),
     provider: String,
     endpoint: Option<String>,
-    api_key: String,
+    api_key: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let config = LlmConfig {
-        provider,
-        endpoint: endpoint.unwrap_or_default(),
-        api_key,
-        model: String::new(),
-    };
+    let config =
+        state
+            .config
+            .read()
+            .await
+            .llm
+            .with_settings(provider, endpoint, api_key, String::new())?;
     let connection = config.connection()?;
     let endpoint = connection.endpoint;
     let client = reqwest::Client::new();
