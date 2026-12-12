@@ -527,6 +527,7 @@ pub(crate) async fn create_material(
         params.ranges,
     );
 
+    let operation = crate::material::output_operation().await;
     let clip_file =
         crate::material::unused_output_path(state.config.read().await.generate_clip_name(params));
 
@@ -685,6 +686,7 @@ pub(crate) async fn create_material(
             danmu_embedded,
         })
         .await?;
+    drop(operation);
 
     let event =
         events::new_webhook_event(events::CLIP_GENERATED, events::Payload::Clip(video.clone()));

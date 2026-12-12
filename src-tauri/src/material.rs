@@ -3,10 +3,24 @@
 //! from its recording and waveform peaks.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 use ffmpeg_utils::{decode_audio_timeline, AudioDecodeOptions, AudioSink};
 use recorder::danmu::DanmuEntry;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+
+static OUTPUT_OPERATIONS: LazyLock<Arc<RwLock<()>>> = LazyLock::new(|| Arc::new(RwLock::new(())));
+
+/// Acquire before reading the configured output path and keep through the last
+/// write. A directory switch must not snapshot a partially published material.
+pub(crate) async fn output_operation() -> Arc<OwnedRwLockReadGuard<()>> {
+    Arc::new(OUTPUT_OPERATIONS.clone().read_owned().await)
+}
+
+pub(crate) async fn output_change() -> OwnedRwLockWriteGuard<()> {
+    OUTPUT_OPERATIONS.clone().write_owned().await
+}
 
 /// Waveform resolution of [`Peaks`].
 pub const PEAKS_PER_SECOND: u32 = 50;
@@ -43,10 +57,22 @@ pub fn peaks_path(video: &Path) -> PathBuf {
 
 /// Sidecar files to remove together with the material, including legacy Opus samples.
 pub fn sidecar_paths(video: &Path) -> Vec<PathBuf> {
-    ["srt", "wav", "mp3", "opus", "danmu.json", "peaks.json"]
-        .iter()
-        .map(|extension| video.with_extension(extension))
-        .collect()
+    vec![
+        video.with_extension("srt"),
+        video.with_extension("wav"),
+        video.with_extension("mp3"),
+        video.with_extension("opus"),
+        danmu_path(video),
+        peaks_path(video),
+    ]
+}
+
+/// Preserve conventional covers and legacy ASS exports on relocation. Deletion
+/// uses the recorded cover path and must not assume ownership of these files.
+pub fn migration_sidecar_paths(video: &Path) -> impl Iterator<Item = PathBuf> {
+    sidecar_paths(video)
+        .into_iter()
+        .chain([video.with_extension("jpg"), video.with_extension("ass")])
 }
 
 /// Save danmaku with `ts` in milliseconds from the start of the material.

@@ -1,27 +1,14 @@
 //! A saved web draft owns a durable copy, not a path into the HTTP session.
-use std::{
-    path::Path,
-    path::PathBuf,
-    sync::{Arc, LazyLock},
-};
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+use std::{path::Path, path::PathBuf, sync::Arc};
+use tokio::sync::OwnedRwLockReadGuard;
 
+#[cfg(test)]
+use crate::material::output_change;
+pub(super) use crate::material::output_operation as source_operation;
 use crate::{database::upload::UploadRow, database::Database, temp_storage::TempStorage};
 
 fn source_root(output: &Path) -> PathBuf {
     output.join("uploads").join("sources")
-}
-
-// Source publication/deletion and output relocation must share one boundary:
-// a draft cannot publish an old-root path after a directory switch's snapshot.
-static SOURCE_OPERATIONS: LazyLock<Arc<RwLock<()>>> = LazyLock::new(|| Arc::new(RwLock::new(())));
-
-pub(super) async fn source_operation() -> Arc<OwnedRwLockReadGuard<()>> {
-    Arc::new(SOURCE_OPERATIONS.clone().read_owned().await)
-}
-
-pub(crate) async fn output_change() -> OwnedRwLockWriteGuard<()> {
-    SOURCE_OPERATIONS.clone().write_owned().await
 }
 
 fn copy_source(file: &Path, root: &Path) -> std::io::Result<(tempfile::TempDir, PathBuf)> {

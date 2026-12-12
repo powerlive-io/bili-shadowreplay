@@ -178,6 +178,7 @@ pub async fn delete_audio_file(state: state_type!(), id: i64) -> Result<(), Stri
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn get_audio_peaks(state: state_type!(), id: i64) -> Result<Peaks, String> {
     let audio = state.db.get_audio_file(id).await?;
+    let _operation = crate::material::output_operation().await;
     crate::material::peaks(&output_dir(&state).await.join(&audio.file)).await
 }
 

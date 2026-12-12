@@ -795,7 +795,7 @@ pub async fn set_output_path(state: state_type!(), output_path: String) -> Resul
 }
 
 async fn set_output_path_inner(state: State, output_path: String) -> Result<(), String> {
-    let _sources = crate::handlers::upload::source::output_change().await;
+    let _change = crate::material::output_change().await;
     // Read the old path and release the lock immediately: holding the write
     // lock across the migration would block every config reader for its whole
     // duration.
@@ -827,11 +827,11 @@ async fn set_output_path_inner(state: State, output_path: String) -> Result<(), 
         new_output_path_obj,
     )
     .await?;
-    // Only migrate clips and their sidecars, so pre-existing user files in the
-    // old directory stay where they are.
-    let plan =
-        crate::handlers::migrate::plan_output_migration(old_output_path_obj, new_output_path_obj);
-    let moved = match crate::handlers::migrate::run_plan(&plan, new_output_path_obj) {
+    // Leave unrelated files in place, including those inside the gallery.
+    let migration =
+        crate::handlers::migrate::plan_output_migration(old_output_path_obj, new_output_path_obj)
+            .and_then(|plan| crate::handlers::migrate::run_plan(&plan, new_output_path_obj));
+    let moved = match migration {
         Ok(moved) => moved,
         Err(e) => {
             log::error!("Output migration failed: {e}");
