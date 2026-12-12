@@ -49,6 +49,7 @@ pub struct RecorderInfo {
     pub live_id: String,
     pub recording: bool,
     pub enabled: bool,
+    /// Room preference for status queries, archive mode for RecordStart/RecordEnd.
     #[serde(default)]
     pub audio_only: bool,
     /// Backend captured for RecordStart after resolving this recording attempt.
@@ -133,16 +134,27 @@ pub struct UserInfo {
 
 pub struct RecordingMode {
     preference: tokio::sync::watch::Sender<bool>,
-    // All reconnect attempts for an archive observe the same watch version.
-    archive: std::sync::Mutex<tokio::sync::watch::Receiver<bool>>,
+    archive: std::sync::Mutex<ArchiveMode>,
+}
+
+/// A watch receiver tracks changes, but borrowing it always reads the latest
+/// preference. Pin the value too, including across reconnects to this archive.
+#[derive(Clone)]
+pub(crate) struct ArchiveMode {
+    audio_only: bool,
+    changes: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Default for RecordingMode {
     fn default() -> Self {
-        let (preference, archive) = tokio::sync::watch::channel(false);
+        let (preference, changes) = tokio::sync::watch::channel(false);
         Self {
             preference,
-            archive: archive.into(),
+            archive: ArchiveMode {
+                audio_only: false,
+                changes,
+            }
+            .into(),
         }
     }
 }
@@ -159,19 +171,22 @@ impl RecordingMode {
     }
 
     fn begin_archive(&self) {
-        *self.archive.lock().unwrap() = self.preference.subscribe();
+        let mut archive = self.archive.lock().unwrap();
+        let audio_only = *archive.changes.borrow_and_update();
+        archive.audio_only = audio_only;
     }
 
     fn audio_only(&self) -> bool {
         *self.preference.borrow()
     }
 
-    fn archive_watch(&self) -> tokio::sync::watch::Receiver<bool> {
+    fn archive_mode(&self) -> ArchiveMode {
         self.archive.lock().unwrap().clone()
     }
 
     fn needs_restart(&self) -> bool {
-        self.archive.lock().unwrap().has_changed().unwrap_or(false)
+        let archive = self.archive.lock().unwrap();
+        archive.changes.has_changed().unwrap_or(false)
     }
 }
 
