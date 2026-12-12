@@ -40,16 +40,32 @@
     {configured ? "已配置。要更换凭据，请重新填写并保存。" : "未配置。请填写已开通语音转写服务的凭据。"}
     密钥保存在运行 BSR 的机器上，不会回显。
   </p>
-  <fieldset disabled={saving} class="mt-2 flex flex-wrap items-end gap-2">
-    {#if provider === "tencent"}
-      <label class="ui-label">AppID<input class="ui-input mt-1 block" required pattern="[0-9]+" inputmode="numeric" bind:value={appId} /></label>
-      <label class="ui-label">SecretID<input class="ui-input mt-1 block" required spellcheck={false} bind:value={secretId} /></label>
-    {/if}
-    <label class="ui-label">
-      {provider === "moss" ? "API Key" : "SecretKey"}
-      <input class="ui-input mt-1 block" required type="password" autocomplete="new-password" bind:value={key} />
-    </label>
-    <button type="submit" class="ui-btn" disabled={!ready || saving}>{saving ? "保存中…" : "保存凭据"}</button>
+  <fieldset disabled={saving} class="mt-3 min-w-0 max-w-[45rem]">
+    <div class="credentials grid gap-3">
+      {#if provider === "tencent"}
+        <label class="ui-label min-w-0">AppID<input class="ui-input mt-1.5 block w-full" required pattern="[0-9]+" inputmode="numeric" bind:value={appId} /></label>
+        <label class="ui-label min-w-0">SecretID<input class="ui-input mt-1.5 block w-full" required spellcheck={false} bind:value={secretId} /></label>
+      {/if}
+      <label class="ui-label min-w-0">
+        {provider === "moss" ? "API Key" : "SecretKey"}
+        <input class="ui-input mt-1.5 block w-full" required type="password" autocomplete="new-password" bind:value={key} />
+      </label>
+    </div>
+    <div class="mt-3 flex flex-wrap items-center gap-2">
+      {#if error}<p class="min-w-0 break-words text-xs text-danger-fg" role="alert">{error}</p>{/if}
+      <button type="submit" class="ui-btn ui-btn-primary ml-auto" disabled={!ready || saving}>{saving ? "保存中…" : "保存凭据"}</button>
+    </div>
   </fieldset>
-  {#if error}<p class="ui-hint mt-1 text-danger-fg" role="alert">{error}</p>{/if}
 </form>
+
+<style>
+  fieldset {
+    container-type: inline-size;
+  }
+
+  @container (min-width: 32rem) {
+    .credentials {
+      grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+    }
+  }
+</style>

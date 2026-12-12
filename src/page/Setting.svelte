@@ -31,7 +31,10 @@
     type ThemePreference,
   } from "../lib/stores/theme";
 
-  let { active = true }: { active?: boolean } = $props();
+  let { active = true, currentSection = $bindable("powerlive") }: {
+    active?: boolean;
+    currentSection?: SettingsSectionId;
+  } = $props();
   let showStorageSettings = $state(false);
 
   const themeOptions: { value: ThemePreference; label: string }[] = [
@@ -43,6 +46,43 @@
   const themeIcons = { system: Monitor, light: Sun, dark: Moon };
 
   let scroller: HTMLElement | null = $state(null);
+  const sectionInset = 20;
+  let revealedTop: number | null = null;
+  let scrollTimer: ReturnType<typeof setTimeout>;
+
+  function headings() {
+    return Array.from(scroller.querySelectorAll<HTMLElement>("[data-settings-section]"));
+  }
+
+  function updateLocation() {
+    if (!active || !scroller?.clientHeight) return;
+    const { scrollTop, scrollHeight, clientHeight } = scroller;
+    // An option may be centred, or several final headings may share the
+    // same clamped scroll position. Keep the explicit selection until we move.
+    if (revealedTop !== null && Math.abs(scrollTop - revealedTop) <= 1) return;
+    revealedTop = null;
+    const top = scroller.getBoundingClientRect().top + sectionInset + 1;
+    const atEnd = scrollTop > 0 && scrollTop + clientHeight >= scrollHeight - 1;
+    const heading = headings().reverse().find(h => atEnd || h.getBoundingClientRect().top <= top);
+    currentSection = (heading?.dataset.settingsSection as SettingsSectionId) ?? "powerlive";
+  }
+
+  function scheduleLocation() {
+    // Don't scroll the sidebar through every intermediate item during a smooth jump.
+    clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(updateLocation, 90);
+  }
+
+  $effect(() => {
+    if (!active || !scroller || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(scheduleLocation);
+    observer.observe(scroller);
+    observer.observe(scroller.firstElementChild);
+    return () => {
+      observer.disconnect();
+      clearTimeout(scrollTimer);
+    };
+  });
 
   export function getSectionIds() {
     return visibleSettingsSections(TAURI_ENV, !configError && setting_model !== null);
@@ -60,7 +100,12 @@
       scroller.getBoundingClientRect().top +
       scroller.scrollTop;
     // Align section headings with the page padding. Centre individual options.
-    const offset = isSection ? 20 : Math.max(72, (scroller.clientHeight - target.offsetHeight) / 2);
+    const offset = isSection ? sectionInset : Math.max(72, (scroller.clientHeight - target.offsetHeight) / 2);
+    const heading = headings().reverse().find(h =>
+      h === target || (h.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING),
+    );
+    if (heading) currentSection = heading.dataset.settingsSection as SettingsSectionId;
+    revealedTop = Math.max(0, Math.min(top - offset, scroller.scrollHeight - scroller.clientHeight));
     const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
     scroller.scrollTo({ top: top - offset, behavior: reduceMotion ? "auto" : "smooth" });
     if (reduceMotion) return;
@@ -434,7 +479,7 @@
 
 <PageTitlebar title="设置" />
 
-<div bind:this={scroller} class="flex-1 overflow-auto custom-scrollbar-light bg-canvas">
+<div bind:this={scroller} onscroll={scheduleLocation} class="settings-scroll flex-1 overflow-auto custom-scrollbar-light bg-canvas">
   <div>
     <div class="p-5 space-y-5">
       <!-- Settings Sections -->
@@ -518,7 +563,7 @@
                 {#if intervalError}<p role="alert" class="mt-1 text-xs text-danger-fg">{intervalError}</p>{/if}
               </div>
               <div class="px-4 py-3" data-setting="webhook">
-                <div class="flex items-center justify-between gap-6">
+                <div class="setting-field">
                   <div>
                     <h3 class="ui-label">
                       Webhook URL
@@ -534,7 +579,7 @@
                   <div class="flex items-center space-x-2">
                     <input
                       type="text"
-                      class="ui-input w-96"
+                      class="ui-input w-full"
                       bind:value={setting_model.webhook_url}
                       onchange={update_webhook_url}
                       placeholder="https://example.com/webhook"
@@ -1008,7 +1053,7 @@
                 <!-- OpenAI API Settings -->
                 {#if setting_model.subtitle_generator_type === "whisper_online"}
                   <div class="px-4 py-3" data-setting="whisper-endpoint">
-                    <div class="flex items-center justify-between gap-6">
+                    <div class="setting-field">
                       <div>
                         <h3 class="ui-label">
                           OpenAI API 端点
@@ -1020,7 +1065,7 @@
                       <div class="flex items-center space-x-2">
                         <input
                           type="text"
-                          class="ui-input w-96"
+                          class="ui-input w-full"
                           bind:value={setting_model.openai_api_endpoint}
                           onchange={async () => {
                             await invoke("update_openai_api_endpoint", {
@@ -1034,7 +1079,7 @@
                     </div>
                   </div>
                   <div class="px-4 py-3" data-setting="whisper-api-key">
-                    <div class="flex items-center justify-between gap-6">
+                    <div class="setting-field">
                       <div>
                         <h3 class="ui-label">
                           OpenAI API 密钥
@@ -1046,7 +1091,7 @@
                       <div class="flex items-center space-x-2">
                         <input
                           type="password"
-                          class="ui-input w-96"
+                          class="ui-input w-full"
                           bind:value={setting_model.openai_api_key}
                           onchange={async () => {
                             await invoke("update_openai_api_key", {
@@ -1060,7 +1105,7 @@
                   </div>
                 {/if}
                   <div class="px-4 py-3" data-setting="whisper-prompt">
-                    <div class="flex items-center justify-between gap-6">
+                    <div class="setting-field">
                       <div>
                         <h3 class="ui-label">
                           Whisper 提示词
@@ -1072,7 +1117,7 @@
                       <div class="flex items-center space-x-2">
                         <input
                           type="text"
-                          class="ui-input w-96"
+                          class="ui-input w-full"
                           bind:value={setting_model.whisper_prompt}
                           onchange={async () => {
                             await invoke("update_whisper_prompt", {
@@ -1085,7 +1130,7 @@
                   </div>
                 <!-- Whisper Language -->
                 <div class="px-4 py-3" data-setting="whisper-language">
-                  <div class="flex items-center justify-between gap-6">
+                  <div class="setting-field">
                     <div>
                       <h3 class="ui-label">
                         Whisper 语言
@@ -1097,7 +1142,7 @@
                     <div class="flex items-center space-x-2">
                       <input
                         type="text"
-                        class="ui-input w-96"
+                        class="ui-input w-full"
                         bind:value={setting_model.whisper_language}
                         onchange={async () => {
                           await invoke("update_whisper_language", {
@@ -1117,12 +1162,12 @@
             {@render sectionHeading("clip-naming")}
             <div class="ui-card divide-y divide-line">
               <div class="px-4 py-3" data-setting="clip-name-format">
-                <div class="flex items-center justify-between gap-6">
+                <div class="setting-field">
                   <div>
                     <h3 class="ui-label">
                       文件名格式
                     </h3>
-                    <div class="mt-0.5 flex items-center space-x-2">
+                    <div class="relative mt-0.5 flex items-center space-x-2">
                       <p class="ui-hint">
                         可用标签：{"{title}"}
                         {"{platform}"}
@@ -1135,7 +1180,7 @@
                         {"{note}"}
                       </p>
                       <div
-                        class="relative"
+                        class="shrink-0"
                         role="presentation"
                         use:clickOutside={() => (show_clip_name_help = false)}
                         onmouseenter={() => (show_clip_name_help = true)}
@@ -1151,7 +1196,7 @@
                         </button>
                         {#if show_clip_name_help}
                           <div
-                            class="ui-menu absolute left-0 top-6 z-20 w-96 p-3 text-[11px] text-fg-secondary"
+                            class="ui-menu absolute right-0 top-full z-20 w-96 max-w-full p-3 text-[11px] text-fg-secondary"
                           >
                             <div class="space-y-1">
                               <div>{"{title}"}: 直播标题</div>
@@ -1172,7 +1217,7 @@
                   <div class="flex items-center space-x-2">
                     <input
                       type="text"
-                      class="ui-input w-96"
+                      class="ui-input w-full"
                       bind:value={setting_model.clip_name_format}
                       onchange={async () => {
                         await invoke("update_clip_name_format", {
@@ -1364,6 +1409,25 @@
 {/if}
 
 <style>
+  .settings-scroll {
+    position: relative;
+    container-type: inline-size;
+  }
+
+  .setting-field {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: center;
+    gap: 8px;
+  }
+
+  @container (min-width: 44rem) {
+    .setting-field {
+      grid-template-columns: minmax(0, 1fr) 24rem;
+      gap: 24px;
+    }
+  }
+
   /* Option rows sit flush in rounded cards; round their highlight to match. */
   .divide-y > [data-setting]:first-child {
     border-top-left-radius: inherit;

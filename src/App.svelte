@@ -24,7 +24,7 @@
   import type { PageTitlebarContent } from "./lib/page-titlebar";
   import CommandPalette from "./lib/components/CommandPalette.svelte";
   import { pages } from "./lib/pages";
-  import type { SettingsTarget } from "./lib/settings-sections";
+  import type { SettingsSectionId, SettingsTarget } from "./lib/settings-sections";
   import { registerCommands } from "./lib/stores/commands";
   import { openTaskCenter } from "./lib/stores/tasks";
   import { uploadRequest } from "./lib/uploads";
@@ -46,6 +46,7 @@
 
   let settingPage: ReturnType<typeof Setting> | undefined = $state();
   let settingsExpanded = $state(false);
+  let currentSection = $state<SettingsSectionId>("powerlive");
 
   function navigate(page: string) {
     active = page;
@@ -198,6 +199,7 @@
     activeUrl={active}
     collapsed={sidebarCollapsed}
     {settingsExpanded}
+    {currentSection}
     settingsSectionIds={settingPage?.getSectionIds() ?? []}
     onActiveChange={navigate}
     onToggleCollapsed={toggleSidebar}
@@ -253,7 +255,7 @@
         <Account />
       </PageView>
       <PageView visible={active == "设置"} bind:titlebar={titlebars["设置"]}>
-        <Setting bind:this={settingPage} active={active === "设置"} />
+        <Setting bind:this={settingPage} bind:currentSection active={active === "设置"} />
       </PageView>
       <PageView visible={active == "关于"} bind:titlebar={titlebars["关于"]}>
         <About />

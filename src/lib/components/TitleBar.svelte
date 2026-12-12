@@ -124,6 +124,7 @@
   }
 
   .titlebar.auto {
+    container-type: inline-size;
     border-color: rgb(var(--c-line));
     background: rgb(var(--c-chrome));
     color: rgb(var(--c-fg));
@@ -152,6 +153,17 @@
     font-weight: 600;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* Main-window page names take priority over the optional description.
+     Preview titles can be arbitrary filenames and must still shrink. */
+  .auto .titlebar-main {
+    overflow: hidden;
+  }
+
+  .auto .titlebar-title {
+    flex-shrink: 0;
+    max-width: 100%;
   }
 
   .titlebar-actions {

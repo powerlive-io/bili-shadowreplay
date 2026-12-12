@@ -1,9 +1,8 @@
 <script lang="ts" generics="T extends string">
   import type { Snippet } from "svelte";
 
-  // The right-hand panel of preview windows. Place it as the last child of a
-  // `position: relative` row; below 1100px it overlays the content instead.
-  // The window's title bar holds the button that toggles `collapsed`.
+  // Dock beside the preview. The host decides when to collapse the panel
+  // and whether the timeline should span the full window.
 
   interface Props {
     title: string;
@@ -12,8 +11,6 @@
     collapsed: boolean;
     /** Let the active tab manage its own scrolling, e.g. a virtual list. */
     fillContent?: boolean;
-    /** Keep the panel beside the content at every width instead of overlaying it. */
-    docked?: boolean;
     /** Shown at the left of the bottom bar. */
     summary?: { label: string; value: string } | null;
     /** Buttons at the right of the bottom bar. */
@@ -27,14 +24,13 @@
     activeTab = $bindable(),
     collapsed,
     fillContent = false,
-    docked = false,
     summary = null,
     actions,
     children,
   }: Props = $props();
 </script>
 
-<div class="inspector-shell" class:collapsed class:docked>
+<div class="inspector-shell" class:collapsed>
   {#if !collapsed}
     <aside class="inspector" aria-label={title}>
       <div class="inspector-heading">
@@ -89,33 +85,15 @@
 
 <style>
   .inspector-shell {
-    position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
+    position: relative;
     z-index: 510;
     width: 340px;
     flex: 0 0 auto;
-    overflow: visible;
-    box-shadow: -12px 0 32px rgb(0 0 0 / 28%);
     transition: width 200ms ease;
   }
 
   .inspector-shell.collapsed {
     width: 0;
-    box-shadow: none;
-  }
-
-  @media (min-width: 1100px) {
-    .inspector-shell {
-      position: relative;
-      box-shadow: none;
-    }
-  }
-
-  .inspector-shell.docked {
-    position: relative;
-    box-shadow: none;
   }
 
   .inspector {

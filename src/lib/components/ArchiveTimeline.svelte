@@ -300,7 +300,7 @@
       >
         <MessageCircle size={15} />
       </button>
-      <div class="screenshot-control" data-screenshot-control>
+      <div class="screenshot-control" data-preview-shortcuts>
         <button
           type="button"
           class="control-icon"
@@ -414,13 +414,13 @@
       </div>
     </div>
     <div class="timeline-actions">
-      <button type="button" onclick={onAddRange}>
+      <button type="button" title="新建选区" aria-label="新建选区" onclick={onAddRange}>
         <Plus size={14} />
-        新建选区
+        <span>新建选区</span>
       </button>
-      <button type="button" onclick={onAddMarker}>
+      <button type="button" title="添加标记" aria-label="添加标记" onclick={onAddMarker}>
         <Diamond size={12} />
-        添加标记
+        <span>添加标记</span>
       </button>
       <div class="settings-control" bind:this={settings_control}>
         <button
@@ -638,9 +638,12 @@
 
 <style>
   .timeline-panel {
+    --timeline-height: 168px;
     display: flex;
-    height: 168px;
-    flex: 0 0 168px;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    height: var(--timeline-height);
+    flex: 0 0 auto;
     flex-direction: column;
     gap: 8px;
     border-top: 1px solid #2b3340;
@@ -660,7 +663,7 @@
     display: grid;
     min-height: 38px;
     flex: 0 0 38px;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr);
     align-items: center;
     gap: 12px;
   }
@@ -676,6 +679,7 @@
 
   .control-icon {
     display: inline-flex;
+    flex-shrink: 0;
     width: 30px;
     height: 30px;
     align-items: center;
@@ -753,10 +757,16 @@
     align-items: center;
   }
 
+  /* Popovers can extend above the full-width timeline into the docked inspector. */
+  .screenshot-menu,
+  .volume-popover,
+  .settings-menu {
+    z-index: 520;
+  }
+
   .screenshot-menu {
     --menu-gap: 10px;
     position: absolute;
-    z-index: 20;
     bottom: calc(100% + var(--menu-gap));
     left: 50%;
     transform: translateX(-50%);
@@ -798,7 +808,6 @@
     position: absolute;
     bottom: 28px;
     left: 50%;
-    z-index: 20;
     display: flex;
     width: 42px;
     height: 142px;
@@ -886,6 +895,7 @@
 
   .danmu-sender {
     display: flex;
+    min-width: 0;
     height: 30px;
     align-items: center;
     gap: 5px;
@@ -898,6 +908,7 @@
 
   .danmu-sender input {
     width: 150px;
+    min-width: 0;
     height: 28px;
     border: 0;
     outline: 0;
@@ -925,10 +936,6 @@
     flex: 0 0 auto;
     gap: 8px;
     justify-self: end;
-  }
-
-  .timeline-actions > button {
-    height: 30px;
   }
 
   .timeline-actions > button {
@@ -968,7 +975,6 @@
     position: absolute;
     bottom: 38px;
     right: 0;
-    z-index: 20;
     display: flex;
     width: min(280px, calc(100vw - 32px));
     max-height: calc(100vh - 260px);
@@ -1292,10 +1298,47 @@
     content: "";
   }
 
+  @media (max-width: 700px) {
+    .timeline-actions > button {
+      width: 30px;
+      justify-content: center;
+      padding: 0;
+    }
+
+    .timeline-actions > button span {
+      display: none;
+    }
+  }
+
+  @media (max-width: 580px) {
+    .timeline-panel {
+      height: calc(var(--timeline-height) + 38px);
+    }
+
+    .timeline-header {
+      grid-template-columns: 1fr auto;
+      flex-basis: auto;
+      gap: 8px;
+    }
+
+    .timeline-actions {
+      grid-column: 2;
+    }
+
+    .timeline-controls {
+      grid-column: 1 / -1;
+      grid-row: 2;
+    }
+
+    .timeline-controls:has(.danmu-sender) .screenshot-menu {
+      left: 0;
+      transform: none;
+    }
+  }
+
   @media (max-height: 680px) {
     .timeline-panel {
-      height: 138px;
-      flex-basis: 138px;
+      --timeline-height: 138px;
     }
 
     .heat-row {

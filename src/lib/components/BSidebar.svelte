@@ -23,6 +23,7 @@
     activeUrl: string;
     collapsed: boolean;
     settingsExpanded: boolean;
+    currentSection: SettingsSectionId;
     settingsSectionIds: SettingsSectionId[];
     onActiveChange: (label: string) => void;
     onToggleCollapsed: () => void;
@@ -34,6 +35,7 @@
     activeUrl,
     collapsed,
     settingsExpanded,
+    currentSection,
     settingsSectionIds,
     onActiveChange,
     onToggleCollapsed,
@@ -42,6 +44,14 @@
   }: Props = $props();
 
   const settingsListId = $props.id();
+  let nav: HTMLElement;
+  let activeSection = $derived(activeUrl === "设置" && settingsExpanded && !collapsed ? currentSection : null);
+
+  $effect(() => {
+    // Keep a palette jump visible even when the navigation itself scrolls.
+    const selector = activeSection ? `[data-section="${activeSection}"]` : `[aria-current="page"]`;
+    nav.querySelector(selector)?.scrollIntoView?.({ block: "nearest" });
+  });
 
   // On macOS the toggle sits right after the traffic lights. The rail is too
   // narrow for that, so while collapsed the window title bar shows it instead.
@@ -70,7 +80,7 @@
   </div>
   <!-- The divider starts below the title row, so the traffic lights never sit on it. -->
   <div class="flex min-h-0 flex-1 flex-col border-r border-line px-2 pb-3 pt-1">
-    <nav class="sidebar-scrollbar min-h-0 flex-1 space-y-0.5 overflow-y-auto" aria-label="主导航">
+    <nav bind:this={nav} class="sidebar-scrollbar min-h-0 flex-1 space-y-0.5 overflow-y-auto" aria-label="主导航">
       {#each pages as page (page.label)}
         <SidebarItem
           label={page.label}
@@ -112,8 +122,10 @@
               <li>
                 <button
                   type="button"
+                  data-section={id}
+                  aria-current={activeSection === id ? "location" : undefined}
                   onclick={() => onSelectSettingSection(id)}
-                  class="flex h-7 w-full items-center rounded-[6px] px-3 text-left text-[12px] text-fg-secondary hover:bg-control-hover hover:text-fg focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+                  class="flex h-7 w-full items-center rounded-[6px] px-3 text-left text-[12px] hover:bg-control-hover focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent {activeSection === id ? 'font-medium text-accent-fg' : 'text-fg-secondary hover:text-fg'}"
                 >
                   {settingsSections[id].title}
                 </button>

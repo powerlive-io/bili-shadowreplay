@@ -33,13 +33,21 @@ async function fixture(t, { desktop = false, save, pick } = {}) {
   });
   const write = t.mock.fn();
   const invoke = t.mock.fn();
-  const { saveRecordingScreenshot } = await loadLibModule("recording-screenshot", [], {
+  const { saveRecordingScreenshot, screenshotLabel } = await loadLibModule("recording-screenshot", [], {
     "./time-format": timeFormat, "./web-endpoint": { TAURI_ENV: desktop },
     "./invoker": { invoke },
     "@tauri-apps/plugin-dialog": { save }, "@tauri-apps/plugin-fs": { writeFile: write },
   });
-  return { video, canvas, link, write, invoke, run: quick => saveRecordingScreenshot(video, "17", "a/b:c", quick) };
+  return { video, canvas, link, write, invoke, screenshotLabel, run: quick => saveRecordingScreenshot(video, "17", "a/b:c", quick) };
 }
+
+test("gallery labels keep the frame time and duplicate number, or the user's own name", async t => {
+  const { screenshotLabel } = await fixture(t);
+  assert.equal(screenshotLabel(name), "1:02.345");
+  assert.equal(screenshotLabel("录播截图_17_123456_2-03-45.678_2.png"), "2:03:45.678 (2)");
+  assert.equal(screenshotLabel("我的封面_1-02.345.png"), "我的封面_1-02.345.png");
+  assert.equal(screenshotLabel("录播截图_新封面.png"), "录播截图_新封面.png");
+});
 
 test("desktop writes the click-time, full-size frame to the path chosen by the user", async t => {
   const path = "/chosen folder/我的封面.png";
