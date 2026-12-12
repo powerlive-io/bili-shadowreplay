@@ -49,7 +49,6 @@ pub(super) async fn receive(
         publisher: None,
         recording: None,
         live_started: false,
-        record_started: false,
         headers: CodecHeaders::default(),
         wait_for_keyframe: false,
     };
@@ -68,6 +67,7 @@ pub(super) async fn receive(
 }
 
 struct Recording {
+    audio_only: bool,
     writer: Option<TcpStream>,
     worker: Option<JoinHandle<Result<(), RecorderError>>>,
     enabled: Arc<AtomicBool>,
@@ -94,7 +94,6 @@ struct Connection {
     publisher: Option<OwnedMutexGuard<()>>,
     recording: Option<Recording>,
     live_started: bool,
-    record_started: bool,
     headers: CodecHeaders,
     wait_for_keyframe: bool,
 }
@@ -280,14 +279,13 @@ impl Connection {
             self.live_started = true;
         }
         recorder.is_recording.store(true, Ordering::Release);
-        let mut info = recorder.info().await;
+        let mut info = recorder.info_with_audio_only(audio_only).await;
         info.storage_id = storage.identity().map(str::to_owned);
         recorder
             .event_channel
             .send(RecorderEvent::RecordStart { recorder: info })
             .await
             .map_err(protocol_error)?;
-        self.record_started = true;
         let enabled = Arc::new(AtomicBool::new(true));
         let trace = crate::startup::RecordingTrace::new("rtmp", &recorder.room_id, &live_id);
         let flv = FlvRecorder::new(
@@ -303,6 +301,7 @@ impl Connection {
         .with_audio_only(audio_only)
         .with_trace(trace);
         self.recording = Some(Recording {
+            audio_only,
             writer: None,
             enabled,
             worker: Some(tokio::spawn(async move {
@@ -402,17 +401,16 @@ impl Connection {
             // before emitting RecordEnd/LiveEnd or accepting another publisher.
             recording.wait_for_worker().await;
         }
-        self.recording = None;
         let recorder = &self.recorder;
         recorder.is_recording.store(false, Ordering::Release);
-        if self.record_started {
+        if let Some(recording) = &self.recording {
             let _ = recorder
                 .event_channel
                 .send(RecorderEvent::RecordEnd {
-                    recorder: recorder.info().await,
+                    recorder: recorder.info_with_audio_only(recording.audio_only).await,
                 })
                 .await;
-            self.record_started = false;
+            self.recording = None;
         }
     }
 

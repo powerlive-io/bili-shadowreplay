@@ -540,10 +540,9 @@ impl HlsRecorder {
         self
     }
 
-    pub(crate) fn with_mode(mut self, mode: tokio::sync::watch::Receiver<bool>) -> Self {
-        let audio_only = *mode.borrow();
-        self.control.mode = Some(mode);
-        self.with_audio_only(audio_only)
+    pub(crate) fn with_mode(mut self, mode: crate::ArchiveMode) -> Self {
+        self.control.mode = Some(mode.changes);
+        self.with_audio_only(mode.audio_only)
     }
 
     pub(crate) async fn start_with_policy(
