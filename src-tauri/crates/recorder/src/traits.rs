@@ -108,7 +108,14 @@ pub trait RecorderTrait: RecorderBasicTrait {
     async fn work_dir(&self, live_id: &str) -> CachePath {
         CachePath::new(self.cache_dir(), self.platform(), &self.room_id(), live_id)
     }
+
     async fn info(&self) -> RecorderInfo {
+        self.info_with_audio_only(self.recording_mode().audio_only())
+            .await
+    }
+
+    /// Recording lifecycle events supply the mode selected for the archive.
+    async fn info_with_audio_only(&self, audio_only: bool) -> RecorderInfo {
         let room_info = self.room_info().read().await.clone();
         let user_info = self.user_info().read().await.clone();
         let is_recording = self.is_recording().load(atomic::Ordering::Relaxed);
@@ -117,7 +124,7 @@ pub trait RecorderTrait: RecorderBasicTrait {
             live_id: self.live_id().read().await.clone(),
             recording: is_recording,
             enabled: self.enabled().load(atomic::Ordering::Relaxed),
-            audio_only: self.recording_mode().audio_only(),
+            audio_only,
             storage_id: self.storage().identity().map(str::to_owned),
             room_info: RoomInfo {
                 platform: self.platform().as_str().to_string(),

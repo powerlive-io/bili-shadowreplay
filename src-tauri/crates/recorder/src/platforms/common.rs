@@ -493,8 +493,8 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
         *self.live_id().write().await = live_id.to_string();
         self.is_recording().store(true, Ordering::Relaxed);
 
-        // Send record start event
-        let mut info = self.info().await;
+        let mode = self.recording_mode().archive_mode();
+        let mut info = self.info_with_audio_only(mode.audio_only).await;
         info.storage_id = storage.identity().map(str::to_owned);
         let _ = trace
             .stage(
@@ -527,7 +527,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                         ),
                     )
                     .await?
-                    .with_mode(self.recording_mode().archive_watch());
+                    .with_mode(mode);
 
                 trace
                     .stage("media_pull", hls_recorder.start_with_policy(startup))
@@ -549,7 +549,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                     live_id.to_string(),
                 )
                 .with_trace(trace.clone())
-                .with_mode(self.recording_mode().archive_watch());
+                .with_mode(mode);
                 if let Some(timeout) = read_timeout {
                     flv_recorder = flv_recorder.with_read_timeout(timeout);
                 }
@@ -762,7 +762,8 @@ pub(super) async fn record_and_finalize(
     let ended = if recorder.live_id().read().await.is_empty() {
         None
     } else {
-        Some(recorder.info().await)
+        let mode = recorder.recording_mode().archive_mode();
+        Some(recorder.info_with_audio_only(mode.audio_only).await)
     };
     recorder.reset_recording().await;
     if let Some(mut recorder_info) = ended {
@@ -884,10 +885,12 @@ mod tests {
         assert_eq!(recorder.next_live_id().await, first);
         recorder.recording_mode.set_preference(false);
         assert!(recorder.recording_mode.needs_restart());
+        assert!(!recorder.info().await.audio_only);
+        assert!(recorder.recording_mode.archive_mode().audio_only);
         recorder.should_continue.store(true, Ordering::Relaxed);
         assert_ne!(recorder.next_live_id().await, first);
         assert!(!recorder.recording_mode.needs_restart());
-        assert!(!recorder.recording_mode.audio_only());
+        assert!(!recorder.recording_mode.archive_mode().audio_only);
     }
 
     #[tokio::test]
@@ -1077,6 +1080,7 @@ mod tests {
                         }
                         RecorderEvent::RecordEnd { recorder: ended } => {
                             assert_eq!(ended.live_id, id);
+                            assert_eq!(ended.audio_only, audio_only);
                             if index < 2 {
                                 let storage = recorder.recording_storage(&id).await.unwrap();
                                 assert!(String::from_utf8(
