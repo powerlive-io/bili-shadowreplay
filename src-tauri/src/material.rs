@@ -43,10 +43,22 @@ pub fn peaks_path(video: &Path) -> PathBuf {
 
 /// Sidecar files to remove together with the material, including legacy Opus samples.
 pub fn sidecar_paths(video: &Path) -> Vec<PathBuf> {
-    ["srt", "wav", "mp3", "opus", "danmu.json", "peaks.json"]
-        .iter()
-        .map(|extension| video.with_extension(extension))
-        .collect()
+    vec![
+        video.with_extension("srt"),
+        video.with_extension("wav"),
+        video.with_extension("mp3"),
+        video.with_extension("opus"),
+        danmu_path(video),
+        peaks_path(video),
+    ]
+}
+
+/// Preserve conventional covers and legacy ASS exports on relocation. Deletion
+/// uses the recorded cover path and must not assume ownership of these files.
+pub fn migration_sidecar_paths(video: &Path) -> impl Iterator<Item = PathBuf> {
+    sidecar_paths(video)
+        .into_iter()
+        .chain([video.with_extension("jpg"), video.with_extension("ass")])
 }
 
 /// Save danmaku with `ts` in milliseconds from the start of the material.

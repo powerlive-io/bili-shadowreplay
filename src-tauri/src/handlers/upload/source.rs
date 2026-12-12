@@ -12,11 +12,11 @@ fn source_root(output: &Path) -> PathBuf {
     output.join("uploads").join("sources")
 }
 
-// Source publication/deletion and output relocation must share one boundary:
-// a draft cannot publish an old-root path after a directory switch's snapshot.
+// Drafts and screenshots must not publish files under the old output root
+// after a directory switch has taken its snapshot.
 static SOURCE_OPERATIONS: LazyLock<Arc<RwLock<()>>> = LazyLock::new(|| Arc::new(RwLock::new(())));
 
-pub(super) async fn source_operation() -> Arc<OwnedRwLockReadGuard<()>> {
+pub(in crate::handlers) async fn source_operation() -> Arc<OwnedRwLockReadGuard<()>> {
     Arc::new(SOURCE_OPERATIONS.clone().read_owned().await)
 }
 

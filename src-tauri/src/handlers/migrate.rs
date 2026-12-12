@@ -8,17 +8,18 @@
 #[cfg(test)]
 use recorder::platforms::PlatformType;
 use std::collections::HashSet;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-/// Extensions of files that sit next to a clip and share its file stem.
-/// Mirrors the cleanup list in `handlers::video::delete_video`.
-const CLIP_SIDECAR_EXTENSIONS: [&str; 6] = ["jpg", "srt", "wav", "mp3", "opus", "ass"];
+use super::screenshot;
 
 /// What a migration walk found in the source directory.
 #[derive(Debug, Default)]
 pub struct MigrationPlan {
     /// Entries BSR owns. Each is migrated as a unit (a file, or a whole folder).
     pub entries: Vec<PathBuf>,
+    /// Gallery images merge individually, never as a whole directory.
+    screenshots: Vec<PathBuf>,
     /// Entries left behind because they are not BSR's.
     pub skipped: Vec<PathBuf>,
 }
@@ -69,60 +70,67 @@ pub fn plan_cache_migration(src_root: &Path, dst_root: &Path) -> MigrationPlan {
     plan
 }
 
-/// Plan an output (clip) directory migration.
-///
-/// The output directory is flat: clips are `.mp4` files, each optionally
-/// accompanied by sidecars sharing its stem (cover, subtitles, audio samples,
-/// danmaku ass). `filelist_*.txt` files are FFmpeg scratch files and are never
-/// migrated. Sidecars without a matching clip are left behind.
-pub fn plan_output_migration(src_root: &Path, dst_root: &Path) -> MigrationPlan {
+/// Only clips claim sidecars. The screenshot gallery is independent of clips
+/// and is the only subdirectory scanned here.
+pub fn plan_output_migration(src_root: &Path, dst_root: &Path) -> io::Result<MigrationPlan> {
     let mut plan = MigrationPlan::default();
-
-    let Ok(entries) = std::fs::read_dir(src_root) else {
-        return plan;
+    let entries = match std::fs::read_dir(src_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(plan),
+        Err(e) => return Err(e),
     };
+    // An alias for the same root must not rename every screenshot as a collision.
+    if dst_root.is_dir() && src_root.canonicalize()? == dst_root.canonicalize()? {
+        return Ok(plan);
+    }
 
-    let mut files = vec![];
-    for entry in entries.flatten() {
+    let mut sidecars = HashSet::new();
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let entry = entry?;
         let path = entry.path();
         if path == dst_root {
             continue;
         }
-        if path.is_dir() {
+        let kind = entry.file_type()?;
+        if kind.is_dir() && entry.file_name() == screenshot::SCREENSHOTS {
+            for image in std::fs::read_dir(path)? {
+                let image = image?;
+                if image
+                    .file_name()
+                    .to_str()
+                    .is_some_and(screenshot::gallery_name)
+                    && image.file_type()?.is_file()
+                {
+                    plan.screenshots.push(image.path());
+                } else {
+                    plan.skipped.push(image.path());
+                }
+            }
+        } else if !kind.is_file() {
             plan.skipped.push(path);
+        } else if has_extension(&path, "mp4") {
+            sidecars.extend(crate::material::migration_sidecar_paths(&path));
+            plan.entries.push(path);
         } else {
-            files.push(path);
+            candidates.push(path);
         }
     }
 
-    // Clip stems drive the walk: `foo.mp4` claims `foo.jpg`, `foo.srt`, ...
-    // `foo.tmp.mp4` yields stem `foo.tmp`, so leftover temp clips migrate on
-    // their own rather than being mistaken for a sidecar.
-    let clip_stems: HashSet<String> = files
-        .iter()
-        .filter(|path| has_extension(path, "mp4"))
-        .filter_map(|path| file_stem(path))
-        .collect();
-
-    for path in files {
-        if has_extension(&path, "mp4") {
-            plan.entries.push(path);
-            continue;
-        }
-
-        let is_sidecar = CLIP_SIDECAR_EXTENSIONS
-            .iter()
-            .any(|ext| has_extension(&path, ext))
-            && file_stem(&path).is_some_and(|stem| clip_stems.contains(&stem));
-
-        if is_sidecar {
+    // Compare complete names (including compound suffixes like .danmu.json)
+    // while preserving case-insensitive extension matching for legacy files.
+    for path in candidates {
+        if path
+            .extension()
+            .is_some_and(|ext| sidecars.contains(&path.with_extension(ext.to_ascii_lowercase())))
+        {
             plan.entries.push(path);
         } else {
             plan.skipped.push(path);
         }
     }
 
-    plan
+    Ok(plan)
 }
 
 /// Case-insensitive extension check, so `.MP4` counts too.
@@ -132,44 +140,29 @@ fn has_extension(path: &Path, expected: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
 }
 
-fn file_stem(path: &Path) -> Option<String> {
-    path.file_stem()
-        .and_then(|stem| stem.to_str())
-        .map(str::to_string)
-}
-
-/// Move one entry into `dst_root`, keeping its file name.
+/// Move one entry to an exact path, including when restoring a renamed image.
 ///
 /// Tries `rename` first so a same-filesystem directory change costs nothing,
 /// and falls back to copy + delete when the two paths live on different
 /// filesystems. An existing destination is never overwritten.
-pub fn migrate_entry(entry: &Path, dst_root: &Path) -> std::io::Result<MigrateOutcome> {
-    let Some(file_name) = entry.file_name() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "entry has no file name",
-        ));
-    };
-    let target = dst_root.join(file_name);
-
-    if target.exists() {
-        log::warn!(
-            "Skip migrating {}: {} already exists",
-            entry.display(),
-            target.display()
-        );
-        return Ok(MigrateOutcome::SkippedExists);
+fn migrate_entry(entry: &Path, target: &Path) -> io::Result<MigrateOutcome> {
+    // A dangling symlink also occupies the name.
+    match std::fs::symlink_metadata(target) {
+        Ok(_) => return Ok(MigrateOutcome::SkippedExists),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
 
+    let dst_root = target.parent().expect("planned target parent");
     std::fs::create_dir_all(dst_root)?;
 
-    if std::fs::rename(entry, &target).is_ok() {
+    if std::fs::rename(entry, target).is_ok() {
         return Ok(MigrateOutcome::Renamed);
     }
 
     // rename fails across filesystems (EXDEV); fall back to a real copy.
     if entry.is_dir() {
-        crate::handlers::utils::copy_dir_all(entry, &target)?;
+        crate::handlers::utils::copy_dir_all(entry, target)?;
         std::fs::remove_dir_all(entry)?;
     } else {
         // A failed cross-device copy must not leave a partial destination that
@@ -178,7 +171,7 @@ pub fn migrate_entry(entry: &Path, dst_root: &Path) -> std::io::Result<MigrateOu
         std::fs::copy(entry, temporary.path())?;
         temporary.as_file().sync_all()?;
         temporary
-            .persist_noclobber(&target)
+            .persist_noclobber(target)
             .map_err(|error| error.error)?;
         std::fs::remove_file(entry)?;
     }
@@ -193,6 +186,38 @@ pub struct PendingMigration {
 }
 
 impl PendingMigration {
+    fn apply(&mut self, plan: &MigrationPlan, dst_root: &Path) -> io::Result<()> {
+        for entry in &plan.entries {
+            let target = dst_root.join(entry.file_name().expect("planned file name"));
+            if migrate_entry(entry, &target)? == MigrateOutcome::SkippedExists {
+                log::warn!(
+                    "Skipping {}: {} already exists",
+                    entry.display(),
+                    target.display()
+                );
+            } else {
+                self.moved.push((entry.clone(), target));
+            }
+        }
+
+        if !plan.screenshots.is_empty() {
+            let gallery = screenshot::ensure_gallery(dst_root)?;
+            for image in &plan.screenshots {
+                let name = image
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .expect("validated gallery name");
+                for target in screenshot::image_paths(&gallery, name) {
+                    if migrate_entry(image, &target)? != MigrateOutcome::SkippedExists {
+                        self.moved.push((image.clone(), target));
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn commit(mut self) -> usize {
         let count = self.moved.len();
         self.moved.clear();
@@ -206,7 +231,7 @@ impl PendingMigration {
     fn restore(&mut self) -> std::io::Result<()> {
         let mut errors = Vec::new();
         for (original, current) in std::mem::take(&mut self.moved).into_iter().rev() {
-            let result = migrate_entry(&current, original.parent().expect("planned file parent"));
+            let result = migrate_entry(&current, &original);
             match result {
                 Ok(MigrateOutcome::Renamed | MigrateOutcome::Copied) => {}
                 Ok(MigrateOutcome::SkippedExists) => errors.push(format!(
@@ -257,21 +282,11 @@ pub fn run_plan(plan: &MigrationPlan, dst_root: &Path) -> std::io::Result<Pendin
     }
 
     let mut pending = PendingMigration { moved: Vec::new() };
-    for entry in &plan.entries {
-        match migrate_entry(entry, dst_root) {
-            Ok(MigrateOutcome::SkippedExists) => {}
-            Ok(_) => pending.moved.push((
-                entry.clone(),
-                dst_root.join(entry.file_name().expect("planned file name")),
-            )),
-            Err(e) => {
-                log::error!("Failed to migrate {}: {e}", entry.display());
-                if let Err(rollback) = pending.rollback() {
-                    return Err(std::io::Error::other(format!("{e}; {rollback}")));
-                }
-                return Err(e);
-            }
+    if let Err(e) = pending.apply(plan, dst_root) {
+        if let Err(rollback) = pending.rollback() {
+            return Err(io::Error::other(format!("{e}; {rollback}")));
         }
+        return Err(e);
     }
 
     Ok(pending)
@@ -369,7 +384,7 @@ mod tests {
         src.file("旅行vlog.mp4");
         src.file("旅行vlog.jpg");
 
-        let plan = plan_output_migration(&src.0, &dst.0);
+        let plan = plan_output_migration(&src.0, &dst.0).unwrap();
 
         assert_eq!(
             names(&plan.entries),
@@ -386,6 +401,138 @@ mod tests {
     }
 
     #[test]
+    fn output_moves_compound_sidecars_only_for_their_exact_clip() {
+        let src = TempDir::new("compound_src");
+        let dst = TempDir::new("compound_dst");
+        let video = src.file("直播.01.MP4");
+        for path in crate::material::sidecar_paths(&video) {
+            std::fs::write(path, b"sidecar").unwrap();
+        }
+        src.file("直播.01.JPG");
+        let unrelated = [
+            src.file("直播.01.json"),
+            src.file("直播.danmu.json"),
+            src.file("直播.02.peaks.json"),
+        ];
+
+        let plan = plan_output_migration(&src.0, &dst.0).unwrap();
+        run_plan(&plan, &dst.0).unwrap().commit();
+        assert!(dst.0.join("直播.01.MP4").is_file());
+        assert!(dst.0.join("直播.01.JPG").is_file());
+        for name in ["直播.01.danmu.json", "直播.01.peaks.json"] {
+            assert_eq!(std::fs::read(dst.0.join(name)).unwrap(), b"sidecar");
+            assert!(!src.0.join(name).exists());
+        }
+        assert!(unrelated.iter().all(|file| file.is_file()));
+    }
+
+    #[cfg(feature = "headless")]
+    #[tokio::test]
+    async fn switching_output_keeps_danmaku_and_quick_saves_readable() {
+        let root = TempDir::new("switch");
+        let state = crate::state::test_state(&root.0).await;
+        root.file("output/live.mp4");
+        std::fs::write(
+            root.0.join("output/live.danmu.json"),
+            r#"[{"ts":123,"type":"danmu","content":"hello"}]"#,
+        )
+        .unwrap();
+        let name = "录播截图_17_0-00.000.png";
+        screenshot::save_recording_screenshot(
+            state.clone(),
+            name.into(),
+            "data:image/png;base64,iVBORw0KGgo=".into(),
+        )
+        .await
+        .unwrap();
+
+        let next = root.0.join("next");
+        crate::handlers::config::set_output_path(
+            state.clone(),
+            next.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap();
+        let danmus = crate::material::load_danmus(&next.join("live.mp4")).await;
+        assert_eq!(danmus[0].content, "hello");
+        assert_eq!(
+            screenshot::list_recording_screenshots(state).await.unwrap(),
+            [name]
+        );
+        assert!(!root.0.join("output/screenshots").join(name).exists());
+    }
+
+    #[test]
+    fn gallery_merges_visible_png_files_and_rolls_back_to_original_names() {
+        let src = TempDir::new("gallery_src");
+        let dst = TempDir::new("gallery_dst");
+        let image = src.file("screenshots/frame.01.png");
+        let renamed = src.file("screenshots/改名.PNG");
+        let unrelated = [
+            src.file("screenshots/.hidden.png"),
+            src.file("screenshots/notes.txt"),
+            src.file("screenshots/subdir.png/nested.png"),
+            src.file("other/frame.png"),
+            src.file("frame.png"),
+        ];
+        let existing = dst.file("screenshots/frame.01.png");
+        std::fs::write(&existing, b"keep").unwrap();
+        let second = dst.file("screenshots/frame.01_2.png");
+        let third = dst.0.join("screenshots/frame.01_3.png");
+        let plan = plan_output_migration(&src.0, &dst.0).unwrap();
+        let pending = run_plan(&plan, &dst.0).unwrap();
+        assert!(!image.exists() && !renamed.exists());
+        assert_eq!(std::fs::read(&third).unwrap(), b"x");
+        assert!(dst.0.join("screenshots/改名.PNG").is_file());
+        pending.rollback().unwrap();
+        assert!(image.is_file() && renamed.is_file());
+        assert!(!third.exists() && !dst.0.join("screenshots/改名.PNG").exists());
+
+        assert_eq!(run_plan(&plan, &dst.0).unwrap().commit(), 2);
+        assert_eq!(std::fs::read(existing).unwrap(), b"keep");
+        assert!(second.is_file() && third.is_file());
+        assert!(unrelated.iter().all(|file| file.is_file()));
+    }
+
+    #[test]
+    fn unusable_gallery_rolls_back_clips_and_sidecars() {
+        let src = TempDir::new("blocked_src");
+        let dst = TempDir::new("blocked_dst");
+        let clip = src.file("clip.mp4");
+        let danmu = src.file("clip.danmu.json");
+        let image = src.file("screenshots/frame.png");
+        let blocked = dst.file("screenshots");
+
+        let plan = plan_output_migration(&src.0, &dst.0).unwrap();
+        assert!(run_plan(&plan, &dst.0).is_err());
+        assert!(clip.is_file() && danmu.is_file() && image.is_file());
+        assert!(blocked.is_file());
+        assert!(!dst.0.join("clip.mp4").exists());
+        assert!(!dst.0.join("clip.danmu.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gallery_does_not_follow_links() {
+        use std::os::unix::fs::symlink;
+        let src = TempDir::new("links_src");
+        let dst = TempDir::new("links_dst");
+        let outside = src.file("outside/private.png");
+        let image = src.file("screenshots/frame.png");
+        symlink(&outside, src.0.join("screenshots/link.png")).unwrap();
+        symlink(outside.parent().unwrap(), dst.0.join("screenshots")).unwrap();
+        let plan = plan_output_migration(&src.0, &dst.0).unwrap();
+        assert_eq!(plan.screenshots, std::slice::from_ref(&image));
+        assert!(run_plan(&plan, &dst.0).is_err());
+        assert!(image.is_file() && outside.is_file());
+        assert!(!src.0.join("outside/frame.png").exists());
+        assert!(plan_output_migration(&dst.0, &src.0)
+            .unwrap()
+            .screenshots
+            .is_empty());
+    }
+
+    #[test]
     fn output_plan_leaves_scratch_orphans_and_dirs() {
         let src = TempDir::new("out_misc");
         let dst = TempDir::new("out_misc_dst");
@@ -396,7 +543,7 @@ mod tests {
         src.file("readme.txt");
         src.dir("素材");
 
-        let plan = plan_output_migration(&src.0, &dst.0);
+        let plan = plan_output_migration(&src.0, &dst.0).unwrap();
 
         assert_eq!(names(&plan.entries), vec!["clip.mp4"]);
         assert_eq!(
@@ -420,7 +567,7 @@ mod tests {
         src.file("clip.0.mp4");
         src.file("clip.ass");
 
-        let plan = plan_output_migration(&src.0, &dst.0);
+        let plan = plan_output_migration(&src.0, &dst.0).unwrap();
 
         assert_eq!(
             names(&plan.entries),
@@ -438,7 +585,7 @@ mod tests {
         src.file("existing.mp4");
         let target = dst.file("existing.mp4");
         std::fs::write(&target, b"unrelated target").unwrap();
-        let plan = plan_output_migration(&src.0, &dst.0);
+        let plan = plan_output_migration(&src.0, &dst.0).unwrap();
         let pending = run_plan(&plan, &dst.0).unwrap();
         assert!(!src.0.join("clip.mp4").exists());
         pending.rollback().unwrap();
@@ -455,7 +602,7 @@ mod tests {
         let dst = TempDir::new("move_dst");
 
         let clip = src.file("clip.mp4");
-        let outcome = migrate_entry(&clip, &dst.0).unwrap();
+        let outcome = migrate_entry(&clip, &dst.0.join("clip.mp4")).unwrap();
 
         assert_eq!(outcome, MigrateOutcome::Renamed);
         assert!(!clip.exists());
@@ -464,7 +611,7 @@ mod tests {
         // A second clip with the same name must not clobber the destination.
         let again = src.file("clip.mp4");
         std::fs::write(&again, b"different").unwrap();
-        let outcome = migrate_entry(&again, &dst.0).unwrap();
+        let outcome = migrate_entry(&again, &dst.0.join("clip.mp4")).unwrap();
 
         assert_eq!(outcome, MigrateOutcome::SkippedExists);
         assert!(again.exists(), "source must survive a skipped migration");

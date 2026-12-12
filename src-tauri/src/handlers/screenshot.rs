@@ -7,7 +7,22 @@ use crate::{handlers::utils::decode_data_url, state::State, state_type};
 #[cfg(feature = "gui")]
 use tauri::State as TauriState;
 
-const SCREENSHOTS: &str = "screenshots";
+pub(super) const SCREENSHOTS: &str = "screenshots";
+
+pub(super) fn ensure_gallery(output: &Path) -> std::io::Result<PathBuf> {
+    let dir = output.join(SCREENSHOTS);
+    std::fs::create_dir_all(&dir)?;
+    if !std::fs::symlink_metadata(&dir)?.is_dir() {
+        return Err(std::io::Error::other("screenshots 不是普通目录"));
+    }
+    Ok(dir)
+}
+
+/// Quick saves and gallery merges keep both images when names collide.
+pub(super) fn image_paths<'a>(dir: &'a Path, name: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+    let (stem, ext) = name.rsplit_once('.').expect("validated PNG name");
+    std::iter::once(dir.join(name)).chain((2..).map(move |n| dir.join(format!("{stem}_{n}.{ext}"))))
+}
 
 // Room ids and timecodes label the screenshot, but never select its directory.
 fn store_png(output: &Path, name: &str, image: &str) -> Result<(), String> {
@@ -27,32 +42,19 @@ fn store_png(output: &Path, name: &str, image: &str) -> Result<(), String> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("截图不是 PNG 图片".into());
     }
-    let dir = output.join(SCREENSHOTS);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    if !std::fs::symlink_metadata(&dir)
-        .map_err(|e| e.to_string())?
-        .is_dir()
-    {
-        return Err("screenshots 不是普通目录".into());
-    }
+    let dir = ensure_gallery(output).map_err(|e| e.to_string())?;
     let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
     file.write_all(&bytes).map_err(|e| e.to_string())?;
-    let mut n = 1;
-    loop {
-        let path = if n == 1 {
-            dir.join(name)
-        } else {
-            dir.join(format!("{stem}_{n}.png"))
-        };
+    for path in image_paths(&dir, name) {
         match file.persist_noclobber(&path) {
             Ok(_) => return Ok(()),
             Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 file = e.file;
-                n += 1;
             }
             Err(e) => return Err(e.error.to_string()),
         }
     }
+    Err("截图文件名冲突".into())
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
@@ -65,15 +67,21 @@ pub async fn save_recording_screenshot(
     if state.readonly {
         return Err("只读模式下无法写入素材目录".into());
     }
+    // Hold the directory-switch guard through the write, even if the caller
+    // cancels while the blocking task is still saving the image.
+    let operation = super::upload::source::source_operation().await;
     let output = state.config.read().await.output.clone();
-    tokio::task::spawn_blocking(move || store_png(Path::new(&output), &name, &image))
-        .await
-        .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        store_png(Path::new(&output), &name, &image)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // A screenshot can be renamed in the material directory. Accept plain PNG
 // filenames, not paths, and never follow links when listing or deleting.
-fn gallery_name(name: &str) -> bool {
+pub(super) fn gallery_name(name: &str) -> bool {
     !name.starts_with('.')
         && !name.contains(['/', '\\', ':'])
         && !name.chars().any(char::is_control)
@@ -153,6 +161,7 @@ pub async fn delete_recording_screenshot(state: state_type!(), name: String) -> 
     if state.readonly {
         return Err("只读模式下无法删除截图".into());
     }
+    let _operation = super::upload::source::source_operation().await;
     remove_image(&gallery_dir(&state).await, &name).await
 }
 
