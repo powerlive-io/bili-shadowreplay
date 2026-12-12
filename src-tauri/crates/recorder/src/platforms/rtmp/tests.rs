@@ -352,6 +352,7 @@ async fn switching_mode_splits_the_recording_without_reconnecting_the_publisher(
                     }
                     RecorderEvent::RecordEnd { recorder } => {
                         assert_eq!(recorder.live_id, started.live_id);
+                        assert_eq!(recorder.audio_only, started.audio_only);
                         break;
                     }
                     event => panic!("unexpected event before end: {event:?}"),

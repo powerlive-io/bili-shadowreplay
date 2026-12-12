@@ -63,10 +63,9 @@ impl FlvRecorder {
         self
     }
 
-    pub(crate) fn with_mode(mut self, mode: tokio::sync::watch::Receiver<bool>) -> Self {
-        self.audio_only = *mode.borrow();
-        self.control.mode = Some(mode);
-        self
+    pub(crate) fn with_mode(mut self, mode: crate::ArchiveMode) -> Self {
+        self.control.mode = Some(mode.changes);
+        self.with_audio_only(mode.audio_only)
     }
 
     pub(crate) fn with_trace(mut self, trace: RecordingTrace) -> Self {
