@@ -533,7 +533,7 @@ export type LlmProvider = "glm" | "kimi" | "deepseek" | "openrouter" | "openai" 
 export interface LlmConfig {
   provider: LlmProvider;
   endpoint: string;
-  api_key: string;
+  api_key_configured: boolean;
   model: string;
 }
 

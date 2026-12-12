@@ -9,17 +9,17 @@ export function llmRequiresApiKey(provider: LlmProvider): boolean {
 }
 
 export function llmMissingApiKey(config: LlmConfig): boolean {
-  return llmRequiresApiKey(config.provider) && !config.api_key.trim();
+  return llmRequiresApiKey(config.provider) && !config.api_key_configured;
 }
 
 export function llmConnectionReady(config: LlmConfig): boolean {
   return !llmMissingApiKey(config) && (config.provider !== "custom" || !!config.endpoint.trim());
 }
 
-export function llmConnectionArgs(config: LlmConfig) {
+export function llmConnectionArgs(config: LlmConfig, apiKey?: string) {
   return {
     provider: config.provider,
     ...(llmUsesEndpoint(config.provider) ? { endpoint: config.endpoint } : {}),
-    apiKey: llmRequiresApiKey(config.provider) ? config.api_key : "",
+    ...(llmRequiresApiKey(config.provider) && apiKey !== undefined ? { apiKey } : {}),
   };
 }

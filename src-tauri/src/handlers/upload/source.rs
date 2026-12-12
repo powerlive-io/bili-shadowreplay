@@ -565,12 +565,14 @@ mod tests {
         // Only the model is stubbed. Frame extraction, layout, save and re-render use production code.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        state.config.write().await.llm = crate::config::LlmConfig {
-            provider: "openai".into(),
-            endpoint: format!("http://{address}/v1"),
-            api_key: "fixture".into(),
-            model: "fixture".into(),
-        };
+        state.config.write().await.llm = crate::config::LlmConfig::default()
+            .with_settings(
+                "openai".into(),
+                Some(format!("http://{address}/v1")),
+                Some("fixture".into()),
+                "fixture".into(),
+            )
+            .unwrap();
         let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(|axum::Json(request):axum::Json<Value>| async move {
             assert!(request.to_string().contains("data:image/jpeg;base64,"));
             axum::Json(json!({"id":"test","object":"chat.completion","created":1,"model":"fixture",

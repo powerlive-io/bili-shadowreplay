@@ -45,7 +45,7 @@ before(async () => {
 const settle = () => new Promise(resolve => setImmediate(resolve));
 async function page(t, {
   endpoint, desktop = false, offline = false, mainWindow = false,
-  llm = { provider: "openai", endpoint: "", api_key: "", model: "" },
+  llm = { provider: "openai", endpoint: "", api_key_configured: false, model: "" },
   listModels = () => [],
   powerLiveStatus = () => ({ logged_in: false, pending: false }),
 } = {}) {
@@ -91,7 +91,10 @@ async function page(t, {
       font_size: args.fontSize, opacity: args.opacity, display_area: args.displayArea,
     };
     if (name === "update_llm_config") config.llm = {
-      provider: args.provider, endpoint: args.endpoint ?? "", api_key: args.apiKey, model: args.model,
+      provider: args.provider, endpoint: args.endpoint ?? "", model: args.model,
+      api_key_configured: args.apiKey === undefined
+        ? args.provider === config.llm.provider && config.llm.api_key_configured
+        : !!args.apiKey,
     };
     if (name === "list_llm_models") return listModels(args);
     if (name === "get_powerlive_status") return powerLiveStatus();
@@ -344,7 +347,7 @@ test("the model field reflects a quick switch from the assistant without saving 
 });
 
 test("cloud providers have local logos and save without an endpoint or another provider's credentials", async t => {
-  const original = { provider: "custom", endpoint: "https://proxy.test/v1", api_key: "old-key", model: "old-model" };
+  const original = { provider: "custom", endpoint: "https://proxy.test/v1", api_key_configured: true, model: "old-model" };
   const { w, commands, config, row } = await page(t, { endpoint: "http://localhost:4321", llm: original });
   const providers = row("llm-provider");
   assert.equal(row("llm-endpoint").querySelector("input").value, original.endpoint);
@@ -369,24 +372,53 @@ test("cloud providers have local logos and save without an endpoint or another p
     assert.deepEqual(commands.at(-1), ["update_llm_config", {
       provider: id, apiKey: `${id}-key`, model: `${id}-model`,
     }]);
+    assert.equal(key.value, "");
+    assert.match(key.placeholder, /已配置/);
     assert.match(row("llm").querySelector('[role="status"]').textContent, /已保存/);
   }
 });
 
-test("custom and Ollama keep editable addresses; changing a custom destination clears its saved key", async t => {
+test("model edits omit the stored key; replacement and removal are explicit", async t => {
   const { w, commands, row } = await page(t, {
     endpoint: "http://localhost:4321",
-    llm: { provider: "custom", endpoint: "https://proxy.test/v1", api_key: "original-key", model: "a-model" },
+    llm: { provider: "kimi", endpoint: "", api_key_configured: true, model: "old" },
+  });
+  const key = row("llm-api-key").querySelector("input[type=password]");
+  const save = async () => {
+    await settle();
+    row("llm").querySelector("button[type=submit]").click();
+    await settle();
+    assert.equal(key.value, "");
+    return commands.at(-1);
+  };
+  assert.equal(key.value, "");
+  assert.match(key.placeholder, /已配置/);
+  editInput(w, row("llm-model").querySelector("input"), "new");
+  assert.deepEqual(await save(), ["update_llm_config", { provider: "kimi", model: "new" }]);
+  editInput(w, key, " replacement ");
+  assert.deepEqual(await save(), ["update_llm_config", { provider: "kimi", model: "new", apiKey: "replacement" }]);
+  row("llm-api-key").querySelector("input[type=checkbox]").click();
+  assert.deepEqual(await save(), ["update_llm_config", { provider: "kimi", model: "new", apiKey: "" }]);
+  assert.doesNotMatch(key.placeholder, /已配置/);
+});
+
+test("custom and Ollama keep editable addresses; changing a custom destination prevents key reuse", async t => {
+  const { w, commands, row } = await page(t, {
+    endpoint: "http://localhost:4321",
+    llm: { provider: "custom", endpoint: "https://proxy.test/v1", api_key_configured: true, model: "a-model" },
   });
   const endpoint = () => row("llm-endpoint").querySelector("input");
   const key = () => row("llm-api-key").querySelector("input");
+  editInput(w, key(), "replacement");
   editInput(w, endpoint(), "https://new.test/v1/");
   await settle();
   assert.equal(key().value, "");
+  assert.doesNotMatch(key().placeholder, /已配置/);
   row("llm").querySelector("button[type=button]").click(); // Revert.
   await settle();
   assert.equal(endpoint().value, "https://proxy.test/v1");
-  assert.equal(key().value, "original-key");
+  assert.equal(key().value, "");
+  assert.match(key().placeholder, /已配置/);
   assert.equal(commands.some(([name]) => name === "update_llm_config"), false);
 
   row("llm-provider").querySelector('input[value="ollama"]').click();
@@ -399,7 +431,7 @@ test("custom and Ollama keep editable addresses; changing a custom destination c
   row("llm").querySelector("button[type=submit]").click();
   await settle();
   assert.deepEqual(commands.at(-1), ["update_llm_config", {
-    provider: "ollama", endpoint: "", apiKey: "", model: "qwen3",
+    provider: "ollama", endpoint: "", model: "qwen3",
   }]);
 });
 
@@ -407,7 +439,7 @@ test("desktop discovery works with preset endpoints and discards results from a 
   let resolveOpenAi;
   const { w, commands, row } = await page(t, {
     desktop: true,
-    llm: { provider: "openai", endpoint: "", api_key: "test-openai-key", model: "" },
+    llm: { provider: "openai", endpoint: "", api_key_configured: true, model: "" },
     listModels: ({ provider }) => provider === "openai"
       ? new Promise(resolve => { resolveOpenAi = resolve; })
       : ["deepseek-flash"],
@@ -415,7 +447,7 @@ test("desktop discovery works with preset endpoints and discards results from a 
   const discover = row("llm-model").querySelector("button");
   discover.click();
   await settle();
-  assert.deepEqual(commands.at(-1), ["list_llm_models", { provider: "openai", apiKey: "test-openai-key" }]);
+  assert.deepEqual(commands.at(-1), ["list_llm_models", { provider: "openai" }]);
   row("llm-provider").querySelector('input[value="deepseek"]').click();
   await settle();
   assert.equal(discover.disabled, true);
