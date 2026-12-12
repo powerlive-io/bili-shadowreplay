@@ -1254,13 +1254,16 @@ ${mediaPlaylistUrl}`;
     // Recording preview shortcuts; leave keyboard input to the focused control.
     document.addEventListener("keydown", async (e) => {
       const target = e.target as HTMLInputElement;
+      // Closing help returns focus to its trigger. Keep native button keys
+      // (including Space, Enter and Tab) but allow seeking and screenshots.
+      const previewKey = e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key.toLowerCase() === "s";
       if (
         e.defaultPrevented || shortcutsBlocked || target.isContentEditable ||
         target.tagName.toLowerCase() === "input" ||
         target.tagName.toLowerCase() === "textarea" ||
         target.tagName.toLowerCase() === "select" ||
         target.closest('dialog, [role="dialog"]') ||
-        (target.closest("button") && !(e.key.toLowerCase() === "s" && target.closest("[data-screenshot-control]")))
+        (target.closest("button") && !(previewKey && target.closest("[data-preview-shortcuts]")))
       ) {
         return;
       }

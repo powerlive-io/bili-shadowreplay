@@ -3,6 +3,7 @@
   import { onMount } from "svelte";
   import { trapFocus } from "../focus-trap";
   import { get_static_url, invoke } from "../invoker";
+  import { screenshotLabel } from "../recording-screenshot";
 
   let { onclose, onpick }: { onclose: () => void; onpick?: (url: string) => void } = $props();
   let dialog: HTMLDialogElement;
@@ -91,13 +92,13 @@
         aria-label="截图列表" role="group" inert={deleting}>
         {#each shots as shot (shot.name)}
           <button class="min-w-0 rounded-md border p-1 text-left {shot.name === selected.name ? 'border-accent bg-accent-soft' : 'border-transparent hover:bg-control-hover'}"
-            title={shot.name} aria-pressed={shot.name === selected.name} onclick={() => {
+            title={shot.name} aria-label={shot.name} aria-pressed={shot.name === selected.name} onclick={() => {
               selected = shot;
               confirming = false;
               deleteError = "";
             }}>
             <img class="aspect-video w-full rounded-sm bg-sunken object-contain" src={shot.url} alt="" loading="lazy" />
-            <span class="block truncate pt-1 text-[11px]">{shot.name}</span>
+            <span class="block truncate pt-1 text-[11px] tabular-nums">{screenshotLabel(shot.name)}</span>
           </button>
         {/each}
       </div>

@@ -182,7 +182,7 @@ test("saved summaries/subtitles remain readable while generation and highlight c
 test("direct preview waits for archive metadata and hides every file surface on explicit unavailability", async () => {
   const source = await read("AppLive.svelte");
   const unavailableBranch = source.indexOf("{:else if !archiveFilesAvailable(archive)}");
-  const workspace = source.indexOf('<div class="preview-workspace">');
+  const workspace = source.indexOf('<div class="preview-workspace"');
   assert.ok(unavailableBranch > 0 && workspace > unavailableBranch);
   assert.match(source.slice(unavailableBranch, workspace), /\{:else\}/);
   for (const component of ["<Player", "<ArchiveTimeline", "<ArchiveInspector"]) {

@@ -4,7 +4,7 @@
   import { onMount, untrack } from "svelte";
   import type { LlmConfig, LlmProvider } from "../interface";
   import { invoke, TAURI_ENV } from "../invoker";
-  import { llmConnectionArgs, llmConnectionReady, llmRequiresApiKey, llmUsesEndpoint } from "../llm";
+  import { llmConnectionArgs, llmConnectionReady, llmMissingApiKey, llmRequiresApiKey, llmUsesEndpoint } from "../llm";
 
   let { initialConfig }: { initialConfig: LlmConfig } = $props();
   const id = $props.id();
@@ -43,6 +43,11 @@
     !sameConnection || apiKey !== undefined || saved.model !== next.model,
   );
   let provider = $derived(providers[draft.provider] ?? providers.custom);
+  let missing = $derived([
+    next.provider === "custom" && !next.endpoint && "API Endpoint",
+    llmMissingApiKey(next) && "API Key",
+    !next.model && "模型名称",
+  ].filter(Boolean).join("、"));
   let saving = $state(false);
   let saveNotice = $state("");
   let saveError = $state("");
@@ -169,12 +174,12 @@
 </script>
 
 <form class="ui-card divide-y divide-line" data-setting="llm" onsubmit={save} autocomplete="off">
-  <ProviderPicker setting="llm-provider" title="模型提供商" hint="AI 助手、录播总结和 AI 封面共用此配置。"
+  <ProviderPicker setting="llm-provider" title="模型提供商" hint="保存后生效。AI 助手、录播总结和 AI 封面共用此配置。"
     {presets} {other} selected={draft.provider} disabled={saving} onchoose={chooseProvider} />
 
   <fieldset class="min-w-0 px-4 py-3" disabled={saving}>
     <legend class="sr-only">{provider.name} 连接设置</legend>
-    <div class="grid max-w-[50rem] grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))] gap-3">
+    <div class="grid max-w-[45rem] grid-cols-[repeat(auto-fit,minmax(min(100%,14rem),1fr))] gap-3">
       {#if llmUsesEndpoint(draft.provider)}
         <div class:col-span-full={draft.provider === "custom"} class="min-w-0" data-setting="llm-endpoint">
           <label for="{id}-endpoint" class="ui-label block">API Endpoint</label>
@@ -270,19 +275,24 @@
     </div>
   </fieldset>
 
-  <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-    {#if saveError}
-      <p role="alert" class="min-w-0 flex-1 break-words text-xs text-danger-fg">{saveError}</p>
-    {:else}
-      <p role="status" class="text-xs {saveNotice ? 'text-success-fg' : 'text-fg-muted'}">
-        {saving ? "正在保存…" : saveNotice || (dirty ? "有未保存的更改" : "")}
-      </p>
-    {/if}
-    <div class="ml-auto flex gap-2">
-      {#if dirty}
-        <button class="ui-btn ui-btn-ghost" type="button" disabled={saving} onclick={() => chooseProvider(saved.provider)}>还原</button>
+  <div class="px-4 py-3">
+    <div class="flex max-w-[45rem] flex-wrap items-center gap-2">
+      {#if saveError}
+        <p role="alert" class="min-w-0 flex-1 break-words text-xs text-danger-fg">{saveError}</p>
+      {:else}
+        <p role="status" class="text-xs {saveNotice && !missing ? 'text-success-fg' : 'text-fg-muted'}">
+          {saving ? "正在保存…" : saveNotice || (dirty ? "有未保存的更改" : "")}
+          {#if !saving && missing}
+            使用前还需填写{missing}。
+          {/if}
+        </p>
       {/if}
-      <button class="ui-btn ui-btn-primary" type="submit" disabled={saving || !dirty}>保存配置</button>
+      <div class="ml-auto flex gap-2">
+        {#if dirty}
+          <button class="ui-btn ui-btn-ghost" type="button" disabled={saving} onclick={() => chooseProvider(saved.provider)}>还原</button>
+        {/if}
+        <button class="ui-btn ui-btn-primary" type="submit" disabled={saving || !dirty}>保存配置</button>
+      </div>
     </div>
   </div>
 </form>

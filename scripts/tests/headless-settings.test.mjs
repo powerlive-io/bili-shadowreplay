@@ -225,21 +225,26 @@ test("a rejected subtitle provider switch restores the checked card and its sett
   w.fetch = () => new Promise(resolve => {
     rejectSave = () => resolve({ ok: true, json: async () => ({ code: 1, message: "disk full" }) });
   });
+  moss.focus();
   moss.click();
   await settle();
   assert.equal(picker.disabled, true);
   assert.ok(moss.checked);
+  moss.blur(); // Browsers blur the focused control when a fieldset becomes disabled.
   rejectSave();
   await settle();
   assert.equal(picker.disabled, false);
   assert.equal(picker.querySelector(":checked").value, "whisper");
+  assert.equal(w.document.activeElement, picker.querySelector(":checked"));
   assert.match(picker.parentElement.querySelector('[role="alert"]').textContent, /disk full/);
   assert.ok(row("whisper-model"));
   assert.equal(row("transcribe-credentials"), null);
   w.fetch = fetch;
+  moss.focus();
   moss.click();
   await settle();
   assert.ok(moss.checked);
+  assert.equal(w.document.activeElement, moss);
   assert.ok(row("transcribe-credentials"));
   assert.equal(picker.parentElement.querySelector('[role="alert"]'), null);
 });
@@ -364,9 +369,14 @@ test("cloud providers have local logos and save without an endpoint or another p
     const model = row("llm-model").querySelector("input");
     assert.equal(key.value, "");
     assert.equal(model.value, "");
+    const status = row("llm").querySelector('[role="status"]');
+    assert.match(status.textContent, /API Key、模型名称/);
     editInput(w, key, `${id}-key`);
+    await settle();
+    assert.match(status.textContent, /还需填写模型名称/);
     editInput(w, model, `${id}-model`);
     await settle();
+    assert.doesNotMatch(status.textContent, /还需填写/);
     row("llm").querySelector("button[type=submit]").click();
     await settle();
     assert.deepEqual(commands.at(-1), ["update_llm_config", {
@@ -573,6 +583,7 @@ test("the settings disclosure reveals tappable section headings without leaving 
   assert.equal(sidebar.disclosure().getAttribute("aria-expanded"), "true");
   assert.equal(sidebar.menu().hidden, false);
   assert.equal(sidebar.currentPage(), "总览");
+  assert.equal(sidebar.menu().querySelector('[aria-current="location"]'), null);
 
   const anchors = [...w.document.querySelectorAll("[data-settings-section]")];
   assert.deepEqual(sidebar.titles(), anchors.map(anchor =>
@@ -585,6 +596,7 @@ test("the settings disclosure reveals tappable section headings without leaving 
     button.click();
     await settle();
     assert.equal(sidebar.currentPage(), "设置");
+    assert.deepEqual(sidebar.buttons().filter(item => item.getAttribute("aria-current") === "location"), [button]);
     assert.deepEqual(scrolls.at(-1), [top - 20, "auto"]);
   }
 
@@ -602,6 +614,31 @@ test("the settings disclosure reveals tappable section headings without leaving 
   w.document.querySelector('button[aria-label="展开侧边栏"]').click();
   await settle();
   assert.equal(sidebar.menu().hidden, false);
+});
+
+test("scrolling settings follows the headings and reaches the last short section", async t => {
+  const { w, row } = await page(t, { endpoint: "http://localhost:4321", mainWindow: true });
+  const sidebar = settingsSidebar(w);
+  const scroller = row("theme").closest(".custom-scrollbar-light");
+  const anchors = [...scroller.querySelectorAll("[data-settings-section]")];
+  Object.defineProperties(scroller, {
+    clientHeight: { value: 600 },
+    scrollHeight: { value: anchors.length * 200 },
+  });
+  anchors.forEach((anchor, i) => {
+    anchor.getBoundingClientRect = () => ({ top: 20 + i * 200 - scroller.scrollTop });
+  });
+  const reveal = w.HTMLElement.prototype.scrollIntoView = t.mock.fn();
+  sidebar.pageButton("设置").click();
+  await settle();
+  for (const [top, index] of [[406, 2], [scroller.scrollHeight - 600, anchors.length - 1], [0, 0]]) {
+    scroller.scrollTop = top;
+    scroller.dispatchEvent(new w.Event("scroll"));
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const current = sidebar.menu().querySelector('[aria-current="location"]');
+    assert.equal(current, sidebar.buttons()[index]);
+    assert.equal(reveal.mock.calls.at(-1).this, current);
+  }
 });
 
 test("the sidebar adds server sections when settings are successfully retried", async t => {
@@ -627,6 +664,7 @@ test("the command palette and existing settings links still reveal individual op
   await settle();
   assert.equal(sidebar.currentPage(), "设置");
   assert.equal(sidebar.menu().hidden, false);
+  assert.equal(sidebar.menu().querySelector('[aria-current="location"]').textContent.trim(), "AI 模型");
   assert.deepEqual(scrolls.at(-1), [328, "auto"]);
 
   for (const [query, id, top] of [
@@ -644,6 +682,8 @@ test("the command palette and existing settings links still reveal individual op
     await settle();
     assert.equal(sidebar.currentPage(), "设置");
     assert.equal(sidebar.menu().hidden, false);
+    assert.equal(sidebar.menu().querySelector('[aria-current="location"]').textContent.trim(),
+      id === "danmu-opacity" ? "弹幕样式" : "AI 模型");
     assert.deepEqual(scrolls.at(-1), [top - 72, "auto"]);
   }
 });

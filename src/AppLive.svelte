@@ -36,6 +36,7 @@
   import TaskCenterButton from "./lib/components/TaskCenterButton.svelte";
   import TitleBar from "./lib/components/TitleBar.svelte";
   import { onDestroy, onMount } from "svelte";
+  import { MediaQuery } from "svelte/reactivity";
   import {
     createThrottledRunner,
     PEAK_DETECT_INTERVAL_MS,
@@ -522,7 +523,9 @@
     quickSave = enabled;
     localStorage.setItem(quickSaveKey, String(enabled));
   }
-  let rpanel_collapsed = $state(false);
+  const compactPreview = new MediaQuery("(max-width: 1099px)");
+  let inspectorCollapsedOverride = $state<boolean>();
+  let rpanel_collapsed = $derived(inspectorCollapsedOverride ?? compactPreview.current);
   let video_stage = $state<HTMLDivElement>();
   let is_fullscreen = $state(false);
 
@@ -682,6 +685,7 @@
           title="快捷键说明"
           aria-label="快捷键说明"
           aria-haspopup="dialog"
+          data-preview-shortcuts
           onclick={() => (showShortcutHelp = true)}
         >
           <CircleHelp size={16} />
@@ -703,7 +707,7 @@
         title={rpanel_collapsed ? "展开素材检查器" : "收起素材检查器"}
         aria-label={rpanel_collapsed ? "展开素材检查器" : "收起素材检查器"}
         aria-pressed={!rpanel_collapsed}
-        onclick={() => (rpanel_collapsed = !rpanel_collapsed)}
+        onclick={() => (inspectorCollapsedOverride = !rpanel_collapsed)}
       >
         {#if rpanel_collapsed}
           <PanelRightOpen size={16} />
@@ -731,7 +735,7 @@
     <ArchiveSummaryModal bind:showModal={showSavedSummary} {archive} />
   {:else}
   <ShortcutHelpModal mode="archive" bind:show={showShortcutHelp} />
-  <div class="preview-workspace">
+  <div class="preview-workspace" class:compact={compactPreview.current}>
     <div class="preview-main">
       <div
         class="video-stage"
@@ -887,6 +891,18 @@
     flex: 1;
     flex-direction: column;
     overflow: hidden;
+  }
+
+  /* When the inspector is explicitly opened in a small window, dock it
+     next to the video only. The timeline keeps the entire bottom row. */
+  .preview-workspace.compact {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  .compact .preview-main {
+    display: contents;
   }
 
   .video-stage {

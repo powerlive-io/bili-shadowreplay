@@ -88,6 +88,20 @@ test("player shortcuts do not steal keyboard events from settings buttons", asyn
   }
 });
 
+test("focus returned to shortcut help allows frame stepping and screenshots but keeps button keys", async t => {
+  const saveScreenshot = t.mock.fn();
+  const handleSeekKey = t.mock.fn();
+  const keydown = playerKeydown({ saveScreenshot, handleSeekKey });
+  const target = { tagName: "BUTTON", closest: selector => ["button", "[data-preview-shortcuts]"].includes(selector) };
+  for (const key of ["Tab", "Enter", " ", "Delete"]) {
+    await keydown({ key, target, preventDefault: assert.fail });
+  }
+  await keydown({ key: "s", target, preventDefault() {} });
+  await keydown({ key: "ArrowRight", shiftKey: true, target });
+  assert.equal(saveScreenshot.mock.callCount(), 1);
+  assert.equal(handleSeekKey.mock.callCount(), 1);
+});
+
 test("only a plain S in the preview invokes the screenshot action once", async t => {
   const saveScreenshot = t.mock.fn();
   const keydown = playerKeydown({ saveScreenshot });

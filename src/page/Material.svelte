@@ -477,7 +477,7 @@
 
 <PageTitlebar title="素材">
   {#snippet subtitle()}
-    <span class="truncate text-[12px] text-fg-muted">
+    <span class="material-description truncate text-[12px] text-fg-muted">
       从录播截取或导入的视频素材；选择素材新建切片，在切片中剪辑、加字幕后投稿。
     </span>
   {/snippet}
@@ -490,17 +490,17 @@
   >
     <RefreshCw class="h-4 w-4 {loading ? 'animate-spin' : ''}" />
   </button>
-  <div class="flex items-center gap-1.5">
+  <div class="material-actions flex items-center gap-1.5">
     {#if TAURI_ENV}
-      <button class="ui-btn ui-btn-sm" onclick={openMaterialFolder}>
-        <FolderOpen size={14} /> 打开素材目录
+      <button class="ui-btn ui-btn-sm" title="打开素材目录" aria-label="打开素材目录" onclick={openMaterialFolder}>
+        <FolderOpen size={14} /> <span>打开素材目录</span>
       </button>
     {/if}
-    <button class="ui-btn ui-btn-sm" onclick={() => (showScreenshots = true)}>
-      <Camera size={14} /> 截图管理
+    <button class="ui-btn ui-btn-sm" title="截图管理" aria-label="截图管理" onclick={() => (showScreenshots = true)}>
+      <Camera size={14} /> <span>截图管理</span>
     </button>
-    <button class="ui-btn ui-btn-sm" onclick={() => (showImportDialog = true)}>
-      <Upload size={14} /> 导入视频
+    <button class="ui-btn ui-btn-sm" title="导入视频" aria-label="导入视频" onclick={() => (showImportDialog = true)}>
+      <Upload size={14} /> <span>导入视频</span>
     </button>
   </div>
 </PageTitlebar>
@@ -1044,6 +1044,15 @@
 />
 
 <style>
+  @container (max-width: 42rem) {
+    .material-description { display: none; }
+  }
+
+  @container (max-width: 36rem) {
+    .material-actions button { width: 26px; padding: 0; }
+    .material-actions span { display: none; }
+  }
+
   /* fixed icon size in tables */
   :global(.table-icon) {
     width: 14px;

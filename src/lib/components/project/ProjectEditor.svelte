@@ -2166,7 +2166,6 @@
         tabs={[{ id: "inspect", label: "检视" }]}
         activeTab="inspect"
         collapsed={false}
-        docked
       >
         {#if inspected}
           {@const id = inspected.item.id}

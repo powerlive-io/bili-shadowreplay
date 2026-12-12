@@ -12,6 +12,14 @@ interface ScreenshotWindow extends Window {
   }): Promise<FileSystemFileHandle>;
 }
 
+/** Show the frame time rather than truncating identical room and archive prefixes. */
+export function screenshotLabel(name: string): string {
+  const match = /^录播截图_.+_(\d+-(?:\d{2}-)?\d{2}\.\d{3})(?:_(\d+))?\.png$/i.exec(name);
+  if (!match) return name;
+  const time = match[1].replaceAll("-", ":");
+  return match[2] ? `${time} (${match[2]})` : time;
+}
+
 export async function saveRecordingScreenshot(video: HTMLVideoElement, roomId: string, liveId: string, quickSave = false) {
   if (!video || video.seeking || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA
       || !video.videoWidth || !video.videoHeight) {

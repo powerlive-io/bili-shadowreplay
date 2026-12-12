@@ -1,5 +1,6 @@
 <script lang="ts" generics="T extends string">
   import { Check, Plug } from "lucide-svelte";
+  import { tick } from "svelte";
 
   type Option = { value: T; name: string; logo?: string; icon?: typeof Plug; detail?: string; disabled?: boolean };
   let { setting, title, hint, selected, presets, other = [], disabled = false, onchoose }: {
@@ -10,15 +11,27 @@
     presets: Option[];
     other?: Option[];
     disabled?: boolean;
-    onchoose: (value: T) => void;
+    onchoose: (value: T) => void | Promise<void>;
   } = $props();
   const id = $props.id();
+
+  async function choose(input: HTMLInputElement, value: T) {
+    const group = input.closest("fieldset");
+    const focused = document.activeElement === input;
+    await onchoose(value);
+    // A disabled fieldset drops keyboard focus while the service is changing.
+    // Respect a move to another control, and follow the checked radio on rollback.
+    await tick();
+    if (focused && group?.isConnected && (document.activeElement === document.body || document.activeElement === input)) {
+      group.querySelector<HTMLInputElement>("input:checked:enabled")?.focus({ preventScroll: true });
+    }
+  }
 </script>
 
 {#snippet choice(option: Option, compact: boolean)}
-  <label class="block min-w-0">
+  <label class="relative block min-w-0">
     <input class="peer sr-only" type="radio" name="{id}-provider" value={option.value}
-      disabled={option.disabled} checked={selected === option.value} onchange={() => onchoose(option.value)} />
+      disabled={option.disabled} checked={selected === option.value} onchange={(event) => choose(event.currentTarget, option.value)} />
     <span class="relative flex h-full min-w-0 cursor-pointer rounded-[8px] border border-line bg-surface text-fg hover:border-line-strong hover:bg-control peer-checked:border-accent peer-checked:bg-accent-soft peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent peer-disabled:cursor-default peer-disabled:opacity-60 {compact
       ? 'items-center gap-2 py-1.5 pl-2.5 pr-7'
       : 'min-h-[76px] flex-col items-start justify-center gap-1.5 px-2 py-2'}">
@@ -47,7 +60,7 @@
   <legend class="sr-only">{title}</legend>
   <h3 class="ui-label">{title}</h3>
   <p class="ui-hint mt-0.5" id="{id}-hint">{hint}</p>
-  <div class="mt-3 grid max-w-[45rem] grid-cols-[repeat(auto-fit,minmax(min(100%,5.4rem),1fr))] gap-2">
+  <div class="presets mt-3 grid max-w-[45rem] gap-2">
     {#each presets as option (option.value)}{@render choice(option, false)}{/each}
   </div>
   {#if other.length}
@@ -56,3 +69,20 @@
     </div>
   {/if}
 </fieldset>
+
+<style>
+  fieldset {
+    container-type: inline-size;
+  }
+
+  .presets {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 6rem), 1fr));
+  }
+
+  /* Keep five providers on one row or wrap to 3 + 2, never 4 + 1. */
+  @container (min-width: 19rem) and (width < 32rem) {
+    .presets {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+</style>
