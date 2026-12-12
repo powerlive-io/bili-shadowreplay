@@ -18,7 +18,7 @@
 #        a stale/broken Command Line Tools SDK that breaks all linking
 #   3. a quick `cargo fetch` so later builds don't stall on the registry
 #   4. frontend dependencies from yarn.lock
-#   5. the repository's pre-commit hook
+#   5. a pre-commit hook for independent checkouts without one
 #
 # Design rules:
 # - Best effort: non-critical steps warn and continue; the script exits
@@ -143,27 +143,43 @@ else
 fi
 
 # --- 5. Pre-commit hook ------------------------------------------------------
-# Prefer an existing CLI; otherwise install it as a user tool. Keep the
-# executable path explicit because a newly installed tool may not be on PATH
-# until the next shell starts.
-PRE_COMMIT=$(command -v pre-commit 2>/dev/null || true)
-if [ -z "$PRE_COMMIT" ] && command -v uv >/dev/null 2>&1; then
-  log "installing pre-commit with uv"
-  if uv tool install pre-commit; then
-    PRE_COMMIT="$(uv tool dir --bin)/pre-commit"
+install_pre_commit_hook() {
+  # Prefer the user's installed runner. A freshly installed tool may not be
+  # on PATH until the next shell starts.
+  local runner
+  runner=$(command -v prek || command -v pre-commit || true)
+  if [ -z "$runner" ] && command -v uv >/dev/null 2>&1; then
+    log "installing pre-commit with uv"
+    if uv tool install pre-commit; then
+      runner="$(uv tool dir --bin)/pre-commit"
+    fi
   fi
-fi
-if [ -z "$PRE_COMMIT" ] && command -v pipx >/dev/null 2>&1; then
-  log "installing pre-commit with pipx"
-  if pipx install pre-commit; then
-    PRE_COMMIT="$(pipx environment --value PIPX_BIN_DIR)/pre-commit"
+  if [ -z "$runner" ] && command -v pipx >/dev/null 2>&1; then
+    log "installing pre-commit with pipx"
+    if pipx install pre-commit; then
+      runner="$(pipx environment --value PIPX_BIN_DIR)/pre-commit"
+    fi
   fi
-fi
-if [ -n "$PRE_COMMIT" ] && [ -x "$PRE_COMMIT" ]; then
-  "$PRE_COMMIT" install \
-    || warn "pre-commit install failed; run pre-commit install manually"
+  if [ -n "$runner" ] && [ -x "$runner" ]; then
+    "$runner" install || warn "$runner install failed"
+  else
+    warn "no hook runner available; install prek or pre-commit and run its install command"
+  fi
+}
+
+# A nested checkout without its own Git metadata resolves to the parent repo.
+# A linked worktree has its own root but shares hooks with the main checkout.
+# In either case, installing here can pin the parent's hook to a temporary path.
+GIT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
+HOOK_GIT_DIR=$(git rev-parse --absolute-git-dir 2>/dev/null)
+COMMON_DIR=$(git rev-parse --git-common-dir 2>/dev/null)
+if [ "$GIT_ROOT" != "$(pwd -P)" ] || ! [ "$HOOK_GIT_DIR" -ef "$COMMON_DIR" ]; then
+  warn "skipping hook installation: checkout has no independent Git directory"
+elif git config --get core.hooksPath >/dev/null || [ -L "$COMMON_DIR/hooks" ] || \
+     [ -e "$COMMON_DIR/hooks/pre-commit" ] || [ -L "$COMMON_DIR/hooks/pre-commit" ]; then
+  log "keeping existing Git hooks"
 else
-  warn "pre-commit is unavailable; install it and run pre-commit install"
+  install_pre_commit_hook
 fi
 
 log "done"
