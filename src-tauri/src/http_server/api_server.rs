@@ -337,12 +337,12 @@ async fn handler_get_llm_config(
     )))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateLlmConfigRequest {
     provider: String,
     endpoint: Option<String>,
-    api_key: String,
+    api_key: Option<String>,
     model: String,
 }
 
@@ -3541,26 +3541,50 @@ mod headless_http_tests {
     }
 
     #[tokio::test]
-    async fn llm_presets_can_be_saved_without_an_endpoint_and_reloaded() {
+    async fn llm_keys_are_write_only_and_survive_model_changes_and_reload() {
         let dir = tempfile::tempdir().unwrap();
-        let state = crate::state::test_state(dir.path()).await;
-        let api = api_router(state, ApiAccess::for_test(&[])).await;
-        let mut req = request(
-            Method::POST,
-            "/api/update_llm_config",
-            "localhost:3000",
-            None,
-        );
-        *req.body_mut() = Body::from(
-            serde_json::json!({"provider":"kimi","apiKey":"test-key","model":" test-model "})
-                .to_string(),
-        );
-        let response = api.oneshot(req).await.unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(decoded["code"], 0, "{decoded}");
+        let mut state = crate::state::test_state(dir.path()).await;
+        let api = api_router(state.clone(), ApiAccess::for_test(&[])).await;
+        for input in [
+            r#"{"provider":"kimi","apiKey":" test-key ","model":"first"}"#,
+            r#"{"provider":"kimi","model":" test-model "}"#,
+        ] {
+            let mut req = request(
+                Method::POST,
+                "/api/update_llm_config",
+                "localhost:3000",
+                None,
+            );
+            *req.body_mut() = Body::from(input);
+            let response = api.clone().oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(decoded["code"], 0, "{decoded}");
+        }
+
+        for readonly in [false, true] {
+            state.readonly = readonly;
+            let api = api_router(state.clone(), ApiAccess::for_test(&[])).await;
+            for path in ["/api/get_config", "/api/get_llm_config"] {
+                let req = request(Method::POST, path, "localhost:3000", None);
+                let response = api.clone().oneshot(req).await.unwrap();
+                let body = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                assert!(!String::from_utf8_lossy(&body).contains("test-key"));
+                let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let data = &decoded["data"];
+                assert_eq!(
+                    data.get("llm").unwrap_or(data),
+                    &serde_json::json!({
+                        "provider": "kimi", "endpoint": "", "model": "test-model",
+                        "api_key_configured": true,
+                    })
+                );
+            }
+        }
 
         let config = Config::load(
             &dir.path().join("config.toml"),
@@ -3571,10 +3595,9 @@ mod headless_http_tests {
         assert_eq!(config.llm.provider, "kimi");
         assert!(config.llm.endpoint.is_empty());
         assert_eq!(config.llm.model, "test-model");
-        assert_eq!(
-            config.llm.model_connection().unwrap().endpoint,
-            "https://api.moonshot.cn/v1"
-        );
+        let connection = config.llm.model_connection().unwrap();
+        assert_eq!(connection.api_key, "test-key");
+        assert_eq!(connection.endpoint, "https://api.moonshot.cn/v1");
     }
 
     #[tokio::test]

@@ -297,12 +297,14 @@ async fn both_protocols_stream_text_and_report_real_tool_lifecycle() {
         let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
         let dir = tempfile::tempdir().unwrap();
         let state = crate::state::test_state(dir.path()).await;
-        state.config.write().await.llm = LlmConfig {
-            provider: provider.into(),
-            model: "fixture".into(),
-            api_key: "fixture".into(),
-            endpoint,
-        };
+        state.config.write().await.llm = LlmConfig::default()
+            .with_settings(
+                provider.into(),
+                Some(endpoint),
+                Some("fixture".into()),
+                "fixture".into(),
+            )
+            .unwrap();
         let request =
             serde_json::from_value(json!({"messages":[{"role":"user","content":"查询账户"}]}))
                 .unwrap();

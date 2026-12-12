@@ -503,11 +503,15 @@ fn default_webhook_url() -> String {
 }
 
 impl Config {
-    pub fn set_llm_config(&mut self, mut llm: LlmConfig) -> Result<(), String> {
-        llm.normalize();
-        llm.provider()?.endpoint(&llm.endpoint)?;
+    pub fn set_llm_config(
+        &mut self,
+        provider: String,
+        endpoint: Option<String>,
+        api_key: Option<String>,
+        model: String,
+    ) -> Result<(), String> {
         let mut next = self.clone();
-        next.llm = llm;
+        next.llm = self.llm.with_settings(provider, endpoint, api_key, model)?;
         next.try_save()?;
         *self = next;
         Ok(())
