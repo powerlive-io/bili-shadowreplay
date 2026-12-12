@@ -524,7 +524,8 @@
     localStorage.setItem(quickSaveKey, String(enabled));
   }
   const compactPreview = new MediaQuery("(max-width: 1099px)");
-  let rpanel_collapsed = $derived(compactPreview.current);
+  let inspectorCollapsedOverride = $state<boolean>();
+  let rpanel_collapsed = $derived(inspectorCollapsedOverride ?? compactPreview.current);
   let video_stage = $state<HTMLDivElement>();
   let is_fullscreen = $state(false);
 
@@ -706,7 +707,7 @@
         title={rpanel_collapsed ? "展开素材检查器" : "收起素材检查器"}
         aria-label={rpanel_collapsed ? "展开素材检查器" : "收起素材检查器"}
         aria-pressed={!rpanel_collapsed}
-        onclick={() => (rpanel_collapsed = !rpanel_collapsed)}
+        onclick={() => (inspectorCollapsedOverride = !rpanel_collapsed)}
       >
         {#if rpanel_collapsed}
           <PanelRightOpen size={16} />
