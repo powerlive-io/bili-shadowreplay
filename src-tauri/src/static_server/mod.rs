@@ -1,13 +1,8 @@
 use crate::config::Config;
-use crate::preview_audio::{self, ChunkQuery};
-use axum::extract::Query;
-use axum::routing::get;
-use axum::Router;
-use std::{net::SocketAddr, path::Path, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use tower_http::cors::{Any, CorsLayer};
-use tower_http::services::ServeDir;
 
 pub struct StaticServer {
     #[allow(dead_code)]
@@ -40,23 +35,12 @@ pub async fn start_static_server(
 
     let port = listener.local_addr()?.port();
 
-    let output_path = config.read().await.output.clone();
-
     let handle = tokio::spawn(async move {
         let cors = CorsLayer::new()
             .allow_origin(Any)
             .allow_methods(Any)
             .allow_headers(Any);
-        let output = output_path.clone();
-        let preview_temp = temp_storage.clone();
-        let router = Router::new()
-            .route(
-                "/preview_audio",
-                get(move |Query(query): Query<ChunkQuery>| async move {
-                    preview_audio::respond(Path::new(&output), preview_temp.root(), query).await
-                }),
-            )
-            .nest_service("/output", ServeDir::new(output_path))
+        let router = crate::material_assets::router(config, temp_storage.clone())
             .nest_service(
                 "/cache",
                 crate::recording_assets::cache_router(manager, temp_storage),

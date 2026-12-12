@@ -9,6 +9,8 @@
   import PageTitlebar from "../lib/components/PageTitlebar.svelte";
   import BatchActionLayout from "../lib/components/BatchActionLayout.svelte";
   import DeleteConfirmActions from "../lib/components/DeleteConfirmActions.svelte";
+  import ScreenshotGallery from "../lib/components/ScreenshotGallery.svelte";
+  import { pageVisibility } from "../lib/page-visibility";
   import { onMount, onDestroy, tick } from "svelte";
   import {
     Play,
@@ -30,6 +32,7 @@
     Edit,
     Clapperboard,
     FolderOpen,
+    Camera,
   } from "lucide-svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { registerCommands } from "../lib/stores/commands";
@@ -59,6 +62,8 @@
   let affectedProjects: { id: number; title: string }[] = $state([]);
   let creatingProject = $state(false);
   let showImportDialog = $state(false);
+  let showScreenshots = $state(false);
+  const pageVisible = pageVisibility();
 
   // 编辑备注相关状态
   let showEditNoteDialog = $state(false);
@@ -485,23 +490,24 @@
   >
     <RefreshCw class="h-4 w-4 {loading ? 'animate-spin' : ''}" />
   </button>
-  {#if TAURI_ENV}
-    <button
-      class="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-[7px] border border-line px-2.5 text-[12px] font-medium text-fg-secondary transition-colors hover:bg-control-hover"
-      onclick={openMaterialFolder}
-    >
-      <FolderOpen class="h-3.5 w-3.5" />
-      打开素材目录
+  <div class="flex items-center gap-1.5">
+    {#if TAURI_ENV}
+      <button class="ui-btn ui-btn-sm" onclick={openMaterialFolder}>
+        <FolderOpen size={14} /> 打开素材目录
+      </button>
+    {/if}
+    <button class="ui-btn ui-btn-sm" onclick={() => (showScreenshots = true)}>
+      <Camera size={14} /> 截图管理
     </button>
-  {/if}
-  <button
-    class="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-[7px] bg-success px-2.5 text-[12px] font-medium text-white transition-colors hover:bg-success/90"
-    onclick={() => (showImportDialog = true)}
-  >
-    <Upload class="h-3.5 w-3.5" />
-    导入视频
-  </button>
+    <button class="ui-btn ui-btn-sm" onclick={() => (showImportDialog = true)}>
+      <Upload size={14} /> 导入视频
+    </button>
+  </div>
 </PageTitlebar>
+
+{#if showScreenshots && pageVisible()}
+  <ScreenshotGallery onclose={() => (showScreenshots = false)} />
+{/if}
 
 <BatchActionLayout count={selectedVideos.size} itemLabel="素材" onclear={() => selectedVideos.clear()}>
   {#snippet actions()}

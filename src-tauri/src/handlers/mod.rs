@@ -10,6 +10,7 @@ pub mod migrate;
 pub mod native_overlay_preview;
 pub mod project;
 pub mod recorder;
+pub mod screenshot;
 pub mod sticker;
 pub mod storage_transfer;
 pub mod subtitle_fonts;

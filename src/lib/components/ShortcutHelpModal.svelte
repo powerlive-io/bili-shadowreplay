@@ -1,11 +1,13 @@
 <script lang="ts">
   import { X } from "lucide-svelte";
+  import { trapFocus } from "../focus-trap";
 
   interface Props {
     show?: boolean;
+    mode?: "project" | "archive";
   }
 
-  let { show = $bindable(false) }: Props = $props();
+  let { show = $bindable(false), mode = "project" }: Props = $props();
 
   interface Shortcut {
     // 每一项是一组同时按下的键，多组之间是“或”的关系
@@ -24,10 +26,24 @@
     { keys: [["Ctrl/⌘", "4"]], description: "结束时间设为播放位置" },
   ];
 
-  const playbackShortcuts: Shortcut[] = [
+  const playbackShortcuts: Shortcut[] = $derived([
     { keys: [["Space"]], description: "播放 / 暂停" },
-    { keys: [["←"], ["→"]], description: "后退 / 前进 5 秒" },
-    { keys: [["Shift", "←"], ["Shift", "→"]], description: "后退 / 前进一帧" },
+    { keys: [["←"], ["→"]], description: mode === "archive" ? "后退 / 前进 3 秒" : "后退 / 前进 5 秒" },
+    { keys: [["Shift", "←"], ["Shift", "→"]], description: mode === "archive" ? "暂停并后退 / 前进一帧" : "后退 / 前进一帧" },
+    ...(mode === "archive" ? [{ keys: [["S"]], description: "保存当前帧截图" }] : []),
+  ]);
+
+  const rangeShortcuts: Shortcut[] = [
+    { keys: [["["], ["]"]], description: "设置选区起点 / 终点" },
+    { keys: [["N"]], description: "从当前位置选到录播末尾" },
+    { keys: [["Q"], ["E"]], description: "跳转到选区起点 / 终点" },
+    { keys: [["Tab"], ["T"]], description: "选择下一个选区" },
+    { keys: [["Shift", "Tab"], ["Shift", "T"]], description: "选择上一个选区" },
+    { keys: [["A"]], description: "启用 / 停用当前选区" },
+    { keys: [["Esc"]], description: "取消选择" },
+    { keys: [["Enter"]], description: "合并重叠选区并取消选择" },
+    { keys: [["D"], ["Delete"], ["Backspace"]], description: "删除当前选区" },
+    { keys: [["C"]], description: "清空全部选区" },
   ];
 
   const editShortcuts: Shortcut[] = [
@@ -98,6 +114,7 @@
       role="dialog"
       aria-modal="true"
       aria-labelledby="shortcut-help-title"
+      use:trapFocus
       tabindex="-1"
       class="relative flex w-[720px] max-w-full max-h-[92vh] flex-col rounded-lg bg-[#1c1c1e] shadow-2xl"
     >
@@ -118,26 +135,39 @@
       </div>
 
       <div class="sidebar-scrollbar overflow-y-auto px-4 py-4">
-        <div class="grid gap-x-8 gap-y-5 sm:grid-cols-2">
-          {@render shortcutGroup("字幕打轴", timingShortcuts, "与 Aegisub 默认键位一致")}
-          <div class="space-y-5">
-            {@render shortcutGroup("播放", playbackShortcuts)}
-            {@render shortcutGroup("剪辑", editShortcuts)}
+        {#if mode === "archive"}
+          <div class="grid gap-x-8 gap-y-5 sm:grid-cols-2">
+            <div class="space-y-5">
+              {@render shortcutGroup("播放", playbackShortcuts)}
+              {@render shortcutGroup("标记", [{ keys: [["P"]], description: "在当前位置添加标记" }])}
+            </div>
+            {@render shortcutGroup("选区", rangeShortcuts)}
           </div>
-        </div>
+          <p class="mt-5 border-t border-gray-800/50 pt-3 text-xs text-gray-500">
+            未选中选区时，[ 创建从当前位置开始的 10 秒选区，] 创建到当前位置结束的 10 秒选区。
+          </p>
+        {:else}
+          <div class="grid gap-x-8 gap-y-5 sm:grid-cols-2">
+            {@render shortcutGroup("字幕打轴", timingShortcuts, "与 Aegisub 默认键位一致")}
+            <div class="space-y-5">
+              {@render shortcutGroup("播放", playbackShortcuts)}
+              {@render shortcutGroup("剪辑", editShortcuts)}
+            </div>
+          </div>
 
-        <ul
-          class="mt-5 list-disc space-y-1 border-t border-gray-800/50 pl-4 pt-3 text-xs leading-relaxed text-gray-500"
-        >
-          <li>
-            点击时间轴上的字幕块或列表序号选中字幕；未选中时，打轴快捷键作用于播放位置所在的字幕。
-          </li>
-          <li>
-            拖动字幕或片段边缘时会吸附到其它字幕、片段边界和播放头，按住 Shift 拖动可暂时关闭吸附。
-          </li>
-          <li>字幕跟随所在片段：移动、裁剪片段时字幕随画面移动，超出片段范围的部分会被隐藏。</li>
-          <li>在输入框中编辑时快捷键不生效，按 Enter 或 Esc 退出编辑。</li>
-        </ul>
+          <ul
+            class="mt-5 list-disc space-y-1 border-t border-gray-800/50 pl-4 pt-3 text-xs leading-relaxed text-gray-500"
+          >
+            <li>
+              点击时间轴上的字幕块或列表序号选中字幕；未选中时，打轴快捷键作用于播放位置所在的字幕。
+            </li>
+            <li>
+              拖动字幕或片段边缘时会吸附到其它字幕、片段边界和播放头，按住 Shift 拖动可暂时关闭吸附。
+            </li>
+            <li>字幕跟随所在片段：移动、裁剪片段时字幕随画面移动，超出片段范围的部分会被隐藏。</li>
+            <li>在输入框中编辑时快捷键不生效，按 Enter 或 Esc 退出编辑。</li>
+          </ul>
+        {/if}
       </div>
     </div>
   </div>
