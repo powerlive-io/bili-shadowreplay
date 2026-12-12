@@ -140,17 +140,30 @@ fn has_extension(path: &Path, expected: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
 }
 
+// A dangling symlink also occupies the name.
+fn occupied(target: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(target) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn material_conflict(target: &Path) -> io::Error {
+    io::Error::new(
+        ErrorKind::AlreadyExists,
+        format!("目标目录已有同名素材或伴随文件：{}", target.display()),
+    )
+}
+
 /// Move one entry to an exact path, including when restoring a renamed image.
 ///
 /// Tries `rename` first so a same-filesystem directory change costs nothing,
 /// and falls back to copy + delete when the two paths live on different
 /// filesystems. An existing destination is never overwritten.
 fn migrate_entry(entry: &Path, target: &Path) -> io::Result<MigrateOutcome> {
-    // A dangling symlink also occupies the name.
-    match std::fs::symlink_metadata(target) {
-        Ok(_) => return Ok(MigrateOutcome::SkippedExists),
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    if occupied(target)? {
+        return Ok(MigrateOutcome::SkippedExists);
     }
 
     let dst_root = target.parent().expect("planned target parent");
@@ -187,17 +200,24 @@ pub struct PendingMigration {
 
 impl PendingMigration {
     fn apply(&mut self, plan: &MigrationPlan, dst_root: &Path) -> io::Result<()> {
+        // Material references use filenames. Even an orphaned destination
+        // sidecar would be picked up by the incoming clip, so check the full
+        // set before moving anything, not only the files present at source.
+        for clip in plan.entries.iter().filter(|p| has_extension(p, "mp4")) {
+            let target = dst_root.join(clip.file_name().expect("planned clip name"));
+            for path in crate::material::migration_sidecar_paths(&target).chain([target]) {
+                if occupied(&path)? {
+                    return Err(material_conflict(&path));
+                }
+            }
+        }
+
         for entry in &plan.entries {
             let target = dst_root.join(entry.file_name().expect("planned file name"));
             if migrate_entry(entry, &target)? == MigrateOutcome::SkippedExists {
-                log::warn!(
-                    "Skipping {}: {} already exists",
-                    entry.display(),
-                    target.display()
-                );
-            } else {
-                self.moved.push((entry.clone(), target));
+                return Err(material_conflict(&target));
             }
+            self.moved.push((entry.clone(), target));
         }
 
         if !plan.screenshots.is_empty() {
@@ -431,12 +451,6 @@ mod tests {
     async fn switching_output_keeps_danmaku_and_quick_saves_readable() {
         let root = TempDir::new("switch");
         let state = crate::state::test_state(&root.0).await;
-        root.file("output/live.mp4");
-        std::fs::write(
-            root.0.join("output/live.danmu.json"),
-            r#"[{"ts":123,"type":"danmu","content":"hello"}]"#,
-        )
-        .unwrap();
         let name = "录播截图_17_0-00.000.png";
         screenshot::save_recording_screenshot(
             state.clone(),
@@ -446,13 +460,28 @@ mod tests {
         .await
         .unwrap();
 
+        // A switch requested after video creation but before the sidecar
+        // write must wait for both files before scanning the directory.
+        let operation = crate::material::output_operation().await;
+        root.file("output/live.mp4");
         let next = root.0.join("next");
-        crate::handlers::config::set_output_path(
+        let switch = crate::handlers::config::set_output_path(
             state.clone(),
             next.to_string_lossy().into_owned(),
+        );
+        tokio::pin!(switch);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(30), &mut switch)
+                .await
+                .is_err()
+        );
+        std::fs::write(
+            root.0.join("output/live.danmu.json"),
+            r#"[{"ts":123,"type":"danmu","content":"hello"}]"#,
         )
-        .await
         .unwrap();
+        drop(operation);
+        switch.await.unwrap();
         let danmus = crate::material::load_danmus(&next.join("live.mp4")).await;
         assert_eq!(danmus[0].content, "hello");
         assert_eq!(
@@ -577,12 +606,30 @@ mod tests {
     }
 
     #[test]
+    fn material_collisions_never_pair_a_clip_with_unrelated_sidecars() {
+        for conflict in ["clip.mp4", "clip.danmu.json", "clip.peaks.json"] {
+            let src = TempDir::new("collision_src");
+            let dst = TempDir::new("collision_dst");
+            let clip = src.file("clip.mp4");
+            let danmu = src.file("clip.danmu.json");
+            // No source waveform: the new clip must not inherit a stale cache.
+            let target = dst.file(conflict);
+            std::fs::write(&target, b"unrelated").unwrap();
+            let plan = plan_output_migration(&src.0, &dst.0).unwrap();
+            let error = run_plan(&plan, &dst.0).err().expect("expected conflict");
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+            assert!(clip.is_file() && danmu.is_file());
+            assert_eq!(std::fs::read(target).unwrap(), b"unrelated");
+            assert_eq!(std::fs::read_dir(&dst.0).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
     fn uncommitted_output_moves_are_restored_without_touching_existing_targets() {
         let src = TempDir::new("rollback_src");
         let dst = TempDir::new("rollback_dst");
         src.file("clip.mp4");
         src.file("clip.srt");
-        src.file("existing.mp4");
         let target = dst.file("existing.mp4");
         std::fs::write(&target, b"unrelated target").unwrap();
         let plan = plan_output_migration(&src.0, &dst.0).unwrap();
@@ -591,7 +638,7 @@ mod tests {
         pending.rollback().unwrap();
         assert!(src.0.join("clip.mp4").is_file());
         assert!(src.0.join("clip.srt").is_file());
-        assert!(src.0.join("existing.mp4").is_file());
+        assert!(!src.0.join("existing.mp4").exists());
         assert!(!dst.0.join("clip.mp4").exists());
         assert_eq!(std::fs::read(target).unwrap(), b"unrelated target");
     }

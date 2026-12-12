@@ -809,6 +809,7 @@ pub async fn get_project_frame_rate(
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn get_material_peaks(state: state_type!(), id: i64) -> Result<Peaks, String> {
     let video = state.db.get_video(id).await?;
+    let _operation = crate::material::output_operation().await;
     let path = output_dir(&state).await.join(&video.file);
     crate::material::peaks(&path).await
 }

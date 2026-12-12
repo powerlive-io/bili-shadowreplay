@@ -793,7 +793,7 @@ pub async fn set_output_path(state: state_type!(), output_path: String) -> Resul
 }
 
 async fn set_output_path_inner(state: State, output_path: String) -> Result<(), String> {
-    let _sources = crate::handlers::upload::source::output_change().await;
+    let _change = crate::material::output_change().await;
     // Read the old path and release the lock immediately: holding the write
     // lock across the migration would block every config reader for its whole
     // duration.

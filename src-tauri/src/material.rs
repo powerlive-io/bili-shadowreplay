@@ -3,10 +3,24 @@
 //! from its recording and waveform peaks.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 use ffmpeg_utils::{decode_audio_timeline, AudioDecodeOptions, AudioSink};
 use recorder::danmu::DanmuEntry;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+
+static OUTPUT_OPERATIONS: LazyLock<Arc<RwLock<()>>> = LazyLock::new(|| Arc::new(RwLock::new(())));
+
+/// Acquire before reading the configured output path and keep through the last
+/// write. A directory switch must not snapshot a partially published material.
+pub(crate) async fn output_operation() -> Arc<OwnedRwLockReadGuard<()>> {
+    Arc::new(OUTPUT_OPERATIONS.clone().read_owned().await)
+}
+
+pub(crate) async fn output_change() -> OwnedRwLockWriteGuard<()> {
+    OUTPUT_OPERATIONS.clone().write_owned().await
+}
 
 /// Waveform resolution of [`Peaks`].
 pub const PEAKS_PER_SECOND: u32 = 50;

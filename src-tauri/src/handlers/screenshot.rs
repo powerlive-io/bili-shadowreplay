@@ -69,7 +69,7 @@ pub async fn save_recording_screenshot(
     }
     // Hold the directory-switch guard through the write, even if the caller
     // cancels while the blocking task is still saving the image.
-    let operation = super::upload::source::source_operation().await;
+    let operation = crate::material::output_operation().await;
     let output = state.config.read().await.output.clone();
     tokio::task::spawn_blocking(move || {
         let _operation = operation;
@@ -161,7 +161,7 @@ pub async fn delete_recording_screenshot(state: state_type!(), name: String) -> 
     if state.readonly {
         return Err("只读模式下无法删除截图".into());
     }
-    let _operation = super::upload::source::source_operation().await;
+    let _operation = crate::material::output_operation().await;
     remove_image(&gallery_dir(&state).await, &name).await
 }
 

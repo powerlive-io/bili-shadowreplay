@@ -2225,6 +2225,7 @@ impl RecorderManager {
             std::path::PathBuf::from(sanitized_filename)
         };
 
+        let operation = crate::material::output_operation().await;
         let output_path = crate::material::unused_output_path(
             Path::new(&self.config.read().await.output).join(output_filename),
         );
@@ -2346,6 +2347,7 @@ impl RecorderManager {
                 danmu_embedded: concat.danmu_embedded,
             })
             .await?;
+        drop(operation);
 
         let event =
             events::new_webhook_event(events::CLIP_GENERATED, events::Payload::Clip(video.clone()));
