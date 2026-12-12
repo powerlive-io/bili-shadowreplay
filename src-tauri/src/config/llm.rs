@@ -3,13 +3,24 @@ use serde::{Deserialize, Serialize};
 const OPENAI_ENDPOINT: &str = "https://api.openai.com/v1";
 const OLLAMA_ENDPOINT: &str = "http://localhost:11434";
 
-#[derive(Deserialize, Serialize, Clone, Debug)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct LlmConfig {
     pub provider: String,
     #[serde(default)]
     pub endpoint: String,
-    pub api_key: String,
+    #[serde(flatten)]
+    credential: LlmCredential,
     pub model: String,
+}
+
+/// Keep the original `api_key` field on disk (even when empty). Client
+/// responses carry the status instead, never both the status and the key.
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(rename_all = "snake_case")]
+enum LlmCredential {
+    ApiKey(String),
+    #[serde(skip_deserializing)]
+    ApiKeyConfigured(bool),
 }
 
 impl Default for LlmConfig {
@@ -17,7 +28,7 @@ impl Default for LlmConfig {
         Self {
             provider: "openai".into(),
             endpoint: String::new(),
-            api_key: String::new(),
+            credential: LlmCredential::ApiKey(String::new()),
             model: String::new(),
         }
     }
@@ -81,6 +92,57 @@ fn clean_endpoint(endpoint: &str) -> &str {
 }
 
 impl LlmConfig {
+    fn api_key(&self) -> &str {
+        match &self.credential {
+            LlmCredential::ApiKey(key) => key.trim(),
+            LlmCredential::ApiKeyConfigured(_) => "",
+        }
+    }
+
+    pub fn redacted(&self) -> Self {
+        Self {
+            provider: self.provider.clone(),
+            endpoint: self.endpoint.clone(),
+            model: self.model.clone(),
+            credential: LlmCredential::ApiKeyConfigured(!self.api_key().is_empty()),
+        }
+    }
+
+    /// Both saving and desktop discovery may reuse a key, but never send it
+    /// to a different provider or custom API address. An explicit "" clears it.
+    pub fn with_settings(
+        &self,
+        provider: String,
+        endpoint: Option<String>,
+        api_key: Option<String>,
+        model: String,
+    ) -> Result<Self, String> {
+        let mut next = Self {
+            provider,
+            endpoint: endpoint.unwrap_or_default(),
+            model: model.trim().to_owned(),
+            ..Self::default()
+        };
+        next.normalize();
+        let provider = next.provider()?;
+        let endpoint = provider.endpoint(&next.endpoint)?;
+        if provider == LlmProvider::Ollama {
+            return Ok(next);
+        }
+        if let Some(key) = api_key {
+            next.credential = LlmCredential::ApiKey(key.trim().to_owned());
+        } else if !self.api_key().is_empty() {
+            if !self
+                .connection()
+                .is_ok_and(|saved| saved.provider == provider && saved.endpoint == endpoint)
+            {
+                return Err("更换模型提供商或 API 地址后，请重新填写 API Key".into());
+            }
+            next.credential = self.credential.clone();
+        }
+        Ok(next)
+    }
+
     pub fn provider(&self) -> Result<LlmProvider, String> {
         let endpoint = clean_endpoint(&self.endpoint);
         Ok(match self.provider.as_str() {
@@ -115,10 +177,10 @@ impl LlmConfig {
         let endpoint = provider.endpoint(&self.endpoint)?;
         let api_key = if provider == LlmProvider::Ollama {
             ""
-        } else if self.api_key.trim().is_empty() {
+        } else if self.api_key().is_empty() {
             return Err("请配置 API Key".into());
         } else {
-            self.api_key.trim()
+            self.api_key()
         };
         Ok(LlmConnection {
             provider,
@@ -140,6 +202,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn llm_empty_key_is_persisted_but_only_its_status_is_returned() {
+        let config = LlmConfig::default();
+        let stored = toml::Value::try_from(&config).unwrap();
+        assert_eq!(stored["api_key"].as_str(), Some(""));
+        assert!(stored.get("api_key_configured").is_none());
+        let public = serde_json::to_value(config.redacted()).unwrap();
+        assert_eq!(public["api_key_configured"], false);
+        assert!(public.get("api_key").is_none());
+    }
+
+    #[test]
+    fn llm_key_reuse_is_bound_to_the_provider_and_normalized_endpoint() {
+        let saved = LlmConfig {
+            endpoint: "https://proxy.test/v1/".into(),
+            credential: LlmCredential::ApiKey("fixture".into()),
+            ..LlmConfig::default()
+        };
+        let settings = |provider: &str, endpoint: &str, key: Option<&str>| {
+            saved.with_settings(
+                provider.into(),
+                Some(endpoint.into()),
+                key.map(str::to_owned),
+                String::new(),
+            )
+        };
+        let same = settings("custom", " https://proxy.test/v1 ", None).unwrap();
+        assert_eq!(same.connection().unwrap().api_key, "fixture");
+        assert!(settings("openai", "", None).is_err());
+        assert!(settings("custom", "https://proxy.test/v2", None).is_err());
+        assert!(settings("openai", "https://other.test/v1", None).is_err());
+        let changed = settings("kimi", "", Some(" replacement ")).unwrap();
+        assert_eq!(changed.connection().unwrap().api_key, "replacement");
+        assert!(changed
+            .with_settings("deepseek".into(), None, None, String::new())
+            .is_err());
+        let cleared = settings("custom", "https://proxy.test/v1", Some("")).unwrap();
+        assert!(cleared.connection().is_err());
+        assert!(cleared.api_key().is_empty());
+        assert!(settings("ollama", "", None).unwrap().api_key().is_empty());
+    }
+
+    #[test]
     fn llm_presets_resolve_without_an_endpoint_and_require_a_key() {
         for (provider, endpoint) in [
             ("glm", "https://open.bigmodel.cn/api/paas/v4"),
@@ -153,7 +257,7 @@ mod tests {
             ))
             .unwrap();
             assert_eq!(config.model_connection().err().unwrap(), "请配置 API Key");
-            config.api_key = " test-key ".into();
+            config.credential = LlmCredential::ApiKey(" test-key ".into());
             let connection = config.model_connection().unwrap();
             assert_eq!(connection.endpoint, endpoint, "{provider}");
             assert_eq!(connection.api_key, "test-key");
@@ -164,7 +268,7 @@ mod tests {
     fn llm_legacy_openai_keeps_its_custom_destination_and_credentials() {
         let mut config = LlmConfig {
             endpoint: " https://example.test/compatible/v1/ ".into(),
-            api_key: "original-key".into(),
+            credential: LlmCredential::ApiKey("original-key".into()),
             model: "original-model".into(),
             ..LlmConfig::default()
         };
@@ -202,7 +306,7 @@ mod tests {
         config.endpoint = "file:///not-an-api".into();
         assert!(config.connection().is_err());
         config.provider = "deepseek".into();
-        config.api_key = "test-key".into();
+        config.credential = LlmCredential::ApiKey("test-key".into());
         assert_eq!(
             config.connection().unwrap().endpoint,
             "https://api.deepseek.com"

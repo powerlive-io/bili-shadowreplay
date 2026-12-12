@@ -238,7 +238,7 @@ test("submits a new summary when none exists and polls until it succeeds", async
         { status: "processing", stage: "summarizing" },
         summary(),
       ]),
-      get_llm_config: () => ({ provider: "openai", endpoint: "e", api_key: "k", model: "m" }),
+      get_llm_config: () => ({ provider: "openai", endpoint: "e", api_key_configured: true, model: "m" }),
       generate_archive_summary: () => ({ id: "task-1" }),
     },
   });
@@ -278,7 +278,7 @@ test("re-reads instead of failing when the resubmit races a completed summary", 
   const f = await fixture({
     commands: {
       get_archive_summary: queueSummaries([null, summary()]),
-      get_llm_config: () => ({ provider: "ollama", endpoint: "e", api_key: "", model: "m" }),
+      get_llm_config: () => ({ provider: "ollama", endpoint: "e", api_key_configured: false, model: "m" }),
       generate_archive_summary: () => Promise.reject("该录播已经生成 Summary"),
     },
   });
@@ -296,7 +296,7 @@ test("surfaces the original submit error when no summary ever appears", async ()
   const f = await fixture({
     commands: {
       get_archive_summary: queueSummaries([null, null]),
-      get_llm_config: () => ({ provider: "ollama", endpoint: "e", api_key: "", model: "m" }),
+      get_llm_config: () => ({ provider: "ollama", endpoint: "e", api_key_configured: false, model: "m" }),
       generate_archive_summary: () => Promise.reject("生成 Summary 失败：数据库不可用"),
     },
   });
@@ -371,7 +371,7 @@ test("validates the LLM config before submitting a new summary", async () => {
   const f = await fixture({
     commands: {
       get_archive_summary: queueSummaries([null]),
-      get_llm_config: () => ({ provider: "openai", endpoint: "e", api_key: "k", model: " " }),
+      get_llm_config: () => ({ provider: "openai", endpoint: "e", api_key_configured: true, model: " " }),
     },
   });
   await f.handlers.generateLlmClips();
@@ -379,6 +379,18 @@ test("validates the LLM config before submitting a new summary", async () => {
   assert.equal(f.state().phase, "failed");
   // Frontend-thrown errors carry the Error prefix; backend rejections are strings.
   assert.equal(f.state().message, "Error: 请先在设置中配置 Summary 使用的 LLM 模型");
+});
+
+test("cloud summaries require a configured key without reading the key itself", async () => {
+  const f = await fixture({
+    commands: {
+      get_archive_summary: queueSummaries([null]),
+      get_llm_config: () => ({ provider: "openai", endpoint: "", api_key_configured: false, model: "m" }),
+    },
+  });
+  await f.handlers.generateLlmClips();
+  assert.deepEqual(f.commandsCalled("generate_archive_summary"), []);
+  assert.equal(f.state().message, "Error: 请先在设置中配置 LLM API Key");
 });
 
 test("warns before unloading only while a run is active", async () => {
