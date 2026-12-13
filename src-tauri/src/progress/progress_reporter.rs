@@ -90,6 +90,46 @@ impl ProgressReporter {
         })
     }
 
+    /// Only a worker that won the terminal transition may announce its result.
+    /// Reporters without a task row still use `ProgressReporterTrait::finish`.
+    pub(crate) async fn finish_task<T>(
+        &self,
+        action: &str,
+        result: &Result<T, String>,
+    ) -> Result<(), String> {
+        self.finish_task_with(action, result, |_| (format!("{action}完成"), None))
+            .await
+    }
+
+    pub(crate) async fn finish_task_with<T>(
+        &self,
+        action: &str,
+        result: &Result<T, String>,
+        on_success: impl FnOnce(&T) -> (String, Option<String>),
+    ) -> Result<(), String> {
+        let (status, message, metadata) = match result {
+            Ok(value) => {
+                let (message, metadata) = on_success(value);
+                ("success", message, metadata)
+            }
+            Err(error) => ("failed", format!("{action}失败: {error}"), None),
+        };
+        if !self
+            .db
+            .finish_active_task(&self.event_id, status, &message, metadata.as_deref())
+            .await?
+        {
+            let task = self.db.get_task(&self.event_id).await?;
+            return Err(if task.status == "cancelled" {
+                format!("{action}任务已取消")
+            } else {
+                format!("{action}任务已结束")
+            });
+        }
+        self.finish(result.is_ok(), &message).await;
+        Ok(())
+    }
+
     async fn publish(&self, content: String, progress: Option<StageProgress>) {
         self.events.publish(AppEvent::ProgressUpdate {
             id: self.event_id.clone(),

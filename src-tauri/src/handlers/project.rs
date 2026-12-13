@@ -958,18 +958,11 @@ pub async fn generate_materials(
                 merge,
             )
             .await;
-            let (status, message) = match &result {
-                Ok(generated) => (
-                    "success",
-                    format!("已生成 {} 个素材", generated.materials.len()),
-                ),
-                Err(e) => ("failed", format!("生成素材失败: {e}")),
-            };
-            reporter.finish(result.is_ok(), &message).await;
-            let _ = state_clone
-                .db
-                .update_task(&task_id, status, &message, None)
-                .await;
+            reporter
+                .finish_task_with("生成素材", &result, |generated| {
+                    (format!("已生成 {} 个素材", generated.materials.len()), None)
+                })
+                .await?;
             result
         },
         "生成素材任务已取消",
@@ -1522,25 +1515,16 @@ async fn queue_export(
     let reporter = ProgressReporter::new(state.db.clone(), &state.events, event_id).await?;
 
     let state_clone = state.clone();
-    let task_id = event_id.to_string();
     let (done_tx, done) = oneshot::channel();
     let enqueue_result = state
         .task_manager
         .add_task(Task::new(
-            task_id.clone(),
+            event_id.to_string(),
             TaskPriority::Normal,
             async move {
                 reporter.update("准备导出").await;
                 let result = export_project_inner(&state_clone, &reporter, job).await;
-                let (status, message) = match &result {
-                    Ok(()) => ("success", "导出完成".to_string()),
-                    Err(error) => ("failed", format!("导出失败: {error}")),
-                };
-                state_clone
-                    .db
-                    .update_task(&task_id, status, &message, None)
-                    .await?;
-                reporter.finish(result.is_ok(), &message).await;
+                reporter.finish_task("导出", &result).await?;
                 let _ = done_tx.send(result.clone());
                 result
             },
@@ -1549,7 +1533,7 @@ async fn queue_export(
     if let Err(error) = enqueue_result {
         state
             .db
-            .update_task(
+            .finish_active_task(
                 event_id,
                 "failed",
                 &format!("加入导出队列失败: {error}"),
