@@ -153,6 +153,11 @@ SHA-256 and source revision. `.recording-transfer.json` is a reserved destinatio
 ownership marker. Unowned nonempty targets are rejected, including identical
 files. Retry reuses verified objects and never overwrites a conflicting key.
 Cleanup verifies the complete target and remaining source before any removal.
+For local destinations, every `verify_destination` (including during `copy` and
+`cleanup_source`) syncs the verified files and proof, then their directories
+through the storage root on Unix. A failed sync blocks binding or cleanup even
+when all objects are already visible. Windows uses write-through publication
+and repeats file flushes without directory flushes.
 Finalizing retries only remove the marker, not recreated source data.
 
 The backend's `create`, `create_from_file`, `download_to_file` and

@@ -69,7 +69,14 @@ function fixture({ desktop = true, pick = async () => "/export.mp4", danmu = fal
     subtitleStyle: {},
     buildSubtitleAss: () => "",
     generateEventId: () => "export-1",
-    listen: async () => () => {},
+    createStateRefresh: (run) => ({ run }),
+    isActiveTaskStatus: (status) => ["pending", "processing"].includes(status),
+    stopExportWatch: null,
+    watchStateChanges(refresh, events) {
+      assert.deepEqual(plain(events), ["tasks-changed"]);
+      state.readTasks = refresh.run;
+      return () => { state.readTasks = null; };
+    },
     announceTask() {},
     openTaskCenter() {},
     settleTask() {},
@@ -79,6 +86,30 @@ function fixture({ desktop = true, pick = async () => "/export.mp4", danmu = fal
   const context = vm.createContext(state);
   vm.runInContext(code, context);
   return { state, saved, patches, exports, calls, alerts };
+}
+
+for (const status of ["cancelled", "success", "failed"]) {
+  test(`persisted ${status} releases the export without a progress completion event`, async () => {
+    const { state, alerts } = fixture({ desktop: false });
+    const invoke = state.invoke;
+    const task = { id: "export-1", status: "processing", message: "render failed" };
+    state.invoke = (name, args) => name === "get_tasks"
+      ? [{ id: "other", status: "success" }, task]
+      : invoke(name, args);
+    const downloads = [];
+    state.exportFinished = (_, name) => downloads.push(name);
+    await state.openExportSettings();
+    await state.confirmExport();
+    const read = state.readTasks;
+    await read();
+    assert.equal(state.exporting, task.id);
+    task.status = status;
+    await Promise.all([read(), read()]);
+    assert.equal(state.exporting, null);
+    assert.equal(state.readTasks, null);
+    assert.deepEqual(downloads, status === "success" ? ["Test clip.mp4"] : []);
+    assert.deepEqual(alerts, status === "failed" ? [task.message] : []);
+  });
 }
 
 test("an untouched export dialog uses settings saved by another window", async () => {

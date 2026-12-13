@@ -2,13 +2,27 @@
 use std::{path::Path, path::PathBuf, sync::Arc};
 use tokio::sync::OwnedRwLockReadGuard;
 
+use crate::handlers::utils::{output_subdir, remove_regular_file};
 #[cfg(test)]
 use crate::material::output_change;
 pub(super) use crate::material::output_operation as source_operation;
 use crate::{database::upload::UploadRow, database::Database, temp_storage::TempStorage};
 
+const SOURCES: &str = "uploads/sources";
+
 fn source_root(output: &Path) -> PathBuf {
-    output.join("uploads").join("sources")
+    output.join(SOURCES)
+}
+
+fn owned_directory<'a>(upload: &'a UploadRow, root: &Path) -> Option<&'a Path> {
+    let directory = Path::new(&upload.file).parent()?;
+    (upload.source == "file"
+        && directory.parent() == Some(root)
+        && directory
+            .file_name()?
+            .to_string_lossy()
+            .starts_with("source-"))
+    .then_some(directory)
 }
 
 fn copy_source(file: &Path, root: &Path) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
@@ -87,6 +101,10 @@ pub(super) async fn stage_source(
 pub(crate) struct SourceRelocation {
     staged: Vec<tempfile::TempDir>,
     rows: Vec<(UploadRow, UploadRow)>,
+    // Covers are relative to output, even for external files and projects.
+    // Keep the same keys across the config save and the upload transaction so
+    // either version of the row can read them after an interrupted switch.
+    pub(crate) covers: Vec<String>,
 }
 
 pub(crate) async fn prepare_relocation(
@@ -95,71 +113,50 @@ pub(crate) async fn prepare_relocation(
     new_output: &Path,
 ) -> Result<SourceRelocation, String> {
     let uploads = db.get_uploads().await?;
+    // A posting worker can still be reading a video, rendering a project or
+    // rebuilding a cover even after the request that claimed it has returned.
+    if uploads.iter().any(UploadRow::is_active) {
+        return Err("投稿进行中，请结束后再切换素材目录".into());
+    }
     let old_output = old_output.to_path_buf();
     let new_output = new_output.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<_, String> {
         let mut relocation = SourceRelocation {
             staged: Vec::new(),
             rows: Vec::new(),
+            covers: uploads
+                .iter()
+                .flat_map(|row| [&row.cover, &row.cover43, &row.cover_project])
+                .filter(|key| !key.is_empty())
+                .cloned()
+                .collect(),
         };
+        if !uploads.iter().any(|upload| upload.source == "file") {
+            return Ok(relocation);
+        }
         let old_root = match source_root(&old_output).canonicalize() {
             Ok(root) => root,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(relocation),
             Err(error) => return Err(error.to_string()),
         };
         for upload in uploads {
-            if upload.source != "file" {
-                continue;
-            }
-            let file = Path::new(&upload.file);
-            let Some(directory) = file.parent() else {
+            let Some(directory) = owned_directory(&upload, &old_root) else {
                 continue;
             };
-            if directory.parent() != Some(old_root.as_path())
-                || !directory
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("source-"))
-            {
-                continue;
+            let file = Path::new(&upload.file);
+            for output in [&old_output, &new_output] {
+                crate::handlers::migrate::check_directory(output, Path::new(SOURCES))
+                    .map_err(|error| error.to_string())?;
             }
-            if upload.is_active() {
-                return Err("文件投稿进行中，请结束后再切换素材目录".into());
+            if !directory.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+                || !file.symlink_metadata().is_ok_and(|meta| meta.is_file())
+            {
+                return Err(format!("无效的投稿源文件: {}", file.display()));
             }
             let (staged, target) = copy_source(file, &source_root(&new_output))
                 .map_err(|error| format!("迁移投稿源文件失败: {error}"))?;
             let mut next = upload.clone();
             next.file = target.to_string_lossy().into_owned();
-            // Upload covers also live below output. Copy only explicitly
-            // referenced assets, never an arbitrary pre-existing uploads tree.
-            for (cover, name) in [
-                (&mut next.cover, "cover.jpg"),
-                (&mut next.cover43, "cover43.jpg"),
-                (&mut next.cover_project, "cover-project.json"),
-            ] {
-                if cover.is_empty() {
-                    continue;
-                }
-                recording_storage::validate_key(cover).map_err(|error| error.to_string())?;
-                let covers = staged.path().join("covers");
-                std::fs::create_dir_all(&covers).map_err(|error| error.to_string())?;
-                let target = covers.join(format!("{}-{name}", upload.id));
-                std::fs::copy(old_output.join(&*cover), &target)
-                    .map_err(|error| format!("迁移投稿封面失败: {error}"))?;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&target)
-                    .and_then(|file| file.sync_all())
-                    .map_err(|error| error.to_string())?;
-                *cover = target
-                    .strip_prefix(
-                        new_output
-                            .canonicalize()
-                            .map_err(|error| error.to_string())?,
-                    )
-                    .map_err(|error| error.to_string())?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-            }
             relocation.staged.push(staged);
             relocation.rows.push((upload, next));
         }
@@ -170,51 +167,90 @@ pub(crate) async fn prepare_relocation(
 }
 
 impl SourceRelocation {
-    pub(crate) async fn commit(self, db: &Database) -> Result<Vec<UploadRow>, String> {
+    pub(crate) async fn commit(self, db: &Database) -> Result<Vec<(UploadRow, UploadRow)>, String> {
         if !db.relocate_upload_sources(&self.rows).await? {
             return Err("投稿已发生变化，请重试素材目录切换".into());
         }
         for directory in self.staged {
             let _ = directory.keep();
         }
-        Ok(self
-            .rows
-            .into_iter()
-            .map(|(previous, _)| previous)
-            .collect())
+        Ok(self.rows)
     }
 }
 
-/// Only remove this feature's private source directories, never a user-selected
-/// file. Preserve a source if an older/imported row still references it.
+/// The snapshot was checked by prepare_relocation and rebound by the DB.
+/// Remove only that file: the cover keys were handled by the manifest and
+/// unrelated siblings must not be swept up in directory cleanup.
+pub(crate) async fn cleanup_relocated_source(
+    db: &Database,
+    output: &Path,
+    upload: &UploadRow,
+    next: &UploadRow,
+) -> Result<(), String> {
+    let Ok(root) = source_root(output).canonicalize() else {
+        return Ok(());
+    };
+    let Some(directory) = owned_directory(upload, &root) else {
+        return Ok(());
+    };
+    if db.upload_file_in_use(&upload.file).await?
+        || !tokio::fs::symlink_metadata(directory)
+            .await
+            .is_ok_and(|meta| meta.is_dir())
+    {
+        return Ok(());
+    }
+    let file = PathBuf::from(&upload.file);
+    let target = PathBuf::from(&next.file);
+    tokio::task::spawn_blocking(move || {
+        crate::handlers::migrate::remove_if_identical(&file, &target)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| format!("{}: {error}", upload.file))?;
+    let _ = tokio::fs::remove_dir(directory).await;
+    Ok(())
+}
+
+/// Remove only the recorded copy and relocated covers, never a user-selected
+/// file or unrelated siblings. Preserve copies still referenced by another row.
 pub(crate) async fn remove_owned_source(
     db: &Database,
     output: &Path,
     upload: &UploadRow,
 ) -> Result<(), String> {
-    if upload.source != "file" {
-        return Ok(());
-    }
-    let file = Path::new(&upload.file);
-    let Some(directory) = file.parent() else {
+    let Ok(root) = output_subdir(output, Path::new(SOURCES), false).and_then(|p| p.canonicalize())
+    else {
         return Ok(());
     };
-    let Ok(root) = source_root(output).canonicalize() else {
+    let Some(directory) = owned_directory(upload, &root) else {
         return Ok(());
     };
-    if directory.parent() != Some(root.as_path())
-        || !directory
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("source-"))
+    let Some(name) = directory.file_name() else {
+        return Ok(());
+    };
+    if !std::fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir())
         || db.upload_file_in_use(&upload.file).await?
     {
         return Ok(());
     }
-    if let Err(error) = tokio::fs::remove_dir_all(directory).await {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            log::warn!("删除投稿源文件目录失败: {} - {error}", directory.display());
+    remove_regular_file(Path::new(&upload.file)).await;
+    let covers = directory.join("covers");
+    if std::fs::symlink_metadata(&covers).is_ok_and(|m| m.is_dir()) {
+        let relative = Path::new(SOURCES).join(name).join("covers");
+        for (cover, name) in [
+            (&upload.cover, "cover.jpg"),
+            (&upload.cover43, "cover43.jpg"),
+            (&upload.cover_project, "cover-project.json"),
+        ] {
+            let expected = format!("{}-{name}", upload.id);
+            if relative.join(&expected) == Path::new(cover) {
+                remove_regular_file(&covers.join(expected)).await;
+            }
         }
+        let _ = tokio::fs::remove_dir(covers).await;
     }
+    let _ = tokio::fs::remove_dir(directory).await;
     Ok(())
 }
 
@@ -329,6 +365,49 @@ mod tests {
 
     #[cfg(feature = "headless")]
     #[tokio::test]
+    async fn output_changes_block_material_and_project_mutations_before_row_lookup() {
+        use crate::handlers::{project, video};
+
+        let (_root, state, _) = test_app().await;
+        let change = output_change().await;
+        // Missing ids fail immediately once a command reaches the DB. Until
+        // publication completes, even those commands must wait at the gate.
+        let deadline = std::time::Duration::from_millis(30);
+        assert!(
+            tokio::time::timeout(deadline, video::delete_video(state.clone(), 1))
+                .await
+                .is_err()
+        );
+        assert!(tokio::time::timeout(
+            deadline,
+            video::update_video_cover(state.clone(), 1, String::new())
+        )
+        .await
+        .is_err());
+        assert!(
+            tokio::time::timeout(deadline, project::delete_project(state.clone(), 1))
+                .await
+                .is_err()
+        );
+        assert!(tokio::time::timeout(
+            deadline,
+            video::upload_procedure(
+                state.clone(),
+                "legacy".into(),
+                "user".into(),
+                "room".into(),
+                1,
+                Default::default(),
+            )
+        )
+        .await
+        .is_err());
+        drop(change);
+        assert!(project::delete_project(state, 1).await.is_err());
+    }
+
+    #[cfg(feature = "headless")]
+    #[tokio::test]
     async fn saved_web_upload_keeps_preview_cover_and_deletion_after_session_change() {
         use crate::config::Config;
         let (root, mut state, pool) = test_app().await;
@@ -426,10 +505,17 @@ mod tests {
             .await
             .is_err());
         }
+        sqlx::query(
+            "INSERT INTO videos (room_id, cover, file, note, length, size, status, bvid, title, desc, tags, area, created_at, platform)
+             VALUES ('1', '', 'clip.mp4', '', 10, 1, 0, '', '', '', '', 0, '', 'bilibili')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         std::fs::write(output.join("clip.mp4"), b"original clip").unwrap();
         std::fs::write(output.join("clip.srt"), b"original subtitle").unwrap();
         let rejected_output = root.path().join("rejected-output");
-        // Exercise the complete setter, including the already moved clips.
+        // Exercise the complete setter, including the staged clip and cover.
         sqlx::raw_sql("CREATE TRIGGER reject_relocation BEFORE UPDATE OF file ON uploads BEGIN SELECT RAISE(FAIL, 'injected'); END")
             .execute(&pool).await.unwrap();
         assert!(crate::handlers::config::set_output_path(
@@ -459,6 +545,7 @@ mod tests {
         );
         assert!(!rejected_output.join("clip.mp4").exists());
         assert!(!rejected_output.join("clip.srt").exists());
+        assert!(!rejected_output.join(&created.upload.cover).exists());
         let saved_config = Config::load(
             &root.path().join("config.toml"),
             &root.path().join("cache"),
@@ -466,7 +553,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved_config.output, output.to_string_lossy());
-        // A failed settings-file write must restore the same provisional moves.
+        // A failed settings-file write must discard the staged copies.
         let config_path = state.config.read().await.config_path.clone();
         state.config.write().await.config_path = root
             .path()
@@ -485,13 +572,16 @@ mod tests {
         assert!(!rejected_output.join("clip.mp4").exists());
         assert!(Path::new(&created.upload.file).is_file());
         let mut output = output;
-        // Switching twice also exercises covers already relocated alongside
-        // their source. Unrelated files in both output roots must survive.
+        // Switching twice must preserve cover keys and unrelated files.
         for next_output in [
             root.path().join("next-output"),
             root.path().join("third-output"),
         ] {
             let previous = state.db.get_upload(created.upload.id).await.unwrap();
+            let sibling = output.join(format!("uploads/{}/notes.txt", previous.id));
+            std::fs::write(&sibling, b"keep").unwrap();
+            let private_sibling = Path::new(&previous.file).with_file_name("notes.txt");
+            std::fs::write(&private_sibling, b"keep").unwrap();
             std::fs::create_dir_all(next_output.join("uploads/sources")).unwrap();
             let unrelated = next_output.join("uploads/sources/user-file.txt");
             std::fs::write(&unrelated, b"keep").unwrap();
@@ -514,6 +604,9 @@ mod tests {
             assert!(!Path::new(&previous.file).exists());
             assert!(!cover.exists());
             let next = state.db.get_upload(created.upload.id).await.unwrap();
+            assert_eq!(next.cover, previous.cover);
+            assert_eq!(std::fs::read(sibling).unwrap(), b"keep");
+            assert_eq!(std::fs::read(private_sibling).unwrap(), b"keep");
             output = next_output;
             cover = output.join(&next.cover);
             assert!(cover.is_file());
@@ -534,6 +627,82 @@ mod tests {
             .unwrap();
         assert!(!Path::new(&loaded.upload.file).exists());
         assert!(!cover.exists());
+    }
+
+    #[cfg(feature = "headless")]
+    #[tokio::test]
+    async fn active_project_upload_blocks_output_switch_without_private_sources() {
+        let (root, state, _) = test_app().await;
+        let output = root.path().join("output");
+        let mut upload = draft(Path::new(""));
+        upload.source = "project".into();
+        upload.status = "exporting".into();
+        state.db.add_upload(&upload).await.unwrap();
+        let result = prepare_relocation(&state.db, &output, &root.path().join("next")).await;
+        assert!(matches!(result, Err(error) if error.contains("投稿进行中")));
+    }
+
+    #[cfg(feature = "headless")]
+    #[tokio::test]
+    async fn output_switch_uses_database_assets_without_claiming_neighbors() {
+        let (root, state, pool) = test_app().await;
+        let output = root.path().join("output");
+        let next = root.path().join("next");
+        sqlx::raw_sql(
+            "INSERT INTO videos (room_id, cover, file, note, length, size, status, bvid, title, desc, tags, area, created_at, platform)
+             VALUES ('1', 'preview.jpg', 'import.mov', '', 10, 1, 0, '', '', '', '', 0, '', 'imported');
+             INSERT INTO projects (room_id, platform, title, note, cover, timeline, profile, status, bvid, created_at, updated_at)
+             VALUES ('1', 'bilibili', '', '', 'projects/1/cover.jpg', '{}', '{}', 0, '', '', '');
+             INSERT INTO audio_files (name, file, duration, size, created_at)
+             VALUES ('song', 'audio/song.flac', 1.0, 1, '');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let external = output.join("unrelated.mp4");
+        let mut owned = vec![
+            "import.mov".to_string(),
+            "import.srt".into(),
+            "preview.jpg".into(),
+            "projects/1/cover.jpg".into(),
+            "audio/song.flac".into(),
+            "audio/song.peaks.json".into(),
+            "cover_stickers/123-ab.png".into(),
+            "screenshots/user.png".into(),
+        ];
+        for (id, source) in [(1, "material"), (2, "project"), (3, "file")] {
+            let mut upload = draft(&external);
+            upload.source = source.into();
+            upload.cover = format!("uploads/{id}/wide.jpg");
+            upload.cover43 = format!("uploads/{id}/home.jpg");
+            upload.cover_project = format!("uploads/{id}/design.json");
+            state.db.add_upload(&upload).await.unwrap();
+            owned.extend([upload.cover, upload.cover43, upload.cover_project]);
+        }
+        let unrelated = [
+            "unrelated.mp4",
+            "unrelated.srt",
+            "projects/1/notes.txt",
+            "audio/other.flac",
+            "uploads/3/other.jpg",
+            "cover_stickers/sketch.png",
+        ];
+        for key in owned.iter().map(String::as_str).chain(unrelated) {
+            let path = output.join(key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, key).unwrap();
+        }
+        crate::handlers::config::set_output_path(state, next.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        for key in owned {
+            assert_eq!(std::fs::read(next.join(&key)).unwrap(), key.as_bytes());
+            assert!(!output.join(&key).exists());
+        }
+        for key in unrelated {
+            assert!(output.join(key).is_file());
+            assert!(!next.join(key).exists());
+        }
     }
 
     #[cfg(feature = "headless")]
@@ -725,6 +894,98 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn upload_cleanup_preserves_unrecorded_covers_render_lookalikes_and_neighbors() {
+        let output = tempfile::tempdir().unwrap();
+        let directory = output.path().join("uploads/7");
+        std::fs::create_dir_all(directory.join("user")).unwrap();
+        let mut row = draft(Path::new("external.mp4"));
+        row.id = 7;
+        row.cover = "uploads/7/cover.jpg".into();
+        row.cover43 = "uploads/7/../other.jpg".into();
+        row.cover_project = "uploads/7/cover_example.json".into();
+        let render = format!(
+            "render_{}.mp4",
+            crate::project::Timeline::default().render_hash("")
+        );
+        for name in ["cover.jpg", "cover_example.json", &render] {
+            std::fs::write(directory.join(name), b"ours").unwrap();
+        }
+        let unrelated = [
+            "cover_other.jpg",
+            "user/file.txt",
+            "../other.jpg",
+            "render_notes.txt",
+            "render_0123456789abcdef.part.mp4",
+            "render_0123456789abcdeg.mp4",
+        ];
+        for name in unrelated {
+            std::fs::write(directory.join(name), b"mine").unwrap();
+        }
+        // Relocation already holds the writer; cleanup must not take another read.
+        let change = output_change().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::super::remove_upload_directory(output.path(), &row),
+        )
+        .await
+        .unwrap();
+        drop(change);
+        assert!(!directory.join(render).exists());
+        assert!(!output.path().join(row.cover).exists());
+        assert!(!output.path().join(row.cover_project).exists());
+        for name in unrelated {
+            assert_eq!(std::fs::read(directory.join(name)).unwrap(), b"mine");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_cleanup_does_not_follow_a_linked_uploads_tree() {
+        let output = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        std::fs::create_dir(external.path().join("7")).unwrap();
+        std::os::unix::fs::symlink(external.path(), output.path().join("uploads")).unwrap();
+        let mut row = draft(Path::new("external.mp4"));
+        row.id = 7;
+        row.cover = "uploads/7/cover.jpg".into();
+        let cover = external.path().join("7/cover.jpg");
+        let render = external.path().join("7/render_0123456789abcdef.mp4");
+        std::fs::write(&cover, b"cover").unwrap();
+        std::fs::write(&render, b"render").unwrap();
+        super::super::remove_upload_directory(output.path(), &row).await;
+        assert!(cover.exists());
+        assert!(render.exists());
+    }
+
+    #[tokio::test]
+    async fn owned_source_cleanup_leaves_unrelated_files_beside_relocated_covers() {
+        let (db, _) = database().await;
+        let output = tempfile::tempdir().unwrap();
+        let session = TempStorage::new().unwrap();
+        let input = uploaded(&session);
+        let mut row = save_draft(db.clone(), session, output.path().into(), draft(&input))
+            .await
+            .unwrap();
+        let directory = Path::new(&row.file).parent().unwrap();
+        let covers = directory.join("covers");
+        std::fs::create_dir(&covers).unwrap();
+        let cover = covers.join(format!("{}-cover.jpg", row.id));
+        row.cover = cover
+            .strip_prefix(output.path().canonicalize().unwrap())
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let unrelated = covers.join("user.jpg");
+        std::fs::write(&cover, b"wide").unwrap();
+        std::fs::write(&unrelated, b"user").unwrap();
+        db.delete_upload(row.id).await.unwrap();
+        remove_owned_source(&db, output.path(), &row).await.unwrap();
+        assert!(!Path::new(&row.file).exists());
+        assert!(!cover.exists());
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"user");
     }
 
     #[tokio::test]

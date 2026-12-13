@@ -93,6 +93,7 @@ pub async fn import_audio_file(
         Utc::now().timestamp_millis(),
         &uuid::Uuid::new_v4().simple().to_string()[..8]
     );
+    let _operation = crate::material::output_operation().await;
     let target = output_dir(&state).await.join(&file);
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent)
@@ -159,6 +160,7 @@ pub async fn get_audio_usage(state: state_type!(), id: i64) -> Result<Vec<Projec
 /// Delete a file of the library, with the audio items playing it.
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn delete_audio_file(state: state_type!(), id: i64) -> Result<(), String> {
+    let _operation = crate::material::output_operation().await;
     let audio = state.db.get_audio_file(id).await?;
     for project in projects_using(&state, id).await? {
         edit_project_timeline(&state.db, project.id, |timeline| timeline.remove_audio(id)).await?;

@@ -73,14 +73,18 @@ impl Database {
         message: &str,
         metadata: Option<&str>,
     ) -> Result<(), DatabaseError> {
-        self.update_task_inner(id, status, message, metadata, status == "cancelled")
+        // A caller may enrich a finished task's metadata, but late progress
+        // (including a delayed worker start) must never reopen it.
+        let active_only = matches!(status, "pending" | "processing" | "cancelled");
+        self.update_task_inner(id, status, message, metadata, active_only)
             .await?;
         Ok(())
     }
 
     /// Atomically claim cancellation only while a task is pending or processing.
     pub async fn cancel_task_if_active(&self, id: &str) -> Result<bool, DatabaseError> {
-        self.finish_active_task(id, "cancelled", "任务取消").await
+        self.finish_active_task(id, "cancelled", "任务取消", None)
+            .await
     }
 
     /// Only the caller that commits the terminal transition may announce it.
@@ -89,8 +93,9 @@ impl Database {
         id: &str,
         status: &str,
         message: &str,
+        metadata: Option<&str>,
     ) -> Result<bool, DatabaseError> {
-        self.update_task_inner(id, status, message, None, true)
+        self.update_task_inner(id, status, message, metadata, true)
             .await
     }
 

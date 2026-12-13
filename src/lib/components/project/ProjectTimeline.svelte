@@ -89,6 +89,8 @@
     stickerUrls: Map<string, string>;
     onSeek: (time: number) => void;
     onScrub?: (active: boolean) => void;
+    /** Also covers edits that only draw a ghost until pointer-up. */
+    onGesture: (active: boolean) => void;
     /** Show an edit while it is being dragged. */
     onPreview: (timeline: ProjectTimeline) => void;
     /** Finish an edit that started from `before`. */
@@ -102,7 +104,7 @@
     /** A material dropped on the tracks above the main one, to show over it from `time`. */
     onDropOverlay: (materialId: number, time: number, target: OverlayTarget) => void;
     /** A clip dragged off the main track onto a video track, to show there from `time`. */
-    onLiftClip: (clipId: string, time: number, target: OverlayTarget) => void;
+    onLiftClip: (clipId: string, time: number, target: OverlayTarget) => Promise<void>;
     /** A sound dropped on the audio tracks, to play from `time`. */
     onDropAudio: (source: AudioDrop, time: number, target: OverlayTarget) => void;
     onZoom: (zoom: number) => void;
@@ -124,6 +126,7 @@
     stickerUrls,
     onSeek,
     onScrub,
+    onGesture,
     onPreview,
     onCommit,
     onSelectClip,
@@ -393,6 +396,53 @@
   let groupDrag: { pointerTime: number; pointerX: number; mainAnchor: number | null; moved: boolean; delta: number; index?: number } | null = $state(null);
   let groupPreview: ProjectTimeline | null = $state(null);
   let cleanupSelectionGesture = () => {};
+  let cancelEdit: (() => void) | null = null;
+
+  /** Hold the editor's base from pointer-down through commit, even for a
+   * click, a cancelled preview, or a drop that needs to probe the video. */
+  function trackEditGesture(
+    event: PointerEvent,
+    move: (event: PointerEvent) => void,
+    commit: () => void | Promise<void>,
+  ) {
+    onGesture(true);
+    const movePointer = (e: PointerEvent) => {
+      if (e.pointerId === event.pointerId) move(e);
+    };
+    const finish = async (e?: PointerEvent) => {
+      if (e && e.pointerId !== event.pointerId) return;
+      window.removeEventListener("pointermove", movePointer);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      cancelEdit = null;
+      snapTime = null;
+      try {
+        if (e?.type === "pointerup") {
+          const pending = commit();
+          if (pending) await pending;
+        } else {
+          // Only subtitle drags and track edge trims publish live previews.
+          // Roll back that item, not other edits made during the gesture.
+          const state = drag;
+          if (state?.kind === "subtitle" && state.moved) {
+            onPreview(withSubtitleFrom(timeline, state.base, state.id));
+          } else if (state?.kind === "overlay" && state.moved && state.mode !== "move") {
+            const restore = state.lane === "audio" ? withAudioFrom : withOverlayFrom;
+            onPreview(restore(timeline, state.base, state.id));
+          }
+          drag = null;
+          groupDrag = null;
+          groupPreview = null;
+        }
+      } finally {
+        onGesture(false);
+      }
+    };
+    cancelEdit = () => void finish();
+    window.addEventListener("pointermove", movePointer);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  }
 
   // History, deletion or remote updates may remove selected items.
   $effect(() => {
@@ -444,7 +494,7 @@
 
   /** Empty track space starts a box; a click still seeks and clears selection. */
   function startMarquee(event: PointerEvent) {
-    if (event.button !== 0 || (event.target as HTMLElement).closest("[data-item], .ruler")) return;
+    if (cancelEdit || event.button !== 0 || (event.target as HTMLElement).closest("[data-item], .ruler")) return;
     event.preventDefault();
     cleanupSelectionGesture();
     const rect = content.getBoundingClientRect();
@@ -495,6 +545,7 @@
 
   /** Multiple selected items move together; single selections retain edge trimming. */
   function startSelectionDrag(event: PointerEvent, kind: SelectionKind, id: string): boolean {
+    if (cancelEdit) return true;
     if (event.shiftKey || event.ctrlKey || event.metaKey) {
       const next = currentSelection();
       if (next[kind].includes(id)) next[kind] = next[kind].filter((value) => value !== id);
@@ -540,24 +591,14 @@
       groupDrag = { ...state, moved: true, delta: snapped, index };
       groupPreview = moveTimelineSelection(timeline, selection, snapped, index);
     };
-    const finish = (e: PointerEvent) => {
+    trackEditGesture(event, move, () => {
       const state = groupDrag;
-      cleanupSelectionGesture();
       groupDrag = null;
       groupPreview = null;
-      snapTime = null;
-      if (state?.moved && e.type !== "pointercancel") {
+      if (state?.moved) {
         onCommit(moveTimelineSelection(timeline, selection, state.delta, state.index), timeline);
       }
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", finish);
-    window.addEventListener("pointercancel", finish);
-    cleanupSelectionGesture = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", finish);
-      window.removeEventListener("pointercancel", finish);
-    };
+    });
     return true;
   }
 
@@ -578,14 +619,16 @@
   function cancelSelection(event: KeyboardEvent | FocusEvent) {
     if (event instanceof KeyboardEvent && event.key !== "Escape") return;
     cleanupSelectionGesture();
-    groupDrag = null;
-    groupPreview = null;
+    cancelEdit?.();
     marquee = null;
     snapTime = null;
     selection = emptySelection();
   }
 
-  onDestroy(() => cleanupSelectionGesture());
+  onDestroy(() => {
+    cleanupSelectionGesture();
+    cancelEdit?.();
+  });
 
   // Clips: reorder by dragging the body, trim by dragging an edge.
   function startClipDrag(event: PointerEvent, item: PlacedClip) {
@@ -624,8 +667,7 @@
         lift: null,
       };
     }
-    window.addEventListener("pointermove", moveClipDrag);
-    window.addEventListener("pointerup", endClipDrag);
+    trackEditGesture(event, moveClipDrag, endClipDrag);
   }
 
   /** Main-track index where a clip or material dropped at `clientX` goes. */
@@ -695,16 +737,12 @@
   }
 
   function endClipDrag() {
-    window.removeEventListener("pointermove", moveClipDrag);
-    window.removeEventListener("pointerup", endClipDrag);
     const state = drag;
     drag = null;
-    snapTime = null;
     if (state?.kind !== "move" && state?.kind !== "trim") return;
     if (state.kind === "move") {
       if (state.lift) {
-        onLiftClip(state.clipId, state.lift.ghost, state.lift.target);
-        return;
+        return onLiftClip(state.clipId, state.lift.ghost, state.lift.target);
       }
       const from = timeline.clips.findIndex((clip) => clip.id === state.clipId);
       if (state.moved && state.index !== from) onCommit(moveClip(timeline, state.clipId, state.index), timeline);
@@ -769,8 +807,7 @@
       end: item.end,
       moved: false,
     };
-    window.addEventListener("pointermove", moveSubtitleDrag);
-    window.addEventListener("pointerup", endSubtitleDrag);
+    trackEditGesture(event, moveSubtitleDrag, endSubtitleDrag);
   }
 
   function subtitleSnapTargets(excludeId: string) {
@@ -800,11 +837,8 @@
   }
 
   function endSubtitleDrag() {
-    window.removeEventListener("pointermove", moveSubtitleDrag);
-    window.removeEventListener("pointerup", endSubtitleDrag);
     const state = drag;
     drag = null;
-    snapTime = null;
     if (state?.kind !== "subtitle") return;
     if (state.moved) onCommit(timeline, withSubtitleFrom(timeline, state.base, state.id));
     else onSeek(state.start);
@@ -839,8 +873,7 @@
       target: { track: item.track },
       toMain: null,
     };
-    window.addEventListener("pointermove", moveOverlayDrag);
-    window.addEventListener("pointerup", endOverlayDrag);
+    trackEditGesture(event, moveOverlayDrag, endOverlayDrag);
   }
 
   function overlaySnapTargets(excludeId: string) {
@@ -945,11 +978,8 @@
   }
 
   function endOverlayDrag() {
-    window.removeEventListener("pointermove", moveOverlayDrag);
-    window.removeEventListener("pointerup", endOverlayDrag);
     const state = drag;
     drag = null;
-    snapTime = null;
     if (state?.kind !== "overlay") return;
     if (!state.moved) {
       // A click: bring it into the preview.

@@ -219,9 +219,9 @@ async fn cancelled_task_cannot_be_revived_by_late_progress_or_completion() {
 }
 
 #[tokio::test]
-async fn completed_task_cannot_be_overwritten_by_cancellation() {
+async fn completed_task_cannot_be_overwritten_by_cancellation_or_late_progress() {
     let db = database().await;
-    for status in ["success", "failed"] {
+    for status in ["success", "completed", "failed", "error"] {
         let task = db
             .generate_task("encode_video_subtitle", "waiting", "{}")
             .await
@@ -230,6 +230,11 @@ async fn completed_task_cannot_be_overwritten_by_cancellation() {
             .await
             .unwrap();
         assert!(!db.cancel_task_if_active(&task.id).await.unwrap());
+        for late_status in ["pending", "processing"] {
+            db.update_task(&task.id, late_status, "late", Some("{}"))
+                .await
+                .unwrap();
+        }
         for metadata in [None, Some("{\"cancelled\":true}")] {
             db.update_task(&task.id, "cancelled", "任务取消", metadata)
                 .await
@@ -240,6 +245,24 @@ async fn completed_task_cannot_be_overwritten_by_cancellation() {
             assert_eq!(row.metadata, "{\"finished\":true}");
         }
     }
+}
+
+#[tokio::test]
+async fn failed_task_commit_does_not_announce_success() {
+    use crate::progress::progress_reporter::ProgressReporter;
+    let db = std::sync::Arc::new(database().await);
+    let task = db.generate_task("export_project", "", "{}").await.unwrap();
+    let reporter = ProgressReporter::new(db.clone(), &db.events, &task.id)
+        .await
+        .unwrap();
+    let mut events = db.events.subscribe();
+    db.pool.close().await;
+    assert!(reporter.finish_task("导出", &Ok(())).await.is_err());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), events.recv())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use base64::Engine;
 
@@ -28,6 +28,60 @@ pub(crate) fn decode_data_url(data: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD
         .decode(base64)
         .map_err(|e| format!("Failed to decode image: {e}"))
+}
+
+/// The configured root may itself be a link. Below it, never follow links
+/// through a shared projects/ or uploads/ tree to create or delete assets.
+pub(super) fn output_subdir(
+    output: &Path,
+    relative: &Path,
+    create: bool,
+) -> std::io::Result<PathBuf> {
+    if create {
+        std::fs::create_dir_all(output)?;
+    }
+    let mut directory = output.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(std::io::Error::other("无效的素材子目录"));
+        };
+        directory.push(name);
+        if create {
+            match std::fs::create_dir(&directory) {
+                Ok(()) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e),
+            }
+        }
+        if !std::fs::symlink_metadata(&directory)?.is_dir() {
+            return Err(std::io::Error::other("素材子目录不是普通目录"));
+        }
+    }
+    Ok(directory)
+}
+
+pub(super) async fn remove_regular_file(path: &Path) {
+    if tokio::fs::symlink_metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        if let Err(e) = tokio::fs::remove_file(path).await {
+            log::warn!("删除文件失败: {} - {e}", path.display());
+        }
+    }
+}
+
+pub(super) async fn write_new_asset(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<crate::ffmpeg::runner::TempArtifact, String> {
+    use tokio::io::AsyncWriteExt;
+    let mut file =
+        tokio::fs::File::from_std(std::fs::File::create_new(path).map_err(|e| e.to_string())?);
+    let guard = crate::ffmpeg::runner::TempArtifact::new(path);
+    file.write_all(bytes).await.map_err(|e| e.to_string())?;
+    file.flush().await.map_err(|e| e.to_string())?;
+    Ok(guard)
 }
 
 /// Parse an LLM response into `T`, tolerating Markdown code fences and prose

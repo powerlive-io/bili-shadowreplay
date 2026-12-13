@@ -1,7 +1,7 @@
 //! No-clobber object publication for local transfer destinations.
-use std::{fs::File, io, path::Path};
+use std::{collections::BTreeSet, fs::File, io, path::Path};
 
-use crate::{invalid_key, transfer};
+use crate::{invalid_key, safe_path, transfer};
 
 pub(super) fn create(
     root: &Path,
@@ -26,6 +26,25 @@ pub(super) fn create(
     transfer::rename_new(&path, destination)?;
     transfer::sync_directory(parent)?;
     transfer::sync_directory(staging.path())
+}
+
+pub(super) fn sync_published(root: &Path, keys: Vec<String>) -> io::Result<()> {
+    let mut directories = BTreeSet::new();
+    for key in keys {
+        let path = safe_path(root, &key)?;
+        transfer::sync_file(&path)?;
+        for parent in path.ancestors().skip(1) {
+            if !directories.insert(parent.to_owned()) || parent == root {
+                break;
+            }
+        }
+    }
+    // Path ordering places a parent before its descendants. Flush each
+    // directory once, children first, after syncing all files and the proof.
+    for directory in directories.into_iter().rev() {
+        transfer::sync_dir(&directory)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

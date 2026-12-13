@@ -2,12 +2,13 @@ use crate::database::task::TaskRow;
 use crate::database::upload::UploadRow;
 use crate::database::video::VideoRow;
 use crate::ffmpeg;
+use crate::ffmpeg::runner::TempArtifact;
 use crate::handlers::utils::{decode_data_url, get_disk_info_inner};
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
 use crate::recorder_manager::ClipRangeParams;
 use crate::subtitle_generator::{
     powerlive::{PowerLiveOptions, PowerLiveOverrides},
-    SubtitleGeneratorType,
+    GenerateResult, SubtitleGeneratorType,
 };
 use crate::task::{Task, TaskPriority};
 use crate::webhook::events;
@@ -69,16 +70,12 @@ use crate::state_type;
 // 带进度的文件复制函数
 async fn copy_file_with_progress(
     source: &Path,
-    dest: &Path,
+    mut dest_file: File,
     reporter: &impl ProgressReporterTrait,
 ) -> Result<(), String> {
     let mut source_file = File::open(source)
         .await
         .map_err(|e| format!("无法打开源文件: {e}"))?;
-    let mut dest_file = File::create(dest)
-        .await
-        .map_err(|e| format!("无法创建目标文件: {e}"))?;
-
     let total_size = source_file
         .metadata()
         .await
@@ -137,13 +134,16 @@ async fn copy_file_with_progress(
 async fn copy_and_convert_with_progress(
     source: &Path,
     dest: &Path,
+    reserved: File,
     need_conversion: bool,
     reporter: &ProgressReporter,
 ) -> Result<(), String> {
     if !need_conversion {
         // 非转换文件直接使用原有拷贝逻辑
-        return copy_file_with_progress(source, dest, reporter).await;
+        return copy_file_with_progress(source, reserved, reporter).await;
     }
+    // The converter publishes by path, not through the reserved handle.
+    drop(reserved);
 
     // 检查源文件是否在网络位置（启发式判断）
     let source_str = source.to_string_lossy();
@@ -163,61 +163,44 @@ async fn copy_and_convert_with_progress(
     }
 }
 
+fn network_copy_target(source: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let extension = source.extension().and_then(|e| e.to_str()).unwrap_or("tmp");
+    tempfile::Builder::new()
+        .prefix("temp_video_")
+        .suffix(&format!(".{extension}"))
+        .tempfile()
+}
+
 // 网络文件处理策略：先复制到本地临时位置，再转换
 async fn copy_then_convert_strategy(
     source: &Path,
     dest: &Path,
     reporter: &ProgressReporter,
 ) -> Result<(), String> {
-    // 创建临时文件路径
-    let temp_dir = std::env::temp_dir();
-    let temp_filename = format!(
-        "temp_video_{}.{}",
-        chrono::Utc::now().timestamp(),
-        source.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
-    );
-    let temp_path = temp_dir.join(&temp_filename);
-
-    // 确保临时目录存在
-    if let Some(parent) = temp_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建临时目录失败: {e}"))?;
-    }
+    let (file, temp_path) = network_copy_target(source)
+        .map_err(|e| format!("无法创建本地临时文件: {e}"))?
+        .into_parts();
 
     // 第一步：将网络文件复制到本地临时位置（使用优化的缓冲区）
     reporter
         .update("第1步：从网络复制文件到本地临时位置...")
         .await;
-    copy_file_with_network_optimization(source, &temp_path, reporter).await?;
+    copy_file_with_network_optimization(source, File::from_std(file), reporter).await?;
 
     // 第二步：从本地临时文件转换到目标位置
     reporter.update("第2步：从临时文件转换到目标格式...").await;
-    let convert_result = ffmpeg::convert_video_format(&temp_path, dest, reporter).await;
-
-    // 清理临时文件
-    if temp_path.exists() {
-        if let Err(e) = std::fs::remove_file(&temp_path) {
-            log::warn!("删除临时文件失败: {} - {}", temp_path.display(), e);
-        } else {
-            log::info!("已清理临时文件: {}", temp_path.display());
-        }
-    }
-
-    convert_result
+    ffmpeg::convert_video_format(&temp_path, dest, reporter).await
 }
 
 // 针对网络文件优化的复制函数
 async fn copy_file_with_network_optimization(
     source: &Path,
-    dest: &Path,
+    mut dest_file: File,
     reporter: &impl ProgressReporterTrait,
 ) -> Result<(), String> {
     let mut source_file = File::open(source)
         .await
         .map_err(|e| format!("无法打开网络源文件: {e}"))?;
-    let mut dest_file = File::create(dest)
-        .await
-        .map_err(|e| format!("无法创建本地临时文件: {e}"))?;
-
     let total_size = source_file
         .metadata()
         .await
@@ -311,6 +294,43 @@ mod copy_tests {
     }
 
     #[tokio::test]
+    async fn same_second_imports_reserve_distinct_videos_and_covers_before_copying() {
+        let dir = tempfile::tempdir().unwrap();
+        let timestamp = "20260401_123456";
+        let first = reserve_import(dir.path(), "same/title", timestamp, "mp4").unwrap();
+        let second = reserve_import(dir.path(), "same_title", timestamp, "FLV").unwrap();
+        assert_ne!(first.path, second.path);
+        for target in [&first.path, &second.path] {
+            assert_eq!(target.extension().unwrap(), "mp4");
+            assert!(target.is_file());
+            assert!(target.with_extension("jpg").is_file());
+        }
+        let source = dir.path().join("input.mp4");
+        std::fs::write(&source, b"first").unwrap();
+        copy_file_with_progress(&source, first.file, &Messages::default())
+            .await
+            .unwrap();
+        let failed = second.path.clone();
+        drop(second);
+        assert!(!failed.exists());
+        assert!(!failed.with_extension("jpg").exists());
+        assert_eq!(std::fs::read(first.path).unwrap(), b"first");
+    }
+
+    #[test]
+    fn concurrent_network_copies_have_independent_cleanup() {
+        let input = Path::new("video.flv");
+        let first = network_copy_target(input).unwrap();
+        let second = network_copy_target(input).unwrap();
+        let path = first.path().to_path_buf();
+        assert_eq!(path.extension().unwrap(), "flv");
+        assert_ne!(path, second.path());
+        drop(first);
+        assert!(!path.exists());
+        assert!(second.path().is_file());
+    }
+
+    #[tokio::test]
     async fn both_copy_paths_flush_the_final_chunk_and_report_progress() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.mp4");
@@ -319,12 +339,13 @@ mod copy_tests {
         tokio::fs::write(&source, &bytes).await.unwrap();
         for network in [false, true] {
             let messages = Messages::default();
+            let file = File::from_std(std::fs::File::create_new(&dest).unwrap());
             if network {
-                copy_file_with_network_optimization(&source, &dest, &messages)
+                copy_file_with_network_optimization(&source, file, &messages)
                     .await
                     .unwrap();
             } else {
-                copy_file_with_progress(&source, &dest, &messages)
+                copy_file_with_progress(&source, file, &messages)
                     .await
                     .unwrap();
             }
@@ -399,12 +420,7 @@ pub async fn clip_range(
         &event_id,
         async move {
             let result = clip_range_inner(&state_clone, &reporter, params).await;
-            finish_clip_task(
-                &state_clone,
-                &reporter,
-                result.as_ref().err().map(String::as_str),
-            )
-            .await?;
+            reporter.finish_task("切片", &result).await?;
             let video = result?;
             auto_subtitle_material(&state_clone, &task_id, video.id).await;
             Ok(video)
@@ -443,7 +459,7 @@ pub(crate) async fn run_queued<T: Send + 'static>(
         // worker that could run or cancel it.
         state
             .db
-            .update_task(task_id, "failed", &format!("加入队列失败: {error}"), None)
+            .finish_active_task(task_id, "failed", &format!("加入队列失败: {error}"), None)
             .await?;
         return Err(error);
     }
@@ -453,6 +469,10 @@ pub(crate) async fn run_queued<T: Send + 'static>(
         // The worker dropped without a result: cancelled through the task list,
         // or an unexpected exit, which must remain a visible failure.
         Err(_) => {
+            state
+                .db
+                .finish_active_task(task_id, "failed", failed_message, None)
+                .await?;
             let cancelled = state
                 .db
                 .get_task(task_id)
@@ -466,32 +486,6 @@ pub(crate) async fn run_queued<T: Send + 'static>(
             .to_string())
         }
     }
-}
-
-async fn finish_clip_task(
-    state: &State,
-    reporter: &ProgressReporter,
-    error: Option<&str>,
-) -> Result<(), String> {
-    let (status, message) = match error {
-        None => ("success", "切片完成".to_string()),
-        Some(error) => ("failed", format!("切片失败: {error}")),
-    };
-    if !state
-        .db
-        .finish_active_task(&reporter.event_id, status, &message)
-        .await?
-    {
-        let task = state.db.get_task(&reporter.event_id).await?;
-        return Err(if task.status == "cancelled" {
-            "切片任务已取消"
-        } else {
-            "切片任务已结束"
-        }
-        .into());
-    }
-    reporter.finish(error.is_none(), &message).await;
-    Ok(())
 }
 
 async fn clip_range_inner(
@@ -819,6 +813,9 @@ pub async fn upload_procedure(
     video_id: i64,
     profile: Profile,
 ) -> Result<String, String> {
+    // Serialize this legacy entry point with the output migration snapshot
+    // too. Once the claim is visible, migration rejects active uploads.
+    let operation = crate::material::output_operation().await;
     let video = state.db.get_video(video_id).await?;
     let reporter = ProgressReporter::new(state.db.clone(), &state.events, &event_id).await?;
     let now = Local::now().to_rfc3339();
@@ -844,6 +841,7 @@ pub async fn upload_procedure(
             updated_at: now.clone(),
         })
         .await?;
+    drop(operation);
     let task = TaskRow {
         id: event_id,
         task_type: "upload_procedure".to_string(),
@@ -939,6 +937,7 @@ pub(crate) async fn upload_video_file(
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+        .timeout(std::time::Duration::from_secs(90))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -1115,9 +1114,10 @@ pub async fn get_video_cover(state: state_type!(), id: i64) -> Result<String, St
 
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn delete_video(state: state_type!(), id: i64) -> Result<(), String> {
+    let _operation = crate::material::output_operation().await;
     // get video info from db
     let video = state.db.get_video(id).await?;
-    let config = state.config.read().await;
+    let output = PathBuf::from(&state.config.read().await.output);
 
     // Emit webhook events
     let event =
@@ -1133,7 +1133,7 @@ pub async fn delete_video(state: state_type!(), id: i64) -> Result<(), String> {
     state.db.delete_video(id).await?;
 
     // delete video files
-    let filepath = Path::new(&config.output).join(&video.file);
+    let filepath = output.join(&video.file);
     let file = Path::new(&filepath);
     if let Err(e) = std::fs::remove_file(file) {
         log::warn!("删除视频文件失败: {} - {}", file.display(), e);
@@ -1146,7 +1146,7 @@ pub async fn delete_video(state: state_type!(), id: i64) -> Result<(), String> {
         let _ = tokio::fs::remove_file(sidecar).await;
     }
     if !video.cover.is_empty() {
-        let cover_path = Path::new(&config.output).join(&video.cover);
+        let cover_path = output.join(&video.cover);
         let _ = tokio::fs::remove_file(cover_path).await;
     }
 
@@ -1171,6 +1171,7 @@ pub async fn update_video_cover(
     id: i64,
     cover: String,
 ) -> Result<(), String> {
+    let _operation = crate::material::output_operation().await;
     let video = state.db.get_video(id).await?;
     let output_path = Path::new(state.config.read().await.output.as_str()).join(&video.file);
     let cover_path = output_path.with_extension("jpg");
@@ -1244,69 +1245,112 @@ async fn generate_video_subtitle_inner(
     state.db.add_task(&task).await?;
     log::info!("Create task: {task:?}");
 
-    match ffmpeg::generate_video_subtitle(
+    let generate = ffmpeg::generate_video_subtitle(
         Some(&reporter),
         file,
         generator_type,
         &state.resource_dir,
         &config,
         Some(powerlive),
-    )
-    .await
-    {
-        Ok(result) => {
-            reporter.finish(true, "字幕生成完成").await;
-            // for local whisper, we need to update the task status to success
-            state
-                .db
-                .update_task(
-                    &event_id,
-                    "success",
-                    "字幕生成完成",
-                    Some(
-                        json!({
-                            "task_id": result.subtitle_id,
-                            "service": result.generator_type.as_str(),
-                        })
-                        .to_string()
-                        .as_str(),
-                    ),
-                )
-                .await?;
+    );
+    run_subtitle_generation(state, &reporter, id, generate).await
+}
 
-            let subtitle = result.to_srt();
+// Automatic transcription runs inline in the material worker. Aborting that
+// worker drops this future, but the subtitle has its own persisted task row.
+struct PendingSubtitle<'a> {
+    state: &'a State,
+    task_id: Option<&'a str>,
+}
 
-            let result = update_video_subtitle_inner(state, id, subtitle.clone()).await;
-            if let Err(e) = result {
-                log::error!("Update video subtitle error: {e}");
+impl Drop for PendingSubtitle<'_> {
+    fn drop(&mut self) {
+        let Some(id) = self.task_id else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let db = self.state.db.clone();
+        let id = id.to_owned();
+        runtime.spawn(async move {
+            if let Err(error) = db.cancel_task_if_active(&id).await {
+                log::error!("Failed to cancel interrupted subtitle task {id}: {error}");
             }
-            Ok(subtitle)
-        }
-        Err(e) => {
-            reporter.finish(false, &format!("字幕生成失败: {e}")).await;
-            state
-                .db
-                .update_task(&event_id, "failed", &format!("字幕生成失败: {e}"), None)
-                .await?;
-            Err(e)
-        }
+        });
     }
 }
 
-async fn update_video_subtitle_inner(
+async fn run_subtitle_generation(
+    state: &State,
+    reporter: &ProgressReporter,
+    id: i64,
+    generate: impl Future<Output = Result<GenerateResult, String>>,
+) -> Result<String, String> {
+    let mut pending = PendingSubtitle {
+        state,
+        task_id: Some(&reporter.event_id),
+    };
+    let result = async {
+        let generated = generate.await?;
+        let subtitle = generated.to_srt();
+        if subtitle.trim().is_empty() {
+            return Err("生成的字幕为空".to_string());
+        }
+        let subtitle = save_subtitle(state, id, &reporter.event_id, subtitle).await?;
+        Ok((subtitle, generated.subtitle_id, generated.generator_type))
+    }
+    .await;
+    let committed = reporter
+        .finish_task_with("字幕生成", &result, |(_, task_id, service)| {
+            let metadata = json!({
+                "video_id": id,
+                "task_id": task_id,
+                "service": service.as_str(),
+            });
+            ("字幕生成完成".into(), Some(metadata.to_string()))
+        })
+        .await;
+    pending.task_id = None;
+    committed?;
+    result.map(|(subtitle, ..)| subtitle)
+}
+
+async fn save_subtitle(
     state: &State,
     id: i64,
+    task_id: &str,
     subtitle: String,
-) -> Result<(), String> {
+) -> Result<String, String> {
+    // Resolve the current destination after transcription, without blocking an
+    // output switch for the duration of a remote service call.
+    let operation = crate::material::output_operation().await;
     let video = state.db.get_video(id).await?;
-    let filepath = Path::new(state.config.read().await.output.as_str()).join(&video.file);
-    let file = Path::new(&filepath);
-    let subtitle_path = file.with_extension("srt");
-    std::fs::write(&subtitle_path, subtitle).map_err(|e| {
-        log::error!("Update video subtitle error: {e}");
-        format!("写入字幕文件失败：{} ({e})", subtitle_path.display())
-    })?;
-    Ok(())
+    let path = Path::new(&state.config.read().await.output)
+        .join(&video.file)
+        .with_extension("srt");
+    let directory = path.parent().ok_or("字幕文件路径无效")?.to_owned();
+    let write_error =
+        |error: std::io::Error| format!("写入字幕文件失败：{} ({error})", path.display());
+    // A cancelled caller can leave the blocking write running. Give it a
+    // lease, but only let the awaiting caller replace the previous SRT.
+    let lease = operation.clone();
+    let (pending, subtitle) = tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        let mut pending = tempfile::NamedTempFile::new_in(directory)?;
+        pending.write_all(subtitle.as_bytes())?;
+        pending.as_file().sync_all()?;
+        Ok::<_, std::io::Error>((pending, subtitle))
+    })
+    .await
+    .map_err(|error| format!("写入字幕文件失败：{error}"))?
+    .map_err(write_error)?;
+    let task = state.db.get_task(task_id).await?;
+    if !matches!(task.status.as_str(), "pending" | "processing") {
+        return Err("字幕生成任务已结束".into());
+    }
+    pending
+        .persist(&path)
+        .map_err(|error| write_error(error.error))?;
+    Ok(subtitle)
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
@@ -1355,11 +1399,10 @@ pub async fn encode_video_subtitle(
     #[cfg(feature = "headless")]
     let state_clone = state.clone();
 
-    let task_id = event_id.clone();
     let enqueue_result = state
         .task_manager
         .add_task(Task::new(
-            task_id.clone(),
+            event_id.clone(),
             TaskPriority::Normal,
             async move {
                 reporter.update("准备字幕压制").await;
@@ -1368,21 +1411,12 @@ pub async fn encode_video_subtitle(
                     &reporter,
                     SubtitleEncodingJob {
                         video,
-                        filepath,
                         subtitle,
                         render_settings,
                     },
                 )
                 .await;
-                let (status, message) = match &result {
-                    Ok(_) => ("success", "字幕编码完成".to_string()),
-                    Err(error) => ("failed", format!("字幕编码失败: {error}")),
-                };
-                state_clone
-                    .db
-                    .update_task(&task_id, status, &message, None)
-                    .await?;
-                reporter.finish(result.is_ok(), &message).await;
+                reporter.finish_task("字幕编码", &result).await?;
                 result.map(|_| ())
             },
         ))
@@ -1390,7 +1424,7 @@ pub async fn encode_video_subtitle(
     if let Err(error) = enqueue_result {
         state
             .db
-            .update_task(
+            .finish_active_task(
                 &event_id,
                 "failed",
                 &format!("加入压制队列失败: {error}"),
@@ -1483,7 +1517,6 @@ struct SubtitleEncodingInput {
 
 struct SubtitleEncodingJob {
     video: VideoRow,
-    filepath: PathBuf,
     subtitle: SubtitleEncodingInput,
     render_settings: Option<crate::project::RenderSettings>,
 }
@@ -1520,7 +1553,6 @@ async fn encode_video_subtitle_inner(
 ) -> Result<VideoRow, String> {
     let SubtitleEncodingJob {
         video,
-        filepath,
         subtitle,
         render_settings,
     } = job;
@@ -1529,7 +1561,13 @@ async fn encode_video_subtitle_inner(
         force_style,
         _temporary_subtitle,
     } = subtitle;
-    let resources = vec![ffmpeg_utils::MediaResourceLease::new(_temporary_subtitle)];
+    // The output directory can change while the SRT snapshot waits in the queue.
+    let operation = crate::material::output_operation().await;
+    let filepath = Path::new(&state.config.read().await.output).join(&video.file);
+    let resources = vec![
+        ffmpeg_utils::MediaResourceLease::new(_temporary_subtitle),
+        ffmpeg_utils::MediaResourceLease::new(operation.clone()),
+    ];
     let output_filename = ffmpeg::encode_video_subtitle_with_settings(
         reporter,
         &filepath,
@@ -1596,6 +1634,50 @@ async fn encode_video_subtitle_inner(
     Ok(new_video)
 }
 
+// Reserve the final extension (including FLV -> MP4) and the shared thumbnail
+// stem before copying. Neither concurrent imports nor an existing sidecar may
+// be overwritten. Only arm rollback guards after exclusive creation.
+struct ImportTarget {
+    path: PathBuf,
+    file: File,
+    video: TempArtifact,
+    thumbnail: TempArtifact,
+}
+
+fn reserve_import(
+    output: &Path,
+    title: &str,
+    timestamp: &str,
+    extension: &str,
+) -> std::io::Result<ImportTarget> {
+    let prefix = format!(
+        "{}{}{timestamp}_",
+        crate::constants::PREFIX_IMPORTED,
+        sanitize_filename(title),
+    );
+    let extension = if should_convert_video_format(extension) {
+        "mp4"
+    } else {
+        extension
+    };
+    let (file, path) = tempfile::Builder::new()
+        .prefix(&prefix)
+        .rand_bytes(12)
+        .suffix(&format!(".{extension}"))
+        .tempfile_in(output)?
+        .keep()
+        .map_err(|e| e.error)?;
+    let video = TempArtifact::new(&path);
+    let cover = path.with_extension("jpg");
+    std::fs::File::create_new(&cover)?;
+    Ok(ImportTarget {
+        path,
+        file: File::from_std(file),
+        video,
+        thumbnail: TempArtifact::new(cover),
+    })
+}
+
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn import_external_video(
     state: state_type!(),
@@ -1613,6 +1695,7 @@ pub async fn import_external_video(
 
     reporter.update("正在提取视频元数据...").await;
     let metadata = ffmpeg_utils::extract_video_metadata(source_path).await?;
+    let operation = crate::material::output_operation().await;
     let output_str = state.config.read().await.output.clone();
     let output_dir = Path::new(&output_str);
     if !output_dir.exists() {
@@ -1624,35 +1707,30 @@ pub async fn import_external_video(
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or("mp4");
-    let mut target_filename = format!(
-        "{}{}{}.{}",
-        crate::constants::PREFIX_IMPORTED,
-        sanitize_filename(&title),
-        timestamp,
-        extension
-    );
-    let target_full_path = output_dir.join(&target_filename);
-
+    let ImportTarget {
+        path: final_target_full_path,
+        file,
+        video: video_guard,
+        thumbnail,
+    } = reserve_import(output_dir, &title, &timestamp, extension)
+        .map_err(|e| format!("无法创建导入文件: {e}"))?;
+    let target_filename = final_target_full_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("导入文件名无效")?
+        .to_string();
     let need_conversion = should_convert_video_format(extension);
-    let final_target_full_path = if need_conversion {
-        let mp4_target_full_path = target_full_path.with_extension("mp4");
-
+    if need_conversion {
         reporter.update("准备转换视频格式 (FLV → MP4)...").await;
-
-        copy_and_convert_with_progress(source_path, &mp4_target_full_path, true, &reporter).await?;
-
-        // 更新最终文件名和路径
-        target_filename = mp4_target_full_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| format!("Invalid target path: {}", mp4_target_full_path.display()))?
-            .to_string();
-        mp4_target_full_path
-    } else {
-        // 其他格式使用智能拷贝
-        copy_and_convert_with_progress(source_path, &target_full_path, false, &reporter).await?;
-        target_full_path
-    };
+    }
+    copy_and_convert_with_progress(
+        source_path,
+        &final_target_full_path,
+        file,
+        need_conversion,
+        &reporter,
+    )
+    .await?;
 
     // 步骤3: 生成缩略图
     reporter.update("正在生成视频缩略图...").await;
@@ -1671,6 +1749,9 @@ pub async fn import_external_video(
                 String::new() // 使用空字符串，前端会显示默认图标
             }
         };
+    // Release a failed thumbnail reservation before publishing the row, so
+    // an immediate cover edit can't be undone by delayed rollback.
+    let thumbnail = (!cover_path.is_empty()).then_some(thumbnail);
 
     // 步骤4: 保存到数据库
     reporter.update("正在保存视频信息...").await;
@@ -1714,7 +1795,20 @@ pub async fn import_external_video(
         danmu_embedded: false,
     };
 
-    let result = state.db.add_video(&video).await?;
+    // Cancellation while SQLite acknowledges the insert must not remove files
+    // already referenced by a committed row.
+    let db = state.db.clone();
+    let result = tokio::spawn(async move {
+        let _operation = operation;
+        let saved = db.add_video(&video).await?;
+        video_guard.keep();
+        if let Some(thumbnail) = thumbnail {
+            thumbnail.keep();
+        }
+        Ok::<_, String>(saved)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     // 完成进度通知
     reporter.finish(true, "视频导入完成").await;
@@ -2186,6 +2280,149 @@ mod queued_subtitle_tests {
         assert!(state.db.get_tasks().await.unwrap().is_empty());
     }
 
+    async fn subtitle_reporter(state: &State) -> ProgressReporter {
+        let task = state
+            .db
+            .generate_task("generate_video_subtitle", "", r#"{"video_id":1}"#)
+            .await
+            .unwrap();
+        ProgressReporter::new(state.db.clone(), &state.events, &task.id)
+            .await
+            .unwrap()
+    }
+
+    fn generated_subtitle() -> GenerateResult {
+        GenerateResult {
+            generator_type: SubtitleGeneratorType::Whisper,
+            subtitle_id: "remote-id".into(),
+            subtitle_content: srtparse::from_str("1\n00:00:00,000 --> 00:00:01,000\nNew\n\n")
+                .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn subtitle_success_replaces_the_srt_and_commits_metadata_before_finish() {
+        use crate::events::{AppEvent, DataChange};
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), 1, false).await;
+        let path = dir.path().join("clip.srt");
+        // An in-place truncate would change what a reader of the old file sees.
+        let reader = std::fs::File::open(&path).unwrap();
+        let reporter = subtitle_reporter(&state).await;
+        let mut events = state.events.subscribe();
+        let generated = generated_subtitle();
+        let expected = generated.to_srt();
+        let saved = run_subtitle_generation(&state, &reporter, 1, async { Ok(generated) })
+            .await
+            .unwrap();
+        assert_eq!(saved, expected);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert!(std::io::read_to_string(reader)
+            .unwrap()
+            .contains("Original"));
+        let row = state.db.get_task(&reporter.event_id).await.unwrap();
+        assert_eq!(row.status, "success");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&row.metadata).unwrap(),
+            json!({"video_id": 1, "task_id": "remote-id", "service": "whisper"})
+        );
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            AppEvent::DataChanged(DataChange::Tasks)
+        ));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            AppEvent::ProgressFinished { id, success: true, message } if id == row.id && message == row.message
+        ));
+    }
+
+    #[tokio::test]
+    async fn subtitle_publish_failure_propagates_and_only_announces_failure() {
+        use crate::events::{AppEvent, DataChange};
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), 1, false).await;
+        let reporter = subtitle_reporter(&state).await;
+        // Fail the final rename (even as root), not creation of the staged file.
+        let path = dir.path().join("clip.srt");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let mut events = state.events.subscribe();
+        let error =
+            run_subtitle_generation(&state, &reporter, 1, async { Ok(generated_subtitle()) })
+                .await
+                .unwrap_err();
+        assert!(error.contains("写入字幕文件失败") && error.contains("clip.srt"));
+        assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let row = state.db.get_task(&reporter.event_id).await.unwrap();
+        assert_eq!(row.status, "failed");
+        assert!(row.message.contains(&error));
+        assert_eq!(row.metadata, r#"{"video_id":1}"#);
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            AppEvent::DataChanged(DataChange::Tasks)
+        ));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            AppEvent::ProgressFinished { id, success: false, message } if id == row.id && message == row.message
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_subtitle_cannot_replace_old_srt_or_announce_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), 1, false).await;
+        let reporter = subtitle_reporter(&state).await;
+        assert!(state
+            .db
+            .cancel_task_if_active(&reporter.event_id)
+            .await
+            .unwrap());
+        let mut events = state.events.subscribe();
+        for result in [Ok(generated_subtitle()), Err("transcription failed".into())] {
+            let error = run_subtitle_generation(&state, &reporter, 1, async { result })
+                .await
+                .unwrap_err();
+            assert_eq!(error, "字幕生成任务已取消");
+        }
+        let row = state.db.get_task(&reporter.event_id).await.unwrap();
+        assert_eq!(row.status, "cancelled");
+        assert_eq!(row.metadata, r#"{"video_id":1}"#);
+        assert!(std::fs::read_to_string(dir.path().join("clip.srt"))
+            .unwrap()
+            .contains("Original"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), events.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_inline_transcription_closes_its_own_task() {
+        use crate::events::{AppEvent, DataChange};
+        use tokio::time::{timeout, Duration};
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), 1, false).await;
+        let reporter = subtitle_reporter(&state).await;
+        let mut events = state.events.subscribe();
+        let job = run_subtitle_generation(&state, &reporter, 1, std::future::pending());
+        assert!(timeout(Duration::from_millis(10), job).await.is_err());
+        assert!(matches!(
+            timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            AppEvent::DataChanged(DataChange::Tasks)
+        ));
+        let row = state.db.get_task(&reporter.event_id).await.unwrap();
+        assert_eq!(row.status, "cancelled");
+        assert!(timeout(Duration::from_millis(10), events.recv())
+            .await
+            .is_err());
+    }
+
     #[tokio::test]
     async fn queue_full_marks_submission_failed_instead_of_leaving_it_pending() {
         let dir = tempfile::tempdir().unwrap();
@@ -2308,8 +2545,9 @@ mod queued_subtitle_tests {
                 assert_eq!(state.db.get_task(&task.id).await.unwrap().status, status);
             }
             let mut events = state.events.subscribe();
-            finish_clip_task(&state, &reporter, error).await.unwrap();
-            assert!(finish_clip_task(&state, &reporter, error).await.is_err());
+            let result = error.map_or(Ok(()), |error| Err(error.to_string()));
+            reporter.finish_task("切片", &result).await.unwrap();
+            assert!(reporter.finish_task("切片", &result).await.is_err());
             assert!(matches!(
                 events.recv().await.unwrap(),
                 AppEvent::DataChanged(DataChange::Tasks)
@@ -2385,6 +2623,10 @@ mod queued_subtitle_tests {
                 } else {
                     "切片任务失败"
                 }
+            );
+            assert_eq!(
+                state.db.get_task("clip-request").await.unwrap().status,
+                if cancelled { "cancelled" } else { "failed" }
             );
         }
     }
