@@ -36,7 +36,8 @@ pub struct UploadRow {
     /// Material compression policy, independent of the upload form.
     #[serde(skip)]
     pub render_settings_json: String,
-    /// `draft`, `exporting`, `posting`, `posted` or `failed`.
+    /// `posting` prepares the media; only `submitting` can have sent the
+    /// non-idempotent request. `unconfirmed` requires manual verification.
     pub status: String,
     /// Why the last attempt failed.
     pub message: String,
@@ -48,14 +49,15 @@ pub struct UploadRow {
 impl UploadRow {
     /// Exporting or posting right now.
     pub fn is_active(&self) -> bool {
-        matches!(self.status.as_str(), "exporting" | "posting")
+        matches!(self.status.as_str(), "exporting" | "posting" | "submitting")
     }
 }
 
 /// Uploads that can still be edited and posted.
 const EDITABLE: &str = "status IN ('draft', 'failed')";
 /// Uploads being exported or posted.
-const ACTIVE: &str = "status IN ('exporting', 'posting')";
+const ACTIVE: &str = "status IN ('exporting', 'posting', 'submitting')";
+pub(crate) const UNCONFIRMED: &str = "投稿结果待确认，请到 B 站创作中心核实，切勿重复投稿";
 
 pub(super) fn insert_upload(upload: &UploadRow) -> Query<'_, Sqlite, SqliteArguments<'_>> {
     sqlx::query(
@@ -176,10 +178,10 @@ impl Database {
     ) -> Result<bool, DatabaseError> {
         let mut tx = self.pool.begin().await?;
         for (old, next) in rows {
-            let updated = sqlx::query(
+            let updated = sqlx::query(&format!(
                 "UPDATE uploads SET file=?,cover=?,cover43=?,cover_project=? WHERE id=? AND source='file' \
-                 AND file=? AND cover=? AND cover43=? AND cover_project=? AND status NOT IN ('exporting','posting')",
-            )
+                 AND file=? AND cover=? AND cover43=? AND cover_project=? AND NOT {ACTIVE}",
+            ))
             .bind(&next.file)
             .bind(&next.cover)
             .bind(&next.cover43)
@@ -306,10 +308,43 @@ impl Database {
         updated_at: &str,
     ) -> Result<(), DatabaseError> {
         self.apply_upload_update(
-            sqlx::query(&format!(
-                "UPDATE uploads SET status = $1, updated_at = $2 WHERE id = $3 AND {ACTIVE}"
-            ))
+            sqlx::query(
+                "UPDATE uploads SET status = $1, updated_at = $2 WHERE id = $3 AND status IN ('posting','exporting')",
+            )
             .bind(status)
+            .bind(updated_at)
+            .bind(id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Do not send unless this exact transition has committed.
+    pub async fn begin_submission(&self, id: i64, updated_at: &str) -> Result<bool, DatabaseError> {
+        self.apply_upload_update(
+            sqlx::query(
+                "UPDATE uploads SET status='submitting', updated_at=? WHERE id=? AND status='posting'",
+            )
+            .bind(updated_at)
+            .bind(id),
+        )
+        .await
+    }
+
+    /// A submission can be retried only if the caller has a definite rejection
+    /// (including a failed connection before sending).
+    pub async fn mark_submission_error(
+        &self,
+        id: i64,
+        rejection: Option<&str>,
+        updated_at: &str,
+    ) -> Result<(), DatabaseError> {
+        self.apply_upload_update(
+            sqlx::query(
+                "UPDATE uploads SET status=?, message=?, updated_at=? WHERE id=? AND status='submitting'",
+            )
+            .bind(if rejection.is_some() { "failed" } else { "unconfirmed" })
+            .bind(rejection.unwrap_or(UNCONFIRMED))
             .bind(updated_at)
             .bind(id),
         )
@@ -325,20 +360,23 @@ impl Database {
         profile: &str,
         updated_at: &str,
     ) -> Result<(), DatabaseError> {
-        self.apply_upload_update(
-            sqlx::query(&format!(
-                "UPDATE uploads SET status = 'posted', message = '', bvid = $1, profile = $2, updated_at = $3 WHERE id = $4 AND {ACTIVE}"
-            ))
+        let applied = self.apply_upload_update(
+            sqlx::query(
+                "UPDATE uploads SET status = 'posted', message = '', bvid = $1, profile = $2, updated_at = $3 WHERE id = $4 AND status = 'submitting'",
+            )
             .bind(bvid)
             .bind(profile)
             .bind(updated_at)
             .bind(id),
         )
         .await?;
+        if !applied {
+            return Err(DatabaseError::NotFound);
+        }
         Ok(())
     }
 
-    /// Leave a running upload failed with `message`, ready to be retried.
+    /// A stale preparation failure must never release a submission in flight.
     pub async fn mark_upload_failed(
         &self,
         id: i64,
@@ -346,9 +384,9 @@ impl Database {
         updated_at: &str,
     ) -> Result<(), DatabaseError> {
         self.apply_upload_update(
-            sqlx::query(&format!(
-                "UPDATE uploads SET status = 'failed', message = $1, updated_at = $2 WHERE id = $3 AND {ACTIVE}"
-            ))
+            sqlx::query(
+                "UPDATE uploads SET status = 'failed', message = $1, updated_at = $2 WHERE id = $3 AND status IN ('posting','exporting')"
+            )
             .bind(message)
             .bind(updated_at)
             .bind(id),
@@ -362,12 +400,44 @@ impl Database {
     pub async fn claim_upload(&self, id: i64, updated_at: &str) -> Result<bool, DatabaseError> {
         self.apply_upload_update(
             sqlx::query(&format!(
-                "UPDATE uploads SET status = 'posting', message = '', updated_at = $1 WHERE id = $2 AND {EDITABLE}"
+                "UPDATE uploads SET status = 'posting', message = '', updated_at = $1 WHERE id = $2 AND {EDITABLE}
+                 AND NOT EXISTS (SELECT 1 FROM uploads other
+                    WHERE other.source=uploads.source AND other.source_id=uploads.source_id
+                    AND other.file=uploads.file AND other.uid=uploads.uid
+                    AND (other.{ACTIVE} OR other.status='unconfirmed'))"
             ))
             .bind(updated_at)
             .bind(id),
         )
         .await
+    }
+
+    /// The legacy command has no draft id. Reserve history before doing any
+    /// work, and serialize the check with claims from either entry point.
+    pub async fn claim_legacy_upload(&self, mut row: UploadRow) -> Result<UploadRow, String> {
+        let mut tx = self.pool.begin().await.map_err(DatabaseError::from)?;
+        row.status = "posting".into();
+        row.id = insert_upload(&row)
+            .execute(&mut *tx)
+            .await
+            .map_err(DatabaseError::from)?
+            .last_insert_rowid();
+        let blocked: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS(SELECT 1 FROM uploads WHERE source='material' AND source_id=? AND uid=?
+             AND id!=? AND ({ACTIVE} OR status IN ('unconfirmed','posted')))"
+        ))
+        .bind(row.source_id)
+        .bind(&row.uid)
+        .bind(row.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(DatabaseError::from)?;
+        if blocked {
+            return Err("该账号已有此素材的投稿，请先核实投稿记录，切勿重复投稿".into());
+        }
+        tx.commit().await.map_err(DatabaseError::from)?;
+        self.notify_change(DataChange::Uploads);
+        Ok(row)
     }
 
     /// False while the upload is running, when it is kept.
@@ -392,11 +462,15 @@ impl Database {
         .await
     }
 
-    /// Uploads cannot survive a restart; leave them failed so they can be retried.
+    /// Only pre-submit work is safe to repeat after a crash.
     pub async fn fail_interrupted_uploads(&self) -> Result<(), DatabaseError> {
-        sqlx::query(
-            "UPDATE uploads SET status = 'failed', message = '应用重启，投稿已中断' WHERE status IN ('exporting', 'posting')",
-        )
+        sqlx::query(&format!(
+            "UPDATE uploads SET
+                status = CASE status WHEN 'submitting' THEN 'unconfirmed' ELSE 'failed' END,
+                message = CASE status WHEN 'submitting' THEN ? ELSE '应用重启，投稿已中断' END
+             WHERE {ACTIVE}"
+        ))
+        .bind(UNCONFIRMED)
         .execute(&self.pool)
         .await?;
         self.notify_change(DataChange::Uploads);
@@ -570,6 +644,9 @@ mod tests {
             ("posting", "2", true)
         );
 
+        assert!(db.begin_submission(id, "t4").await.unwrap());
+        assert!(!db.begin_submission(id, "t4").await.unwrap());
+        assert!(!db.delete_upload(id).await.unwrap());
         db.mark_upload_posted(id, "BV1xx", "{}", "t5")
             .await
             .unwrap();
@@ -610,17 +687,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uploads_interrupted_by_a_restart_can_be_retried() {
+    async fn restart_only_retries_pre_submit_work() {
         let (db, after) = database_before_uploads().await;
         for sql in after {
             sqlx::raw_sql(sql).execute(&db.pool).await.unwrap();
         }
         let mut ids = Vec::new();
-        for status in ["draft", "exporting", "posting", "posted"] {
+        for status in ["draft", "exporting", "posting", "posted", "submitting"] {
             ids.push(db.add_upload(&draft(status)).await.unwrap().id);
         }
 
+        let task = db
+            .generate_task("upload", "", &format!(r#"{{"upload_id":{}}}"#, ids[4]))
+            .await
+            .unwrap();
+        db.finish_pending_tasks().await.unwrap();
         db.fail_interrupted_uploads().await.unwrap();
+        assert_eq!(db.get_task(&task.id).await.unwrap().status, "unconfirmed");
+        db.delete_task(&task.id).await.unwrap();
+        assert!(!db.claim_upload(ids[4], "t").await.unwrap());
+        assert!(!db.set_upload_cover(ids[4], "cover", "", "t").await.unwrap());
 
         let mut statuses = Vec::new();
         for id in ids {
@@ -628,6 +714,51 @@ mod tests {
             assert!(!upload.is_active());
             statuses.push(upload.status);
         }
-        assert_eq!(statuses, ["draft", "failed", "failed", "posted"]);
+        assert_eq!(
+            statuses,
+            ["draft", "failed", "failed", "posted", "unconfirmed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_and_draft_claims_share_duplicate_protection() {
+        let (db, after) = database_before_uploads().await;
+        for sql in after {
+            sqlx::raw_sql(sql).execute(&db.pool).await.unwrap();
+        }
+        let mut material = draft("draft");
+        material.source = "material".into();
+        material.source_id = 42;
+        material.file.clear();
+        let id = db.add_upload(&material).await.unwrap().id;
+        assert!(db.claim_upload(id, "t1").await.unwrap());
+        assert!(db.claim_legacy_upload(material.clone()).await.is_err());
+        db.mark_upload_failed(id, "disk", "t2").await.unwrap();
+        assert!(db.claim_upload(id, "t3").await.unwrap());
+        db.mark_upload_failed(id, "disk", "t4").await.unwrap();
+        let legacy = db.claim_legacy_upload(material.clone()).await.unwrap();
+        assert!(db.begin_submission(legacy.id, "t5").await.unwrap());
+        db.mark_upload_failed(legacy.id, "stale", "t6")
+            .await
+            .unwrap();
+        assert_eq!(db.get_upload(legacy.id).await.unwrap().status, "submitting");
+        db.mark_submission_error(legacy.id, None, "t6")
+            .await
+            .unwrap();
+        assert!(!db.claim_upload(id, "t7").await.unwrap());
+        assert!(db.claim_legacy_upload(material.clone()).await.is_err());
+        assert_eq!(db.get_uploads().await.unwrap().len(), 2);
+        assert!(db.delete_upload(legacy.id).await.unwrap());
+        let posted = db.claim_legacy_upload(material.clone()).await.unwrap();
+        assert!(db.begin_submission(posted.id, "t8").await.unwrap());
+        db.mark_submission_error(posted.id, Some("rejected"), "t8")
+            .await
+            .unwrap();
+        assert!(db.claim_upload(posted.id, "t8").await.unwrap());
+        assert!(db.begin_submission(posted.id, "t8").await.unwrap());
+        db.mark_upload_posted(posted.id, "BV123", "{}", "t9")
+            .await
+            .unwrap();
+        assert!(db.claim_legacy_upload(material).await.is_err());
     }
 }

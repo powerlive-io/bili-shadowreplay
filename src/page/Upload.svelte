@@ -40,12 +40,13 @@
     coverUrl: string;
   }
 
-  type Filter = "all" | "draft" | "active" | "posted" | "failed";
+  type Filter = "all" | "draft" | "active" | "unconfirmed" | "posted" | "failed";
 
   const filters: { value: Filter; label: string; match: (upload: UploadItem) => boolean }[] = [
     { value: "all", label: "全部", match: () => true },
     { value: "draft", label: "草稿", match: (upload) => upload.status === "draft" },
     { value: "active", label: "进行中", match: isUploadActive },
+    { value: "unconfirmed", label: "待确认", match: (upload) => upload.status === "unconfirmed" },
     { value: "posted", label: "已投稿", match: (upload) => upload.status === "posted" },
     { value: "failed", label: "失败", match: (upload) => upload.status === "failed" },
   ];
@@ -53,7 +54,9 @@
   const statusBadges: Record<UploadStatus, { label: string; tone: string }> = {
     draft: { label: "草稿", tone: "" },
     exporting: { label: "生成视频中", tone: "ui-badge-accent" },
-    posting: { label: "投稿中", tone: "ui-badge-accent" },
+    posting: { label: "上传中", tone: "ui-badge-accent" },
+    submitting: { label: "提交中", tone: "ui-badge-accent" },
+    unconfirmed: { label: "待确认", tone: "ui-badge-warning" },
     posted: { label: "已投稿", tone: "ui-badge-success" },
     failed: { label: "失败", tone: "ui-badge-danger" },
   };
@@ -372,6 +375,8 @@
                         >
                           {upload.bvid}
                         </a>
+                      {:else if upload.status === "unconfirmed"}
+                        <span class="text-warning-fg" title={upload.message}>请到 B 站核实稿件</span>
                       {:else if upload.status === "failed"}
                         <span class="max-w-full truncate text-danger-fg" title={upload.message}>{upload.message}</span>
                       {:else if editable && upload.source_state === "render"}
@@ -481,6 +486,9 @@
           <p class="text-[11px] text-fg-muted">
             删除投稿记录和自定义封面，素材、切片、视频文件及已发布到 B 站的视频不受影响。
           </p>
+          {#if uploadsToDelete.some((upload) => upload.status === "unconfirmed")}
+            <p class="text-[12px] text-warning-fg">删除待确认的记录会解除重复投稿保护，请先到 B 站创作中心核实。</p>
+          {/if}
         </div>
         <DeleteConfirmActions
           oncancel={() => (uploadsToDelete = null)}

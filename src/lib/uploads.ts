@@ -115,7 +115,7 @@ export function isUploadEditable(upload: UploadItem) {
 }
 
 export function isUploadActive(upload: UploadItem) {
-  return upload.status === "exporting" || upload.status === "posting";
+  return upload.status === "exporting" || upload.status === "posting" || upload.status === "submitting";
 }
 
 export const sourceLabels: Record<UploadItem["source"], string> = {

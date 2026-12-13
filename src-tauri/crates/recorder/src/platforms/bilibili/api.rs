@@ -33,11 +33,20 @@ use tokio::time::Instant;
 
 const QR_LOGIN_MAX_REDIRECTS: usize = 5;
 
-#[derive(Clone)]
 struct UploadParams<'a> {
     preupload_response: &'a PreuploadResponse,
     post_video_meta_response: &'a PostVideoMetaResponse,
-    video_file: &'a Path,
+    file_size: u64,
+}
+
+impl UploadParams<'_> {
+    fn chunk_count(&self) -> Result<usize, RecorderError> {
+        let size = self.preupload_response.chunk_size as u64;
+        if self.file_size == 0 || size == 0 {
+            return Err(RecorderError::InvalidValue);
+        }
+        usize::try_from(self.file_size.div_ceil(size)).map_err(|_| RecorderError::InvalidValue)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1052,6 +1061,33 @@ pub async fn get_sign(client: &Client, mut parameters: Value) -> Result<String, 
     Ok(params)
 }
 
+// Upload URLs can contain uploadId or csrf. Never forward URLs, response
+// bodies or deserialization errors containing server-supplied values to logs.
+async fn upload_json(request: reqwest::RequestBuilder) -> Result<Value, RecorderError> {
+    let response = request.send().await.map_err(reqwest::Error::without_url)?;
+    if !response.status().is_success() {
+        return Err(RecorderError::InvalidResponseStatus {
+            status: response.status(),
+        });
+    }
+    response
+        .json()
+        .await
+        .map_err(|_| RecorderError::InvalidResponse)
+}
+
+fn check_upos_response(body: &Value, require_ack: bool) -> Result<(), RecorderError> {
+    let ok = body.get("OK");
+    let code = body.get("code");
+    if (require_ack && ok.is_none() && code.is_none())
+        || ok.is_some_and(|v| v.as_i64() != Some(1))
+        || code.is_some_and(|v| v.as_i64() != Some(0))
+    {
+        return Err(RecorderError::InvalidResponse);
+    }
+    Ok(())
+}
+
 async fn preupload_video(
     client: &Client,
     account: &Account,
@@ -1067,26 +1103,22 @@ async fn preupload_video(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| RecorderError::InvalidValue)?;
-    let url = format!(
-        "https://member.bilibili.com/preupload?name={}&r=upos&profile=ugcfx/bup",
-        file_name
-    );
-    let response = client
-        .get(&url)
-        .headers(headers)
-        .send()
-        .await?
-        .json::<PreuploadResponse>()
-        .await?;
-    Ok(response)
+    let response = upload_json(
+        client
+            .get("https://member.bilibili.com/preupload")
+            .query(&[("name", file_name), ("r", "upos"), ("profile", "ugcfx/bup")])
+            .headers(headers),
+    )
+    .await?;
+    check_upos_response(&response, false)?;
+    serde_json::from_value(response).map_err(|_| RecorderError::InvalidResponse)
 }
 
 async fn post_video_meta(
     client: &Client,
     preupload_response: &PreuploadResponse,
-    video_file: &Path,
+    file_size: u64,
 ) -> Result<PostVideoMetaResponse, RecorderError> {
-    let file_size = video_file.metadata()?.len();
     let url = format!(
         "https:{}{}?uploads=&output=json&profile=ugcfx/bup&filesize={}&partsize={}&biz_id={}",
         preupload_response.endpoint,
@@ -1095,38 +1127,41 @@ async fn post_video_meta(
         preupload_response.chunk_size,
         preupload_response.biz_id
     );
-    let response = client
-        .post(&url)
-        .header("X-Upos-Auth", &preupload_response.auth)
-        .send()
-        .await?
-        .json::<PostVideoMetaResponse>()
-        .await?;
-    Ok(response)
+    let response = upload_json(
+        client
+            .post(url)
+            .header("X-Upos-Auth", &preupload_response.auth),
+    )
+    .await?;
+    check_upos_response(&response, false)?;
+    serde_json::from_value(response).map_err(|_| RecorderError::InvalidResponse)
 }
 
-async fn upload_video(client: &Client, params: UploadParams<'_>) -> Result<usize, RecorderError> {
-    let mut file = File::open(params.video_file).await?;
-    let mut buffer = vec![0; params.preupload_response.chunk_size];
-    let file_size = params.video_file.metadata()?.len();
+async fn upload_video(
+    client: &Client,
+    params: &UploadParams<'_>,
+    mut file: impl tokio::io::AsyncRead + Unpin,
+) -> Result<usize, RecorderError> {
+    let file_size = params.file_size;
     let chunk_size = params.preupload_response.chunk_size as u64;
-    let total_chunks = (file_size as f64 / chunk_size as f64).ceil() as usize;
+    let total_chunks = params.chunk_count()?;
+    let mut buffer = Vec::new();
+    let capacity = chunk_size.min(file_size) as usize;
+    buffer
+        .try_reserve_exact(capacity)
+        .map_err(|_| RecorderError::InvalidValue)?;
+    buffer.resize(capacity, 0);
 
     let start = Instant::now();
-    let mut chunk = 0;
-    let mut read_total = 0;
     let max_retries = 3;
     let timeout = Duration::from_secs(30);
 
-    while let Ok(size) = file.read(&mut buffer[read_total..]).await {
-        read_total += size;
-        log::debug!("size: {size}, total: {read_total}");
-        if size > 0 && (read_total as u64) < chunk_size {
-            continue;
-        }
-        if size == 0 && read_total == 0 {
-            break;
-        }
+    // Return the planned count only after every advertised byte and part
+    // has been acknowledged. A short final part is valid only at that size.
+    for chunk in 0..total_chunks {
+        let offset = chunk as u64 * chunk_size;
+        let read_total = (file_size - offset).min(chunk_size) as usize;
+        file.read_exact(&mut buffer[..read_total]).await?;
 
         let mut retry_count = 0;
         let mut success = false;
@@ -1141,8 +1176,8 @@ async fn upload_video(client: &Client, params: UploadParams<'_>) -> Result<usize
                     chunk,
                     total_chunks,
                     read_total,
-                    chunk * params.preupload_response.chunk_size,
-                    chunk * params.preupload_response.chunk_size + read_total,
+                    offset,
+                    offset + read_total as u64,
                     file_size
                 );
 
@@ -1158,8 +1193,16 @@ async fn upload_video(client: &Client, params: UploadParams<'_>) -> Result<usize
             {
                 Ok(response) => {
                     if response.status().is_success() {
+                        // PUT normally has an empty body; reject explicit
+                        // UPOS errors even if returned with a 2xx status.
+                        let body = response
+                            .bytes()
+                            .await
+                            .map_err(reqwest::Error::without_url)?;
+                        if let Ok(json) = serde_json::from_slice(&body) {
+                            check_upos_response(&json, false)?;
+                        }
                         success = true;
-                        let _ = response.text().await?;
                     } else {
                         log::error!("Upload failed with status: {}", response.status());
                         retry_count += 1;
@@ -1170,7 +1213,7 @@ async fn upload_video(client: &Client, params: UploadParams<'_>) -> Result<usize
                     }
                 }
                 Err(e) => {
-                    log::error!("Upload error: {e}");
+                    log::error!("Upload error: {}", e.without_url());
                     retry_count += 1;
                     if retry_count < max_retries {
                         tokio::time::sleep(Duration::from_secs(2u64.pow(retry_count as u32))).await;
@@ -1185,46 +1228,48 @@ async fn upload_video(client: &Client, params: UploadParams<'_>) -> Result<usize
             });
         }
 
-        chunk += 1;
-        read_total = 0;
         log::debug!(
             "[bili]speed: {:.1} KiB/s",
-            (chunk * params.preupload_response.chunk_size) as f64
-                / start.elapsed().as_secs_f64()
-                / 1024.0
+            (offset + read_total as u64) as f64 / start.elapsed().as_secs_f64() / 1024.0
         );
+    }
+    if file.read(&mut [0]).await? != 0 {
+        return Err(RecorderError::UploadError {
+            err: "Video grew during upload".into(),
+        });
     }
     Ok(total_chunks)
 }
 
 async fn end_upload(
     client: &Client,
-    preupload_response: &PreuploadResponse,
-    post_video_meta_response: &PostVideoMetaResponse,
+    params: &UploadParams<'_>,
     chunks: usize,
 ) -> Result<(), RecorderError> {
+    if chunks != params.chunk_count()? {
+        return Err(RecorderError::InvalidValue);
+    }
+    let preupload_response = params.preupload_response;
     let url = format!(
         "https:{}{}?output=json&name={}&profile=ugcfx/bup&uploadId={}&biz_id={}",
         preupload_response.endpoint,
         preupload_response.upos_uri.replace("upos:/", ""),
         preupload_response.upos_uri,
-        post_video_meta_response.upload_id,
+        params.post_video_meta_response.upload_id,
         preupload_response.biz_id
     );
     let parts: Vec<Value> = (1..=chunks)
         .map(|i| json!({ "partNumber": i, "eTag": "etag" }))
         .collect();
     let body = json!({ "parts": parts });
-    client
-        .post(&url)
-        .header("X-Upos-Auth", &preupload_response.auth)
-        .header("Content-Type", "application/json; charset=UTF-8")
-        .body(body.to_string())
-        .send()
-        .await?
-        .text()
-        .await?;
-    Ok(())
+    let response = upload_json(
+        client
+            .post(url)
+            .header("X-Upos-Auth", &preupload_response.auth)
+            .json(&body),
+    )
+    .await?;
+    check_upos_response(&response, true)
 }
 
 pub async fn prepare_video(
@@ -1232,22 +1277,23 @@ pub async fn prepare_video(
     account: &Account,
     video_file: &Path,
 ) -> Result<profile::Video, RecorderError> {
-    log::info!("Start Preparing Video: {}", video_file.display());
+    let file = File::open(video_file).await?;
+    let file_size = file.metadata().await?.len();
+    if file_size == 0 {
+        return Err(RecorderError::InvalidValue);
+    }
     let preupload = preupload_video(client, account, video_file).await?;
-    log::info!("Preupload Response: {preupload:?}");
-    let metaposted = post_video_meta(client, &preupload, video_file).await?;
-    log::info!("Post Video Meta Response: {metaposted:?}");
-    let uploaded = upload_video(
-        client,
-        UploadParams {
-            preupload_response: &preupload,
-            post_video_meta_response: &metaposted,
-            video_file,
-        },
-    )
-    .await?;
-    log::info!("Uploaded: {uploaded}");
-    end_upload(client, &preupload, &metaposted, uploaded).await?;
+    if preupload.chunk_size == 0 {
+        return Err(RecorderError::InvalidValue);
+    }
+    let metaposted = post_video_meta(client, &preupload, file_size).await?;
+    let params = UploadParams {
+        preupload_response: &preupload,
+        post_video_meta_response: &metaposted,
+        file_size,
+    };
+    let uploaded = upload_video(client, &params, file).await?;
+    end_upload(client, &params, uploaded).await?;
     let filename = Path::new(&metaposted.key)
         .file_stem()
         .and_then(|name| name.to_str())
@@ -1260,12 +1306,13 @@ pub async fn prepare_video(
     })
 }
 
-pub async fn submit_video(
+/// Build the entire request before recording the durable submission intent.
+pub fn prepare_submission(
     client: &Client,
     account: &Account,
     profile_template: &Profile,
     video: &profile::Video,
-) -> Result<VideoSubmitData, RecorderError> {
+) -> Result<reqwest::Request, RecorderError> {
     let mut headers = generate_user_agent_header();
     if let Ok(cookies) = account.cookies.parse() {
         headers.insert("cookie", cookies);
@@ -1279,31 +1326,54 @@ pub async fn submit_video(
     );
     let mut preprofile = profile_template.clone();
     preprofile.videos.push(video.clone());
-    match client
+    client
         .post(&url)
         .headers(headers)
-        .header("Content-Type", "application/json; charset=UTF-8")
-        .body(serde_json::ser::to_string(&preprofile).unwrap_or_default())
-        .send()
-        .await
-    {
-        Ok(raw_resp) => {
-            let json: Value = raw_resp.json().await?;
-            if let Ok(resp) = serde_json::from_value::<GeneralResponse>(json.clone()) {
-                match resp.data {
-                    response::Data::VideoSubmit(data) => Ok(data),
-                    _ => Err(RecorderError::InvalidResponse),
-                }
-            } else {
-                log::error!("Parse response failed: {json}");
-                Err(RecorderError::InvalidResponse)
-            }
+        .timeout(Duration::from_secs(30))
+        .json(&preprofile)
+        .build()
+        .map_err(|_| RecorderError::InvalidValue)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SubmitError {
+    NotSent,
+    Rejected(i64),
+    Indeterminate,
+}
+
+/// The client must not follow redirects or retry this non-idempotent POST.
+pub async fn submit_video(
+    client: &Client,
+    request: reqwest::Request,
+) -> Result<VideoSubmitData, SubmitError> {
+    let response = client.execute(request).await.map_err(|e| {
+        if e.is_connect() || e.is_builder() {
+            SubmitError::NotSent
+        } else {
+            SubmitError::Indeterminate
         }
-        Err(e) => {
-            log::error!("Send failed {e}");
-            Err(RecorderError::InvalidResponse)
-        }
+    })?;
+    if !response.status().is_success() {
+        return Err(SubmitError::Indeterminate);
     }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|_| SubmitError::Indeterminate)?;
+    let code = body["code"].as_i64().ok_or(SubmitError::Indeterminate)?;
+    if code != 0 {
+        return Err(SubmitError::Rejected(code));
+    }
+    let data: VideoSubmitData =
+        serde_json::from_value(body["data"].clone()).map_err(|_| SubmitError::Indeterminate)?;
+    if !data.bvid.starts_with("BV")
+        || data.bvid.len() <= 2
+        || !data.bvid.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(SubmitError::Indeterminate);
+    }
+    Ok(data)
 }
 
 pub async fn upload_cover(
@@ -1323,31 +1393,15 @@ pub async fn upload_cover(
         return Err(RecorderError::InvalidCookies);
     }
     let params = [("csrf", account.csrf.clone()), ("cover", cover.to_string())];
-    match client
-        .post(&url)
-        .headers(headers)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .form(&params)
-        .send()
-        .await
-    {
-        Ok(raw_resp) => {
-            let json: Value = raw_resp.json().await?;
-            if let Ok(resp) = serde_json::from_value::<GeneralResponse>(json.clone()) {
-                match resp.data {
-                    response::Data::Cover(data) => Ok(data.url),
-                    _ => Err(RecorderError::InvalidResponse),
-                }
-            } else {
-                log::error!("Parse response failed: {json}");
-                Err(RecorderError::InvalidResponse)
-            }
-        }
-        Err(e) => {
-            log::error!("Send failed {e}");
-            Err(RecorderError::InvalidResponse)
-        }
+    let body = upload_json(client.post(url).headers(headers).form(&params)).await?;
+    if body["code"].as_i64() != Some(0) {
+        return Err(RecorderError::InvalidResponse);
     }
+    body["data"]["url"]
+        .as_str()
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+        .ok_or(RecorderError::InvalidResponse)
 }
 
 pub async fn send_danmaku(
@@ -1412,6 +1466,138 @@ pub async fn get_video_typelist(
     } else {
         log::error!("Get video typelist failed with code {}", resp.code);
         Err(RecorderError::InvalidResponse)
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn incomplete_reads_never_send_or_count_a_partial_chunk() {
+        let client = Client::new();
+        let preupload = PreuploadResponse {
+            endpoint: String::new(),
+            upos_uri: String::new(),
+            auth: String::new(),
+            chunk_size: 4,
+            biz_id: 1,
+        };
+        let meta = PostVideoMetaResponse {
+            bucket: String::new(),
+            key: String::new(),
+            upload_id: String::new(),
+        };
+        let mut params = UploadParams {
+            preupload_response: &preupload,
+            post_video_meta_response: &meta,
+            file_size: 3,
+        };
+        let broken = tokio_test::io::Builder::new()
+            .read(b"a")
+            .read_error(std::io::Error::other("disk"))
+            .build();
+        assert!(matches!(
+            upload_video(&client, &params, broken).await,
+            Err(RecorderError::IoError(e)) if e.to_string() == "disk"
+        ));
+        assert!(matches!(
+            upload_video(&client, &params, &b"ab"[..]).await,
+            Err(RecorderError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+        params.file_size = 5;
+        assert_eq!(params.chunk_count().unwrap(), 2);
+        for chunks in [0, 1, 3] {
+            assert!(matches!(
+                end_upload(&client, &params, chunks).await,
+                Err(RecorderError::InvalidValue)
+            ));
+        }
+    }
+
+    #[test]
+    fn finalization_requires_explicit_consistent_success() {
+        for body in [
+            json!({}),
+            json!({"OK":0}),
+            json!({"code":-1}),
+            json!({"OK":1,"code":1}),
+        ] {
+            assert!(check_upos_response(&body, true).is_err());
+        }
+        assert!(check_upos_response(&json!({"OK":1}), true).is_ok());
+        assert!(check_upos_response(&json!({"code":0}), true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn http_errors_do_not_expose_upload_urls_or_bodies() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(json!({"OK":1,"auth":"secret"})))
+            .mount(&server)
+            .await;
+        let error = upload_json(Client::new().post(format!("{}/?uploadId=secret", server.uri())))
+            .await
+            .unwrap_err();
+        assert!(!format!("{error:?}").contains("secret"));
+        assert!(matches!(error, RecorderError::InvalidResponseStatus { .. }));
+    }
+
+    #[tokio::test]
+    async fn lost_response_is_indeterminate_and_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = Client::builder()
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap();
+        let request = client
+            .post(server.uri())
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        assert_eq!(
+            submit_video(&client, request).await.unwrap_err(),
+            SubmitError::Indeterminate
+        );
+    }
+
+    #[tokio::test]
+    async fn only_explicit_business_rejection_allows_resubmission_after_sending() {
+        let client = Client::new();
+        let accepted = json!({"code":0,"data":{"aid":1,"bvid":"BV123"}});
+        for (status, body, expected) in [
+            (200, accepted.clone(), Ok("BV123".to_string())),
+            (
+                200,
+                json!({"code":-400,"data":accepted["data"]}),
+                Err(SubmitError::Rejected(-400)),
+            ),
+            (503, accepted, Err(SubmitError::Indeterminate)),
+            (
+                200,
+                json!({"code":0,"data":{"aid":1,"bvid":""}}),
+                Err(SubmitError::Indeterminate),
+            ),
+            (200, json!({}), Err(SubmitError::Indeterminate)),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let request = client.post(server.uri()).build().unwrap();
+            assert_eq!(
+                submit_video(&client, request).await.map(|data| data.bvid),
+                expected
+            );
+        }
     }
 }
 

@@ -10,14 +10,14 @@ use serde_json::json;
 use tokio::sync::oneshot;
 
 use crate::database::task::TaskRow;
-use crate::database::upload::UploadRow;
+use crate::database::upload::{UploadRow, UNCONFIRMED};
 use crate::handlers::project::{
     material_danmu_video, material_title, project_cover_file, project_upload_video,
     remove_upload_renders, set_project_danmu, set_project_render_settings, single_project_view,
     write_cover, OverlayImage,
 };
 use crate::handlers::utils::{output_subdir, remove_regular_file};
-use crate::handlers::video::{upload_video_file, PostedVideo};
+use crate::handlers::video::{notify_posted, upload_video_file, PostedVideo, UploadError};
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
 use crate::project::{RenderSettings, Timeline};
 use crate::state::State;
@@ -246,12 +246,11 @@ async fn capture_file_cover(state: &State, upload: &UploadRow) -> Result<String,
 }
 
 pub(crate) fn ensure_editable(upload: &UploadRow) -> Result<(), String> {
-    if upload.is_active() {
-        Err("投稿进行中，暂时无法修改".to_string())
-    } else if upload.status == "posted" {
-        Err("已投稿的记录无法修改".to_string())
-    } else {
-        Ok(())
+    match upload.status.as_str() {
+        "draft" | "failed" => Ok(()),
+        "posted" => Err("已投稿的记录无法修改".into()),
+        "unconfirmed" => Err(UNCONFIRMED.into()),
+        _ => Err("投稿进行中，暂时无法修改".into()),
     }
 }
 
@@ -549,13 +548,18 @@ pub async fn post_upload(
     // Concurrent requests can all pass the checks above; only one claims it.
     let now = Local::now().to_rfc3339();
     if !state.db.claim_upload(id, &now).await? {
-        return Err("投稿进行中，暂时无法修改".to_string());
+        return Err("该账号已有进行中或待确认的投稿，请先核实投稿记录".into());
     }
     // Post it as claimed: edits saved before the claim are in, later ones are
     // refused.
-    let upload = state.db.get_upload(id).await?;
-    let profile = match ready_to_post(&upload) {
-        Ok(profile) => profile,
+    let claimed = state
+        .db
+        .get_upload(id)
+        .await
+        .map_err(String::from)
+        .and_then(|upload| ready_to_post(&upload).map(|profile| (upload, profile)));
+    let (upload, profile) = match claimed {
+        Ok(claimed) => claimed,
         Err(e) => {
             state.db.mark_upload_failed(id, &e, &now).await?;
             return Err(e);
@@ -596,9 +600,7 @@ pub async fn post_upload(
             overlays.unwrap_or_default(),
         )
         .await;
-        if let Err(e) = finish_upload(&state, &reporter, &event_id, &upload, result).await {
-            log::error!("Failed to record the result of upload {}: {e}", upload.id);
-        }
+        let _ = finish_upload(&state, &reporter, &upload, result, false).await;
     });
     Ok(())
 }
@@ -711,7 +713,7 @@ async fn post_upload_inner(
     profile: Profile,
     subtitle_ass: Option<String>,
     overlays: Vec<OverlayImage>,
-) -> Result<PostedVideo, String> {
+) -> Result<PostedVideo, UploadError> {
     let output = output_dir(state).await;
     let (file, source_cover) = match upload.source.as_str() {
         "material" => {
@@ -767,7 +769,7 @@ async fn post_upload_inner(
         _ => (PathBuf::from(&upload.file), None),
     };
     if !file.is_file() {
-        return Err(format!("视频文件不存在: {}", file.display()));
+        return Err(format!("视频文件不存在: {}", file.display()).into());
     }
     ensure_cover_exports(&output, upload).await?;
     let cover = if upload.cover.is_empty() {
@@ -776,15 +778,14 @@ async fn post_upload_inner(
         output.join(&upload.cover)
     };
     if !cover.is_file() {
-        return Err("没有可用的封面，请先设置封面".to_string());
+        return Err("没有可用的封面，请先设置封面".to_string().into());
     }
     let cover43 = Some(output.join(&upload.cover43))
         .filter(|path| !upload.cover43.is_empty() && path.is_file());
     upload_video_file(
         state,
         reporter,
-        &upload.uid,
-        &upload.room_id,
+        upload,
         &file,
         &cover,
         cover43.as_deref(),
@@ -823,49 +824,111 @@ async fn ensure_cover_exports(output: &Path, upload: &UploadRow) -> Result<(), S
     .map_err(|e| e.to_string())?
 }
 
-async fn finish_upload(
+/// Both commands finalize here. After a BV is returned, local failures must
+/// never turn the upload into a retryable attempt.
+pub(crate) async fn finish_upload(
     state: &State,
     reporter: &ProgressReporter,
-    event_id: &str,
     upload: &UploadRow,
-    result: Result<PostedVideo, String>,
-) -> Result<(), String> {
+    result: Result<PostedVideo, UploadError>,
+    legacy: bool,
+) -> Result<String, String> {
     let now = Local::now().to_rfc3339();
-    match result {
+    let (status, message, outcome) = match &result {
         Ok(posted) => {
             let profile =
                 serde_json::to_string(&posted.profile).unwrap_or_else(|_| upload.profile.clone());
-            state
+            let message = match state
                 .db
                 .mark_upload_posted(upload.id, &posted.bvid, &profile, &now)
-                .await?;
-            mark_source_posted(state, upload, &posted.bvid).await;
-            // A retry needs the rendered video; a posted upload does not.
-            remove_upload_renders(&output_dir(state).await.join(upload_dir(upload.id))).await;
-            state
-                .db
-                .update_task(event_id, "success", "投稿成功", None)
-                .await?;
+                .await
+            {
+                Ok(()) => format!("投稿成功：{}", posted.bvid),
+                Err(e) => {
+                    // The submitting marker still blocks retries. Retain the
+                    // BV in task history even if the upload row cannot be saved.
+                    log::error!(
+                        "Failed to persist upload {} ({}): {e}",
+                        upload.id,
+                        posted.bvid
+                    );
+                    format!(
+                        "投稿成功：{}，本地投稿记录保存失败，请勿重复投稿",
+                        posted.bvid
+                    )
+                }
+            };
+            ("success", message, Ok(posted.bvid.clone()))
         }
-        Err(e) => {
-            reporter.finish(false, &format!("投稿失败: {e}")).await;
-            state.db.mark_upload_failed(upload.id, &e, &now).await?;
-            state
-                .db
-                .update_task(event_id, "failed", &format!("投稿失败: {e}"), None)
-                .await?;
+        Err(UploadError::Unconfirmed) => {
+            if let Err(e) = state.db.mark_submission_error(upload.id, None, &now).await {
+                log::error!("Failed to record unconfirmed upload {}: {e}", upload.id);
+            }
+            (
+                "unconfirmed",
+                UNCONFIRMED.to_string(),
+                Err(UNCONFIRMED.to_string()),
+            )
         }
+        Err(UploadError::Rejected(error)) => {
+            if let Err(e) = state
+                .db
+                .mark_submission_error(upload.id, Some(error), &now)
+                .await
+            {
+                log::error!("Failed to record rejected upload {}: {e}", upload.id);
+            }
+            ("failed", format!("投稿失败: {error}"), Err(error.clone()))
+        }
+        Err(UploadError::Preparation(error)) => {
+            if let Err(e) = state.db.mark_upload_failed(upload.id, error, &now).await {
+                log::error!("Failed to record failed upload {}: {e}", upload.id);
+            }
+            ("failed", format!("投稿失败: {error}"), Err(error.clone()))
+        }
+    };
+    match state
+        .db
+        .finish_active_task(&reporter.event_id, status, &message, None)
+        .await
+    {
+        Ok(true) => reporter.finish(outcome.is_ok(), &message).await,
+        Ok(false) => return outcome,
+        Err(e) => log::warn!("Failed to finish upload task {}: {e}", reporter.event_id),
     }
-    Ok(())
+    if let Ok(posted) = result {
+        mark_source_posted(
+            state,
+            upload,
+            &posted.bvid,
+            legacy.then_some(&posted.profile),
+        )
+        .await;
+        notify_posted(state, &upload.room_id, &posted.bvid).await;
+        // A retry needs the rendered video; a posted upload does not.
+        remove_upload_renders(&output_dir(state).await.join(upload_dir(upload.id))).await;
+    }
+    outcome
 }
 
 /// Show the BV id on the material or project too.
-async fn mark_source_posted(state: &State, upload: &UploadRow, bvid: &str) {
+async fn mark_source_posted(
+    state: &State,
+    upload: &UploadRow,
+    bvid: &str,
+    legacy: Option<&Profile>,
+) {
     let result = match upload.source.as_str() {
         "material" => match state.db.get_video(upload.source_id).await {
             Ok(mut material) => {
                 material.status = 1;
                 material.bvid = bvid.to_string();
+                if let Some(profile) = legacy {
+                    material.title.clone_from(&profile.title);
+                    material.desc.clone_from(&profile.desc);
+                    material.tags.clone_from(&profile.tag);
+                    material.area = profile.tid as i64;
+                }
                 state.db.update_video(&material).await
             }
             Err(e) => Err(e),
@@ -878,5 +941,72 @@ async fn mark_source_posted(state: &State, upload: &UploadRow, bvid: &str) {
             "Failed to mark the source of upload {} posted: {e}",
             upload.id
         );
+    }
+}
+
+#[cfg(all(test, feature = "headless"))]
+mod tests {
+    use super::*;
+    use crate::events::{AppEvent, DataChange};
+
+    #[tokio::test]
+    async fn legacy_success_survives_missing_source_and_finishes_once() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(root.path()).await;
+        let file = root.path().join("video.mp4");
+        std::fs::write(&file, b"video").unwrap();
+        let mut row = new_upload(
+            &state,
+            "file".into(),
+            0,
+            file.to_string_lossy().into(),
+            json!({}),
+        )
+        .await
+        .unwrap();
+        // The material disappeared between sending and receiving the BV.
+        row.source = "material".into();
+        row.source_id = 42;
+        row.file.clear();
+        let upload = state.db.claim_legacy_upload(row).await.unwrap();
+        assert!(state.db.begin_submission(upload.id, "t1").await.unwrap());
+        let task = state
+            .db
+            .generate_task("upload_procedure", "", "{}")
+            .await
+            .unwrap();
+        let reporter = ProgressReporter::new(state.db.clone(), &state.events, &task.id)
+            .await
+            .unwrap();
+        let mut events = state.events.subscribe();
+        let result = Ok(PostedVideo {
+            bvid: "BV123".into(),
+            profile: Profile::default(),
+        });
+        assert_eq!(
+            finish_upload(&state, &reporter, &upload, result, true)
+                .await
+                .unwrap(),
+            "BV123"
+        );
+        let saved = state.db.get_upload(upload.id).await.unwrap();
+        assert_eq!(
+            (saved.status.as_str(), saved.bvid.as_str()),
+            ("posted", "BV123")
+        );
+        assert_eq!(state.db.get_task(&task.id).await.unwrap().status, "success");
+        assert!(!state.db.claim_upload(upload.id, "t2").await.unwrap());
+        state
+            .events
+            .publish(AppEvent::DataChanged(DataChange::Resync));
+        let mut finished = Vec::new();
+        loop {
+            match events.recv().await.unwrap() {
+                AppEvent::ProgressFinished { id, success, .. } => finished.push((id, success)),
+                AppEvent::DataChanged(DataChange::Resync) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(finished, [(task.id, true)]);
     }
 }

@@ -389,6 +389,19 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(tokio::time::timeout(
+            deadline,
+            video::upload_procedure(
+                state.clone(),
+                "legacy".into(),
+                "user".into(),
+                "room".into(),
+                1,
+                Default::default(),
+            )
+        )
+        .await
+        .is_err());
         drop(change);
         assert!(project::delete_project(state, 1).await.is_err());
     }

@@ -333,7 +333,7 @@ export interface ExportStarted {
 }
 
 export type UploadSource = "material" | "project" | "file";
-export type UploadStatus = "draft" | "exporting" | "posting" | "posted" | "failed";
+export type UploadStatus = "draft" | "exporting" | "posting" | "submitting" | "unconfirmed" | "posted" | "failed";
 
 /** A file the static server serves under `base`. */
 export interface StaticFile {
