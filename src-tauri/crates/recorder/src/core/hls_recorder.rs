@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 #[cfg(test)]
 use tokio::sync::broadcast;
@@ -33,6 +33,27 @@ const PLAYLIST_FILE_NAME: &str = "playlist.m3u8";
 const DOWNLOAD_RETRY: u32 = 3;
 /// Upper bound on the ad windows remembered across playlist reloads.
 const MAX_AD_RANGES: usize = 128;
+
+impl super::PullControl {
+    /// Bound the entire source read, including a stalled response body. Storage
+    /// commits and RecordUpdate delivery must never be raced against this timer.
+    async fn read<T>(
+        &self,
+        operation: impl Future<Output = Result<T, RecorderError>>,
+    ) -> Result<T, RecorderError> {
+        tokio::select! {
+            biased;
+            _ = self.stopped() => Err(if self.mode_changed() {
+                RecorderError::ModeChanged
+            } else {
+                RecorderError::RecordingDisabled
+            }),
+            result = tokio::time::timeout(UPDATE_TIMEOUT, operation) => {
+                result.map_err(|_| RecorderError::UpdateTimeout)?
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HlsVariantSelection {
@@ -78,8 +99,7 @@ pub struct HlsRecorder {
 
     control: super::PullControl,
 
-    sequence: Arc<AtomicU64>,
-    sequence_write: Arc<Mutex<()>>,
+    sequence: Arc<Mutex<Option<u64>>>,
     updated_at: Arc<AtomicI64>,
 
     pre_metadata: Arc<RwLock<Option<VideoMetadata>>>,
@@ -431,15 +451,9 @@ impl HlsRecorder {
             .await?;
         let sequence_buf = String::from_utf8(sequence_bytes)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        let trimmed = sequence_buf.trim();
-        let sequence = trimmed.parse::<u64>().unwrap_or(0);
-
-        // If the file is newly created / empty, normalize it to "0"
-        if trimmed.is_empty() {
-            trace
-                .stage("hls_sequence_initialize", persist_sequence(&storage, 0))
-                .await?;
-        }
+        // Zero is a valid first segment. Only publish a checkpoint after the
+        // corresponding segment has been committed or deliberately skipped.
+        let sequence = sequence_buf.trim().parse::<u64>().ok();
 
         let skipped_ad_ranges = match trace
             .stage(
@@ -465,7 +479,7 @@ impl HlsRecorder {
             .stage("hls_playlist_reopen", playlist.reopen())
             .await?;
         log::info!(
-            "{trace} HLS checkpoint restored: sequence={sequence} existing_segments={}",
+            "{trace} HLS checkpoint restored: sequence={sequence:?} existing_segments={}",
             playlist.playlist.segments.len()
         );
         // fMP4 media segments are not self-describing. When resuming the same
@@ -516,7 +530,7 @@ impl HlsRecorder {
             playlist: Arc::new(Mutex::new(playlist)),
             headers,
             control: enabled.into(),
-            sequence: Arc::new(AtomicU64::new(sequence)),
+            sequence: Arc::new(Mutex::new(sequence)),
             updated_at: Arc::new(AtomicI64::new(chrono::Utc::now().timestamp_millis())),
             pre_metadata: Arc::new(RwLock::new(pre_metadata)),
             fmp4_init: Arc::new(RwLock::new(fmp4_init)),
@@ -524,7 +538,6 @@ impl HlsRecorder {
             ad_ranges: Arc::new(Mutex::new(Vec::new())),
             skipped_ad_ranges: Arc::new(Mutex::new(skipped_ad_ranges)),
             trace,
-            sequence_write: Arc::new(Mutex::new(())),
         })
     }
 
@@ -532,7 +545,10 @@ impl HlsRecorder {
     ///
     /// This will start the recorder and update the entries periodically.
     pub async fn start(&self) -> Result<(), RecorderError> {
-        self.record(None).await
+        match self.record(None).await {
+            Err(RecorderError::RecordingDisabled) => Ok(()),
+            result => result,
+        }
     }
 
     pub(crate) fn with_audio_only(mut self, enabled: bool) -> Self {
@@ -554,7 +570,7 @@ impl HlsRecorder {
             self.playlist.lock().await.close().await?;
         }
         match result {
-            Err(RecorderError::ModeChanged) => Ok(()),
+            Err(RecorderError::ModeChanged | RecorderError::RecordingDisabled) => Ok(()),
             other => other,
         }
     }
@@ -614,7 +630,7 @@ impl HlsRecorder {
             };
             if let Err(e) = result {
                 match e {
-                    RecorderError::ModeChanged => return Err(e),
+                    RecorderError::ModeChanged | RecorderError::RecordingDisabled => return Err(e),
                     RecorderError::ResolutionChanged { .. } => {
                         log::error!("Resolution changed: {}", e);
                         self.playlist.lock().await.close().await?;
@@ -1246,11 +1262,11 @@ impl HlsRecorder {
                 .await?;
         }
         let playlist_sequence = media_playlist.media_sequence;
-        let last_sequence = self.sequence.load(Ordering::Relaxed);
+        let last_sequence = *self.sequence.lock().await;
         let ad_ranges = self.ad_ranges_for_playlist(&media_playlist).await;
         let mut last_metadata = self.pre_metadata.read().await.clone();
         for (i, segment) in media_playlist.segments.iter().enumerate() {
-            if self.control.mode_changed() {
+            if !self.control.running() {
                 break;
             }
             let segment_sequence = playlist_sequence + i as u64;
@@ -1270,7 +1286,7 @@ impl HlsRecorder {
                     *cache.write().await = AudioSourceInit { url, bytes };
                 }
             }
-            if segment_sequence <= last_sequence {
+            if last_sequence.is_some_and(|last| segment_sequence <= last) {
                 continue;
             }
 
@@ -1280,7 +1296,9 @@ impl HlsRecorder {
             {
                 Ok(Some(downloaded)) => downloaded,
                 Ok(None) => continue,
-                Err(error @ RecorderError::ModeChanged) => return Err(error),
+                Err(error @ (RecorderError::ModeChanged | RecorderError::RecordingDisabled)) => {
+                    return Err(error)
+                }
                 Err(error) => {
                     log::error!(
                         "Failed to download HLS segment at sequence {segment_sequence}: {error}"
@@ -1398,9 +1416,9 @@ impl HlsRecorder {
     }
 
     async fn update_sequence(&self, sequence: u64) -> Result<(), RecorderError> {
-        let _guard = self.sequence_write.lock().await;
+        let mut checkpoint = self.sequence.lock().await;
         persist_sequence(&self.storage, sequence).await?;
-        self.sequence.store(sequence, Ordering::Relaxed);
+        *checkpoint = Some(sequence);
         Ok(())
     }
 }
@@ -1514,7 +1532,11 @@ async fn retry_download<T, F: Future<Output = Result<T, RecorderError>>>(
     for i in 1..=attempts {
         match operation().await {
             Ok(value) => return Ok(value),
-            Err(error @ RecorderError::ModeChanged) => return Err(error),
+            Err(
+                error @ (RecorderError::ModeChanged
+                | RecorderError::RecordingDisabled
+                | RecorderError::UpdateTimeout),
+            ) => return Err(error),
             Err(_) if i == attempts => break,
             Err(_) => log::warn!("Segment download failed, retry {i}"),
         }
@@ -1899,6 +1921,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sequence_zero_is_recorded_once_even_after_restart() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/master.m3u8"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:0.4,\nzero.ts\n",
+            ))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/zero.ts"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(probe_fixture("probe-h264.ts")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (recorder, _directory, _) = native_probe_recorder(&server).await;
+        let storage = recorder.storage.clone();
+        assert!(!storage.exists(".sequence").await.unwrap());
+        recorder.update_entries().await.unwrap();
+        assert_eq!(storage.read(".sequence").await.unwrap(), b"0");
+        drop(recorder);
+        let (resumed, _) = native_probe_recorder_in_storage(&server, storage).await;
+        resumed.update_entries().await.unwrap();
+        let archive = resumed.playlist.lock().await;
+        assert_eq!(archive.playlist.segments.len(), 1);
+        assert_eq!(archive.playlist.segments[0].uri, "segment-0.ts");
+        server.verify().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_source_read_times_out_without_retrying_the_stall() {
+        let control = super::super::PullControl::from(Arc::new(AtomicBool::new(true)));
+        let start = tokio::time::Instant::now();
+        let result = retry_download(DOWNLOAD_RETRY, || {
+            control.read::<()>(std::future::pending())
+        })
+        .await;
+        assert!(matches!(result, Err(RecorderError::UpdateTimeout)));
+        assert_eq!(start.elapsed(), UPDATE_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn disabling_during_a_download_keeps_progress_for_previous_segments() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/master.m3u8"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.4,\nfirst.ts\n#EXTINF:0.4,\nstalled.ts\n",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/first.ts"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(probe_fixture("probe-h264.ts")))
+            .mount(&server)
+            .await;
+        let requested = Arc::new(tokio::sync::Notify::new());
+        let signal = requested.clone();
+        Mock::given(method("GET"))
+            .and(path("/stalled.ts"))
+            .respond_with(move |_: &Request| {
+                signal.notify_one();
+                ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (recorder, _directory, mut events) = native_probe_recorder(&server).await;
+        let worker = recorder.clone();
+        let task = tokio::spawn(async move { worker.start().await });
+        tokio::time::timeout(Duration::from_secs(5), requested.notified())
+            .await
+            .unwrap();
+        recorder.stop().await;
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(*recorder.sequence.lock().await, Some(0));
+        assert!(
+            matches!(events.try_recv(), Ok(RecorderEvent::RecordUpdate { cached_size_bytes, .. }) if cached_size_bytes > 0)
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn in_memory_fmp4_download_probe_and_resume_need_no_workspace() {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/video");
         let init = fs::read(fixtures.join("init.m4s")).unwrap();
@@ -1962,7 +2072,7 @@ mod tests {
             resumed.fmp4_init.read().await.as_ref().unwrap().local_uri,
             *init_uri
         );
-        assert_eq!(resumed.sequence.load(Ordering::Relaxed), 1);
+        assert_eq!(*resumed.sequence.lock().await, Some(1));
         // Re-querying the source must not download or append recorded media again.
         resumed.update_entries().await.unwrap();
         assert_eq!(resumed.playlist.lock().await.playlist.segments.len(), 1);
@@ -2032,7 +2142,7 @@ mod tests {
         let metadata = resumed.pre_metadata.read().await.clone().unwrap();
         assert_eq!((metadata.width, metadata.height), (64, 48));
         assert_eq!(metadata.video_codec, "h264");
-        assert_eq!(resumed.sequence.load(Ordering::Relaxed), 2);
+        assert_eq!(*resumed.sequence.lock().await, Some(2));
         resumed.update_entries().await.unwrap();
         assert!(
             !resumed.trace.has_media(),
@@ -2170,7 +2280,7 @@ mod tests {
         assert_eq!(archive.segments[0].duration, 1.25);
         assert_eq!(archive.segments[1].duration, 2.5);
         assert!(archive.segments[0].map.is_some());
-        assert_eq!(recorder.sequence.load(Ordering::Relaxed), 2);
+        assert_eq!(*recorder.sequence.lock().await, Some(2));
         match events.try_recv().unwrap() {
             RecorderEvent::RecordUpdate {
                 duration_secs,
@@ -2199,7 +2309,7 @@ mod tests {
         .unwrap();
         assert_eq!(resumed.pre_metadata.read().await.as_ref(), Some(&metadata));
         assert!(resumed.fmp4_init.read().await.is_some());
-        assert_eq!(resumed.sequence.load(Ordering::Relaxed), 2);
+        assert_eq!(*resumed.sequence.lock().await, Some(2));
         server.verify().await;
         drop(resumed);
         drop(recorder);
@@ -2242,7 +2352,7 @@ mod tests {
             [valid, incomplete].concat()
         );
         assert!(!directory.path().join("segment-2.ts").exists());
-        assert_eq!(recorder.sequence.load(Ordering::Relaxed), 2);
+        assert_eq!(*recorder.sequence.lock().await, Some(2));
         let metadata = recorder.pre_metadata.read().await.clone().unwrap();
         assert_eq!((metadata.width, metadata.height), (64, 48));
         assert_eq!(metadata.video_codec, "h264");
@@ -2288,7 +2398,7 @@ mod tests {
             );
             let archive = recorder.playlist.lock().await.playlist.clone();
             assert_eq!(archive.segments.len(), 1);
-            assert_eq!(recorder.sequence.load(Ordering::Relaxed), 1);
+            assert_eq!(*recorder.sequence.lock().await, Some(1));
             // The first segment is already stored. RecordEnd deletes archives
             // whose database size is still 0, so this failure must publish it.
             match events.try_recv().unwrap() {
@@ -2665,7 +2775,7 @@ mod tests {
         recorder.skip_segment("segment_101.ts", 101).await.unwrap();
 
         assert!(!segment_path.exists());
-        assert_eq!(recorder.sequence.load(Ordering::Relaxed), 101);
+        assert_eq!(*recorder.sequence.lock().await, Some(101));
         assert_eq!(
             tokio::fs::read_to_string(work_dir.join(".sequence"))
                 .await
@@ -3362,11 +3472,9 @@ high-100.ts
     async fn failed_checkpoint_does_not_advance_in_memory_sequence() {
         let server = MockServer::start().await;
         let (recorder, work_dir) = twitch_recorder(&server, "checkpoint-failure").await;
-        recorder.storage.remove(".sequence").await.unwrap();
         fs::create_dir(work_dir.join(".sequence")).unwrap();
-        let before = recorder.sequence.load(Ordering::Relaxed);
-        assert!(recorder.update_sequence(before + 1).await.is_err());
-        assert_eq!(recorder.sequence.load(Ordering::Relaxed), before);
+        assert!(recorder.update_sequence(0).await.is_err());
+        assert_eq!(*recorder.sequence.lock().await, None);
         fs::remove_dir_all(work_dir).unwrap();
     }
 }

@@ -1,5 +1,4 @@
 use std::fmt;
-use std::future::Future;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -35,18 +34,21 @@ impl PullControl {
             .is_some_and(|rx| rx.has_changed().unwrap_or(false))
     }
 
-    /// Only race cancel-safe reads, never a storage commit or RecordUpdate.
-    async fn read<T>(
-        &self,
-        operation: impl Future<Output = Result<T, crate::errors::RecorderError>>,
-    ) -> Result<T, crate::errors::RecorderError> {
-        let Some(mut mode) = self.mode.clone() else {
-            return operation.await;
+    /// The shared room flag is atomic, not a notification. Check it even
+    /// when no bytes arrive and the recording mode never changes.
+    async fn stopped(&self) {
+        let disabled = async {
+            while self.enabled.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
         };
-        tokio::select! {
-            biased;
-            _ = mode.changed() => Err(crate::errors::RecorderError::ModeChanged),
-            result = operation => result,
+        if let Some(mut mode) = self.mode.clone() {
+            tokio::select! {
+                _ = mode.changed() => {}
+                _ = disabled => {}
+            }
+        } else {
+            disabled.await;
         }
     }
 }
@@ -138,38 +140,24 @@ impl HlsStream {
     }
 
     pub fn ts_url(&self, seg_name: &str) -> String {
-        // According to HLS spec (RFC 8216):
-        // - If segment URI is absolute, use it directly
-        // - If segment URI is relative, resolve it relative to the m3u8 base URL
-        // - If segment URI contains query parameters, use them as-is (don't merge with m3u8 params)
-        // - If segment URI doesn't contain query parameters, may add m3u8 params (non-standard but needed for some platforms)
-
-        // Check if segment URI is absolute
-        if seg_name.starts_with("http://") || seg_name.starts_with("https://") {
-            return seg_name.to_string();
+        let Ok(base) = url::Url::parse(&self.index()) else {
+            return seg_name.to_owned();
+        };
+        let Ok(mut resolved) = base.join(seg_name) else {
+            return seg_name.to_owned();
+        };
+        // Some platforms sign relative media paths with the playlist query.
+        // Never replace a segment's own query or forward a signature to a CDN
+        // named by an absolute or network-path reference.
+        if resolved.query().is_none()
+            && !self.extra.is_empty()
+            && !seg_name.starts_with("//")
+            && url::Url::parse(seg_name).is_err()
+            && resolved.origin() == base.origin()
+        {
+            resolved.set_query(Some(self.extra.trim_start_matches('?')));
         }
-
-        // Segment URI is relative, resolve it relative to m3u8 base URL
-        let base = self.base.clone();
-        let m3u8_filename = base.rsplit('/').next().unwrap_or(&base);
-        let base_url = base.replace(m3u8_filename, seg_name);
-
-        // Check if seg_name already contains query parameters
-        if seg_name.contains('?') {
-            // Segment URI already has query parameters, use it directly per HLS spec
-            // Remove trailing '?' from base_url if present (from m3u8 base)
-            let base_without_query = base_url.trim_end_matches('?');
-            format!("{}{}", self.host, base_without_query)
-        } else if self.extra.is_empty() {
-            // No query parameters to add
-            format!("{}{}", self.host, base_url)
-        } else {
-            // Segment URI has no query parameters, add m3u8 query parameters
-            // (Non-standard but needed for some platforms like Huya)
-            // Remove trailing '?' from base_url if present
-            let base_without_query = base_url.trim_end_matches('?');
-            format!("{}{}?{}", self.host, base_without_query, self.extra)
-        }
+        resolved.into()
     }
 
     /// Set the stream expiry when the platform exposes it outside the playlist URL.
@@ -255,6 +243,28 @@ mod tests {
         );
         let url = s.ts_url("seg001.ts?own_token=xyz");
         assert_eq!(url, "https://cdn.example.com/live/seg001.ts?own_token=xyz");
+    }
+
+    #[test]
+    fn media_paths_resolve_against_the_playlist_without_leaking_signatures() {
+        let stream = make_stream(
+            "https://cdn.example",
+            "/live/ch/index.m3u8?",
+            "token=a%2Fb",
+            0,
+        );
+        for (uri, expected) in [
+            ("/media/0.ts", "https://cdn.example/media/0.ts?token=a%2Fb"),
+            (
+                "../init.mp4",
+                "https://cdn.example/live/init.mp4?token=a%2Fb",
+            ),
+            ("//other.example/0.ts", "https://other.example/0.ts"),
+            ("https://cdn.example/0.ts", "https://cdn.example/0.ts"),
+            ("/media/0.ts?s=1", "https://cdn.example/media/0.ts?s=1"),
+        ] {
+            assert_eq!(stream.ts_url(uri), expected);
+        }
     }
 
     #[test]
