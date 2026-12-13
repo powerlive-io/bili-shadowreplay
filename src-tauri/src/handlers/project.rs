@@ -23,8 +23,11 @@ use crate::ffmpeg::project::{
     limit_segment_caches, project_frame_rate, render_project_with_resources, OverlayLayer,
     ProjectRender, RenderClip, RenderOverlay, RenderSound, VideoLayer,
 };
+use crate::ffmpeg::runner::TempArtifact;
 use crate::handlers::subtitle_fonts::prepare_subtitle_font_directory;
-use crate::handlers::utils::{decode_data_url, get_disk_info_inner};
+use crate::handlers::utils::{
+    decode_data_url, get_disk_info_inner, output_subdir, remove_regular_file,
+};
 use crate::handlers::video::{
     ass_primary_font_name, auto_subtitle_material, create_material, ensure_material_duration,
     notify_materials_created, run_queued, validate_ass_document,
@@ -360,17 +363,10 @@ async fn import_material_subtitles(
     }
 }
 
-/// Save the base64 data URL `cover` as the image file `path`.
-pub(crate) async fn write_cover(path: &Path, cover: &str) -> Result<(), String> {
+/// Claim a new cover, keeping rollback armed until the set is complete.
+pub(crate) async fn write_cover(path: &Path, cover: &str) -> Result<TempArtifact, String> {
     let bytes = decode_data_url(cover)?;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    tokio::fs::write(path, bytes)
-        .await
-        .map_err(|e| e.to_string())
+    crate::handlers::utils::write_new_asset(path, &bytes).await
 }
 
 async fn write_project_cover(
@@ -378,8 +374,10 @@ async fn write_project_cover(
     project_id: i64,
     cover: &str,
 ) -> Result<String, String> {
-    let relative = format!("{}/cover.jpg", project_dir(project_id));
-    write_cover(&output.join(&relative), cover).await?;
+    let directory = project_dir(project_id);
+    output_subdir(output, Path::new(&directory), true).map_err(|e| e.to_string())?;
+    let relative = format!("{directory}/cover.jpg");
+    write_cover(&output.join(&relative), cover).await?.keep();
     Ok(relative)
 }
 
@@ -392,6 +390,7 @@ struct NewProject<'a> {
 }
 
 async fn create_project_inner(state: &State, new: NewProject<'_>) -> Result<ProjectView, String> {
+    let _operation = crate::material::output_operation().await;
     let first = new.materials.first();
     let title = if !new.title.trim().is_empty() {
         new.title.trim().to_string()
@@ -702,10 +701,11 @@ async fn save_editor_timeline(
 
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn delete_project(state: state_type!(), id: i64) -> Result<(), String> {
-    state.db.delete_project(id).await?;
+    let _operation = crate::material::output_operation().await;
+    delete_project_assets(&state.db, &output_dir(&state).await, id).await?;
+    // Unlike the shared output tree, these directories are session-private.
     let cache = state.temp_storage.root().to_path_buf();
     for directory in [
-        output_dir(&state).await.join(project_dir(id)),
         cache.join(web_export_dir(id)),
         cache.join(segment_cache_dir(id)),
     ] {
@@ -713,6 +713,21 @@ pub async fn delete_project(state: state_type!(), id: i64) -> Result<(), String>
             if let Err(e) = tokio::fs::remove_dir_all(&directory).await {
                 log::warn!("删除切片目录失败: {} - {e}", directory.display());
             }
+        }
+    }
+    Ok(())
+}
+
+async fn delete_project_assets(db: &Database, output: &Path, id: i64) -> Result<(), String> {
+    // A DELETE matching zero rows also succeeds. Never infer ownership from
+    // the caller's id alone, or from a material thumbnail used as a fallback.
+    let project = db.get_project(id).await?;
+    db.delete_project(id).await?;
+    let relative = project_dir(id);
+    if project.cover == format!("{relative}/cover.jpg") {
+        if let Ok(directory) = output_subdir(output, Path::new(&relative), false) {
+            remove_regular_file(&directory.join("cover.jpg")).await;
+            let _ = tokio::fs::remove_dir(directory).await;
         }
     }
     Ok(())
@@ -1227,16 +1242,29 @@ const UPLOAD_RENDER_PREFIX: &str = "render_";
 
 /// Delete the videos rendered for an upload in `directory`.
 pub(crate) async fn remove_upload_renders(directory: &Path) {
+    // Neither uploads/ nor its numbered child may redirect cleanup.
+    if !directory
+        .parent()
+        .is_some_and(|parent| std::fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir()))
+        || !std::fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir())
+    {
+        return;
+    }
     let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
         return;
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
+        // Timeline::render_hash uses the first eight bytes in lowercase hex.
         if entry
             .file_name()
-            .to_string_lossy()
-            .starts_with(UPLOAD_RENDER_PREFIX)
+            .to_str()
+            .and_then(|name| name.strip_prefix(UPLOAD_RENDER_PREFIX))
+            .and_then(|name| name.strip_suffix(".mp4"))
+            .is_some_and(|hash| {
+                hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
         {
-            let _ = tokio::fs::remove_file(entry.path()).await;
+            remove_regular_file(&entry.path()).await;
         }
     }
 }
@@ -1389,13 +1417,6 @@ pub async fn export_project(
             (cache.join(&relative), Some(relative))
         }
     };
-    let output = output_dir(&state).await;
-    if materials
-        .values()
-        .any(|material| output.join(&material.file) == path)
-    {
-        return Err("不能覆盖切片使用的素材文件".to_string());
-    }
     let source = ExportSource {
         task_type: "export_project",
         title: project.title.clone(),
@@ -1452,6 +1473,12 @@ async fn queue_export(
         project,
     } = source;
     let output = output_dir(state).await;
+    if materials
+        .values()
+        .any(|material| output.join(&material.file) == target.path())
+    {
+        return Err("不能覆盖切片使用的素材文件".to_string());
+    }
     let overlay_images = decode_overlay_images(&overlay_images)?;
     if !has_overlay_images(&timeline, &overlay_images) {
         return Err("切片有文字或贴纸，但没有提供它们的画面".to_string());
@@ -1531,7 +1558,7 @@ async fn queue_export(
             TaskPriority::Normal,
             async move {
                 reporter.update("准备导出").await;
-                let result = export_project_inner(&state_clone, &reporter, job).await;
+                let result = export_project_inner(&state_clone, &reporter, job, &output).await;
                 let (status, message) = match &result {
                     Ok(()) => ("success", "导出完成".to_string()),
                     Err(error) => ("failed", format!("导出失败: {error}")),
@@ -1561,26 +1588,48 @@ async fn queue_export(
     Ok((task, done))
 }
 
+fn export_staging(target: &Path) -> std::io::Result<tempfile::TempPath> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    tempfile::Builder::new()
+        .prefix(".bili-export-")
+        .suffix(".mp4")
+        .tempfile_in(parent)
+        .map(tempfile::NamedTempFile::into_temp_path)
+}
+
 async fn export_project_inner(
     state: &State,
     reporter: &ProgressReporter,
     job: ExportJob,
+    output: &Path,
 ) -> Result<(), String> {
+    // Don't pin the read lock while queued: another worker may be waiting
+    // behind an output change. Reject stale absolute paths once we start.
+    let _operation = crate::material::output_operation().await;
+    if output_dir(state).await != output {
+        return Err("素材目录已切换，请重新导出".to_string());
+    }
     let target = job.target.path().to_path_buf();
     if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| e.to_string())?;
+        if matches!(&job.target, ExportTarget::Upload(_)) {
+            let relative = parent.strip_prefix(output).map_err(|_| "投稿目录已切换")?;
+            output_subdir(output, relative, true).map_err(|e| e.to_string())?;
+        } else {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
     }
     // Written beside the target and moved over it once complete, so a failed
     // export never replaces an existing file with a broken one.
-    let stem = target.file_stem().unwrap_or_default().to_string_lossy();
-    let staging = target.with_file_name(format!("{stem}.part.mp4"));
+    let staging = export_staging(&target).map_err(|e| format!("创建导出临时文件失败: {e}"))?;
     render_timeline(reporter, &job, &staging).await?;
-    if let Err(e) = tokio::fs::rename(&staging, &target).await {
-        let _ = tokio::fs::remove_file(&staging).await;
-        return Err(format!("保存导出文件失败: {e}"));
-    }
+    staging
+        .persist(&target)
+        .map_err(|e| format!("保存导出文件失败: {e}"))?;
     if let ExportTarget::User(path) = &job.target {
         state
             .db
@@ -1966,6 +2015,59 @@ mod tests {
             .await
             .unwrap();
         (db, project)
+    }
+
+    #[tokio::test]
+    async fn deleting_a_project_only_removes_its_recorded_cover() {
+        let (db, project) = output_settings_project().await;
+        let output = tempfile::tempdir().unwrap();
+        let directory = output.path().join(project_dir(project.id));
+        std::fs::create_dir_all(directory.join("user")).unwrap();
+        let other = directory.join("user/keep.mp4");
+        std::fs::write(&other, b"not ours").unwrap();
+        let cover = write_project_cover(output.path(), project.id, "data:image/jpeg;base64,YQ==")
+            .await
+            .unwrap();
+        db.set_project_cover(project.id, &cover).await.unwrap();
+        delete_project_assets(&db, output.path(), project.id)
+            .await
+            .unwrap();
+        assert!(!output.path().join(&cover).exists());
+        assert_eq!(std::fs::read(&other).unwrap(), b"not ours");
+
+        // Neither a missing row nor a later cover write can claim this file.
+        std::fs::write(output.path().join(&cover), b"mine").unwrap();
+        assert!(delete_project_assets(&db, output.path(), project.id)
+            .await
+            .is_err());
+        assert!(
+            write_project_cover(output.path(), project.id, "data:image/jpeg;base64,YQ==")
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(output.path().join(cover)).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn overlapping_exports_never_use_or_remove_a_part_file_beside_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("movie.mp4");
+        let unrelated = dir.path().join("movie.part.mp4");
+        std::fs::write(&target, b"previous").unwrap();
+        std::fs::write(&unrelated, b"other material").unwrap();
+        let cancelled = export_staging(&target).unwrap();
+        let complete = export_staging(&target).unwrap();
+        assert_ne!(&*cancelled, &*complete);
+        assert_eq!(complete.extension().unwrap(), "mp4");
+        assert_eq!(complete.parent(), target.parent());
+        let partial = cancelled.to_path_buf();
+        drop(cancelled);
+        assert!(!partial.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"previous");
+        std::fs::write(&complete, b"complete").unwrap();
+        complete.persist(&target).unwrap();
+        assert_eq!(std::fs::read(target).unwrap(), b"complete");
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"other material");
     }
 
     #[tokio::test]
