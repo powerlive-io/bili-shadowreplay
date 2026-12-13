@@ -81,8 +81,8 @@ impl StreamVariant {
             error: format!("Invalid URL: {}", e),
         })?;
 
-        let host = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
-        let base = parsed.path().to_string();
+        let host = parsed[..url::Position::BeforePath].to_string();
+        let base = parsed[url::Position::BeforePath..url::Position::BeforeQuery].to_string();
         let extra = parsed.query().unwrap_or("").to_string();
 
         // 从 URL 中提取过期时间（如果有）
@@ -242,16 +242,19 @@ mod tests {
     #[test]
     fn test_stream_variant_to_hls_stream() {
         let sv = StreamVariant {
-            url: "https://cdn.example.com/live/stream.m3u8?expire=9999999999&token=abc".to_string(),
+            url: "https://cdn.example.com:8443/live/stream.m3u8?expire=9999999999&token=abc"
+                .to_string(),
             format: Format::HLS,
             codec: Codec::AVC,
             quality: Quality::BluRay,
             bitrate: Some(3000),
         };
         let stream = sv.to_hls_stream("live_123".to_string(), None).unwrap();
-        let index = stream.index();
-        assert!(index.contains("cdn.example.com"));
-        assert!(index.contains("stream.m3u8"));
+        assert_eq!(stream.index(), sv.url);
+        assert_eq!(
+            stream.ts_url("/init.mp4"),
+            "https://cdn.example.com:8443/init.mp4?expire=9999999999&token=abc"
+        );
     }
 
     #[test]
