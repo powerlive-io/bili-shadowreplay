@@ -276,6 +276,7 @@ pub async fn merge_videos(
     }
 
     // Determine output path
+    let _operation = crate::material::output_operation().await;
     let output_dir = PathBuf::from(&state.config.read().await.output);
     let video_paths = videos
         .iter()
@@ -387,6 +388,7 @@ async fn write_mp3_audio(input: &Path, output: &Path) -> Result<(), String> {
 #[cfg(feature = "gui")]
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn extract_video_audio(state: state_type!(), video_id: i64) -> Result<String, String> {
+    let _operation = crate::material::output_operation().await;
     let video = state
         .db
         .get_video(video_id)

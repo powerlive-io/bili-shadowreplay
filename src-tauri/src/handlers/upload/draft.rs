@@ -2,7 +2,7 @@
 use super::{ensure_editable, new_upload, output_dir, source, upload_dir, upload_view, UploadView};
 use crate::{
     events::DataChange,
-    ffmpeg::runner::TempArtifact,
+    handlers::utils::{output_subdir, write_new_asset},
     project::{RenderSettings, Timeline},
     state::State,
     state_type,
@@ -191,11 +191,13 @@ async fn save(state: &State, edit: DraftEdit) -> Result<UploadView, String> {
     } else {
         None
     };
-    let old = [
-        row.cover.clone(),
-        row.cover43.clone(),
-        row.cover_project.clone(),
-    ];
+    let old = assets.as_ref().map(|_| {
+        [
+            row.cover.clone(),
+            row.cover43.clone(),
+            row.cover_project.clone(),
+        ]
+    });
     let (mut tx, id) = state
         .db
         .begin_upload_edit(
@@ -217,9 +219,7 @@ async fn save(state: &State, edit: DraftEdit) -> Result<UploadView, String> {
         if document.is_some() {
             row.cover_project = format!("{}/cover_{name}.json", upload_dir(id));
         }
-        tokio::fs::create_dir_all(output.join(upload_dir(id)))
-            .await
-            .map_err(|e| e.to_string())?;
+        output_subdir(&output, Path::new(&upload_dir(id)), true).map_err(|e| e.to_string())?;
         for (relative, data) in [
             (&row.cover, Some(wide)),
             (&row.cover43, home),
@@ -227,10 +227,7 @@ async fn save(state: &State, edit: DraftEdit) -> Result<UploadView, String> {
         ] {
             if let Some(data) = data {
                 let path = output.join(relative);
-                artifacts.push(TempArtifact::new(path.clone()));
-                tokio::fs::write(&path, data)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                artifacts.push(write_new_asset(&path, &data).await?);
             }
         }
         sqlx::query("UPDATE uploads SET cover=?, cover43=?, cover_project=? WHERE id=?")
@@ -253,14 +250,8 @@ async fn save(state: &State, edit: DraftEdit) -> Result<UploadView, String> {
     if project.is_some() {
         state.db.notify_change(DataChange::Projects);
     }
-    for file in old {
-        if file.starts_with(&format!("{}/", upload_dir(id)))
-            && file != row.cover
-            && file != row.cover43
-            && file != row.cover_project
-        {
-            let _ = tokio::fs::remove_file(output.join(file)).await;
-        }
+    if let Some(old) = old {
+        super::remove_upload_covers(&output, id, old.each_ref().map(String::as_str)).await;
     }
     Ok(upload_view(state, row).await)
 }

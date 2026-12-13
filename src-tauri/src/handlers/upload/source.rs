@@ -2,6 +2,7 @@
 use std::{path::Path, path::PathBuf, sync::Arc};
 use tokio::sync::OwnedRwLockReadGuard;
 
+use crate::handlers::utils::{output_subdir, remove_regular_file};
 #[cfg(test)]
 use crate::material::output_change;
 pub(super) use crate::material::output_operation as source_operation;
@@ -211,27 +212,45 @@ pub(crate) async fn cleanup_relocated_source(
     Ok(())
 }
 
-/// Only remove this feature's private source directories, never a user-selected
-/// file. Preserve a source if an older/imported row still references it.
+/// Remove only the recorded copy and relocated covers, never a user-selected
+/// file or unrelated siblings. Preserve copies still referenced by another row.
 pub(crate) async fn remove_owned_source(
     db: &Database,
     output: &Path,
     upload: &UploadRow,
 ) -> Result<(), String> {
-    let Ok(root) = source_root(output).canonicalize() else {
+    let Ok(root) = output_subdir(output, Path::new(SOURCES), false).and_then(|p| p.canonicalize())
+    else {
         return Ok(());
     };
     let Some(directory) = owned_directory(upload, &root) else {
         return Ok(());
     };
-    if db.upload_file_in_use(&upload.file).await? {
+    let Some(name) = directory.file_name() else {
+        return Ok(());
+    };
+    if !std::fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir())
+        || db.upload_file_in_use(&upload.file).await?
+    {
         return Ok(());
     }
-    if let Err(error) = tokio::fs::remove_dir_all(directory).await {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            log::warn!("删除投稿源文件目录失败: {} - {error}", directory.display());
+    remove_regular_file(Path::new(&upload.file)).await;
+    let covers = directory.join("covers");
+    if std::fs::symlink_metadata(&covers).is_ok_and(|m| m.is_dir()) {
+        let relative = Path::new(SOURCES).join(name).join("covers");
+        for (cover, name) in [
+            (&upload.cover, "cover.jpg"),
+            (&upload.cover43, "cover43.jpg"),
+            (&upload.cover_project, "cover-project.json"),
+        ] {
+            let expected = format!("{}-{name}", upload.id);
+            if relative.join(&expected) == Path::new(cover) {
+                remove_regular_file(&covers.join(expected)).await;
+            }
         }
+        let _ = tokio::fs::remove_dir(covers).await;
     }
+    let _ = tokio::fs::remove_dir(directory).await;
     Ok(())
 }
 
@@ -342,6 +361,36 @@ mod tests {
             readonly: false,
         };
         (root, state, pool)
+    }
+
+    #[cfg(feature = "headless")]
+    #[tokio::test]
+    async fn output_changes_block_material_and_project_mutations_before_row_lookup() {
+        use crate::handlers::{project, video};
+
+        let (_root, state, _) = test_app().await;
+        let change = output_change().await;
+        // Missing ids fail immediately once a command reaches the DB. Until
+        // publication completes, even those commands must wait at the gate.
+        let deadline = std::time::Duration::from_millis(30);
+        assert!(
+            tokio::time::timeout(deadline, video::delete_video(state.clone(), 1))
+                .await
+                .is_err()
+        );
+        assert!(tokio::time::timeout(
+            deadline,
+            video::update_video_cover(state.clone(), 1, String::new())
+        )
+        .await
+        .is_err());
+        assert!(
+            tokio::time::timeout(deadline, project::delete_project(state.clone(), 1))
+                .await
+                .is_err()
+        );
+        drop(change);
+        assert!(project::delete_project(state, 1).await.is_err());
     }
 
     #[cfg(feature = "headless")]
@@ -832,6 +881,98 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn upload_cleanup_preserves_unrecorded_covers_render_lookalikes_and_neighbors() {
+        let output = tempfile::tempdir().unwrap();
+        let directory = output.path().join("uploads/7");
+        std::fs::create_dir_all(directory.join("user")).unwrap();
+        let mut row = draft(Path::new("external.mp4"));
+        row.id = 7;
+        row.cover = "uploads/7/cover.jpg".into();
+        row.cover43 = "uploads/7/../other.jpg".into();
+        row.cover_project = "uploads/7/cover_example.json".into();
+        let render = format!(
+            "render_{}.mp4",
+            crate::project::Timeline::default().render_hash("")
+        );
+        for name in ["cover.jpg", "cover_example.json", &render] {
+            std::fs::write(directory.join(name), b"ours").unwrap();
+        }
+        let unrelated = [
+            "cover_other.jpg",
+            "user/file.txt",
+            "../other.jpg",
+            "render_notes.txt",
+            "render_0123456789abcdef.part.mp4",
+            "render_0123456789abcdeg.mp4",
+        ];
+        for name in unrelated {
+            std::fs::write(directory.join(name), b"mine").unwrap();
+        }
+        // Relocation already holds the writer; cleanup must not take another read.
+        let change = output_change().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::super::remove_upload_directory(output.path(), &row),
+        )
+        .await
+        .unwrap();
+        drop(change);
+        assert!(!directory.join(render).exists());
+        assert!(!output.path().join(row.cover).exists());
+        assert!(!output.path().join(row.cover_project).exists());
+        for name in unrelated {
+            assert_eq!(std::fs::read(directory.join(name)).unwrap(), b"mine");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn upload_cleanup_does_not_follow_a_linked_uploads_tree() {
+        let output = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        std::fs::create_dir(external.path().join("7")).unwrap();
+        std::os::unix::fs::symlink(external.path(), output.path().join("uploads")).unwrap();
+        let mut row = draft(Path::new("external.mp4"));
+        row.id = 7;
+        row.cover = "uploads/7/cover.jpg".into();
+        let cover = external.path().join("7/cover.jpg");
+        let render = external.path().join("7/render_0123456789abcdef.mp4");
+        std::fs::write(&cover, b"cover").unwrap();
+        std::fs::write(&render, b"render").unwrap();
+        super::super::remove_upload_directory(output.path(), &row).await;
+        assert!(cover.exists());
+        assert!(render.exists());
+    }
+
+    #[tokio::test]
+    async fn owned_source_cleanup_leaves_unrelated_files_beside_relocated_covers() {
+        let (db, _) = database().await;
+        let output = tempfile::tempdir().unwrap();
+        let session = TempStorage::new().unwrap();
+        let input = uploaded(&session);
+        let mut row = save_draft(db.clone(), session, output.path().into(), draft(&input))
+            .await
+            .unwrap();
+        let directory = Path::new(&row.file).parent().unwrap();
+        let covers = directory.join("covers");
+        std::fs::create_dir(&covers).unwrap();
+        let cover = covers.join(format!("{}-cover.jpg", row.id));
+        row.cover = cover
+            .strip_prefix(output.path().canonicalize().unwrap())
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let unrelated = covers.join("user.jpg");
+        std::fs::write(&cover, b"wide").unwrap();
+        std::fs::write(&unrelated, b"user").unwrap();
+        db.delete_upload(row.id).await.unwrap();
+        remove_owned_source(&db, output.path(), &row).await.unwrap();
+        assert!(!Path::new(&row.file).exists());
+        assert!(!cover.exists());
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"user");
     }
 
     #[tokio::test]

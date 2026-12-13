@@ -16,6 +16,7 @@ use crate::handlers::project::{
     remove_upload_renders, set_project_danmu, set_project_render_settings, single_project_view,
     write_cover, OverlayImage,
 };
+use crate::handlers::utils::{output_subdir, remove_regular_file};
 use crate::handlers::video::{upload_video_file, PostedVideo};
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
 use crate::project::{RenderSettings, Timeline};
@@ -68,6 +69,40 @@ async fn output_dir(state: &State) -> PathBuf {
 /// Directory of an upload's own files, relative to the output directory.
 fn upload_dir(id: i64) -> String {
     format!("uploads/{id}")
+}
+
+/// Remove only recorded, direct children. A fallback material cover, a path
+/// containing `..`, or an unrelated file beside the covers isn't ours.
+async fn remove_upload_covers(output: &Path, id: i64, covers: [&str; 3]) {
+    let relative = upload_dir(id);
+    let relative = Path::new(&relative);
+    let Ok(directory) = output_subdir(output, relative, false) else {
+        return;
+    };
+    for cover in covers {
+        let path = Path::new(cover);
+        if path.parent() == Some(relative) {
+            if let Some(name) = path.file_name() {
+                remove_regular_file(&directory.join(name)).await;
+            }
+        }
+    }
+}
+
+/// Used after deleting a row or relocating its assets. The caller already
+/// holds the output operation/change guard; never reacquire it here.
+pub(crate) async fn remove_upload_directory(output: &Path, upload: &UploadRow) {
+    remove_upload_covers(
+        output,
+        upload.id,
+        [&upload.cover, &upload.cover43, &upload.cover_project],
+    )
+    .await;
+    let Ok(directory) = output_subdir(output, Path::new(&upload_dir(upload.id)), false) else {
+        return;
+    };
+    remove_upload_renders(&directory).await;
+    let _ = tokio::fs::remove_dir(directory).await;
 }
 
 /// `path` as served by the static server, if it is inside one of its folders.
@@ -193,19 +228,20 @@ async fn upload_view(state: &State, upload: UploadRow) -> UploadView {
 async fn capture_file_cover(state: &State, upload: &UploadRow) -> Result<String, String> {
     let file = Path::new(&upload.file);
     let duration = ffmpeg_utils::extract_video_metadata(file).await?.duration;
-    let relative = format!("{}/cover.jpg", upload_dir(upload.id));
-    let target = output_dir(state).await.join(&relative);
-    if let Some(parent) = target.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    let output = output_dir(state).await;
+    let directory = upload_dir(upload.id);
+    output_subdir(&output, Path::new(&directory), true).map_err(|e| e.to_string())?;
+    let relative = format!("{directory}/cover.jpg");
+    let target = output.join(&relative);
+    std::fs::File::create_new(&target).map_err(|e| e.to_string())?;
+    let guard = crate::ffmpeg::runner::TempArtifact::new(&target);
     crate::ffmpeg::extract_frame(
         file,
         crate::ffmpeg::get_random_thumbnail_timestamp(duration),
         &target,
     )
     .await?;
+    guard.keep();
     Ok(relative)
 }
 
@@ -440,29 +476,26 @@ pub async fn update_upload_cover(
     // New files each time: an upload claimed for posting meanwhile keeps
     // the covers it was claimed with.
     let output = output_dir(&state).await;
-    let time = Utc::now().timestamp_millis();
-    let relative = format!("{}/cover_{time}.jpg", upload_dir(id));
+    output_subdir(&output, Path::new(&upload_dir(id)), true).map_err(|e| e.to_string())?;
+    let name = uuid::Uuid::new_v4();
+    let relative = format!("{}/cover_{name}.jpg", upload_dir(id));
     let relative43 = cover43
         .as_ref()
-        .map(|_| format!("{}/cover43_{time}.jpg", upload_dir(id)))
+        .map(|_| format!("{}/cover43_{name}.jpg", upload_dir(id)))
         .unwrap_or_default();
-    let written = async {
-        write_cover(&output.join(&relative), &cover).await?;
-        if let Some(cover43) = &cover43 {
-            write_cover(&output.join(&relative43), cover43).await?;
-        }
-        Ok::<_, String>(())
+    let wide = write_cover(&output.join(&relative), &cover).await?;
+    if let Some(cover43) = &cover43 {
+        write_cover(&output.join(&relative43), cover43)
+            .await?
+            .keep();
     }
-    .await;
+    wide.keep();
     let now = Local::now().to_rfc3339();
-    let saved = match written {
-        Ok(()) => state
-            .db
-            .set_upload_cover(id, &relative, &relative43, &now)
-            .await
-            .map_err(|e| e.to_string()),
-        Err(e) => Err(e),
-    };
+    let saved = state
+        .db
+        .set_upload_cover(id, &relative, &relative43, &now)
+        .await
+        .map_err(|e| e.to_string());
     if !matches!(saved, Ok(true)) {
         for file in [&relative, &relative43]
             .into_iter()
@@ -475,13 +508,12 @@ pub async fn update_upload_cover(
             _ => Err(not_editable(&state, id).await),
         };
     }
-    // Only covers of its own, never a source's thumbnail.
-    let own = format!("{}/", upload_dir(id));
-    for old in [&previous.cover, &previous.cover43, &previous.cover_project] {
-        if old.starts_with(&own) && *old != relative && *old != relative43 {
-            let _ = tokio::fs::remove_file(output.join(old)).await;
-        }
-    }
+    remove_upload_covers(
+        &output,
+        id,
+        [&previous.cover, &previous.cover43, &previous.cover_project],
+    )
+    .await;
     Ok(upload_view(&state, state.db.get_upload(id).await?).await)
 }
 
@@ -493,13 +525,9 @@ pub async fn delete_upload(state: state_type!(), id: i64) -> Result<(), String> 
     if !state.db.delete_upload(id).await? {
         return Err("投稿进行中，暂时无法删除".to_string());
     }
-    source::remove_owned_source(&state.db, &output_dir(&state).await, &upload).await?;
-    let directory = output_dir(&state).await.join(upload_dir(id));
-    if directory.exists() {
-        if let Err(e) = tokio::fs::remove_dir_all(&directory).await {
-            log::warn!("删除投稿目录失败: {} - {e}", directory.display());
-        }
-    }
+    let output = output_dir(&state).await;
+    source::remove_owned_source(&state.db, &output, &upload).await?;
+    remove_upload_directory(&output, &upload).await;
     Ok(())
 }
 
