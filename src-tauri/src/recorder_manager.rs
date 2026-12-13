@@ -720,7 +720,7 @@ impl RecorderManager {
             log::error!("Failed to create reporter");
             let _ = self
                 .db
-                .update_task(&task.id, "failed", "Failed to create reporter", None)
+                .finish_active_task(&task.id, "failed", "Failed to create reporter", None)
                 .await;
             return;
         };
@@ -728,33 +728,21 @@ impl RecorderManager {
         log::info!("Create task: {} {}", task.id, task.task_type);
 
         let self_clone = self.clone();
-        let task_id = task.id.clone();
         let enqueue_result = self
             .task_manager
             .add_task(Task::new(
-                task_id.clone(),
+                task.id.clone(),
                 TaskPriority::Normal,
                 async move {
-                    if let Err(e) = self_clone
+                    let result = self_clone
                         .generate_whole_clip(Some(&reporter), params)
                         .await
-                    {
+                        .map_err(|error| error.to_string());
+                    if let Err(e) = &result {
                         log::error!("Failed to generate whole clip: {e}");
-                        let message = format!("素材生成失败: {e}");
-                        let _ = reporter.finish(false, &message).await;
-                        let _ = self_clone
-                            .db
-                            .update_task(&task_id, "failed", &message, None)
-                            .await;
-                        return Err(message);
                     }
-
-                    let _ = reporter.finish(true, "素材生成完成").await;
-                    let _ = self_clone
-                        .db
-                        .update_task(&task_id, "success", "素材生成完成", None)
-                        .await;
-                    Ok(())
+                    reporter.finish_task("素材生成", &result).await?;
+                    result
                 },
             ))
             .await;
@@ -762,7 +750,7 @@ impl RecorderManager {
             log::error!("Failed to queue whole clip for {recorder_id}: {error}");
             let _ = self
                 .db
-                .update_task(&task.id, "failed", &format!("加入队列失败: {error}"), None)
+                .finish_active_task(&task.id, "failed", &format!("加入队列失败: {error}"), None)
                 .await;
         }
     }
