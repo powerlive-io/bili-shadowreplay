@@ -184,7 +184,7 @@ pub(super) fn definitions(clip_range_params: Value) -> Vec<(&'static str, String
         ),
         (
             "get_uploads",
-            "List uploads (投稿): drafts and earlier submissions, with their status (draft, exporting, posting, posted, failed) and upload form.".into(),
+            "List uploads (投稿): drafts and earlier submissions, with their status (draft, exporting, posting, submitting, unconfirmed, posted, failed) and upload form. Verify unconfirmed submissions on Bilibili; do not retry them.".into(),
             schema(json!({}), &[]),
         ),
         (

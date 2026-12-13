@@ -130,7 +130,7 @@ impl Database {
         // terminal transition commits, regardless of which client requests deletion.
         let removed = sqlx::query(
             "DELETE FROM tasks WHERE id = $1
-             AND lower(status) IN ('success', 'completed', 'failed', 'error', 'cancelled')",
+             AND lower(status) IN ('success', 'completed', 'failed', 'error', 'cancelled', 'unconfirmed')",
         )
         .bind(id)
         .execute(&self.pool)
@@ -148,6 +148,21 @@ impl Database {
     }
 
     pub async fn finish_pending_tasks(&self) -> Result<(), DatabaseError> {
+        // An interrupted task may already have submitted or saved a BV.
+        // Resolve these before the generic failure sweep, even if startup
+        // itself was interrupted before the uploads were recovered.
+        sqlx::query(
+            "UPDATE tasks AS t SET
+                status = CASE u.status WHEN 'posted' THEN 'success' ELSE 'unconfirmed' END,
+                message = CASE u.status WHEN 'posted' THEN '投稿成功：' || u.bvid ELSE ? END
+             FROM uploads AS u
+             WHERE t.type IN ('upload','upload_procedure') AND t.status IN ('pending','processing')
+               AND u.id = CASE WHEN json_valid(t.metadata) THEN json_extract(t.metadata,'$.upload_id') END
+               AND u.status IN ('submitting','unconfirmed','posted')",
+        )
+        .bind(super::upload::UNCONFIRMED)
+        .execute(&self.pool)
+        .await?;
         let _ = sqlx::query(
             "UPDATE tasks SET status = 'failed' WHERE status = 'pending' or status = 'processing'",
         )

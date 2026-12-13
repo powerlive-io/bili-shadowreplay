@@ -104,6 +104,7 @@
         return "text-accent-fg";
       case "pending":
       case "waiting":
+      case "unconfirmed":
         return "text-warning-fg";
       default:
         return "text-fg-muted";
@@ -123,6 +124,7 @@
         return "bg-accent-soft";
       case "pending":
       case "waiting":
+      case "unconfirmed":
         return "bg-warning-soft";
       default:
         return "bg-control";
@@ -143,6 +145,8 @@
       case "pending":
       case "waiting":
         return "等待中";
+      case "unconfirmed":
+        return "待确认";
       default:
         return status;
     }

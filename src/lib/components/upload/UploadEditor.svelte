@@ -364,6 +364,11 @@
             查看进度
           </button>
         </div>
+      {:else if upload.status === "unconfirmed"}
+        <div class="flex items-start gap-2.5 rounded-[10px] border border-warning/40 bg-warning-soft px-3.5 py-2.5 text-[12px] text-warning-fg">
+          <AlertCircle class="mt-px h-4 w-4 shrink-0" />
+          <span class="min-w-0 flex-1">投稿结果待确认，B 站可能已收到稿件。请先到创作中心核实，切勿重复投稿。</span>
+        </div>
       {:else if upload.status === "failed" && upload.message}
         <div class="flex items-start gap-2.5 rounded-[10px] border border-danger/40 bg-danger-soft px-3.5 py-2.5 text-[12px] text-danger-fg">
           <AlertCircle class="mt-px h-4 w-4 shrink-0" />

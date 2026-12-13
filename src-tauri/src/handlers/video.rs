@@ -819,73 +819,12 @@ pub async fn upload_procedure(
     video_id: i64,
     profile: Profile,
 ) -> Result<String, String> {
+    let video = state.db.get_video(video_id).await?;
     let reporter = ProgressReporter::new(state.db.clone(), &state.events, &event_id).await?;
-    let task = TaskRow {
-        id: event_id.clone(),
-        task_type: "upload_procedure".to_string(),
-        status: "pending".to_string(),
-        message: String::new(),
-        metadata: json!({
-            "uid": uid,
-            "room_id": room_id,
-            "video_id": video_id,
-            "profile": profile,
-        })
-        .to_string(),
-        created_at: Utc::now().to_rfc3339(),
-    };
-    state.db.add_task(&task).await?;
-    log::info!("Create task: {task:?}");
-    match upload_procedure_inner(&state, &reporter, uid, room_id, video_id, profile).await {
-        Ok(bvid) => {
-            reporter.finish(true, "投稿成功").await;
-            state
-                .db
-                .update_task(&event_id, "success", "投稿成功", None)
-                .await?;
-            Ok(bvid)
-        }
-        Err(e) => {
-            reporter.finish(false, &format!("投稿失败: {e}")).await;
-            state
-                .db
-                .update_task(&event_id, "failed", &format!("投稿失败: {e}"), None)
-                .await?;
-            Err(e)
-        }
-    }
-}
-
-async fn upload_procedure_inner(
-    state: &state_type!(),
-    reporter: &ProgressReporter,
-    uid: String,
-    room_id: String,
-    video_id: i64,
-    profile: Profile,
-) -> Result<String, String> {
-    // get video info from dbs
-    let mut video_row = state.db.get_video(video_id).await?;
-    // construct file path
-    let output = state.config.read().await.output.clone();
-    let file = Path::new(&output).join(&video_row.file);
-    let cover_path = file.with_extension("jpg");
-    let posted = upload_video_file(
-        state,
-        reporter,
-        &uid,
-        &room_id,
-        &file,
-        &cover_path,
-        None,
-        profile,
-    )
-    .await?;
-    // Posted already; a missing history entry must not report a failure.
-    let now = chrono::Local::now().to_rfc3339();
-    let history = state
+    let now = Local::now().to_rfc3339();
+    let upload = state
         .db
-        .add_upload(&UploadRow {
+        .claim_legacy_upload(UploadRow {
             id: 0,
             source: "material".to_string(),
             source_id: video_id,
@@ -895,34 +834,75 @@ async fn upload_procedure_inner(
             cover: String::new(),
             cover43: String::new(),
             cover_project: String::new(),
-            profile: serde_json::to_string(&posted.profile).unwrap_or_default(),
+            profile: serde_json::to_string(&profile).map_err(|e| e.to_string())?,
             danmu: false,
             render_settings_json: "{}".to_string(),
-            status: "posted".to_string(),
+            status: "posting".to_string(),
             message: String::new(),
-            bvid: posted.bvid.clone(),
+            bvid: String::new(),
             created_at: now.clone(),
-            updated_at: now,
+            updated_at: now.clone(),
         })
-        .await;
-    if let Err(e) = history {
-        log::warn!("Failed to record the upload of video {video_id}: {e}");
+        .await?;
+    let task = TaskRow {
+        id: event_id,
+        task_type: "upload_procedure".to_string(),
+        status: "pending".to_string(),
+        message: String::new(),
+        metadata: json!({
+            "upload_id": upload.id,
+            "uid": upload.uid,
+            "room_id": upload.room_id,
+            "video_id": video_id,
+            "profile": profile,
+        })
+        .to_string(),
+        created_at: Utc::now().to_rfc3339(),
+    };
+    if let Err(e) = state.db.add_task(&task).await {
+        state
+            .db
+            .mark_upload_failed(upload.id, &e.to_string(), &now)
+            .await?;
+        return Err(e.into());
     }
-    // update video status and details
-    // 1 means uploaded
-    video_row.status = 1;
-    video_row.bvid = posted.bvid.clone();
-    video_row.title = posted.profile.title;
-    video_row.desc = posted.profile.desc;
-    video_row.tags = posted.profile.tag;
-    video_row.area = posted.profile.tid as i64;
-    state.db.update_video(&video_row).await?;
-    Ok(posted.bvid)
+
+    // Keep running to persist the outcome even if the HTTP caller disconnects.
+    #[cfg(feature = "gui")]
+    let state = (*state).clone();
+    tokio::spawn(async move {
+        let file = Path::new(&state.config.read().await.output).join(video.file);
+        let result = upload_video_file(
+            &state,
+            &reporter,
+            &upload,
+            &file,
+            &file.with_extension("jpg"),
+            None,
+            profile,
+        )
+        .await;
+        super::upload::finish_upload(&state, &reporter, &upload, result, true).await
+    })
+    .await
+    .map_err(|_| crate::database::upload::UNCONFIRMED.to_string())?
 }
 
 pub(crate) struct PostedVideo {
     pub bvid: String,
     pub profile: Profile,
+}
+
+pub(crate) enum UploadError {
+    Preparation(String),
+    Rejected(String),
+    Unconfirmed,
+}
+
+impl From<String> for UploadError {
+    fn from(message: String) -> Self {
+        Self::Preparation(message)
+    }
 }
 
 /// The JPEG at `path` as a base64 data URL, as Bilibili takes covers.
@@ -939,27 +919,37 @@ async fn cover_data_url(path: &Path) -> Result<String, String> {
 
 /// Upload `file` with `cover_path`, and `cover43_path` for the homepage
 /// feed if given, to Bilibili as a new submission.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn upload_video_file(
     state: &State,
     reporter: &ProgressReporter,
-    uid: &str,
-    room_id: &str,
+    upload: &UploadRow,
     file: &Path,
     cover_path: &Path,
     cover43_path: Option<&Path>,
     mut profile: Profile,
-) -> Result<PostedVideo, String> {
-    let account = state.db.get_account("bilibili", uid).await?;
-    let client = reqwest::Client::new();
+) -> Result<PostedVideo, UploadError> {
+    use bilibili::api::SubmitError;
+
+    let account = state
+        .db
+        .get_account("bilibili", &upload.uid)
+        .await
+        .map_err(String::from)?
+        .to_account();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|e| e.to_string())?;
 
     let cover_base64 = cover_data_url(cover_path).await?;
-    let cover_url =
-        bilibili::api::upload_cover(&client, &account.to_account(), &cover_base64).await;
+    profile.cover = bilibili::api::upload_cover(&client, &account, &cover_base64)
+        .await
+        .map_err(|e| format!("封面上传失败: {e}"))?;
     // Without it Bilibili crops the 16:9 cover, so a failure is not fatal.
     if let Some(path) = cover43_path {
         profile.cover43 = match cover_data_url(path).await {
-            Ok(data) => bilibili::api::upload_cover(&client, &account.to_account(), &data)
+            Ok(data) => bilibili::api::upload_cover(&client, &account, &data)
                 .await
                 .inspect_err(|e| log::warn!("Failed to upload the 4:3 cover: {e}"))
                 .ok(),
@@ -969,45 +959,51 @@ pub(crate) async fn upload_video_file(
 
     reporter.update("投稿预处理中").await;
 
-    match bilibili::api::prepare_video(&client, &account.to_account(), file).await {
-        Ok(video) => {
-            profile.cover = cover_url.unwrap_or(String::new());
-            if let Ok(ret) =
-                bilibili::api::submit_video(&client, &account.to_account(), &profile, &video).await
-            {
-                let summary = if room_id.is_empty() {
-                    format!("投稿了视频：{}", ret.bvid)
-                } else {
-                    format!("投稿了房间 {} 的切片：{}", room_id, ret.bvid)
-                };
-                state.db.new_message("投稿成功", &summary).await?;
-                if state.config.read().await.post_notify {
-                    #[cfg(feature = "gui")]
-                    state
-                        .app_handle
-                        .notification()
-                        .builder()
-                        .title("BiliShadowReplay - 投稿成功")
-                        .body(&summary)
-                        .show()
-                        .unwrap_or_else(|e| log::warn!("Failed to show post notification: {e}"));
-                }
-                reporter.finish(true, "投稿成功").await;
-                Ok(PostedVideo {
-                    bvid: ret.bvid,
-                    profile,
-                })
-            } else {
-                reporter.finish(false, "投稿失败").await;
-                Err("Submit video failed".to_string())
-            }
-        }
-        Err(e) => {
-            reporter
-                .finish(false, &format!("Preload video failed: {e}"))
-                .await;
-            Err(format!("Preload video failed: {e}"))
-        }
+    let video = bilibili::api::prepare_video(&client, &account, file)
+        .await
+        .map_err(|e| format!("视频上传失败: {e}"))?;
+    let request = bilibili::api::prepare_submission(&client, &account, &profile, &video)
+        .map_err(|e| e.to_string())?;
+    if !state
+        .db
+        .begin_submission(upload.id, &Local::now().to_rfc3339())
+        .await
+        .map_err(String::from)?
+    {
+        return Err("投稿状态已改变，未提交".to_string().into());
+    }
+    match bilibili::api::submit_video(&client, request).await {
+        Ok(ret) => Ok(PostedVideo {
+            bvid: ret.bvid,
+            profile,
+        }),
+        Err(SubmitError::NotSent) => Err(UploadError::Rejected("无法连接 B 站，未提交".into())),
+        Err(SubmitError::Rejected(code)) => Err(UploadError::Rejected(format!(
+            "B 站拒绝投稿，错误码 {code}"
+        ))),
+        Err(SubmitError::Indeterminate) => Err(UploadError::Unconfirmed),
+    }
+}
+
+pub(crate) async fn notify_posted(state: &State, room_id: &str, bvid: &str) {
+    let summary = if room_id.is_empty() {
+        format!("投稿了视频：{bvid}")
+    } else {
+        format!("投稿了房间 {room_id} 的切片：{bvid}")
+    };
+    if let Err(e) = state.db.new_message("投稿成功", &summary).await {
+        log::warn!("Failed to save post notification: {e}");
+    }
+    #[cfg(feature = "gui")]
+    if state.config.read().await.post_notify {
+        state
+            .app_handle
+            .notification()
+            .builder()
+            .title("BiliShadowReplay - 投稿成功")
+            .body(&summary)
+            .show()
+            .unwrap_or_else(|e| log::warn!("Failed to show post notification: {e}"));
     }
 }
 

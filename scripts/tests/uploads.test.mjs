@@ -90,6 +90,8 @@ test("posted uploads stay read-only even though they are no longer active", asyn
     ["failed", true, false],
     ["exporting", false, true],
     ["posting", false, true],
+    ["submitting", false, true],
+    ["unconfirmed", false, false],
     ["posted", false, false],
     ["unknown", false, false],
   ]) {
