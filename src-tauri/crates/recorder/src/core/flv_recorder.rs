@@ -134,14 +134,9 @@ impl FlvRecorder {
             tokio::pin!(updates);
             // Observe user cancellation even while publishing or delivering an
             // update is pending. No detached monitor may outlive this worker.
-            let user_disabled = async {
-                while self.control.running() {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            };
             tokio::select! {
                 result = &mut updates => result,
-                _ = user_disabled => {
+                _ = self.control.stopped() => {
                     worker_enabled.store(false, Ordering::Relaxed);
                     updates.await
                 }

@@ -122,6 +122,11 @@ pub trait StorageBackend: Send + Sync {
     async fn transfer_revision(&self, _key: &str) -> io::Result<String> {
         Err(io::ErrorKind::Unsupported.into())
     }
+    /// Repeat destination durability barriers for verified objects, including
+    /// the proof. Remote stores rely on their publication acknowledgements.
+    async fn sync_transfer(&self, _keys: Vec<String>) -> io::Result<()> {
+        Ok(())
+    }
     /// Removing a missing key succeeds.
     async fn remove(&self, key: &str) -> io::Result<()>;
     /// Remove one page of exact object keys, never a directory or raw prefix.
@@ -316,6 +321,13 @@ impl StorageBackend for LocalBackend {
 
     async fn transfer_revision(&self, key: &str) -> io::Result<String> {
         transfer::local_file_revision(&self.path(key)?)
+    }
+
+    async fn sync_transfer(&self, keys: Vec<String>) -> io::Result<()> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || local_publication::sync_published(&root, keys))
+            .await
+            .map_err(io::Error::other)?
     }
 
     async fn remove(&self, key: &str) -> io::Result<()> {
@@ -835,6 +847,14 @@ impl StorageBackend for ScopedBackend {
 
     async fn transfer_revision(&self, key: &str) -> io::Result<String> {
         self.backend.transfer_revision(&self.key(key)?).await
+    }
+
+    async fn sync_transfer(&self, keys: Vec<String>) -> io::Result<()> {
+        let scoped = keys
+            .into_iter()
+            .map(|key| self.key(&key))
+            .collect::<io::Result<Vec<_>>>()?;
+        self.backend.sync_transfer(scoped).await
     }
 
     async fn remove(&self, key: &str) -> io::Result<()> {
