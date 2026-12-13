@@ -104,6 +104,7 @@
     timelineDuration,
     updateSubtitleText,
     visibleSubtitles,
+    withOverlayFrom,
     MIN_OVERLAY_DURATION,
     MIN_SUBTITLE_DURATION,
     moveSubtitle,
@@ -175,6 +176,7 @@
   ] as const;
 
   let project: ProjectItem | null = $state(null);
+  let destroyed = false;
   let loadError = $state("");
   let title = $state("");
   // The title this draft was edited from, not necessarily the latest project view.
@@ -250,8 +252,10 @@
   let saveError = $state("");
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let saving: Promise<void> | null = null;
-  // Timeline drags update the preview before committing an undo step.
-  let previewingTimeline = false;
+  // A clip lift may still be probing its video when the next drag starts.
+  let activeGestures = 0;
+  let gestureFinished: Promise<void> | null = null;
+  let releaseGesture: () => void;
   // The saved timeline as last seen, to tell the backend's edits from local ones.
   let syncedTimeline = "";
   let showExportSettings = $state(false);
@@ -506,8 +510,17 @@
     return entry.kind === "audio" ? soundName(entry.item) : materialName(entry.item.material_id);
   }
 
+  function timelineGesture(active: boolean) {
+    if (active) {
+      if (++activeGestures === 1) gestureFinished = new Promise((resolve) => { releaseGesture = resolve; });
+    } else if (--activeGestures === 0) {
+      gestureFinished = null;
+      releaseGesture();
+    }
+  }
+
   function hasTimelineDraft() {
-    return saveState !== "saved" || saving !== null || previewingTimeline ||
+    return saveState !== "saved" || saving !== null || gestureFinished !== null ||
       (editingOverlayId !== null && (stage?.editedText() ?? editContent) !== editContent);
   }
 
@@ -565,13 +578,15 @@
 
   // Keep the project current, merging the backend's edits into local ones.
   async function refreshProject() {
-    if (!project) return;
-    // A save in flight brings back its own result; read what it left.
-    while (saving) await saving;
+    // Do not advance the base underneath a pointer gesture. Read after commit
+    // or cancellation, and discard a read that raced the start of a drag.
+    while (saving || gestureFinished) await (saving ?? gestureFinished);
+    if (destroyed || !project) return;
     const writes = titleWrites;
     const readBase = syncedTimeline;
     const view = await invoke<ProjectItem>("get_project", { id: projectId });
-    if (saving || readBase !== syncedTimeline) projectRefresh.schedule();
+    if (destroyed) return;
+    if (saving || gestureFinished || readBase !== syncedTimeline) projectRefresh.schedule();
     else {
       try {
         if (applyProjectView(view)) scheduleSave();
@@ -699,6 +714,7 @@
   }
 
   onDestroy(() => {
+    destroyed = true;
     cancelAnimationFrame(frame);
     if (overlayEditTimer) clearTimeout(overlayEditTimer);
     stopRange?.();
@@ -771,6 +787,10 @@
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = null;
     while (saving || saveState !== "saved") {
+      if (gestureFinished) {
+        await gestureFinished;
+        continue;
+      }
       saving ??= saveTimelineSnapshot(timeline).finally(() => (saving = null));
       await saving;
     }
@@ -786,7 +806,9 @@
         // that parseTimeline splits for editing.
         base: JSON.parse(syncedTimeline || "{}"),
       });
-      const editedMeanwhile = timeline !== snapshot;
+      // Don't mistake an uncommitted preview for another edit to save.
+      while (gestureFinished) await gestureFinished;
+      const editedMeanwhile = !sameTimeline(timeline, snapshot);
       // The backend keeps its danmaku setting and drops clips of deleted materials.
       const unsaved = applyProjectView(view, snapshot);
       saveState = editedMeanwhile || unsaved ? "pending" : "saved";
@@ -795,6 +817,20 @@
       saveError = String(error);
       throw error;
     }
+  }
+
+  function sameTimeline(next: ProjectTimeline, before: ProjectTimeline) {
+    return next === before || JSON.stringify(next) === JSON.stringify(before);
+  }
+
+  function commitGesture(next: ProjectTimeline, before: ProjectTimeline) {
+    // Returning a handle to its origin or clamping it at the same frame can
+    // produce a new object without an edit. Don't turn that into a conflict.
+    if (sameTimeline(next, before)) {
+      timeline = before;
+      return;
+    }
+    commit(next, before);
   }
 
   /** Apply an edit as one undo step. */
@@ -1012,11 +1048,24 @@
   function beginOverlayDrag() {
     if (overlayEditTimer) settleOverlayEdit();
     overlayEditBefore = timeline;
+    timelineGesture(true);
   }
 
   function dragOverlay(id: string, changes: OverlayChanges) {
     timeline = editOverlay(timeline, id, withElement(changes));
-    scheduleSave();
+  }
+
+  function endOverlayDrag(id: string, cancelled: boolean) {
+    const before = overlayEditBefore;
+    overlayEditBefore = null;
+    try {
+      if (!before || timeline === before) return;
+      const restored = withOverlayFrom(timeline, before, id);
+      if (cancelled) timeline = restored;
+      else commitGesture(timeline, restored);
+    } finally {
+      timelineGesture(false);
+    }
   }
 
   function deleteOverlay(id: string) {
@@ -1190,6 +1239,7 @@
     if (!clip) return;
     const url = materials.get(clip.material_id)?.url;
     const aspect = url ? await probeAspect(clip.material_id, url) : (aspects.get(clip.material_id) ?? 16 / 9);
+    if (destroyed) return;
     // As it is after the wait, which other edits may have changed.
     const result = clipToOverlay(timeline, clipId, at, target, filledElement(aspect));
     if (!result) return;
@@ -2190,7 +2240,7 @@
                 onBackground={togglePlay}
                 onDragStart={beginOverlayDrag}
                 onChange={dragOverlay}
-                onDragEnd={settleOverlayEdit}
+                onDragEnd={endOverlayDrag}
                 onDelete={deleteOverlay}
                 onStartEditing={(id) => startEditing(id, true)}
                 onEditInput={typeOverlayText}
@@ -2388,8 +2438,9 @@
       {stickerUrls}
       onSeek={seek}
       onScrub={(active) => (scrubbing = active)}
-      onPreview={(next) => { previewingTimeline = true; timeline = next; }}
-      onCommit={(next, before) => { previewingTimeline = false; commit(next, before); }}
+      onGesture={timelineGesture}
+      onPreview={(next) => (timeline = next)}
+      onCommit={commitGesture}
       onSelectClip={selectClip}
       onSelectSubtitle={(id) => {
         if (id) selectSubtitle(id);
@@ -2399,7 +2450,7 @@
       onSelectAudio={selectAudio}
       onDropMaterial={(id, at) => void addMaterialAtTime(id, at)}
       onDropOverlay={(id, at, target) => void addVideoOverlay(id, at, target)}
-      onLiftClip={(id, at, target) => void liftClip(id, at, target)}
+      onLiftClip={liftClip}
       onDropAudio={(source, at, target) => void addSound(source, at, target)}
       onZoom={(value) => (zoom = value)}
     />

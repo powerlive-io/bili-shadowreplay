@@ -8,7 +8,8 @@ const source = await readFile(new URL("../../src/lib/components/project/ProjectE
 const script = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const parsed = ts.createSourceFile("ProjectEditor.ts", script, ts.ScriptTarget.Latest, true);
 const names = ["handleCloseRequested", "handleBeforeUnload", "saveAll", "saveInfo", "writeTitle", "receiveTitle",
-  "hasTimelineDraft", "applyProjectView", "refreshProject", "flushSave", "saveTimelineSnapshot"];
+  "timelineGesture", "commitGesture", "sameTimeline", "hasTimelineDraft", "applyProjectView",
+  "refreshProject", "flushSave", "saveTimelineSnapshot"];
 const handlers = parsed.statements.filter((node) => ts.isFunctionDeclaration(node) && names.includes(node.name?.text));
 assert.equal(handlers.length, names.length);
 const code = ts.transpileModule(handlers.map((node) => node.getText(parsed)).join("\n"), {
@@ -26,9 +27,9 @@ function fixture({ realTimeline = false } = {}) {
   const state = vm.createContext({
     saveTimer: null, saving: null, saveState: "pending", saveError: "", resolutionSaving: null,
     timeline: { clips: [] }, syncedTimeline: "{}", parseTimeline: JSON.parse,
-    projectId: 1, project: { title: "old" }, title: "new", titleBase: "old", latestTitle: "old",
+    projectId: 1, project: { title: "old" }, destroyed: false, title: "new", titleBase: "old", latestTitle: "old",
     titleSaving: null, titleWrites: 0, projectRefresh: { schedule() {} },
-    previewingTimeline: false, editingOverlayId: null, set_title: async () => {},
+    activeGestures: 0, gestureFinished: null, releaseGesture: null, editingOverlayId: null, set_title: async () => {},
     endEdit() {}, finishEditing() {}, settleOverlayEdit() {},
     alert: (message) => alerts.push(message),
   });
@@ -56,9 +57,114 @@ test("web unload only warns for unsaved edits or in-flight writes", () => {
   for (const change of [
     { title: "draft" }, { titleSaving: Promise.resolve() }, { saveState: "pending" },
     { saveState: "error" }, { saving: Promise.resolve() }, { resolutionSaving: Promise.resolve() },
-    { previewingTimeline: true },
+    { gestureFinished: Promise.resolve() },
     { editingOverlayId: "text", stage: { editedText: () => "composing" }, editContent: "old" },
   ]) assert.equal(blocked(change), true);
+});
+
+const view = await readFile(new URL("../../src/lib/components/project/ProjectTimeline.svelte", import.meta.url), "utf8");
+const viewScript = ts.createSourceFile("ProjectTimeline.ts", view.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1], ts.ScriptTarget.Latest, true);
+const gestures = ["trackEditGesture", "startSelectionDrag", "startClipDrag", "moveClipDrag", "trimSource",
+  "endClipDrag", "startOverlayDrag", "endOverlayDrag", "startSubtitleDrag", "endSubtitleDrag", "selected"];
+const gestureCode = ts.transpileModule(viewScript.statements
+  .filter((node) => ts.isFunctionDeclaration(node) && gestures.includes(node.name?.text))
+  .map((node) => node.getText(viewScript)).join("\n"), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+
+function gestureFixture() {
+  const { state } = fixture({ realTimeline: true });
+  const base = { ...state.emptyTimeline(), clips: [{ id: "a", material_id: 1, start: 0, end: 10 },
+    { id: "b", material_id: 2, start: 0, end: 5 }] };
+  const remote = state.trimClip(base, "a", "end", 8, 10, 30);
+  const listeners = new Map();
+  const emptySelection = () => ({ clips: [], subtitles: [], audio: [], overlays: [] });
+  const noop = () => {};
+  Object.assign(state, {
+    timeline: base, syncedTimeline: JSON.stringify(base), saveState: "saved", title: "old",
+    invoke: async () => ({ title: "old", timeline: JSON.stringify(remote) }),
+    window: {
+      addEventListener: (type, handler) => listeners.set(type, handler),
+      removeEventListener: (type) => listeners.delete(type),
+    },
+    drag: null, cancelEdit: null, emptySelection, selection: emptySelection(), selectionCount: 0,
+    placed: state.placeClips(base), cleanupSelectionGesture: noop, materials: new Map(),
+    EDGE_PX: 8, pxPerSecond: 10, timeAt: (x) => x / 10, time: 0, snap: (t) => t, clipEdges: () => [],
+    onSelectClip: noop, onSelectSubtitle: noop, onSelectOverlay: noop, onSelectAudio: noop, onSeek: noop,
+    moveOverlayDrag: noop, moveSubtitleDrag: noop, onGesture: state.timelineGesture, onCommit: state.commitGesture,
+    onPreview: (next) => state.timeline = next,
+    commit(next) { state.timeline = next; state.saveState = "pending"; },
+  });
+  vm.runInContext(gestureCode, state);
+  const pointer = (clientX) => ({
+    button: 0, clientX, pointerId: 1, stopPropagation: noop,
+    currentTarget: { getBoundingClientRect: () => ({ width: 100, left: 0 }) },
+  });
+  const send = (type, x) => listeners.get(type)({ type, ...pointer(x) });
+  return { state, base, pointer, send, listeners };
+}
+
+test("a trim holds the original base through pointer-up and then reports the competing cut", async () => {
+  const { state, base, pointer, send } = gestureFixture();
+  state.startClipDrag(pointer(99), state.placed[0]);
+  const refresh = state.refreshProject();
+  await Promise.resolve();
+  assert.equal(state.timeline, base);
+  send("pointermove", 69);
+  await send("pointerup");
+  await refresh;
+  assert.equal(state.timeline.clips[0].end, 7);
+  assert.equal(state.syncedTimeline, JSON.stringify(base));
+  assert.equal(state.saveState, "error");
+});
+
+for (const kind of ["reorder", "group", "overlay", "audio", "subtitle", "clamped trim"]) {
+  test(`${kind} holds refresh without a preview and releases cleanly on cancel or no change`, async () => {
+    const { state, pointer, send, listeners } = gestureFixture();
+    if (kind === "group") {
+      state.selection.clips = ["a", "b"];
+      state.selectionCount = 2;
+    }
+    if (kind === "overlay" || kind === "audio") {
+      state.startOverlayDrag(pointer(50), { item: { id: "x", kind: "text" }, start: 0, end: 3 }, kind);
+    } else if (kind === "subtitle") {
+      state.startSubtitleDrag(pointer(50), { subtitle: { id: "s" }, start: 0, end: 2 });
+    } else state.startClipDrag(pointer(kind === "clamped trim" ? 99 : 50), state.placed[0]);
+    assert.equal(state.hasTimelineDraft(), true);
+    const refresh = state.refreshProject();
+    if (kind === "clamped trim") {
+      state.materials.set(1, { duration: 10 });
+      send("pointermove", 110);
+    }
+    if (kind === "audio") state.cancelEdit(); // teardown
+    else await send(kind === "group" || kind === "overlay" ? "pointercancel" : "pointerup");
+    await refresh;
+    assert.equal(listeners.size, 0);
+    assert.equal(state.hasTimelineDraft(), false);
+    assert.equal(state.timeline.clips[0].end, 8);
+  });
+}
+
+test("a read racing pointer-down retries after cancellation without saving the live preview", async () => {
+  const { state, base, pointer, send } = gestureFixture();
+  base.subtitles = [{ id: "s", clip_id: "a", start: 1, end: 2, text: "caption" }];
+  state.syncedTimeline = JSON.stringify(base);
+  const read = Promise.withResolvers();
+  let retry;
+  state.projectRefresh.schedule = () => { retry = state.refreshProject(); };
+  state.invoke = () => read.promise;
+  const initial = state.refreshProject();
+  state.startSubtitleDrag(pointer(50), state.visibleSubtitles(base)[0]);
+  state.drag.moved = true;
+  state.onPreview(state.moveSubtitle(base, "s", 4, 5));
+  read.resolve({ title: "old", timeline: JSON.stringify(state.trimClip(base, "a", "end", 8, 10, 30)) });
+  await initial;
+  assert.ok(retry);
+  assert.equal(state.timeline.subtitles[0].start, 4);
+  assert.equal(state.syncedTimeline, JSON.stringify(base));
+  await send("pointercancel");
+  await retry;
+  assert.equal(state.timeline.subtitles[0].start, 1);
+  assert.equal(state.timeline.clips[0].end, 8);
+  assert.equal(state.hasTimelineDraft(), false);
 });
 
 test("a clean window adopts a trim without writing it back; conflicts leave the draft and save base intact", async () => {
