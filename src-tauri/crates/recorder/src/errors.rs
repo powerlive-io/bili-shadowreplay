@@ -37,6 +37,8 @@ pub enum RecorderError {
     SlowStream { stream: Stream },
     #[error("Recording mode changed")]
     ModeChanged,
+    #[error("Recording disabled")]
+    RecordingDisabled,
     #[error("Header url is empty")]
     EmptyHeader,
     #[error("Header timestamp is invalid")]
