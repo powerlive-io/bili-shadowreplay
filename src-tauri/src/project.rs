@@ -543,6 +543,14 @@ impl Timeline {
             .collect()
     }
 
+    fn same_structure(&self, other: &Timeline) -> bool {
+        self.version == other.version
+            && self.clips == other.clips
+            && self.tracks == other.tracks
+            && self.audio_tracks == other.audio_tracks
+            && self.subtitle_style == other.subtitle_style
+    }
+
     /// Bring the backend's own edits of a saved timeline into this one, which
     /// is being edited. Between `base`, the saved timeline the editor last
     /// knew, and `saved`, the saved one now, the backend may switch danmaku,
@@ -553,17 +561,25 @@ impl Timeline {
     pub fn merge_saved_edits(&mut self, base: &Timeline, saved: &Timeline) -> Result<(), String> {
         self.danmu = saved.danmu;
         self.render_settings = saved.render_settings.clone();
+        // Replay the same deletions on the base. Any other structural change
+        // belongs to another editor, not to the snapshot we're about to save.
+        let mut expected = base.clone();
         let remaining = saved.material_ids();
         for material_id in base.material_ids() {
             if !remaining.contains(&material_id) {
+                expected.remove_material(material_id);
                 self.remove_material(material_id);
             }
         }
         let remaining = saved.audio_ids();
         for audio_id in base.audio_ids() {
             if !remaining.contains(&audio_id) {
+                expected.remove_audio(audio_id);
                 self.remove_audio(audio_id);
             }
+        }
+        if !expected.same_structure(saved) && !self.same_structure(saved) {
+            return Err("时间轴已在其他窗口修改。请先保留本地修改，再重新载入切片。".into());
         }
         // Compare each clip's whole cue list, just as the editor does on refresh.
         fn by_clip(timeline: &Timeline) -> std::collections::HashMap<&str, Vec<&TimelineSubtitle>> {
@@ -1174,6 +1190,32 @@ mod tests {
         assert_eq!(Timeline::parse(&saved.to_json()).unwrap(), saved);
         saved.render_settings.bitrate_kbps = 100_001;
         assert!(saved.validate(|_| Some(30.0), |_| None).is_err());
+    }
+
+    #[test]
+    fn only_library_deletions_can_be_replayed_over_a_different_cut() {
+        let base = timeline();
+        let mut local = base.clone();
+        local.clips[0].end -= 1.0;
+        let mut reordered = base.clone();
+        reordered.clips.reverse();
+        let mut styled = base.clone();
+        styled.subtitle_style = Some(serde_json::json!({"fontSize": 48}));
+        for remote in [
+            reordered,
+            styled,
+            with_tracks(vec![vec![text_overlay("text", "a", 11.0, 2.0)]]),
+            with_audio(vec![vec![music("music", "a", 11.0, 2.0)]]),
+        ] {
+            assert!(local.clone().merge_saved_edits(&base, &remote).is_err());
+        }
+        let mut deleted = base.clone();
+        deleted.remove_material(2);
+        let mut merged = local.clone();
+        merged.merge_saved_edits(&base, &deleted).unwrap();
+        assert_eq!(merged.clips, local.clips[..1]);
+        deleted.clips[0].volume = 0.5;
+        assert!(local.merge_saved_edits(&base, &deleted).is_err());
     }
 
     #[test]

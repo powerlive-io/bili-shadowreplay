@@ -351,6 +351,32 @@ export function removeClip(timeline: ProjectTimeline, clipId: string): ProjectTi
   };
 }
 
+/** The parts that cannot be merged independently, as in Timeline::same_structure. */
+function structure(timeline: ProjectTimeline) {
+  const { version, clips, tracks, audio_tracks, subtitle_style } = timeline;
+  return JSON.stringify([version, clips, tracks, audio_tracks, subtitle_style]);
+}
+
+/** Adopt another editor's cut only when there is no local draft to lose. */
+export function mergeRemoteTimeline(
+  local: ProjectTimeline,
+  base: ProjectTimeline,
+  remote: ProjectTimeline,
+  clean = local === base || JSON.stringify(local) === JSON.stringify(base),
+): ProjectTimeline {
+  const saved = structure(remote);
+  if (saved !== structure(base)) {
+    if (clean) return remote;
+    // Deleting library sources also changes the structure. Replay just the
+    // supported backend edits on the base before deciding this is a conflict.
+    const expected = mergeSavedEdits(base, base, remote);
+    if (saved !== structure(expected) && saved !== structure(local)) {
+      throw new Error("时间轴已在其他窗口修改。请先保留本地修改，再重新载入切片。");
+    }
+  }
+  return mergeSavedEdits(local, base, remote);
+}
+
 /**
  * Bring the backend's own edits of a saved timeline into one being edited.
  * Between `base`, the saved timeline the editor last knew, and `remote`, the
@@ -360,7 +386,7 @@ export function removeClip(timeline: ProjectTimeline, clipId: string): ProjectTi
  * lists are rejected instead of losing either window's edits. Returns `local`
  * itself when nothing applies.
  */
-export function mergeRemoteTimeline(
+export function mergeSavedEdits(
   local: ProjectTimeline,
   base: ProjectTimeline,
   remote: ProjectTimeline,

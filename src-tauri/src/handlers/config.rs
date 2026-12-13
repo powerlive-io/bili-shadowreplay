@@ -812,6 +812,22 @@ async fn set_output_path_inner(state: State, output_path: String) -> Result<(), 
         log::error!("New output path is under old output path: {old_output_path} -> {output_path}");
         return Err("New output path cannot be under old output path".to_string());
     }
+    // An alias must not turn a retry into deleting the published files.
+    tokio::fs::create_dir_all(new_output_path_obj)
+        .await
+        .map_err(|error| error.to_string())?;
+    let new_root = tokio::fs::canonicalize(new_output_path_obj)
+        .await
+        .map_err(|error| error.to_string())?;
+    match tokio::fs::canonicalize(old_output_path_obj).await {
+        Ok(old_root) if old_root == new_root => return Ok(()),
+        Ok(old_root) if new_root.starts_with(&old_root) || old_root.starts_with(&new_root) => {
+            return Err("新旧素材目录不能互相包含".into());
+        }
+        Ok(_) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error.to_string()),
+    }
 
     state
         .db
@@ -827,19 +843,22 @@ async fn set_output_path_inner(state: State, output_path: String) -> Result<(), 
         new_output_path_obj,
     )
     .await?;
-    // Leave unrelated files in place, including those inside the gallery.
-    let migration =
-        crate::handlers::migrate::plan_output_migration(old_output_path_obj, new_output_path_obj)
-            .and_then(|plan| crate::handlers::migrate::run_plan(&plan, new_output_path_obj));
-    let moved = match migration {
-        Ok(moved) => moved,
+    let mut pending = match crate::handlers::migrate::prepare_output(
+        &state.db,
+        &sources.covers,
+        old_output_path_obj,
+        new_output_path_obj,
+    )
+    .await
+    {
+        Ok(pending) => pending,
         Err(e) => {
             log::error!("Output migration failed: {e}");
             state
                 .db
                 .new_message("切片目录切换", &format!("切片迁移失败：{e}"))
                 .await?;
-            return Err(e.to_string());
+            return Err(e);
         }
     };
 
@@ -853,9 +872,12 @@ async fn set_output_path_inner(state: State, output_path: String) -> Result<(), 
         let previous = match sources.commit(&state.db).await {
             Ok(previous) => previous,
             Err(error) => {
-                config
-                    .try_save()
-                    .map_err(|restore| format!("{error}; 恢复原目录配置失败: {restore}"))?;
+                if let Err(restore) = config.try_save() {
+                    // The settings file may now point at the new directory.
+                    // Both versions must remain readable.
+                    pending.preserve_copies();
+                    return Err(format!("{error}; 恢复原目录配置失败: {restore}"));
+                }
                 return Err(error);
             }
         };
@@ -863,35 +885,27 @@ async fn set_output_path_inner(state: State, output_path: String) -> Result<(), 
         Ok::<_, String>(previous)
     }
     .await;
-    let old_sources = match publication {
-        Ok(previous) => previous,
-        Err(error) => {
-            moved
-                .rollback()
-                .map_err(|rollback| format!("{error}; {rollback}"))?;
-            return Err(error);
-        }
-    };
-    let moved = moved.commit();
-    log::info!("Output migration done: {moved} entries moved");
-    for upload in old_sources {
-        crate::handlers::upload::source::remove_owned_source(
+    let published = publication.is_ok();
+    let moved = tokio::task::spawn_blocking(move || pending.finish(published))
+        .await
+        .map_err(|error| error.to_string())?;
+    let sources = publication?;
+    log::info!("Output migration done: {moved} entries published");
+    for (previous, next) in sources {
+        if let Err(error) = crate::handlers::upload::source::cleanup_relocated_source(
             &state.db,
             old_output_path_obj,
-            &upload,
+            &previous,
+            &next,
         )
-        .await?;
-        let directory = old_output_path_obj.join(format!("uploads/{}", upload.id));
-        if let Err(error) = tokio::fs::remove_dir_all(&directory).await {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                log::warn!(
-                    "清理已迁移投稿的旧目录失败: {} - {error}",
-                    directory.display()
-                );
-            }
+        .await
+        {
+            log::warn!("清理迁移投稿源文件失败: {error}");
         }
     }
-    state.db.new_message("切片目录切换", "切片切换完成").await?;
+    if let Err(error) = state.db.new_message("切片目录切换", "切片切换完成").await {
+        log::warn!("保存切片目录切换完成消息失败: {error}");
+    }
 
     Ok(())
 }

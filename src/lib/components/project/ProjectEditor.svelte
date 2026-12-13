@@ -32,7 +32,7 @@
   import RenderSettingsFields from "../RenderSettingsFields.svelte";
   import { save } from "@tauri-apps/plugin-dialog";
   import type { CloseRequestedEvent } from "@tauri-apps/api/window";
-  import { get_preview_audio_url, get_static_url, invoke, listen, log, set_title, TAURI_ENV } from "../../invoker";
+  import { get_preview_audio_url, get_static_url, invoke, log, set_title, TAURI_ENV } from "../../invoker";
   import {
     clamp,
     ELEMENT_MIDDLE,
@@ -83,6 +83,7 @@
     insertClips,
     mainDuration,
     mergeRemoteTimeline,
+    mergeSavedEdits,
     parseSrt,
     parseTimeline,
     placeAudio,
@@ -103,6 +104,7 @@
     timelineDuration,
     updateSubtitleText,
     visibleSubtitles,
+    withOverlayFrom,
     MIN_OVERLAY_DURATION,
     MIN_SUBTITLE_DURATION,
     moveSubtitle,
@@ -116,7 +118,7 @@
   import { shownRows } from "../../virtual-list";
   import { buildSubtitleAss, loadSubtitleStyle } from "../../subtitle-ass";
   import { formatTimecode } from "../../time-format";
-  import type { RecordItem } from "../../db";
+  import type { RecordItem, TaskRow } from "../../db";
   import { platformLabel } from "../../platform";
   import {
     buildSubtitleContext,
@@ -129,7 +131,8 @@
     type HotwordRoom,
   } from "../../powerlive-subtitle";
   import { createStateRefresh, watchStateChanges } from "../../state-refresh";
-  import { announceTask, openTaskCenter, settleTask, wasCancelled } from "../../stores/tasks";
+  import { announceTask, openTaskCenter, settleTask } from "../../stores/tasks";
+  import { isActiveTaskStatus } from "../../task-progress";
   import NativeSubtitlePreview from "../NativeSubtitlePreview.svelte";
   import { stickerRefUrl } from "../cover/custom-stickers";
   import ElementToolbar from "../cover/ElementToolbar.svelte";
@@ -173,6 +176,7 @@
   ] as const;
 
   let project: ProjectItem | null = $state(null);
+  let destroyed = false;
   let loadError = $state("");
   let title = $state("");
   // The title this draft was edited from, not necessarily the latest project view.
@@ -239,6 +243,7 @@
   /** Counts context fills, so only the latest one reports. */
   let aiContextFills = 0;
   let exporting: string | null = $state(null);
+  let stopExportWatch: (() => void) | null = null;
   let openingUpload = $state(false);
   /** The draft open in the upload dialog. */
   let uploadDraft: UploadItem | null = $state(null);
@@ -247,6 +252,10 @@
   let saveError = $state("");
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let saving: Promise<void> | null = null;
+  // A clip lift may still be probing its video when the next drag starts.
+  let activeGestures = 0;
+  let gestureFinished: Promise<void> | null = null;
+  let releaseGesture: () => void;
   // The saved timeline as last seen, to tell the backend's edits from local ones.
   let syncedTimeline = "";
   let showExportSettings = $state(false);
@@ -501,24 +510,47 @@
     return entry.kind === "audio" ? soundName(entry.item) : materialName(entry.item.material_id);
   }
 
-  /**
-   * Take a saved project, merging the backend's own edits of its timeline into
-   * the one edited here: danmaku switched on the uploads page, clips of a
-   * deleted material, recognized subtitles. `base` is what the saved timeline
-   * was made from: the one just sent when saving, or else the last one seen.
-   * Returns whether the result has an edit of its own still to save.
-   */
+  function timelineGesture(active: boolean) {
+    if (active) {
+      if (++activeGestures === 1) gestureFinished = new Promise((resolve) => { releaseGesture = resolve; });
+    } else if (--activeGestures === 0) {
+      gestureFinished = null;
+      releaseGesture();
+    }
+  }
+
+  function hasTimelineDraft() {
+    return saveState !== "saved" || saving !== null || gestureFinished !== null ||
+      (editingOverlayId !== null && (stage?.editedText() ?? editContent) !== editContent);
+  }
+
+  /** Take a refresh or write acknowledgement. Return whether settling the
+   * resulting timeline made another edit that needs saving. */
   function applyProjectView(view: ProjectItem, base?: ProjectTimeline): boolean {
     project = view;
     if (!base && view.timeline === syncedTimeline) return false;
-    const from = base ?? parseTimeline(syncedTimeline);
-    const merged = mergeRemoteTimeline(timeline, from, parseTimeline(view.timeline));
+    const remote = parseTimeline(view.timeline);
+    // A write acknowledges exactly the snapshot we sent, not subsequent
+    // remote changes. Preserve edits made while that request was running.
+    const merged = base
+      ? mergeSavedEdits(timeline, base, remote)
+      : mergeRemoteTimeline(timeline, parseTimeline(syncedTimeline), remote, !hasTimelineDraft());
     // A conflicting refresh must not advance the base of the next save.
     syncedTimeline = view.timeline;
-    // Clips that left can leave overlays on a track running into each other;
-    // lifting them apart is saved like any edit, as is putting clips the
-    // backend made on frames.
-    const settled = snapClips(settleTracks(merged), frameRate);
+    if (merged === remote) {
+      // History holds complete timelines. Undo must not resurrect an old cut.
+      undoStack = [];
+      redoStack = [];
+      editBefore = null;
+      overlayEditBefore = null;
+      editingOverlayId = null;
+      selection = null;
+      void loadMaterialData(remote);
+    }
+    // Settle overlaps left by deletions, but never re-trim another editor's
+    // cut to our (possibly still stale) frame rate.
+    const tracks = settleTracks(merged);
+    const settled = merged === remote ? tracks : snapClips(tracks, frameRate);
     if (settled !== timeline) timeline = settled;
     return settled !== merged;
   }
@@ -546,14 +578,27 @@
 
   // Keep the project current, merging the backend's edits into local ones.
   async function refreshProject() {
-    if (!project) return;
-    // A save in flight brings back its own result; read what it left.
-    while (saving) await saving;
+    // Do not advance the base underneath a pointer gesture. Read after commit
+    // or cancellation, and discard a read that raced the start of a drag.
+    while (saving || gestureFinished) await (saving ?? gestureFinished);
+    if (destroyed || !project) return;
     const writes = titleWrites;
     const readBase = syncedTimeline;
     const view = await invoke<ProjectItem>("get_project", { id: projectId });
-    if (saving || readBase !== syncedTimeline) projectRefresh.schedule();
-    else if (applyProjectView(view)) scheduleSave();
+    if (destroyed) return;
+    if (saving || gestureFinished || readBase !== syncedTimeline) projectRefresh.schedule();
+    else {
+      try {
+        if (applyProjectView(view)) scheduleSave();
+      } catch (error) {
+        // Keep the draft and the old base. Report a conflict even if the
+        // debounced save hasn't run yet, and still receive independent titles.
+        if (saveTimer) clearTimeout(saveTimer);
+        saveTimer = null;
+        saveState = "error";
+        saveError = String(error);
+      }
+    }
     // Don't apply a snapshot taken before our own rename committed.
     if (titleSaving || writes !== titleWrites) {
       if (titleSaving) await titleSaving.catch(() => {});
@@ -618,6 +663,19 @@
     player.addEventListener("ended", stop);
   });
 
+  function handleBeforeUnload(event: BeforeUnloadEvent) {
+    // Browsers cannot wait for saveAll() before destroying the page.
+    if (!hasTimelineDraft() && title === titleBase && !titleSaving && !resolutionSaving) return;
+    event.preventDefault();
+    event.returnValue = "切片还有未保存的修改";
+  }
+
+  onMount(() => {
+    if (TAURI_ENV) return;
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  });
+
   onMount(async () => {
     if (!TAURI_ENV) return;
     const { getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow");
@@ -638,18 +696,33 @@
       }
       await saveAll();
     } catch (error) {
+      // Retrying a stale structural save can never succeed. A desktop
+      // window has no browser reload button, so allow an explicit discard
+      // without relaxing the close guard for ordinary write failures.
+      if (String(error).includes("已在其他窗口修改")) {
+        if (!await confirm("切片已在其他窗口修改。放弃本窗口未保存的修改并关闭？取消可继续保留本地草稿。")) {
+          event.preventDefault();
+          return;
+        }
+        if (saveTimer) clearTimeout(saveTimer);
+        saveTimer = null;
+        return;
+      }
       event.preventDefault();
       alert("保存失败，窗口未关闭。请重试：" + error);
     }
   }
 
   onDestroy(() => {
+    destroyed = true;
     cancelAnimationFrame(frame);
     if (overlayEditTimer) clearTimeout(overlayEditTimer);
     stopRange?.();
     player?.dispose();
     previewAudio?.dispose();
     unlistenClose?.();
+    exporting = null;
+    stopExportWatch?.();
     if (saveTimer) autosaveTimeline();
   });
 
@@ -714,6 +787,10 @@
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = null;
     while (saving || saveState !== "saved") {
+      if (gestureFinished) {
+        await gestureFinished;
+        continue;
+      }
       saving ??= saveTimelineSnapshot(timeline).finally(() => (saving = null));
       await saving;
     }
@@ -725,9 +802,13 @@
       const view = await invoke<ProjectItem>("update_project_timeline", {
         id: projectId,
         timeline: snapshot,
-        base: parseTimeline(syncedTimeline),
+        // Preserve the stored structure, including legacy mixed overlay tracks
+        // that parseTimeline splits for editing.
+        base: JSON.parse(syncedTimeline || "{}"),
       });
-      const editedMeanwhile = timeline !== snapshot;
+      // Don't mistake an uncommitted preview for another edit to save.
+      while (gestureFinished) await gestureFinished;
+      const editedMeanwhile = !sameTimeline(timeline, snapshot);
       // The backend keeps its danmaku setting and drops clips of deleted materials.
       const unsaved = applyProjectView(view, snapshot);
       saveState = editedMeanwhile || unsaved ? "pending" : "saved";
@@ -736,6 +817,20 @@
       saveError = String(error);
       throw error;
     }
+  }
+
+  function sameTimeline(next: ProjectTimeline, before: ProjectTimeline) {
+    return next === before || JSON.stringify(next) === JSON.stringify(before);
+  }
+
+  function commitGesture(next: ProjectTimeline, before: ProjectTimeline) {
+    // Returning a handle to its origin or clamping it at the same frame can
+    // produce a new object without an edit. Don't turn that into a conflict.
+    if (sameTimeline(next, before)) {
+      timeline = before;
+      return;
+    }
+    commit(next, before);
   }
 
   /** Apply an edit as one undo step. */
@@ -953,11 +1048,24 @@
   function beginOverlayDrag() {
     if (overlayEditTimer) settleOverlayEdit();
     overlayEditBefore = timeline;
+    timelineGesture(true);
   }
 
   function dragOverlay(id: string, changes: OverlayChanges) {
     timeline = editOverlay(timeline, id, withElement(changes));
-    scheduleSave();
+  }
+
+  function endOverlayDrag(id: string, cancelled: boolean) {
+    const before = overlayEditBefore;
+    overlayEditBefore = null;
+    try {
+      if (!before || timeline === before) return;
+      const restored = withOverlayFrom(timeline, before, id);
+      if (cancelled) timeline = restored;
+      else commitGesture(timeline, restored);
+    } finally {
+      timelineGesture(false);
+    }
   }
 
   function deleteOverlay(id: string) {
@@ -1131,6 +1239,7 @@
     if (!clip) return;
     const url = materials.get(clip.material_id)?.url;
     const aspect = url ? await probeAspect(clip.material_id, url) : (aspects.get(clip.material_id) ?? 16 / 9);
+    if (destroyed) return;
     // As it is after the wait, which other edits may have changed.
     const result = clipToOverlay(timeline, clipId, at, target, filledElement(aspect));
     if (!result) return;
@@ -1684,7 +1793,7 @@
     showExportSettings = false;
     // Texts and stickers are burned as drawn here, from the timeline exported.
     const exported = timeline;
-    const exportedBase = parseTimeline(syncedTimeline);
+    const exportedBase = JSON.parse(syncedTimeline || "{}");
     let overlayImages: OverlayImage[];
     try {
       overlayImages = await renderOverlayImages(exported, stickerRefUrl);
@@ -1719,31 +1828,13 @@
     const exportedAss = buildSubtitleAss(projectCues(exported, fps), subtitleStyle);
     const eventId = generateEventId();
     exporting = eventId;
-    let unlisten: (() => void) | null = null;
-    // The export may finish before the invoke returns where it is written.
-    let started: ExportStarted | null = null;
-    let finished: { success: boolean; message: string } | null = null;
-    const settle = () => {
-      if (!started || !finished) return;
-      exporting = null;
-      if (finished.success) {
-        void exportFinished(started, fileName);
-      } else if (!wasCancelled(eventId) && !finished.message.endsWith("已取消")) {
-        alert(finished.message);
-      }
-    };
     try {
-      unlisten = await listen<{ success: boolean; message: string }>(`progress-finished:${eventId}`, (event) => {
-        unlisten?.();
-        finished = event.payload;
-        settle();
-      });
       announceTask({
         id: eventId,
         task_type: "export_project",
         metadata: JSON.stringify({ project_id: projectId, title }),
       });
-      started = await invoke<ExportStarted>("export_project", {
+      const started = await invoke<ExportStarted>("export_project", {
         eventId,
         id: projectId,
         timeline: exported,
@@ -1752,10 +1843,23 @@
         target,
         base: exportedBase,
       });
+      if (exporting !== eventId) return;
       openTaskCenter(eventId);
-      settle();
+      // Cancellation need not emit progress-finished. Subscribe then read the
+      // persisted result, including exports that finished before invoke returned.
+      const refresh = createStateRefresh(async () => {
+        const tasks = await invoke<TaskRow[]>("get_tasks");
+        if (exporting !== eventId) return;
+        const task = tasks.find((row) => row.id === eventId);
+        if (task && isActiveTaskStatus(task.status)) return;
+        exporting = null;
+        stopExportWatch?.();
+        stopExportWatch = null;
+        if (task?.status === "success") await exportFinished(started, fileName);
+        else if (task?.status === "failed") alert(task.message || "导出失败");
+      });
+      stopExportWatch = watchStateChanges(refresh, ["tasks-changed"], 5000);
     } catch (error) {
-      unlisten?.();
       exporting = null;
       alert("导出失败：" + error);
     } finally {
@@ -2136,7 +2240,7 @@
                 onBackground={togglePlay}
                 onDragStart={beginOverlayDrag}
                 onChange={dragOverlay}
-                onDragEnd={settleOverlayEdit}
+                onDragEnd={endOverlayDrag}
                 onDelete={deleteOverlay}
                 onStartEditing={(id) => startEditing(id, true)}
                 onEditInput={typeOverlayText}
@@ -2334,8 +2438,9 @@
       {stickerUrls}
       onSeek={seek}
       onScrub={(active) => (scrubbing = active)}
+      onGesture={timelineGesture}
       onPreview={(next) => (timeline = next)}
-      onCommit={(next, before) => commit(next, before)}
+      onCommit={commitGesture}
       onSelectClip={selectClip}
       onSelectSubtitle={(id) => {
         if (id) selectSubtitle(id);
@@ -2345,7 +2450,7 @@
       onSelectAudio={selectAudio}
       onDropMaterial={(id, at) => void addMaterialAtTime(id, at)}
       onDropOverlay={(id, at, target) => void addVideoOverlay(id, at, target)}
-      onLiftClip={(id, at, target) => void liftClip(id, at, target)}
+      onLiftClip={liftClip}
       onDropAudio={(source, at, target) => void addSound(source, at, target)}
       onZoom={(value) => (zoom = value)}
     />

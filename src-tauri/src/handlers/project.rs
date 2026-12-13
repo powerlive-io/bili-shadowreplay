@@ -507,8 +507,11 @@ pub async fn update_project_timeline(
     timeline: Timeline,
     base: Option<Timeline>,
 ) -> Result<ProjectView, String> {
-    save_editor_timeline(&state.db, id, timeline, base).await?;
-    let project = state.db.get_project(id).await?;
+    let committed = save_editor_timeline(&state.db, id, timeline, base).await?;
+    let mut project = state.db.get_project(id).await?;
+    // A second editor may already have written again. Acknowledge only our
+    // own write; the editor handles subsequent changes as separate refreshes.
+    project.timeline = committed.to_json();
     single_project_view(&state, project).await
 }
 
@@ -657,21 +660,16 @@ async fn save_editor_timeline(
     db: &Database,
     id: i64,
     edited: Timeline,
-    base: Option<Timeline>,
+    mut base: Option<Timeline>,
 ) -> Result<Timeline, String> {
     for _ in 0..TIMELINE_EDIT_ATTEMPTS {
         let saved = db.get_project(id).await?.timeline;
         let current = Timeline::parse(&saved)?;
         let mut timeline = edited.clone();
-        // The backend's edits since the editor last heard: without what it
-        // last saw, only the output settings.
-        match &base {
-            Some(base) => timeline.merge_saved_edits(base, &current)?,
-            None => {
-                timeline.danmu = current.danmu;
-                timeline.render_settings = current.render_settings.clone();
-            }
-        }
+        // Legacy callers have no earlier snapshot. Pin the first read so a
+        // failed compare-and-swap never rebases a stale edit onto a new cut.
+        let original = base.get_or_insert_with(|| current.clone());
+        timeline.merge_saved_edits(original, &current)?;
         // An editor that has not heard of a deletion yet must not restore its
         // clips; checked on each attempt, as a deletion edits the timeline.
         for material_id in timeline.material_ids() {
@@ -973,18 +971,11 @@ pub async fn generate_materials(
                 merge,
             )
             .await;
-            let (status, message) = match &result {
-                Ok(generated) => (
-                    "success",
-                    format!("已生成 {} 个素材", generated.materials.len()),
-                ),
-                Err(e) => ("failed", format!("生成素材失败: {e}")),
-            };
-            reporter.finish(result.is_ok(), &message).await;
-            let _ = state_clone
-                .db
-                .update_task(&task_id, status, &message, None)
-                .await;
+            reporter
+                .finish_task_with("生成素材", &result, |generated| {
+                    (format!("已生成 {} 个素材", generated.materials.len()), None)
+                })
+                .await?;
             result
         },
         "生成素材任务已取消",
@@ -1549,25 +1540,16 @@ async fn queue_export(
     let reporter = ProgressReporter::new(state.db.clone(), &state.events, event_id).await?;
 
     let state_clone = state.clone();
-    let task_id = event_id.to_string();
     let (done_tx, done) = oneshot::channel();
     let enqueue_result = state
         .task_manager
         .add_task(Task::new(
-            task_id.clone(),
+            event_id.to_string(),
             TaskPriority::Normal,
             async move {
                 reporter.update("准备导出").await;
                 let result = export_project_inner(&state_clone, &reporter, job, &output).await;
-                let (status, message) = match &result {
-                    Ok(()) => ("success", "导出完成".to_string()),
-                    Err(error) => ("failed", format!("导出失败: {error}")),
-                };
-                state_clone
-                    .db
-                    .update_task(&task_id, status, &message, None)
-                    .await?;
-                reporter.finish(result.is_ok(), &message).await;
+                reporter.finish_task("导出", &result).await?;
                 let _ = done_tx.send(result.clone());
                 result
             },
@@ -1576,7 +1558,7 @@ async fn queue_export(
     if let Err(error) = enqueue_result {
         state
             .db
-            .update_task(
+            .finish_active_task(
                 event_id,
                 "failed",
                 &format!("加入导出队列失败: {error}"),
@@ -2150,6 +2132,26 @@ mod tests {
             assert_eq!(stored.timeline, project.timeline);
             assert_eq!(stored.updated_at, project.updated_at);
         }
+    }
+
+    #[tokio::test]
+    async fn a_stale_editor_cannot_overwrite_another_windows_trim() {
+        let (db, project) = output_settings_project().await;
+        let base = Timeline::parse(&project.timeline).unwrap();
+        edit_project_timeline(&db, project.id, |timeline| {
+            timeline.clips[0].end = 8.0;
+            true
+        })
+        .await
+        .unwrap();
+        let mut stale = base.clone();
+        stale.clips[0].volume = 0.5;
+        let error = save_editor_timeline(&db, project.id, stale, Some(base))
+            .await
+            .unwrap_err();
+        assert!(error.contains("时间轴已在其他窗口修改"));
+        let stored = Timeline::parse(&db.get_project(project.id).await.unwrap().timeline).unwrap();
+        assert_eq!((stored.clips[0].end, stored.clips[0].volume), (8.0, 1.0));
     }
 
     #[tokio::test]

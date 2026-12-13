@@ -226,20 +226,23 @@ impl ObjectTransfer {
         manifest: &ObjectTransferManifest,
         source: bool,
         allow_missing: bool,
-    ) -> io::Result<()> {
-        let mut expected: BTreeSet<_> =
-            manifest.files.iter().map(|file| file.key.clone()).collect();
-        if !source {
-            expected.insert(PROOF_KEY.into());
-        }
-        let actual: BTreeSet<_> = keys(if source { &self.source } else { &self.target })
-            .await?
-            .into_iter()
+    ) -> io::Result<Vec<String>> {
+        let mut expected: BTreeSet<_> = manifest
+            .files
+            .iter()
+            .map(|file| file.key.as_str())
             .collect();
-        if (!allow_missing && actual != expected) || !actual.is_subset(&expected) {
+        if !source {
+            expected.insert(PROOF_KEY);
+        }
+        let actual = keys(if source { &self.source } else { &self.target }).await?;
+        // keys() already rejects duplicates and unordered listings.
+        if (!allow_missing && actual.len() != expected.len())
+            || actual.iter().any(|key| !expected.contains(key.as_str()))
+        {
             return Err(conflict("转移文件清单发生变化或出现未知文件"));
         }
-        Ok(())
+        Ok(actual)
     }
 
     pub async fn copy(&self, token: &str, manifest: &ObjectTransferManifest) -> io::Result<()> {
@@ -290,14 +293,16 @@ impl ObjectTransfer {
         if self.read_proof().await? != proof {
             return Err(conflict("destination transfer proof changed"));
         }
-        self.check_keys(manifest, false, false).await?;
+        let verified_keys = self.check_keys(manifest, false, false).await?;
         let scratch = tempfile::tempdir()?;
         let path = scratch.path().join("object");
         for file in &manifest.files {
             self.verify_target_file(file, &path).await?;
             tokio::fs::remove_file(&path).await?;
         }
-        Ok(())
+        // A previous rename may have succeeded before its sync failed. Even
+        // existing objects must be durable before binding or source cleanup.
+        self.target.backend.sync_transfer(verified_keys).await
     }
 
     pub async fn cleanup_source(
@@ -442,6 +447,63 @@ mod tests {
             b"resume"
         );
         assert!(!transfer.target.exists(PROOF_KEY).await.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_local_objects_must_sync_again_before_binding_and_cleanup() {
+        // Local publication and verification run on Tokio's blocking pool.
+        // Install the thread-local fault on every worker of a private runtime.
+        fn failing_sync(path: std::path::PathBuf) -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .on_thread_start(move || {
+                    crate::transfer::SYNC_FAILURE.with(|f| *f.borrow_mut() = Some(path.clone()));
+                })
+                .build()
+                .unwrap()
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (temp, transfer) = runtime.block_on(fixture());
+        let manifest = runtime.block_on(transfer.inspect()).unwrap();
+        let root = temp.path().canonicalize().unwrap().join("target");
+        let archive = root.join("bilibili/room/live");
+        let fault = failing_sync(archive.join(".private"));
+        let error = fault
+            .block_on(transfer.copy("token", &manifest))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected sync failure");
+        assert_eq!(
+            std::fs::read(archive.join(".private/checkpoint")).unwrap(),
+            b"resume",
+            "rename succeeded before the directory sync failed"
+        );
+        // The retry can publish the remaining objects, but must not accept
+        // the already-visible checkpoint without repeating its failed sync.
+        let error = fault
+            .block_on(transfer.copy("token", &manifest))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected sync failure");
+        runtime.block_on(transfer.copy("token", &manifest)).unwrap();
+
+        let source_keys = runtime.block_on(keys(&transfer.source)).unwrap();
+        for path in [archive.join("a.ts"), archive.join(PROOF_KEY), root] {
+            let fault = failing_sync(path);
+            let error = fault
+                .block_on(transfer.cleanup_source("token", &manifest))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "injected sync failure");
+            assert_eq!(
+                runtime.block_on(keys(&transfer.source)).unwrap(),
+                source_keys
+            );
+        }
+        runtime
+            .block_on(transfer.cleanup_source("token", &manifest))
+            .unwrap();
+        assert!(runtime.block_on(keys(&transfer.source)).unwrap().is_empty());
     }
 
     #[tokio::test]

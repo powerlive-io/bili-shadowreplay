@@ -14,7 +14,7 @@ use crate::state_type;
 use tauri::State as TauriState;
 
 /// Directory of the stickers, relative to the output directory.
-const STICKER_DIR: &str = "cover_stickers";
+pub(super) const STICKER_DIR: &str = "cover_stickers";
 const MAX_STICKER_BYTES: usize = 8 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -40,7 +40,7 @@ async fn sticker_dir(state: &State) -> PathBuf {
 }
 
 /// Only names this module gives out, so an id cannot leave the directory.
-fn is_sticker_name(name: &str) -> bool {
+pub(super) fn is_sticker_name(name: &str) -> bool {
     name.strip_suffix(".png")
         .and_then(|stem| stem.split_once('-'))
         .is_some_and(|(time, nonce)| {
@@ -117,12 +117,14 @@ pub async fn add_cover_sticker(
     image: String,
 ) -> Result<CoverSticker, String> {
     let bytes = decode_data_url(&image)?;
+    let _operation = crate::material::output_operation().await;
     save_sticker(&sticker_dir(&state).await, &bytes).await
 }
 
 /// Remove an imported sticker; covers already made with it keep it.
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn delete_cover_sticker(state: state_type!(), id: String) -> Result<(), String> {
+    let _operation = crate::material::output_operation().await;
     remove_sticker(&sticker_dir(&state).await, &id).await
 }
 

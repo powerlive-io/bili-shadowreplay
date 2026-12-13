@@ -143,9 +143,9 @@ test("invalid timeline JSON falls back to an empty timeline", () => {
 });
 
 test("the backend's edits of the saved timeline are merged into unsaved local edits", () => {
-  const base = timeline([clip("a", 1, 0, 10), clip("b", 2, 0, 5)], [sub("s1", "a", 1, 2)]);
+  const base = timeline([clip("a", 1, 0, 10), clip("b", 2, 0, 5), clip("c", 3, 0, 4)], [sub("s1", "a", 1, 2)]);
   // The backend switched danmaku on, removed deleted material 2 and filled
-  // clip c with recognized subtitles; locally clip a was trimmed and clip c added.
+  // clip c with recognized subtitles; locally clip a was trimmed and clip b captioned.
   const remote = { ...timeline([clip("a", 1, 0, 10), clip("c", 3, 0, 4)], [sub("s1", "a", 1, 2), sub("r1", "c", 0, 1)]), danmu: true };
   const local = timeline([clip("a", 1, 0, 8), clip("b", 2, 0, 5), clip("c", 3, 0, 4)], [sub("s1", "a", 1, 2), sub("s2", "b", 1, 2)]);
 
@@ -356,7 +356,7 @@ test("deleting a middle material brings overlays together, and settling lifts th
   // x on clip a runs on over b; once b goes, it meets y on clip c.
   const clips = [clip("a", 1, 0, 4), clip("b", 2, 0, 3), clip("c", 3, 0, 10)];
   const local = withTracks(timeline(clips), track("t1", text("x", "a", 2, 4), text("y", "c", 1, 2)));
-  const merged = api.mergeRemoteTimeline(local, local, timeline([clips[0], clips[2]]));
+  const merged = api.mergeRemoteTimeline(local, local, api.removeClip(local, "b"));
   assert.deepEqual(spans(merged), [["x", 0, 2, 6, 0], ["y", 0, 5, 7, 0]]);
   const settled = api.settleOverlays(merged);
   assert.deepEqual(plain(settled.tracks.map((tr) => tr.items.map((i) => i.id))), [["x"], ["y"]]);
@@ -366,7 +366,7 @@ test("an overlay drag keeps changes merged in while dragging, also when undone",
   const clips = [clip("a", 1, 0, 10), clip("b", 2, 0, 10)];
   const atDragStart = withTracks(timeline(clips), track("t1", text("x", "a", 1, 2)), track("t2", pip("v", "b", 0, 3, 2)));
   // Material 2 is deleted mid-drag; the editor merges that into the live timeline.
-  const merged = api.mergeRemoteTimeline(atDragStart, atDragStart, timeline([clips[0]]));
+  const merged = api.mergeRemoteTimeline(atDragStart, atDragStart, api.removeClip(atDragStart, "b"));
   const trimmed = api.trimOverlay(api.withOverlayFrom(merged, atDragStart, "x"), "x", "end", 5);
   assert.deepEqual(plain(trimmed.tracks.map((tr) => tr.items.map((i) => [i.id, i.duration]))), [[["x", 4]]]);
   // The undo step puts back only the dragged overlay, not the deleted video.
@@ -496,6 +496,26 @@ function withAudio(t, tracks) {
   };
 }
 
+test("clean editors adopt structural changes; dirty editors keep their drafts and reject stale saves", () => {
+  const base = timeline([clip("a", 1, 0, 10), clip("b", 2, 0, 5)]);
+  const local = api.trimClip(base, "a", "end", 9, 10);
+  for (const remote of [
+    api.trimClip(base, "a", "end", 8, 10),
+    api.moveClip(base, "b", 0),
+    api.splitClip(base, 3, 30).timeline,
+    { ...base, clips: [{ ...base.clips[0], volume: 0.5 }, base.clips[1]] },
+    withTracks(base, track("t", text("x", "a", 1, 2))),
+    withAudio(base, [[{ clip_id: "a", ...music(1, 2) }]]),
+    { ...base, subtitle_style: { fontSize: 48 } },
+    api.trimClip(api.removeClip(base, "b"), "a", "end", 7, 10),
+  ]) {
+    assert.equal(api.mergeRemoteTimeline(plain(base), base, remote), remote);
+    assert.throws(() => api.mergeRemoteTimeline(local, base, remote), /时间轴已在其他窗口修改/);
+    assert.equal(local.clips[0].end, 9);
+    assert.equal(base.clips[0].end, 10);
+  }
+});
+
 test("audio tracks and clip volumes are read and saved, and old timelines read as without them", () => {
   const json = JSON.stringify({
     clips: [{ id: "c", material_id: 1, start: 0, end: 9, volume: 0.25 }],
@@ -589,7 +609,11 @@ test("sounds of deleted materials and audio files leave a timeline being edited"
     [{ clip_id: "a", ...music(5, 2, { audio_id: 4 }) }],
   ]);
   // The backend deleted material 1, so clip a, and material 3 and audio file 9.
-  const remote = withAudio(timeline([clip("b", 2, 0, 10)]), [[{ clip_id: "b", ...music(0, 2, { audio_id: 4 }) }]]);
+  // The backend keeps both the surviving track's id and its item's id.
+  const kept = base.audio_tracks[1];
+  const remote = { ...timeline([clip("b", 2, 0, 10)]), audio_tracks: [
+    { ...kept, items: [{ ...kept.items[0], clip_id: "b", start: 0 }] },
+  ] };
   const local = api.editAudio(base, "s10", (item) => ({ ...item, volume: 1 }));
   const merged = api.mergeRemoteTimeline(local, base, remote);
   // The sound of file 4, edited here, moved onto clip b with clip a gone.
