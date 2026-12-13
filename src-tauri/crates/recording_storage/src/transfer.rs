@@ -260,21 +260,25 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn sync_dir(path: &Path) -> io::Result<()> {
+pub(super) fn sync_file(path: &Path) -> io::Result<()> {
     #[cfg(test)]
-    SYNC_FAILURE.with(|failure| {
-        if failure.borrow().as_deref() == Some(path) {
-            Err(io::Error::other("injected directory sync failure"))
-        } else {
-            Ok(())
-        }
-    })?;
+    check_sync_failure(path)?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?
+        .sync_all()
+}
+
+#[cfg(unix)]
+pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    check_sync_failure(path)?;
     File::open(path)?.sync_all()
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_path: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(_path: &Path) -> io::Result<()> {
     // Windows publication uses MOVEFILE_WRITE_THROUGH; file contents are flushed
     // separately. Opening a directory for FlushFileBuffers is not supported.
     Ok(())
@@ -869,11 +873,7 @@ impl LocalTransfer {
     fn sync_published(&self, namespace: &str, owned: &Owned) -> io::Result<()> {
         let destination = self.target.join(namespace);
         for file in &owned.proof.manifest.files {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(destination.join(&file.path))?
-                .sync_all()?;
+            sync_file(&destination.join(&file.path))?;
         }
         let mut directories: Vec<_> = owned.proof.manifest.directories.iter().collect();
         directories.sort_by_key(|d| std::cmp::Reverse(d.path.len()));
@@ -1092,9 +1092,17 @@ fn verify_file(path: &Path, expected: &TransferFile, source: bool) -> io::Result
 
 #[cfg(test)]
 thread_local! {
-    static SYNC_FAILURE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    pub(super) static SYNC_FAILURE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static COPY_FAILURE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static HASH_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn check_sync_failure(path: &Path) -> io::Result<()> {
+    if SYNC_FAILURE.with(|failure| failure.borrow().as_deref() == Some(path)) {
+        return Err(io::Error::other("injected sync failure"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

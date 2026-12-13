@@ -6,7 +6,7 @@
 </script>
 
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { onDestroy, type Snippet } from "svelte";
   import {
     clamp,
     dragChanges,
@@ -53,7 +53,7 @@
     /** A drag of an overlay begins; its changes until it ends are one edit. */
     onDragStart: () => void;
     onChange: (id: string, changes: OverlayChanges) => void;
-    onDragEnd: () => void;
+    onDragEnd: (id: string, cancelled: boolean) => void;
     onDelete: (id: string) => void;
     onStartEditing: (id: string) => void;
     onEditInput: (content: string) => void;
@@ -166,6 +166,7 @@
   // Pointer interaction
 
   interface Drag {
+    pointerId: number;
     mode: "move" | "rotate" | "scale";
     id: string;
     start: { x: number; y: number };
@@ -198,9 +199,10 @@
 
   function beginDrag(event: PointerEvent, mode: Drag["mode"], p: PlacedOverlay) {
     event.stopPropagation();
-    if (event.button !== 0) return;
+    if (drag || event.button !== 0) return;
     surface.setPointerCapture(event.pointerId);
     drag = {
+      pointerId: event.pointerId,
       mode,
       id: p.item.id,
       start: toFrame(event),
@@ -232,6 +234,7 @@
       return;
     }
     const point = toFrame(event);
+    if (event.pointerId !== drag.pointerId) return;
     const origin = drag.origin;
     // Moves use normalized positions; rotation and scaling use undistorted
     // screen geometry so the pointer stays on the handle in portrait canvases.
@@ -269,13 +272,16 @@
     onChange(drag.id, changes);
   }
 
-  function handlePointerUp() {
-    if (!drag) return;
+  function handlePointerUp(event?: PointerEvent | FocusEvent) {
+    if (!drag || (event && "pointerId" in event && event.pointerId !== drag.pointerId)) return;
+    const id = drag.id;
     drag = null;
     guides = { x: false, y: false };
-    surface.style.cursor = "";
-    onDragEnd();
+    if (surface) surface.style.cursor = "";
+    onDragEnd(id, event?.type !== "pointerup");
   }
+
+  onDestroy(() => handlePointerUp());
 
   function handleDoubleClick(event: MouseEvent) {
     const hit = hitTest(event);
@@ -345,6 +351,7 @@
     onpointermove={handlePointerMove}
     onpointerup={handlePointerUp}
     onpointercancel={handlePointerUp}
+    onlostpointercapture={handlePointerUp}
     ondblclick={handleDoubleClick}
     onkeydown={handleKeydown}
   >

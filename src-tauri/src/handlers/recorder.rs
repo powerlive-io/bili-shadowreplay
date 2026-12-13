@@ -5,7 +5,6 @@ use crate::database::record::RecordRow;
 use crate::database::recorder::RecorderRow;
 use crate::database::task::TaskRow;
 use crate::progress::progress_reporter::ProgressReporter;
-use crate::progress::progress_reporter::ProgressReporterTrait;
 use crate::recorder_manager::{
     ArchiveRecord, GenerateWholeClipParams, RecorderList, RecorderStatus,
 };
@@ -694,14 +693,13 @@ pub async fn generate_whole_clip(
     #[cfg(feature = "headless")]
     let state_clone = state.clone();
 
-    let task_id = task.id.clone();
     let enqueue_result = state
         .task_manager
         .add_task(Task::new(
-            task_id.clone(),
+            task.id.clone(),
             TaskPriority::Normal,
             async move {
-                match state_clone
+                let result = state_clone
                     .recorder_manager
                     .generate_whole_clip(
                         Some(&reporter),
@@ -716,24 +714,9 @@ pub async fn generate_whole_clip(
                         },
                     )
                     .await
-                {
-                    Ok(()) => {
-                        reporter.finish(true, "素材生成完成").await;
-                        let _ = state_clone
-                            .db
-                            .update_task(&task_id, "success", "素材生成完成", None)
-                            .await;
-                        Ok(())
-                    }
-                    Err(e) => {
-                        reporter.finish(false, &format!("素材生成失败: {e}")).await;
-                        let _ = state_clone
-                            .db
-                            .update_task(&task_id, "failed", &format!("素材生成失败: {e}"), None)
-                            .await;
-                        Err(format!("素材生成失败: {e}"))
-                    }
-                }
+                    .map_err(|error| error.to_string());
+                reporter.finish_task("素材生成", &result).await?;
+                result
             },
         ))
         .await;
@@ -741,7 +724,7 @@ pub async fn generate_whole_clip(
         // Never leave the recorded task pending with no worker to run or cancel it.
         state
             .db
-            .update_task(&task.id, "failed", &format!("加入队列失败: {error}"), None)
+            .finish_active_task(&task.id, "failed", &format!("加入队列失败: {error}"), None)
             .await?;
         return Err(error);
     }
