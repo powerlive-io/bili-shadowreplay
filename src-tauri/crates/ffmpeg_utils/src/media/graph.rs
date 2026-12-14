@@ -14,7 +14,7 @@ use super::{
 };
 use crate::profiling as perf;
 use crate::{
-    audio::{copy_chapters, input_metadata, remux::AudioPacketClock},
+    audio::{copy_chapters, input_metadata, remux::AudioPacketClock, FinalFlacFrame},
     metadata::run_media,
     output::NativeOutput,
 };
@@ -1341,6 +1341,7 @@ impl Job {
         if file.audio_replay.is_replay(&packet) {
             return Ok(true);
         }
+        let original_pts = packet.pts();
         let stream = packet.stream();
         let base = file
             .context
@@ -1359,7 +1360,8 @@ impl Job {
             .iter_mut()
             .filter(|d| d.input == index && d.stream == stream)
         {
-            decoder.enqueue(&packet)?;
+            let last = FinalFlacFrame::detect(&mut file.context, &packet, original_pts);
+            decoder.enqueue(&packet, last)?;
         }
         for route_index in 0..self.routes.len() {
             if self.routes[route_index].source != Some((index, stream))

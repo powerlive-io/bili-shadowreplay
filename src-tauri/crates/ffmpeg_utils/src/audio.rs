@@ -169,6 +169,53 @@ fn decode_sync<S: AudioSink>(
     pipeline.finish()
 }
 
+/// Raw FLAC can carry trailing tags in the last packet. Asking libavcodec for
+/// another frame after the complete final block makes it decode the tag.
+/// Require agreement between the sample clock, physical EOF and decoded block.
+pub(crate) struct FinalFlacFrame {
+    pts: i64,
+    samples: i64,
+}
+
+impl FinalFlacFrame {
+    pub(crate) fn detect(
+        input: &mut format::context::Input,
+        packet: &Packet,
+        original_pts: Option<i64>,
+    ) -> Option<Self> {
+        if input.format().name() != "flac" || packet.duration() <= 0 || packet.position() < 0 {
+            return None;
+        }
+        let stream = input.stream(packet.stream())?;
+        if stream.parameters().id() != codec::Id::FLAC
+            || stream.duration() <= 0
+            || original_pts?.checked_add(packet.duration())? != stream.duration()
+        {
+            return None;
+        }
+        let end = (packet.position() as i64).checked_add(packet.size() as i64)?;
+        // SAFETY: the input owns its AVIOContext. Do not probe unseekable sources.
+        unsafe {
+            let io = (*input.as_mut_ptr()).pb;
+            if io.is_null()
+                || (*io).seekable & ffi::AVIO_SEEKABLE_NORMAL == 0
+                || ffi::avio_size(io) != end
+            {
+                return None;
+            }
+        }
+        // Decoders see the rebased timestamp, including any input seek.
+        Some(Self {
+            pts: packet.pts()?,
+            samples: packet.duration(),
+        })
+    }
+
+    pub(crate) fn matches(&self, frame: &frame::Audio) -> bool {
+        frame.pts() == Some(self.pts) && frame.samples() as i64 == self.samples
+    }
+}
+
 fn decode_frames<P, F>(
     input: &mut format::context::Input,
     index: usize,
@@ -192,7 +239,9 @@ where
                 if packet.stream() != index {
                     continue;
                 }
+                let original_pts = packet.pts();
                 packet_map(&mut packet)?;
+                let last = FinalFlacFrame::detect(input, &packet, original_pts);
                 match decoder.send_packet(&packet) {
                     Ok(()) => (),
                     Err(error) if again(error) => {
@@ -206,7 +255,16 @@ where
                     }
                     Err(error) => return Err(native_error("提交音频包失败", error)),
                 }
-                if drain_decoder(decoder, &mut decoded, cancelled, &mut consume)?.is_break() {
+                let mut deliver = |frame: &mut frame::Audio| {
+                    let complete = last.as_ref().is_some_and(|last| last.matches(frame));
+                    let result = consume(frame)?;
+                    Ok(if complete {
+                        ControlFlow::Break(())
+                    } else {
+                        result
+                    })
+                };
+                if drain_decoder(decoder, &mut decoded, cancelled, &mut deliver)?.is_break() {
                     return Ok(());
                 }
             }

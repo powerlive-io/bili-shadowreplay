@@ -3,7 +3,7 @@
 use super::{
     audio_encoder::layout_name, util, video_clock::VideoClock, video_sar::VideoSar, MediaInput,
 };
-use crate::audio::{AudioClock, AudioFormat};
+use crate::audio::{AudioClock, AudioFormat, FinalFlacFrame};
 use crate::profiling as perf;
 use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, media, Packet, Rational};
 use std::{collections::VecDeque, sync::atomic::AtomicBool};
@@ -164,6 +164,7 @@ pub(super) struct GraphDecoder {
     pending_bytes: usize,
     packets: VecDeque<Packet>,
     packet_bytes: usize,
+    final_flac_frame: Option<FinalFlacFrame>,
     input_ended: bool,
     draining: bool,
     pub(super) eof: bool,
@@ -241,12 +242,17 @@ impl GraphDecoder {
             pending_bytes: 0,
             packets: VecDeque::new(),
             packet_bytes: 0,
+            final_flac_frame: None,
             input_ended: false,
             draining: false,
             eof: false,
         })
     }
-    pub(super) fn enqueue(&mut self, packet: &Packet) -> Result<(), String> {
+    pub(super) fn enqueue(
+        &mut self,
+        packet: &Packet,
+        final_flac_frame: Option<FinalFlacFrame>,
+    ) -> Result<(), String> {
         use ffmpeg::packet::{Mut, Ref};
         let bytes = self
             .packet_bytes
@@ -264,6 +270,7 @@ impl GraphDecoder {
             ));
         }
         self.packet_bytes = bytes;
+        self.final_flac_frame = final_flac_frame;
         self.packets.push_back(copy);
         Ok(())
     }
@@ -362,6 +369,13 @@ impl GraphDecoder {
             }
             match (&mut self.decoder, &mut output) {
                 (Decoder::Audio(_, clock), DecodedFrame::Audio(f)) => {
+                    if self
+                        .final_flac_frame
+                        .as_ref()
+                        .is_some_and(|last| last.matches(f))
+                    {
+                        self.eof = true;
+                    }
                     clock.normalize(f, self.base.into())?;
                     let layout = AudioFormat::from_frame(f)?;
                     unsafe {
@@ -404,7 +418,7 @@ impl GraphDecoder {
             // Frame threading holds a tail of decoded frames inside libavcodec.
             // Let the scheduler consume each EOF frame before receiving another,
             // keeping the pending budget independent of decoder thread count.
-            if self.draining {
+            if self.draining || self.eof {
                 break;
             }
         }

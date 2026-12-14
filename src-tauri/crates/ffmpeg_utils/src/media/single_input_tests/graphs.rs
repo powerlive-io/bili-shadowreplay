@@ -590,6 +590,64 @@ async fn global_graph_explicit_cfr_30_preserves_cli_duplicate_frames() {
 }
 
 #[tokio::test]
+async fn graph_mixes_all_flac_samples_before_a_trailing_tag() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/video/subtitle-black.mp4");
+    let music = directory.path().join("music.flac");
+    let target = directory.path().join("mix.wav");
+    let audio = crate::probe_media(&source).await.unwrap().audio.unwrap();
+    crate::encode_flac_preview(
+        &source,
+        &music,
+        crate::AudioTiming {
+            sample_rate: audio.sample_rate,
+            start: 0,
+            aac: audio.codec == "aac",
+        },
+        crate::AudioRange {
+            start: 0.0,
+            duration: 0.75,
+        },
+        0.0,
+    )
+    .await
+    .unwrap();
+    let mix = || {
+        let mut track = MediaInput::file(&music);
+        track.seek = Some(InputSeek {
+            seconds: 0.25,
+            accurate: true,
+        });
+        graph_plan(
+            vec![MediaInput::file(&source), track],
+            vec![MediaOutput::file(&target)],
+            "[0:a][1:a]amix=inputs=2:duration=shortest[a]",
+            vec![binding(0, false), binding(1, false)],
+            vec![graph_route(
+                "a",
+                0,
+                StreamMode::Audio(AudioEncodeOptions {
+                    encoder: "pcm_s16le".into(),
+                    sample_rate: Some(48_000),
+                    ..Default::default()
+                }),
+            )],
+            vec![output("a", false)],
+        )
+    };
+    execute_media_plan(mix(), None).await.unwrap();
+    let expected = pcm(&target).await;
+    assert_eq!(expected.len(), 24_000);
+
+    let mut bytes = fs::read(&music).unwrap();
+    bytes.extend_from_slice(b"TAG");
+    bytes.extend_from_slice(&[0; 125]);
+    fs::write(&music, bytes).unwrap();
+    execute_media_plan(mix(), None).await.unwrap();
+    assert_eq!(pcm(&target).await, expected);
+}
+
+#[tokio::test]
 async fn empty_audio_apad_gets_continuous_pts_and_accepts_a_terminal_semicolon() {
     let directory = tempfile::tempdir().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/video/subtitle-black.mp4");
