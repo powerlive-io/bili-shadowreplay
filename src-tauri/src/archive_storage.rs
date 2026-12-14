@@ -136,7 +136,7 @@ fn database_error(error: DatabaseError) -> io::Error {
     io::Error::new(kind, error)
 }
 
-fn validate_component(value: &str) -> io::Result<()> {
+pub(crate) fn validate_component(value: &str) -> io::Result<()> {
     if value.contains('/') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

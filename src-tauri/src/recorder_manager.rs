@@ -269,6 +269,8 @@ pub struct RecorderManager {
 
 #[derive(Error, Debug)]
 pub enum RecorderManagerError {
+    #[error("直播间 ID 不能为空")]
+    EmptyRoomId,
     #[error("Recorder already exists: {room_id}")]
     AlreadyExisted { room_id: String },
     #[error("Recorder not found: {room_id}")]
@@ -777,6 +779,10 @@ impl RecorderManager {
             };
             let mut recorder_map = HashMap::new();
             for recorder in recorders {
+                // Legacy blank IDs remain visible in the offline list for removal.
+                if recorder.room_id.trim().is_empty() {
+                    continue;
+                }
                 let platform = match PlatformType::from_str(&recorder.platform) {
                     Ok(platform) => platform,
                     Err(e) => {
@@ -903,6 +909,13 @@ impl RecorderManager {
             _ => room_id.to_string(),
         };
         let room_id = normalized_room_id.as_str();
+        if room_id.trim().is_empty() {
+            return Err(RecorderManagerError::EmptyRoomId);
+        }
+        // New recorders must also be addressable by the storage cleanup path.
+        if !require_catalog {
+            crate::archive_storage::validate_component(room_id)?;
+        }
         let recorder_id = format!("{}:{}", platform.as_str(), room_id);
         if self.recorders.read().await.contains_key(&recorder_id) {
             return Err(RecorderManagerError::AlreadyExisted {
@@ -1184,6 +1197,15 @@ impl RecorderManager {
             return Err(RecorderManagerError::NotFound {
                 room_id: room_id.to_string(),
             });
+        }
+
+        // A legacy blank ID has no room storage scope. Never treat the platform
+        // directory as its room. The transaction refuses removal if archives exist.
+        if room_id.trim().is_empty() {
+            return Ok(self
+                .db
+                .remove_recorder_for_platform(platform.as_str(), room_id)
+                .await?);
         }
 
         // The live map no longer contains a stopped producer. If storage fails,
@@ -3377,6 +3399,115 @@ mod archive_storage_tests {
                 .await,
             Err(RecorderManagerError::IoError(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn blank_room_ids_cannot_be_created_or_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let platform = PlatformType::BiliBili;
+        for id in ["", " \t"] {
+            assert!(matches!(
+                manager
+                    .add_recorder_with_selection(&Account::default(), platform, id, "", false, None)
+                    .await,
+                Err(RecorderManagerError::EmptyRoomId)
+            ));
+            manager
+                .db
+                .add_recorder_with_storage(platform, id, "", None)
+                .await
+                .unwrap();
+            assert!(matches!(
+                manager
+                    .add_recorder(&Account::default(), platform, id, "", true)
+                    .await,
+                Err(RecorderManagerError::EmptyRoomId)
+            ));
+        }
+        // An API caller bypassing URL extraction must not create an unremovable room either.
+        assert!(matches!(
+            manager
+                .add_recorder_with_selection(&Account::default(), platform, "123/", "", false, None)
+                .await,
+            Err(RecorderManagerError::IoError(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        assert!(manager.recorders.read().await.is_empty());
+        assert_eq!(manager.get_recorder_list().await.recorders.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn removing_a_legacy_blank_room_only_deletes_its_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let platform = PlatformType::BiliBili;
+        let root = dir.path().join("first");
+        manager
+            .archive_storage
+            .register_backend("first", RecordingStore::local(&root))
+            .await
+            .unwrap();
+        for (platform, id) in [
+            (platform, ""),
+            (platform, "room"),
+            (PlatformType::Douyu, ""),
+        ] {
+            manager
+                .db
+                .add_recorder_with_storage(platform, id, "", Some("first"))
+                .await
+                .unwrap();
+        }
+        let kept = archive(&manager, platform, "live", "first").await;
+        let cover = root.join("bilibili/cover.jpg");
+        std::fs::write(&cover, b"not a room cover").unwrap();
+
+        assert!(manager
+            .archive_storage
+            .room_stores("bilibili", "")
+            .await
+            .is_err());
+        manager.remove_recorder(platform, "").await.unwrap();
+
+        assert!(!manager.db.has_recorder("bilibili", "").await.unwrap());
+        assert!(manager.db.has_recorder("douyu", "").await.unwrap());
+        assert!(manager.db.has_recorder("bilibili", "room").await.unwrap());
+        assert!(manager
+            .db
+            .get_record("bilibili", "room", "live")
+            .await
+            .is_ok());
+        assert_eq!(kept.read("segment.ts").await.unwrap(), b"live");
+        assert_eq!(std::fs::read(cover).unwrap(), b"not a room cover");
+        assert!(matches!(
+            manager.remove_recorder(platform, "").await,
+            Err(RecorderManagerError::NotFound { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn blank_room_removal_refuses_to_orphan_an_indexed_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let platform = PlatformType::BiliBili;
+        manager
+            .db
+            .add_recorder_with_storage(platform, "", "", None)
+            .await
+            .unwrap();
+        manager
+            .db
+            .add_record(platform, "session", "live", "", "archive", None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.remove_recorder(platform, "").await,
+            Err(RecorderManagerError::DatabaseError(DatabaseError::Catalog(
+                _
+            )))
+        ));
+        assert!(manager.db.has_recorder("bilibili", "").await.unwrap());
+        assert!(manager.db.get_record("bilibili", "", "live").await.is_ok());
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ use crate::database::recorder::RecorderRow;
 use crate::database::task::TaskRow;
 use crate::progress::progress_reporter::ProgressReporter;
 use crate::recorder_manager::{
-    ArchiveRecord, GenerateWholeClipParams, RecorderList, RecorderStatus,
+    ArchiveRecord, GenerateWholeClipParams, RecorderList, RecorderManagerError, RecorderStatus,
 };
 use crate::state::State;
 use crate::state_type;
@@ -84,6 +84,9 @@ pub async fn add_recorder(
         room_id = rtmp::normalize_room_id(&room_id)?;
         extra =
             serde_json::to_string(&RtmpConfig::for_new_room(&extra)?).map_err(|e| e.to_string())?;
+    }
+    if room_id.trim().is_empty() {
+        return Err(RecorderManagerError::EmptyRoomId.into());
     }
     if platform == PlatformType::Youtube {
         room_id = youtube::normalize_room_id(&room_id).map_err(|error| error.to_string())?;
@@ -755,6 +758,26 @@ fn prepare_danmus_for_export(
         danmus.retain(|e| e.ts >= 0);
     }
     danmus
+}
+
+#[cfg(all(test, feature = "headless"))]
+#[tokio::test]
+async fn add_recorder_rejects_blank_room_ids_before_account_lookup() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = crate::state::test_state(directory.path()).await;
+    for id in ["", " \t"] {
+        let error = add_recorder(
+            state.clone(),
+            "bilibili".into(),
+            id.into(),
+            String::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, RecorderManagerError::EmptyRoomId.to_string());
+    }
+    assert!(state.db.get_recorders().await.unwrap().is_empty());
 }
 
 #[cfg(test)]

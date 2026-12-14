@@ -627,14 +627,53 @@ test("a recorder refresh failure does not misreport a successful preference save
   assert.match(state.error, /偏好已保存，但刷新/);
 });
 
-test("add recorder sends the selected override and preserves errors for web clients", async () => {
+async function addRoomFixture() {
   const requests = [];
   const state = await handlers("page/Room.svelte", {
     creatingRoom: false, storageLoading: false, addStorage: config(),
     storageError: "", addStorageId: "archive", addError: "", addModal: true, addRoom: "123",
-    storageBackend, storageBackendSupported, URLSearchParams,
+    storageBackend, storageBackendSupported, URL, URLSearchParams,
     invoke: async (command, args) => { requests.push({ command, args: plain(args) }); return {}; },
   });
+  return { state, requests };
+}
+
+test("add recorder extracts the last room path segment, not a trailing slash or query", async () => {
+  const { state, requests } = await addRoomFixture();
+  for (const [platform, input, expected] of [
+    ["bilibili", " https://live.bilibili.com/123456/?source=demo&ref=/other#live ", "123456"],
+    ["bilibili", "bsr://live.bilibili.com/456///#live", "456"],
+    ["douyin", "https://live.douyin.com/789/", "789"],
+    ["huya", "https://www.huya.com/channel/?foo", "channel"],
+    ["kuaishou", "https://live.kuaishou.com/u/channel/", "channel"],
+    ["douyu", "https://www.douyu.com/topic/?rid=987", "987"],
+    ["youtube", "https://www.youtube.com/watch?v=abcdefghijk", "https://www.youtube.com/watch?v=abcdefghijk"],
+    ["rtmp", "OBS", ""],
+  ]) {
+    state.addNewRecorder(input, platform);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(requests.shift(), {
+      command: "add_recorder",
+      args: { platform, roomId: expected, extra: platform === "rtmp" ? '{"name":"OBS"}' : "", storageBackendId: "archive" },
+    }, input);
+  }
+});
+
+test("a missing room ID leaves the add dialog open without invoking the backend", async () => {
+  const { state, requests } = await addRoomFixture();
+  for (const input of ["  ", "?source=demo", "https://live.bilibili.com", "bsr://live.bilibili.com/?ref=123", "https://"]) {
+    state.addRoom = input;
+    state.addNewRecorder(input, "bilibili");
+    assert.equal(requests.length, 0, input);
+    assert.equal(state.addRoom, input);
+    assert.equal(state.addModal, true);
+    assert.equal(state.creatingRoom, false);
+    assert.match(state.addError, /直播间 ID/);
+  }
+});
+
+test("add recorder sends the selected override and preserves errors for web clients", async () => {
+  const { state, requests } = await addRoomFixture();
   state.addNewRecorder("123", "bilibili");
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(requests, [{
