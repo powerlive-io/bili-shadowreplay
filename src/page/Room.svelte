@@ -337,38 +337,17 @@
     }
     switch (platform) {
       case "bilibili":
-        // room_id might be a link, extract the room_id from the link
-        // example: https://live.bilibili.com/1234567890
-        if (room_id.includes("https://") || room_id.includes("bsr://")) {
-          room_id = room_id.split("/").pop();
-        }
-        break;
       case "douyin":
-        // room_id might be a link, extract the room_id from the link
-        // example: https://live.douyin.com/1234567890
-        if (room_id.includes("https://") || room_id.includes("bsr://")) {
-          room_id = room_id.split("/").pop();
-        }
-        break;
       case "douyu":
-        // Douyu accepts numeric room IDs and vanity paths.
-        // Keep only the path segment so the backend can resolve a vanity path.
-        if (room_id.includes("://")) {
-          room_id = room_id.split(/[?#]/)[0].replace(/\/+$/, "").split("/").pop() || "";
-        }
-        break;
       case "huya":
-        // room_id might be a link, extract the room_id from the link
-        // example: https://www.huya.com/1234567890
-        if (room_id.includes("https://") || room_id.includes("bsr://")) {
-          room_id = room_id.split("/").pop();
-        }
-        break;
       case "kuaishou":
-        // room_id might be a link, extract the room_id from the link
-        // example: https://live.kuaishou.com/u/1234567890
-        if (room_id.includes("https://") || room_id.includes("bsr://")) {
-          room_id = room_id.split("/").pop();
+        // Only the path can supply an ID: a host alone is not a room.
+        if (room_id.includes("://")) {
+          try {
+            room_id = new URL(room_id).pathname.split("/").filter(Boolean).pop() ?? "";
+          } catch {
+            room_id = "";
+          }
         }
         break;
       case "tiktok":
@@ -394,6 +373,12 @@
           room_id = room_id.replace("bsr://", "https://");
         }
         break;
+    }
+
+    // RTMP deliberately sends an empty ID for the server to generate.
+    if (platform !== "rtmp" && !room_id.trim()) {
+      addError = "请输入有效的直播间 ID 或链接。";
+      return;
     }
 
     creatingRoom = true;
