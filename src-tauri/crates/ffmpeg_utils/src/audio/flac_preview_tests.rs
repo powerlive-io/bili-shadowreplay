@@ -274,6 +274,56 @@ async fn native_pcm_preview_chunks_join_the_whole_source_with_fixed_blocks_witho
 }
 
 #[tokio::test]
+async fn preview_reads_the_last_flac_chunk_with_a_trailing_tag() {
+    let directory = tempfile::tempdir().unwrap();
+    let wav = directory.path().join("music.wav");
+    let source = directory.path().join("source.flac");
+    let library = directory.path().join("library.flac");
+    let output = directory.path().join("preview.flac");
+    pcm_wav(&wav, 48_000, 2, 48_000 * 11 + 17);
+    let clean = native(&wav, &source, 0.0, 12.0, 0.0).await;
+    let mut bytes = fs::read(&source).unwrap();
+    bytes.extend_from_slice(b"TAG");
+    bytes.extend_from_slice(&[0; 125]);
+    fs::write(&source, bytes).unwrap();
+    import_audio(&source, &library, ImportAudioMode::CopyFlac)
+        .await
+        .unwrap();
+
+    let last = native(&library, &output, 10.0, 10.0, 1.0).await;
+    assert_eq!(last.samples, &clean.samples[10 * 48_000 * 2..]);
+}
+
+#[tokio::test]
+async fn incomplete_final_flac_block_still_fails_without_replacing_the_preview() {
+    let directory = tempfile::tempdir().unwrap();
+    let wav = directory.path().join("music.wav");
+    let source = directory.path().join("source.flac");
+    let output = directory.path().join("preview.flac");
+    pcm_wav(&wav, 48_000, 2, 48_000);
+    let clean = native(&wav, &source, 0.0, 1.0, 0.0).await;
+    let mut bytes = fs::read(&source).unwrap();
+    bytes.truncate(bytes.len() - clean.packets.last().unwrap().data.len() / 2);
+    fs::write(&source, bytes).unwrap();
+    fs::write(&output, b"previous preview").unwrap();
+
+    let result = encode_flac_preview(
+        &source,
+        &output,
+        timing(&source).await,
+        AudioRange {
+            start: 0.0,
+            duration: 2.0,
+        },
+        0.0,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(fs::read(&output).unwrap(), b"previous preview");
+    assert_clean(directory.path());
+}
+
+#[tokio::test]
 async fn native_recorded_aac_preview_uses_the_frame_grid_without_a_cli() {
     let directory = tempfile::tempdir().unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/video");
