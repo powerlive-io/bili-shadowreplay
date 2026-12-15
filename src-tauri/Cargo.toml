@@ -14,7 +14,7 @@ perf = "deny"
 
 [package]
 name = "bili-shadowreplay"
-version = "2.28.0"
+version = "2.28.1"
 description = "BiliBili ShadowReplay"
 authors = ["Xinrea"]
 license = ""
