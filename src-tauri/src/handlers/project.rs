@@ -800,23 +800,47 @@ pub(crate) async fn edit_project_timeline(
     Err("切片正在被修改，请稍后重试".to_string())
 }
 
-/// The frame rate a project of clips of `material_ids`, with danmaku burned or
-/// not, is rendered at; the editor puts edits on its frames.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum ProjectFrameRate {
+    Rate(f64),
+    Preview {
+        frame_rate: f64,
+        video_starts: HashMap<i64, f64>,
+    },
+}
+
+/// The editor also needs the first picture on each file's playback clock.
+/// Reuse the frame-rate probes; export and older clients still get a number.
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn get_project_frame_rate(
     state: state_type!(),
     material_ids: Vec<i64>,
     danmu: bool,
-) -> Result<f64, String> {
+    include_video_starts: Option<bool>,
+) -> Result<ProjectFrameRate, String> {
     let materials = materials_by_id(&state, &material_ids).await?;
     let output = output_dir(&state).await;
     let mut rates = Vec::with_capacity(materials.len());
+    let mut video_starts = HashMap::new();
     for material in materials.values() {
-        // Probed as an export probes it, which reads its rate the same way.
-        let (_, fps, _) = probe_material(&mut HashMap::new(), &output.join(&material.file)).await?;
-        rates.push(fps);
+        let probe = ffmpeg_utils::probe_media(&output.join(&material.file)).await?;
+        rates.push(probe.metadata.fps);
+        if let (Some(video), Some(origin)) = (probe.video_start_time, probe.container_start_time) {
+            if video > origin {
+                video_starts.insert(material.id, video - origin);
+            }
+        }
     }
-    Ok(project_frame_rate(rates, danmu))
+    let frame_rate = project_frame_rate(rates, danmu);
+    Ok(if include_video_starts.unwrap_or(false) {
+        ProjectFrameRate::Preview {
+            frame_rate,
+            video_starts,
+        }
+    } else {
+        ProjectFrameRate::Rate(frame_rate)
+    })
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
