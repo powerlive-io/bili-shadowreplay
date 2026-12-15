@@ -41,7 +41,8 @@ use crate::{
             get_material_peaks, get_material_usage, get_media_list_item, get_project,
             get_project_frame_rate, get_projects, update_project_info,
             update_project_output_settings, update_project_timeline, ExportStarted,
-            GeneratedMaterials, MediaKind, MediaListItem, OverlayImage, ProjectBrief, ProjectView,
+            GeneratedMaterials, MediaKind, MediaListItem, OverlayImage, ProjectBrief,
+            ProjectFrameRate, ProjectView,
         },
         recorder::{
             add_recorder, delete_archive, delete_archives, export_danmu, fetch_hls,
@@ -1898,14 +1899,21 @@ struct ProjectFrameRateRequest {
     material_ids: Vec<i64>,
     #[serde(default)]
     danmu: bool,
+    include_video_starts: Option<bool>,
 }
 
 async fn handler_get_project_frame_rate(
     state: axum::extract::State<State>,
     Json(param): Json<ProjectFrameRateRequest>,
-) -> Result<Json<ApiResponse<f64>>, ApiError> {
+) -> Result<Json<ApiResponse<ProjectFrameRate>>, ApiError> {
     Ok(Json(ApiResponse::success(
-        get_project_frame_rate(state.0, param.material_ids, param.danmu).await?,
+        get_project_frame_rate(
+            state.0,
+            param.material_ids,
+            param.danmu,
+            param.include_video_starts,
+        )
+        .await?,
     )))
 }
 
@@ -3646,6 +3654,58 @@ mod headless_http_tests {
         let decoded: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(decoded["code"], 1);
         assert!(decoded["data"].is_null());
+    }
+
+    #[tokio::test]
+    async fn project_frame_rate_optionally_reports_file_relative_first_pictures() {
+        use serde_json::{json, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(dir.path()).await;
+        let output = std::path::PathBuf::from(&state.config.read().await.output);
+        std::fs::create_dir_all(&output).unwrap();
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/video");
+        // The audio starts at 206.005 s and the video at 206.032 s.
+        let mut bytes = std::fs::read(fixtures.join("init.m4s")).unwrap();
+        bytes.extend(std::fs::read(fixtures.join("segment.m4s")).unwrap());
+        std::fs::write(output.join("delayed.mp4"), bytes).unwrap();
+        std::fs::copy(fixtures.join("test.mp4"), output.join("aligned.mp4")).unwrap();
+        let mut ids = Vec::new();
+        for file in ["delayed.mp4", "aligned.mp4"] {
+            let video: VideoRow = serde_json::from_value(json!({
+                "id":0, "file":file, "room_id":"42", "cover":"", "note":"",
+                "length":1, "duration":1.0, "size":1024, "status":1, "bvid":"", "title":"clip",
+                "desc":"", "tags":"", "area":0, "created_at":"2026-12-01", "platform":"bilibili"
+            }))
+            .unwrap();
+            ids.push(state.db.add_video(&video).await.unwrap().id);
+        }
+        let api = api_router(state, ApiAccess::for_test(&[])).await;
+        for preview in [false, true] {
+            let mut req = request(
+                Method::POST,
+                "/api/get_project_frame_rate",
+                "localhost:3000",
+                None,
+            );
+            let mut args = json!({"materialIds":ids});
+            if preview {
+                args["includeVideoStarts"] = json!(true);
+            }
+            *req.body_mut() = Body::from(args.to_string());
+            let resp = api.clone().oneshot(req).await.unwrap();
+            let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let decoded: Value = serde_json::from_slice(&body).unwrap();
+            let data = &decoded["data"];
+            if preview {
+                assert_eq!(data["frame_rate"], 60.0);
+                let starts = data["video_starts"].as_object().unwrap();
+                assert_eq!(starts.len(), 1);
+                assert!((starts[&ids[0].to_string()].as_f64().unwrap() - 0.027).abs() < 1e-6);
+            } else {
+                assert_eq!(data, 60.0);
+            }
+        }
     }
 
     #[tokio::test]

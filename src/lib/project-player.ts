@@ -20,6 +20,7 @@
 
 export interface PlayerSegment {
   clipId: string;
+  materialId: number;
   url: string;
   /** In and out points within the material. */
   start: number;
@@ -156,6 +157,7 @@ function sourceTime(segment: PlayerSegment, time: number) {
 
 export class ProjectPlayer extends EventTarget implements MediaClock {
   private segments: PlayerSegment[] = [];
+  private videoStarts: Record<number, number> = {};
   /** How long the project lasts, at least until the end of the last segment. */
   private length = 0;
   private elements: [HTMLVideoElement, HTMLVideoElement];
@@ -170,12 +172,13 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
   private run = 0;
   private pendingSeeks = 0;
   /** Where each element seeking goes once it lands, and whether that is a seek of the player's. */
-  private queued = new Map<HTMLVideoElement, { time: number; report: boolean }>();
+  private queued = new Map<HTMLVideoElement, { segment: PlayerSegment; time: number; report: boolean }>();
   /** The seeks counted in `pendingSeeks` of each element, to end with its file. */
   private tracked = new Map<HTMLVideoElement, Set<() => void>>();
   /** The seek each element makes once its file's metadata is in: only the last asked. */
   private onMetadata = new Map<HTMLVideoElement, () => void>();
   private frame = 0;
+  private firstPictureTimer: ReturnType<typeof setTimeout> | undefined;
   private lastTimeUpdate = 0;
   private disposed = false;
   private readonly forward = (event: Event) => {
@@ -247,6 +250,31 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
     this.seek(Math.min(this.time, this.duration));
   }
 
+  /** Metadata can arrive after the videos. Reposition only pictures still in
+   * a leading gap, never the project playhead or its running audio clock. */
+  setVideoStarts(starts: Record<number, number>) {
+    if (this.disposed) return;
+    this.videoStarts = starts;
+    const active = this.segments[this.index];
+    if (!active) return;
+    const target = sourceTime(active, this.time);
+    if (target < this.firstPicture(active)) {
+      this.followers[this.active].hold();
+      this.load(this.activeElement, active, target, true);
+      // A late probe can put a playing element on hold between clock ticks.
+      this.step();
+    }
+    const next = this.segments[this.index + 1];
+    if (next && next.start < this.firstPicture(next)) this.preloadNext();
+  }
+
+  private firstPicture(segment: PlayerSegment) {
+    const start = this.videoStarts[segment.materialId];
+    // A seek exactly on a fractional PTS can round to the preceding empty
+    // interval in WebKit. Land just inside the frame, within the clip.
+    return start > 0 && start < segment.end ? start + Math.min(0.001, (segment.end - start) / 2) : 0;
+  }
+
   /** Let the project go on past its last segment until `length`, as overlays and sounds running on past it do. */
   setLength(length: number) {
     this.length = length;
@@ -270,7 +298,7 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
     this.clock.stop();
     this.playing = false;
     this.waiting = false;
-    cancelAnimationFrame(this.frame);
+    this.cancelLoop();
     for (const follower of this.followers) follower.hold();
     // Showing the frame where it stopped, which a video catching up may not.
     const segment = this.segments[this.index];
@@ -325,7 +353,7 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
   dispose() {
     this.disposed = true;
     this.queued.clear();
-    cancelAnimationFrame(this.frame);
+    this.cancelLoop();
     this.clock.stop();
     for (const element of this.elements) {
       this.endSeeks(element);
@@ -345,7 +373,7 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
   private async begin() {
     const run = ++this.run;
     this.clock.stop();
-    cancelAnimationFrame(this.frame);
+    this.cancelLoop();
     if (!this.waiting) {
       this.waiting = true;
       this.dispatchEvent(new Event("waiting"));
@@ -389,7 +417,7 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
   }
 
   private load(element: HTMLVideoElement, segment: PlayerSegment, sourceTime: number, report: boolean) {
-    const seek = () => this.seekElement(element, sourceTime, report);
+    const seek = () => this.seekElement(element, segment, sourceTime, report);
     if (element.dataset.src !== segment.url) {
       // A seek queued in the file before is of no use in this one, and one
       // going on ends without its "seeked".
@@ -437,7 +465,13 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
    * `resumed` from the queue goes on with the one before, not a new one.
    * Returns whether it seeks now.
    */
-  private seekElement(element: HTMLVideoElement, sourceTime: number, report: boolean, resumed = false): boolean {
+  private seekElement(
+    element: HTMLVideoElement,
+    segment: PlayerSegment,
+    sourceTime: number,
+    report: boolean,
+    resumed = false,
+  ): boolean {
     if (element.seeking) {
       if (!this.queued.has(element)) {
         // Also on an error, so that it never stays seeking.
@@ -450,12 +484,14 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
         element.addEventListener("error", resume);
       }
       const before = this.queued.get(element);
-      this.queued.set(element, { time: sourceTime, report: report || (before?.report ?? false) });
+      this.queued.set(element, { segment, time: sourceTime, report: report || (before?.report ?? false) });
       return false;
     }
-    if (Math.abs(element.currentTime - sourceTime) < 0.01) return false;
+    const first = this.firstPicture(segment);
+    const target = Math.max(sourceTime, first);
+    if (element.currentTime >= first && Math.abs(element.currentTime - target) < 0.01) return false;
     if (report) this.trackSeek(element, "seeked", resumed);
-    element.currentTime = sourceTime;
+    element.currentTime = target;
     return true;
   }
 
@@ -466,7 +502,7 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
     if (!queued) return;
     this.queued.delete(element);
     // Queued again if it is still seeking, as after an error.
-    const seeking = this.seekElement(element, queued.time, queued.report, true);
+    const seeking = this.seekElement(element, queued.segment, queued.time, queued.report, true);
     if (!seeking && queued.report && this.pendingSeeks === 0 && !this.queuedReport()) {
       this.dispatchEvent(new Event("seeked"));
       this.emitTime(true);
@@ -521,6 +557,12 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
     if (next) this.load(this.elements[1 - this.active], next, next.start, false);
   }
 
+  private cancelLoop() {
+    cancelAnimationFrame(this.frame);
+    clearTimeout(this.firstPictureTimer);
+    this.firstPictureTimer = undefined;
+  }
+
   private loop = () => {
     if (!this.playing || this.disposed) return;
     this.step();
@@ -541,7 +583,21 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
     const index = this.segmentAt(time);
     if (index !== this.index) this.switchTo(index);
     const segment = this.segments[this.index];
-    this.followers[this.active].play(segment.start + time - segment.offset, segment.end);
+    const target = segment.start + time - segment.offset;
+    const first = this.firstPicture(segment);
+    if (target < first) {
+      this.followers[this.active].hold();
+      // A held video emits no timeupdate to wake a hidden window whose
+      // animation frames have stopped. Recheck the audio clock at the boundary.
+      if (this.firstPictureTimer === undefined) {
+        this.firstPictureTimer = setTimeout(() => {
+          this.firstPictureTimer = undefined;
+          this.step();
+        }, Math.max(READY_POLL_MS, (first - target) * 1000));
+      }
+    } else {
+      this.followers[this.active].play(target, segment.end);
+    }
     this.emitTime(false);
   }
 

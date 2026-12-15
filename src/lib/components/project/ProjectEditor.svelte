@@ -414,6 +414,7 @@
       .filter((item) => materials.has(item.clip.material_id))
       .map((item) => ({
         clipId: item.clip.id,
+        materialId: item.clip.material_id,
         url: materials.get(item.clip.material_id).url,
         start: item.clip.start,
         end: item.clip.end,
@@ -445,9 +446,13 @@
     if (source.query.materialIds.length === 0 || source.key === frameRateKey) return;
     frameRateKey = source.key;
     try {
-      const rate = await invoke<number>("get_project_frame_rate", source.query);
+      // Older web servers return just the frame rate.
+      const timing = await invoke<number | { frame_rate: number; video_starts: Record<number, number> }>(
+        "get_project_frame_rate", { ...source.query, includeVideoStarts: true },
+      );
       if (frameRateKey !== source.key) return;
-      frameRate = rate;
+      frameRate = typeof timing === "number" ? timing : timing.frame_rate;
+      player?.setVideoStarts(typeof timing === "number" ? {} : timing.video_starts);
     } catch (error) {
       if (frameRateKey === source.key) frameRateKey = "";
       console.warn("Failed to load the project's frame rate:", error);

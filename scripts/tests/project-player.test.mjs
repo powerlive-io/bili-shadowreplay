@@ -357,6 +357,119 @@ function tick(clock, video, time) {
   video.dispatchEvent(new Event("timeupdate"));
 }
 
+const delayed = { clipId: "delayed", materialId: 5, url: "delayed.mp4", start: 0, end: 4, offset: 0 };
+
+for (const late of [false, true]) {
+  test(`a delayed first picture does not advance the clock (probe ${late ? "after" : "before"} load)`, async () => {
+    const video = new FakeVideo(), clock = new FakeClock();
+    const instance = new ProjectPlayer(video, new FakeVideo(), clock);
+    if (!late) instance.setVideoStarts({ 5: 0.031 });
+    instance.setSegments([delayed]);
+    video.loaded();
+    if (late) instance.setVideoStarts({ 5: 0.031 });
+    assert.equal(video.seeks.length, 1);
+    assert.ok(video.currentTime > 0.031 && video.currentTime < 0.031 + 1 / 60);
+    video.land();
+    assert.equal(instance.currentTime, 0);
+    assert.equal(instance.duration, 4);
+    assert.equal(instance.seeking, false);
+    const started = instance.play();
+    clock.loaded();
+    await started;
+    assert.deepEqual(clock.started, [0]);
+    tick(clock, video, 0.02);
+    assert.equal(video.paused, true);
+    assert.equal(instance.currentTime, 0.02);
+    tick(clock, video, 0.04);
+    assert.equal(video.paused, false);
+    assert.equal(video.playbackRate, 1);
+    assert.equal(video.seeks.length, 1);
+    instance.dispose();
+  });
+}
+
+test("returning to zero while scrubbing a delayed source keeps its first frame even for a sub-10ms gap", () => {
+  const video = new FakeVideo();
+  const instance = new ProjectPlayer(video, new FakeVideo(), new FakeClock());
+  instance.setSegments([delayed]);
+  video.loaded();
+  instance.setVideoStarts({ 5: 0.004 });
+  const first = video.currentTime;
+  assert.ok(first > 0.004 && first < 0.01);
+  video.land();
+  instance.seek(2);
+  instance.seek(0);
+  video.land();
+  assert.deepEqual(video.seeks, [first, 2, first]);
+  video.land();
+  assert.equal(instance.currentTime, 0);
+  assert.equal(instance.seeking, false);
+  instance.dispose();
+});
+
+test("a video held by a late probe restarts on the audio clock without animation frames or media events", async () => {
+  const video = new FakeVideo(), clock = new FakeClock();
+  const instance = new ProjectPlayer(video, new FakeVideo(), clock);
+  instance.setSegments([delayed]);
+  video.loaded();
+  const started = instance.play();
+  clock.loaded();
+  await started;
+  assert.equal(video.paused, false);
+  instance.setVideoStarts({ 5: 1.5 });
+  video.land();
+  assert.equal(video.paused, true);
+  clock.time = 1.55;
+  runTimers();
+  assert.equal(video.paused, false);
+  assert.equal(instance.currentTime, 1.55);
+  assert.deepEqual(clock.started, [0]);
+  instance.dispose();
+});
+
+test("a late probe primes the standby picture without interrupting playback at a cut", async () => {
+  const active = new FakeVideo(), standby = new FakeVideo(), clock = new FakeClock();
+  const instance = new ProjectPlayer(active, standby, clock);
+  instance.setSegments([
+    { clipId: "first", materialId: 3, url: "first.mp4", start: 0, end: 2, offset: 0 },
+    { ...delayed, offset: 2 },
+  ]);
+  active.loaded();
+  standby.loaded();
+  const started = instance.play();
+  clock.loaded();
+  await started;
+  active.position = 1;
+  tick(clock, active, 1);
+  instance.setVideoStarts({ 3: 0.031, 5: 1.5 });
+  assert.deepEqual(active.seeks, []);
+  assert.equal(active.paused, false);
+  assert.equal(instance.seeking, false);
+  assert.ok(standby.currentTime > 1.5 && standby.currentTime < 1.51);
+  standby.land();
+  tick(clock, active, 2.1);
+  assert.equal(instance.activeElement, standby);
+  assert.equal(standby.paused, true);
+  tick(clock, standby, 3.51);
+  assert.equal(standby.paused, false);
+  assert.equal(standby.seeks.length, 1);
+  assert.deepEqual(clock.started, [0]);
+  instance.dispose();
+});
+
+test("a trim after the first picture keeps its in-point; a clip ending before it never seeks outside the cut", () => {
+  const video = new FakeVideo();
+  const instance = new ProjectPlayer(video, new FakeVideo(), new FakeClock());
+  instance.setVideoStarts({ 5: 1.5 });
+  instance.setSegments([{ ...delayed, start: 2 }]);
+  video.loaded();
+  video.land();
+  assert.equal(video.currentTime, 2);
+  instance.setSegments([{ ...delayed, end: 1 }]);
+  assert.equal(video.currentTime, 0);
+  instance.dispose();
+});
+
 test("playing waits for the sound and the picture there, then the videos follow the clock, muted", async () => {
   const { instance, active, standby, clock, events, started } = await playing();
   assert.equal(active.muted && standby.muted, true);
