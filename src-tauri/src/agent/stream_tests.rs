@@ -9,8 +9,7 @@ async fn named_tools_share_trace_state_and_do_not_bypass_confirmation() {
     let dir = tempfile::tempdir().unwrap();
     let state = crate::state::test_state(dir.path()).await;
     let backend = BsrTool {
-        db: state.db,
-        recorder_manager: state.recorder_manager,
+        state,
         calls: Arc::new(Mutex::new(Vec::new())),
         frames: None,
     };
@@ -38,6 +37,60 @@ async fn named_tools_share_trace_state_and_do_not_bypass_confirmation() {
     assert_eq!(traces[1].name, "delete_video");
     assert_eq!(proposal["tool_call_id"], traces[1].id);
     assert!(!traces[1].executed);
+}
+
+#[tokio::test]
+async fn project_tools_propose_then_commit_and_read_the_same_timeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut backend = BsrTool {
+        state: crate::state::test_state(dir.path()).await,
+        calls: Arc::new(Mutex::new(Vec::new())),
+        frames: None,
+    };
+    let tools: std::collections::HashMap<_, _> = backend
+        .named_tools()
+        .into_iter()
+        .map(|tool| (tool.name(), tool))
+        .collect();
+    let proposal: Value = serde_json::from_str(
+        &tools["create_project"]
+            .call(r#"{"materialIds":[],"title":"Test"}"#.into())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(proposal["confirmation_required"], true);
+    assert!(backend.state.db.get_projects().await.unwrap().is_empty());
+    let created = confirm_agent_tool(
+        backend.state.clone(),
+        "create_project".into(),
+        proposal["args"].clone(),
+    )
+    .await
+    .unwrap();
+    let id = &created["project"]["id"];
+    assert!(id.is_number());
+    let query = json!({"id": id});
+    let read: Value =
+        serde_json::from_str(&tools["get_project"].call(query.to_string()).await.unwrap()).unwrap();
+    assert_eq!(read, created);
+    assert_eq!(read["project"]["timeline"]["clips"], json!([]));
+    assert!(tools["get_archives"]
+        .call(r#"{"room_id":"1","platform":"bilibili","limit":9999,"offset":0}"#.into())
+        .await
+        .is_err());
+
+    backend.state.readonly = true;
+    assert!(!backend
+        .named_tools()
+        .iter()
+        .any(|tool| tool.name() == "delete_project"));
+    assert!(
+        confirm_agent_tool(backend.state.clone(), "delete_project".into(), query)
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.state.db.get_projects().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -261,6 +314,10 @@ async fn both_protocols_stream_text_and_report_real_tool_lifecycle() {
                 assert!(names.contains("analyze_danmu_highlights"));
                 assert!(names.contains("get_danmu_record"));
                 assert!(names.contains("delete_video"));
+                assert!(names.contains("create_upload_draft"));
+                assert!(names.contains("set_project_clips"));
+                assert!(!names.contains("confirm_agent_tool"));
+                assert!(!names.contains("merge_videos")); // GUI only
                 assert!(!names.contains("bsr"));
                 let highlights = tools.iter().find(|tool| tool["function"]["name"] == "analyze_danmu_highlights").unwrap();
                 let schema = &highlights["function"]["parameters"];

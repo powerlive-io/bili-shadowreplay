@@ -7,7 +7,7 @@ title: "AI Agent"
 
 BiliBili ShadowReplay 使用基于 [Rig](https://github.com/0xPlaygrounds/rig) 的 Rust AI Agent，用于查询和分析 Recorder、Archive、Video、字幕与弹幕数据。
 
-Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` 负责发送消息；只读工具由 Rust 执行，需要确认的工具则由前端在用户明确同意后调用现有 Tauri 工具实现。
+Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` 负责发送消息；普通查询由 Rust 直接执行，需要确认的工具则由前端在用户明确同意后通过 `confirm_agent_tool` 交回同一个 Rust 执行器。
 
 ## 架构
 
@@ -84,19 +84,13 @@ interface AgentRequest {
 
 ## BSR 工具
 
-Rust Agent 将每项能力注册为独立的具名工具。模型直接调用 `get_danmu_record` 等工具，只传该工具自己的参数，不再传 `bsr` 或 `{ action, args }`。内置助手和 MCP 共用基础工具定义，但各自保留执行和审批策略。已有对话保存的就是具体工具名和参数，不需要迁移。
+Rust Agent 将每项能力注册为独立的具名工具。模型直接调用 `get_danmu_record` 等工具，只传该工具自己的参数，不传 `bsr` 或 `{ action, args }`。助手和 [MCP 工具列表](../../usage/features/mcp.md#可用操作) 来自 `src-tauri/src/mcp/tools.rs` 的同一个目录，使用相同的参数、平台限制、只读过滤、任务状态和结果。助手在进程内调用，不需要开启 MCP Server。
 
-- 账户与录制器：`get_accounts`、`get_recorder_list`、`get_recorder_info`
-- 录播：`get_archives`、`get_archive`、`get_recent_record`、`get_recent_record_all`
-- 视频与任务：`get_videos`、`get_all_videos`、`get_video`、`get_background_tasks`
-- 字幕与弹幕：`get_archive_subtitle`、`get_danmu_record`
-- 内容分析：`analyze_danmu_highlights`、`search_danmu_keywords`
-
-媒体处理使用结构化操作及各自的参数，例如 `clip_range`、`merge_videos`、`extract_video_frames`、`extract_video_audio` 和 `encode_video_subtitle`。任意 FFmpeg 参数入口 `generic_ffmpeg_command` 已从内置助手、Tauri 和 HTTP API 移除；旧客户端应改用对应的结构化操作。历史对话中的旧工具确认不会再执行该命令。
+新增工具时，为操作定义参数和说明，在 `Action` 中登记名称、风险和执行分支，补充 `src/lib/agent/tool-label.ts` 的中文名称。写操作默认需要确认，涉及本地媒体或投稿资料的读取也需要确认。不要把操作名直接作为 IPC 命令或 HTTP 路由。旧对话里已移除的文件夹浏览、打开窗口、直接投稿和任意 FFmpeg 命令均不能通过确认入口执行；预览由用户在结果卡片上点击，投稿通过草稿审核。
 
 工具在 Rust 进程内直接访问 `Database` 和 `RecorderManager`。`get_accounts` 返回前会屏蔽 Cookie，避免凭据进入模型上下文。
 
-对于删除、上传、修改录制配置或生成文件等操作，Rust Agent 只返回 `confirmation_required`，不自行执行。查询轨迹在正文前，待确认操作在正文后；确认区由客户端根据实际调用显示操作和目标，展开「完整参数」可核对原始工具名及参数。删除素材并非仅删除记录：还会从切片工程中移除相关片段，并尝试清理本地文件。用户确认后，前端执行一次调用，将结果作为带有匹配 `toolCallId` 的 ToolMessage 加入对话，再把完整历史发给 Agent。拒绝也会生成对应的 ToolMessage。只要还有待处理的调用，就不能发送普通消息。
+对于删除、创建投稿草稿、修改录制配置或生成文件等操作，Rust Agent 只返回 `confirmation_required`，不自行执行。查询轨迹在正文前，待确认操作在正文后；确认区由客户端根据实际调用显示操作和目标，展开「完整参数」可核对原始工具名及参数。删除素材并非仅删除记录：还会从切片工程中移除相关片段，并尝试清理本地文件。用户确认后，前端调用一次 `confirm_agent_tool`，服务端重新核对工具和只读限制。前端将结果作为带有匹配 `toolCallId` 的 ToolMessage 加入对话，再把完整历史发给 Agent。拒绝也会生成对应的 ToolMessage。只要还有待处理的调用，就不能发送普通消息。
 
 ## 工具调用轨迹
 

@@ -13,6 +13,8 @@
     room_id: "房间", live_id: "录播编号", live_ids: "录播编号", uid: "账户",
     path: "文件夹", title: "标题", output_title: "输出标题", tid: "投稿分区",
     timestamps: "时间点（秒）", max_frames: "最多帧数",
+    material_ids: "素材编号", source_id: "来源编号", source: "来源类型",
+    note: "备注", tag: "标签", danmu: "压制弹幕", merge: "合并选区", create_project: "同时新建切片",
   }));
   let label = $derived(toolLabel(call.name));
   let known = $derived(label !== call.name);
@@ -24,11 +26,13 @@
   // Summarize identifiers from the actual call, never from assistant prose.
   // The disclosure below always keeps the original payload, including nested options.
   let fields = $derived.by(() => {
-    const source = call.name === "clip_range" && call.args.clip_range_params && typeof call.args.clip_range_params === "object"
-      ? call.args.clip_range_params : call.args;
+    const params = call.args.clip_range_params;
+    const source = (call.name === "clip_range" || call.name === "generate_materials") && params && typeof params === "object"
+      ? { ...call.args, ...params } : call.args;
     return Object.entries(source).flatMap(([key, value]) => {
       const name = fieldNames.get(key);
       if (!name || value == null || (materialTarget && key === "id")) return [];
+      if (typeof value === "boolean") return [[name, value ? "是" : "否"]];
       if (typeof value === "string" || typeof value === "number") return [[name, String(value)]];
       if (Array.isArray(value) && value.every(v => typeof v === "number" || typeof v === "string")) {
         return [[name, value.join("、")]];
@@ -54,6 +58,10 @@
   {/if}
   {#if call.name === "delete_video"}
     <p>这不只是删除记录：工程中引用它的片段也会移除，并会尝试删除本地素材文件、封面和附属文件。</p>
+  {:else if call.name === "set_project_clips"}
+    <p>将替换整条主轨，未保留的片段及其关联的字幕、叠加内容和音频也会移除。请先关闭该切片的编辑窗口。</p>
+  {:else if call.name === "create_upload_draft" || call.name === "update_upload_draft"}
+    <p>仅保存草稿，不会发布。请在投稿页检查后自行发布。</p>
   {/if}
   <details open={showFullInitially}>
     <summary><ChevronRight size={13} aria-hidden="true" />完整参数</summary>

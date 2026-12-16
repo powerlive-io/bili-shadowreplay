@@ -17,7 +17,7 @@ macro_rules! command_state {
 
 mod jobs;
 mod protocol;
-mod tools;
+pub(crate) mod tools;
 mod workflow;
 
 use std::sync::{atomic::AtomicBool, Arc};
@@ -275,11 +275,7 @@ struct BsrBackend(State);
 
 impl Backend for BsrBackend {
     fn definitions(&self) -> Vec<Value> {
-        #[cfg(feature = "headless")]
-        let readonly = self.0.readonly;
-        #[cfg(not(feature = "headless"))]
-        let readonly = false;
-        tools::definitions(readonly)
+        tools::definitions(tools::readonly(&self.0))
     }
 
     fn call<'a>(&'a self, name: &'a str, arguments: Value) -> BoxFuture<'a, Result<Value, String>> {
