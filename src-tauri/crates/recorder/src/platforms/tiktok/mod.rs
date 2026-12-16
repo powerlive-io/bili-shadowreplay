@@ -12,7 +12,7 @@ use crate::account::Account;
 use crate::errors::RecorderError;
 use crate::platforms::common::{PlatformApi, RoomPoll, StreamPull};
 use crate::platforms::PlatformType;
-use crate::traits::RecorderTrait;
+use crate::traits::{RecorderBasicTrait, RecorderTrait};
 use crate::{Recorder, UserInfo};
 
 #[derive(Clone)]
@@ -85,7 +85,14 @@ impl PlatformApi for TikTokRecorder {
     }
 
     async fn poll_stream(&self) -> bool {
-        match api::get_stream_url(&self.client, &self.account, &self.room_id).await {
+        match api::get_stream_url_with_clients(
+            &self.client,
+            self.stream_client(),
+            &self.account,
+            &self.room_id,
+        )
+        .await
+        {
             Ok(stream_info) => {
                 let pre_stream = self.extra.stream_info.read().await.clone();
                 *self.extra.stream_info.write().await = Some(stream_info.clone());

@@ -514,6 +514,7 @@ export interface Config {
   clip_name_format: string;
   auto_generate: AutoGenerateConfig;
   status_check_interval: number;
+  stream_ipv4_only: boolean;
   whisper_language: string;
   webhook_url: string;
   danmu_ass_options: Danmu2AssOptions;

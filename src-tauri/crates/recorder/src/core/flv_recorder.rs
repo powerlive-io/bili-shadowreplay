@@ -18,6 +18,7 @@ use crate::startup::RecordingTrace;
 
 pub struct FlvRecorder {
     audio_only: bool,
+    ipv4_only: bool,
     url: String,
     user_agent: Option<String>,
     http_headers: Vec<(String, String)>,
@@ -41,6 +42,7 @@ impl FlvRecorder {
     ) -> Self {
         Self {
             audio_only: false,
+            ipv4_only: false,
             url,
             user_agent,
             http_headers,
@@ -55,6 +57,11 @@ impl FlvRecorder {
 
     pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
         self.read_timeout = Some(timeout);
+        self
+    }
+
+    pub(crate) fn with_ipv4_only(mut self, ipv4_only: bool) -> Self {
+        self.ipv4_only = ipv4_only;
         self
     }
 
@@ -76,6 +83,7 @@ impl FlvRecorder {
     fn input_options(&self) -> HlsRecordingOptions {
         HlsRecordingOptions {
             audio_only: self.audio_only,
+            ipv4_only: self.ipv4_only,
             user_agent: self.user_agent.clone(),
             http_headers: self.http_headers.clone(),
             read_timeout: self.read_timeout,
@@ -545,6 +553,48 @@ mod tests {
         ));
         assert!(enabled.load(Ordering::Relaxed));
         assert!(!directory.path().join("workspace").exists());
+    }
+
+    #[tokio::test]
+    async fn ipv4_only_flv_input_cannot_connect_to_an_ipv6_source() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        let server = MockServer::builder().listener(listener).start().await;
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../ffmpeg_utils/src/hls/fixtures/live.flv");
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(std::fs::read(fixture).unwrap()),
+            )
+            .mount(&server)
+            .await;
+
+        for ipv4_only in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let (events, _rx) = broadcast::channel(16);
+            let recorder = FlvRecorder::new(
+                format!("{}/live.flv", server.uri()),
+                None,
+                Vec::new(),
+                directory.path().to_owned(),
+                Arc::new(AtomicBool::new(true)),
+                events,
+                "live".into(),
+            )
+            .with_ipv4_only(ipv4_only);
+            let result = tokio::time::timeout(Duration::from_secs(5), recorder.start())
+                .await
+                .unwrap();
+            if ipv4_only {
+                assert!(result.is_err());
+                assert!(server.received_requests().await.unwrap().is_empty());
+            } else {
+                result.unwrap();
+            }
+        }
     }
 
     #[tokio::test]

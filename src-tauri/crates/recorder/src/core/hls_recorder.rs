@@ -1484,6 +1484,12 @@ async fn segment_response(
     url: &str,
 ) -> Result<reqwest::Response, RecorderError> {
     let response = client.get(url).send().await?;
+    if let Some(peer) = response.remote_addr() {
+        log::debug!(
+            "HLS segment connection: {}",
+            if peer.is_ipv4() { "IPv4" } else { "IPv6" }
+        );
+    }
     if !response.status().is_success() {
         let status = response.status();
         log::warn!("Download segment failed: {status}");

@@ -28,8 +28,9 @@ use crate::{
             update_danmu_ass_options, update_llm_config, update_mcp_server, update_notify,
             update_openai_api_endpoint, update_openai_api_key, update_powerlive_hotwords,
             update_powerlive_sentence_max_length, update_status_check_interval,
-            update_subtitle_generator_type, update_subtitle_setting, update_webhook_url,
-            update_whisper_language, update_whisper_model, update_whisper_prompt,
+            update_stream_ipv4_only, update_subtitle_generator_type, update_subtitle_setting,
+            update_webhook_url, update_whisper_language, update_whisper_model,
+            update_whisper_prompt,
         },
         // The AI cover suggestion must be reachable over HTTP too: the
         // web/Docker client invokes commands as `POST /api/<command>` instead
@@ -382,6 +383,19 @@ async fn handler_update_status_check_interval(
     Json(request): Json<UpdateStatusCheckIntervalRequest>,
 ) -> Result<Json<ApiResponse<()>>, ApiError> {
     update_status_check_interval(state.0, request.interval).await?;
+    Ok(Json(ApiResponse::success(())))
+}
+
+#[derive(Deserialize)]
+struct UpdateStreamIpv4OnlyRequest {
+    enabled: bool,
+}
+
+async fn handler_update_stream_ipv4_only(
+    state: axum::extract::State<State>,
+    Json(request): Json<UpdateStreamIpv4OnlyRequest>,
+) -> Result<Json<ApiResponse<()>>, ApiError> {
+    update_stream_ipv4_only(state.0, request.enabled).await?;
     Ok(Json(ApiResponse::success(())))
 }
 
@@ -3054,6 +3068,10 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
             .route(
                 "/api/update_status_check_interval",
                 post(handler_update_status_check_interval),
+            )
+            .route(
+                "/api/update_stream_ipv4_only",
+                post(handler_update_stream_ipv4_only),
             )
             .route(
                 "/api/update_whisper_prompt",

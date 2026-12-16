@@ -672,6 +672,23 @@ pub async fn get_stream_info(
     codec: &[Codec],
     qn: Qn,
 ) -> Result<BiliStream, RecorderError> {
+    get_stream_info_with_clients(
+        client, client, account, room_id, protocol, format, codec, qn,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn get_stream_info_with_clients(
+    client: &Client,
+    stream_client: &Client,
+    account: &Account,
+    room_id: &str,
+    protocol: Protocol,
+    format: Format,
+    codec: &[Codec],
+    qn: Qn,
+) -> Result<BiliStream, RecorderError> {
     let mut stream = get_stream_info_with_base(
         client,
         account,
@@ -685,7 +702,7 @@ pub async fn get_stream_info(
     .await?;
     // The wiremock adapter test calls `get_stream_info_with_base` directly so
     // it can parse a fixture without probing production CDN hosts.
-    stream.url_info = rank_url_info_by_head(client, &stream.base_url, stream.url_info).await;
+    stream.url_info = rank_url_info_by_head(stream_client, &stream.base_url, stream.url_info).await;
     Ok(stream)
 }
 

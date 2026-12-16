@@ -165,6 +165,8 @@
   let intervalDraft = $derived(setting_model?.status_check_interval);
   let intervalSaving = $state(false);
   let intervalError = $state("");
+  let ipv4Saving = $state(false);
+  let ipv4Error = $state("");
   let show_clip_name_help = $state(false);
   let whisperModelDraft = $derived(setting_model?.whisper_model ?? "");
   let whisperModelSaving = $state(false);
@@ -397,6 +399,22 @@
     }
   }
 
+  async function updateStreamIpv4Only() {
+    const config = setting_model;
+    if (!config || ipv4Saving) return;
+    const enabled = config.stream_ipv4_only;
+    ipv4Saving = true;
+    ipv4Error = "";
+    try {
+      await invoke("update_stream_ipv4_only", { enabled });
+    } catch (error) {
+      config.stream_ipv4_only = !enabled;
+      ipv4Error = `网络设置未保存：${error}`;
+    } finally {
+      ipv4Saving = false;
+    }
+  }
+
   async function update_webhook_url() {
     await invoke("update_webhook_url", {
       webhookUrl: setting_model.webhook_url,
@@ -608,6 +626,32 @@
         {:else if !setting_model}
           <p class="ui-hint" role="status">正在读取设置…</p>
         {:else}
+          <div class="space-y-3">
+            {@render sectionHeading("network")}
+            <div class="ui-card px-4 py-3" data-setting="stream-ipv4-only">
+              <div class="flex items-center justify-between gap-6">
+                <div>
+                  <label class="ui-label" for="stream-ipv4-only">直播流下载仅使用 IPv4</label>
+                  <p class="ui-hint mt-0.5" id="stream-ipv4-hint">
+                    直播分片下载缓慢或频繁超时时，可尝试开启。下次开始录制或重连时生效，不影响系统网络设置。
+                  </p>
+                </div>
+                <label class="ui-switch shrink-0">
+                  <input
+                    id="stream-ipv4-only"
+                    type="checkbox"
+                    aria-describedby="stream-ipv4-hint"
+                    bind:checked={setting_model.stream_ipv4_only}
+                    onchange={updateStreamIpv4Only}
+                    disabled={ipv4Saving}
+                  />
+                  <span></span>
+                </label>
+              </div>
+              {#if ipv4Error}<p role="alert" class="mt-1 text-xs text-danger-fg">{ipv4Error}</p>{/if}
+            </div>
+          </div>
+
           <!-- MCP Server Settings -->
           <div class="space-y-3">
             {@render sectionHeading("mcp")}

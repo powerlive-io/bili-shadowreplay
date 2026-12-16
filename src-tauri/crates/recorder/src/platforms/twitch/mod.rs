@@ -82,7 +82,9 @@ impl PlatformApi for TwitchRecorder {
     }
 
     async fn poll_stream(&self) -> bool {
-        match api::get_stream_url(&self.client, &self.room_id).await {
+        match api::get_stream_url_with_clients(&self.client, self.stream_client(), &self.room_id)
+            .await
+        {
             Ok(stream_info) => {
                 self.last_update
                     .store(Utc::now().timestamp(), atomic::Ordering::Relaxed);

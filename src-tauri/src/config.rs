@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{self, AtomicU64};
+use std::sync::atomic::{self, AtomicBool, AtomicU64};
 use std::sync::Arc;
 
 use crate::{danmu2ass::Danmu2AssOptions, recorder_manager::ClipRangeParams};
@@ -138,6 +138,10 @@ pub struct Config {
     pub auto_generate: AutoGenerateConfig,
     #[serde(default = "default_status_check_interval")]
     pub status_check_interval: u64,
+    #[serde(default)]
+    pub stream_ipv4_only: bool,
+    #[serde(skip)]
+    pub stream_ipv4_preference: Arc<AtomicBool>,
     #[serde(skip)]
     pub config_path: String,
     #[serde(default = "default_whisper_language")]
@@ -334,6 +338,10 @@ impl<'de> Deserialize<'de> for Config {
             auto_generate: AutoGenerateConfig,
             #[serde(default = "default_status_check_interval")]
             status_check_interval: u64,
+            #[serde(default)]
+            stream_ipv4_only: bool,
+            #[serde(skip)]
+            stream_ipv4_preference: Arc<AtomicBool>,
             #[serde(skip)]
             config_path: String,
             #[serde(default = "default_whisper_language")]
@@ -400,6 +408,9 @@ impl<'de> Deserialize<'de> for Config {
             serde_json::to_value(storage).map_err(serde::de::Error::custom)?,
         );
         let mut config = Canonical::deserialize(value).map_err(serde::de::Error::custom)?;
+        config
+            .stream_ipv4_preference
+            .store(config.stream_ipv4_only, atomic::Ordering::Relaxed);
         config.llm.normalize();
         Ok(config)
     }
@@ -620,6 +631,8 @@ impl Config {
             clip_name_format: default_clip_name_format(),
             auto_generate: default_auto_generate_config(),
             status_check_interval: default_status_check_interval(),
+            stream_ipv4_only: false,
+            stream_ipv4_preference: Default::default(),
             config_path: config_path_str,
             whisper_language: default_whisper_language(),
             webhook_url: default_webhook_url(),
@@ -761,6 +774,16 @@ impl Config {
         Path::new(&output).join(&sanitized)
     }
 
+    pub fn set_stream_ipv4_only(&mut self, enabled: bool) -> Result<(), String> {
+        let mut next = self.clone();
+        next.stream_ipv4_only = enabled;
+        next.try_save()?;
+        next.stream_ipv4_preference
+            .store(enabled, atomic::Ordering::Relaxed);
+        *self = next;
+        Ok(())
+    }
+
     pub fn set_status_check_interval(&mut self, interval: u64) -> Result<(), String> {
         let interval = interval.max(10);
         let mut next = self.clone();
@@ -775,8 +798,36 @@ impl Config {
 }
 
 #[cfg(test)]
-mod status_check_interval_tests {
+mod recorder_settings_tests {
     use super::*;
+
+    #[test]
+    fn stream_ipv4_only_defaults_off_and_only_publishes_saved_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let load = || Config::load(&path, directory.path(), directory.path()).unwrap();
+        let mut config = load();
+        let preference = config.stream_ipv4_preference.clone();
+        assert!(!config.stream_ipv4_only);
+        let mut legacy = serde_json::to_value(&config).unwrap();
+        legacy.as_object_mut().unwrap().remove("stream_ipv4_only");
+        assert!(
+            !serde_json::from_value::<Config>(legacy)
+                .unwrap()
+                .stream_ipv4_only
+        );
+
+        config.set_stream_ipv4_only(true).unwrap();
+        assert!(preference.load(atomic::Ordering::Relaxed));
+        assert!(load()
+            .stream_ipv4_preference
+            .load(atomic::Ordering::Relaxed));
+        config.config_path = path.join("not-a-directory").to_string_lossy().into_owned();
+        assert!(config.set_stream_ipv4_only(false).is_err());
+        assert!(config.stream_ipv4_only);
+        assert!(preference.load(atomic::Ordering::Relaxed));
+        assert!(load().stream_ipv4_only);
+    }
 
     #[test]
     fn only_persisted_intervals_reach_existing_recorders() {

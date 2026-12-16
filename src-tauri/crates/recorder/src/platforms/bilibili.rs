@@ -22,7 +22,7 @@ use crate::platforms::common::{
     download_asset, DanmuConfig, DanmuSpawn, PlatformApi, RoomPoll, StreamPull,
 };
 use crate::platforms::PlatformType;
-use crate::traits::RecorderTrait;
+use crate::traits::{RecorderBasicTrait, RecorderTrait};
 use crate::{Recorder, UserInfo};
 
 /// A recorder for `BiliBili` live streams
@@ -208,8 +208,9 @@ impl PlatformApi for BiliRecorder {
 
     async fn poll_stream(&self) -> bool {
         self.poll_stream_with(|format| {
-            api::get_stream_info(
+            api::get_stream_info_with_clients(
                 &self.client,
+                self.stream_client(),
                 &self.account,
                 &self.room_id,
                 Protocol::HttpHls,
@@ -495,6 +496,42 @@ mod tests {
         *recorder.extra.live_stream.write().await = Some(cdn_stream(Format::TS, nodes));
         let trace = crate::startup::RecordingTrace::new("bilibili", "room", "live");
         recorder.start_recording("live", &trace).await
+    }
+
+    #[tokio::test]
+    async fn stream_ipv4_only_is_pinned_per_pull_without_restricting_the_api_client() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut recorder, _rx) = cdn_recorder(&directory).await;
+        let preference = Arc::new(atomic::AtomicBool::new(false));
+        recorder.set_stream_ipv4_preference(preference.clone());
+        let mut worker = recorder.clone();
+        worker.prepare_stream_client().unwrap();
+        assert!(worker.ipv4_stream_client().is_none());
+
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return; // IPv6 loopback disabled on this host.
+        };
+        let v6 = MockServer::builder().listener(listener).start().await;
+        let v4 = MockServer::start().await;
+        *worker.extra.live_stream.write().await =
+            Some(cdn_stream(Format::TS, &[(&v6, "first"), (&v4, "second")]));
+        let trace = crate::startup::RecordingTrace::new("bilibili", "room", "live");
+
+        // Both CDNs return 404. Only eligible addresses should receive a GET.
+        preference.store(true, Ordering::Relaxed);
+        worker.prepare_stream_client().unwrap();
+        preference.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            worker.start_recording("live", &trace).await,
+            Err(RecorderError::StartupPlaylistUnavailable { .. })
+        ));
+        assert!(v6.received_requests().await.unwrap().is_empty());
+        assert_eq!(v4.received_requests().await.unwrap().len(), 1);
+        let api = worker.client().get(v6.uri()).send().await.unwrap();
+        assert!(api.remote_addr().unwrap().is_ipv6());
+        worker.prepare_stream_client().unwrap();
+        let media = worker.stream_client().get(v6.uri()).send().await.unwrap();
+        assert!(media.remote_addr().unwrap().is_ipv6());
     }
 
     #[tokio::test]

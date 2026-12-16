@@ -65,6 +65,7 @@ async function page(t, {
   const commands = [];
   const config = {
     status_check_interval: 42, output: "./output", whisper_model: "old.bin", subtitle_generator_type: "whisper",
+    stream_ipv4_only: false,
     powerlive_hotwords: [], powerlive_sentence_max_length: 10,
     auto_generate: { enabled: false }, llm,
     danmu_ass_options: { font_size: 36, opacity: 0.8 },
@@ -85,6 +86,7 @@ async function page(t, {
     if (name === "get_tasks") return [];
     if (name === "get_mcp_server_status") return { enabled: false, running: false, port: 23456, url: "http://127.0.0.1:23456/mcp" };
     if (name === "update_status_check_interval") config.status_check_interval = args.interval;
+    if (name === "update_stream_ipv4_only") config.stream_ipv4_only = args.enabled;
     if (name === "update_whisper_model") config.whisper_model = args.whisperModel;
     if (name === "update_subtitle_generator_type") config.subtitle_generator_type = args.subtitleGeneratorType;
     if (name === "update_danmu_ass_options") config.danmu_ass_options = {
@@ -520,11 +522,34 @@ test("a failed poll interval save shows the error and restores the last saved va
   assert.equal(setting.querySelector('[role="alert"]'), null);
 });
 
+test("IPv4-only downloads save on change and revert if the server rejects the change", async t => {
+  const { w, config, row } = await page(t, { endpoint: "http://localhost:4321" });
+  const setting = row("stream-ipv4-only");
+  const input = setting.querySelector("input");
+  assert.equal(input.checked, false);
+  input.click();
+  await settle();
+  assert.equal(config.stream_ipv4_only, true);
+  const fetch = w.fetch;
+  w.fetch = async () => ({ ok: true, json: async () => ({ code: 1, message: "disk full" }) });
+  input.click();
+  await settle();
+  assert.match(setting.querySelector('[role="alert"]').textContent, /未保存.*disk full/s);
+  assert.equal(input.checked, true);
+  assert.equal(input.disabled, false);
+  w.fetch = fetch;
+  input.click();
+  await settle();
+  assert.equal(config.stream_ipv4_only, false);
+  assert.equal(setting.querySelector('[role="alert"]'), null);
+});
+
 test("an unreachable API leaves connection settings available without editable server defaults", async t => {
   const endpoint = "http://localhost:4321";
   const { w, calls, row, reconnect } = await page(t, { endpoint, offline: true });
   assert.ok(row("theme") && row("api-endpoint"));
   assert.equal(row("webhook"), null);
+  assert.equal(row("stream-ipv4-only"), null);
   assert.equal(row("auto-generate"), null);
   const error = w.document.querySelector('[role="alert"]');
   assert.match(error.textContent, /offline/);
@@ -569,6 +594,7 @@ test("desktop keeps native actions and uses IPC instead of HTTP", async t => {
   sidebar.pageButton("设置").click();
   await settle();
   assert.equal(sidebar.menu().hidden, false);
+  assert.ok(sidebar.titles().includes("网络设置"));
   assert.ok(sidebar.titles().includes("通知设置"));
   assert.ok(!sidebar.titles().includes("API 服务器配置"));
 });

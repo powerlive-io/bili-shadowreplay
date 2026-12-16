@@ -81,6 +81,7 @@ pub async fn audio_segment_ts(init: Vec<u8>, media: Vec<u8>) -> Result<Vec<u8>, 
 #[derive(Debug, Clone, Default)]
 pub struct HlsRecordingOptions {
     pub audio_only: bool,
+    pub ipv4_only: bool,
     pub user_agent: Option<String>,
     pub http_headers: Vec<(String, String)>,
     pub read_timeout: Option<Duration>,
@@ -154,6 +155,9 @@ fn record_sync(
     }
     CString::new(source).map_err(|_| "录制地址包含 NUL".to_string())?;
     let mut input_options = Dictionary::new();
+    if options.ipv4_only {
+        input_options.set("local_addr", "0.0.0.0");
+    }
     if let Some(timeout) = options.read_timeout {
         input_options.set(
             "rw_timeout",

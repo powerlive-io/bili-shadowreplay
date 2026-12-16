@@ -931,9 +931,15 @@ impl RecorderManager {
         let storage = self.archive_storage.recording_writer();
 
         let event_tx = self.get_event_sender();
-        let update_interval = self.config.read().await.update_interval.clone();
+        let (update_interval, stream_ipv4_preference) = {
+            let config = self.config.read().await;
+            (
+                config.update_interval.clone(),
+                config.stream_ipv4_preference.clone(),
+            )
+        };
         let mut resolved_extra = extra.to_string();
-        let recorder_boxed: Box<dyn RecorderTrait + Send + Sync> = match platform {
+        let mut recorder_boxed: Box<dyn RecorderTrait + Send + Sync> = match platform {
             PlatformType::Rtmp => {
                 let recorder = RtmpRecorder::new(
                     room_id,
@@ -1022,6 +1028,7 @@ impl RecorderManager {
                 })
             }
         };
+        recorder_boxed.set_stream_ipv4_preference(stream_ipv4_preference);
         let events = self.events.clone();
         let topic = crate::events::RoomTopic::new(platform.as_str(), room_id);
         recorder_boxed.set_preview_sink(Arc::new(move |event| {
