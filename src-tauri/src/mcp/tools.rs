@@ -55,6 +55,9 @@ enum Action {
     GetUpload,
     CreateUploadDraft,
     UpdateUploadDraft,
+    DesignUploadCover,
+    DesignUploadCoverAi,
+    ApplyUploadCover,
     UpdateUploadDanmu,
     DeleteUpload,
 }
@@ -114,6 +117,9 @@ impl Action {
             "get_upload" => Self::GetUpload,
             "create_upload_draft" => Self::CreateUploadDraft,
             "update_upload_draft" => Self::UpdateUploadDraft,
+            "design_upload_cover" => Self::DesignUploadCover,
+            "design_upload_cover_ai" => Self::DesignUploadCoverAi,
+            "apply_upload_cover" => Self::ApplyUploadCover,
             "update_upload_danmu" => Self::UpdateUploadDanmu,
             "delete_upload" => Self::DeleteUpload,
             _ => return None,
@@ -131,7 +137,8 @@ impl Action {
             | Self::GetProject
             | Self::GetVideoTypelist
             | Self::GetUploads
-            | Self::GetUpload => true,
+            | Self::GetUpload
+            | Self::DesignUploadCover => true,
             #[cfg(feature = "gui")]
             Self::GetVideoMetadata | Self::GetArchiveMetadata => true,
             _ => false,
@@ -151,6 +158,7 @@ impl Action {
                 | Self::GenerateArchiveSubtitle
                 | Self::SetProjectClips
                 | Self::DeleteProject
+                | Self::ApplyUploadCover
                 | Self::DeleteUpload
         )
     }
@@ -838,6 +846,9 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
         Action::GetUpload => workflow::get_upload(state, &args).await,
         Action::CreateUploadDraft => workflow::create_upload_draft(state, &args).await,
         Action::UpdateUploadDraft => workflow::update_upload_draft(state, &args).await,
+        Action::DesignUploadCover => workflow::covers::design(state, &args).await,
+        Action::DesignUploadCoverAi => workflow::covers::design_ai(state, &args).await,
+        Action::ApplyUploadCover => workflow::covers::apply(state, &args).await,
         Action::UpdateUploadDanmu => workflow::update_upload_danmu(state, &args).await,
         Action::DeleteUpload => {
             let id = argument(&args, "id")?;
