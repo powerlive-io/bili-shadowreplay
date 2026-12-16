@@ -2,6 +2,7 @@ const labels: Record<string, string> = {
   get_recorder_list: "查看录制房间", get_recorder_info: "读取房间信息",
   get_project_composition: "查看切片时间轴", edit_project_composition: "按帧编辑切片",
   get_archives: "查找录播", get_archive: "读取录播", get_recent_record: "查找最近录播",
+  design_upload_cover: "预览草稿封面", design_upload_cover_ai: "AI 设计草稿封面", apply_upload_cover: "应用草稿封面",
   get_recent_record_all: "查找最近录播", get_archive_subtitle: "读取字幕",
   get_danmu_record: "读取弹幕", analyze_danmu_highlights: "分析弹幕高光",
   search_danmu_keywords: "检索弹幕关键词", get_videos: "查找素材",

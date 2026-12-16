@@ -13,6 +13,7 @@
     parent_id: "场次编号", selected_live_ids: "录播分段", storage_backend_id: "录制存储",
     use_default: "使用默认存储", auto_subtitle: "自动生成字幕", encode_danmu: "压制弹幕",
     id: "编号", video_id: "素材编号", video_ids: "素材编号", platform: "平台",
+    material_id: "素材编号", timestamp: "素材时间（秒）", design_id: "封面设计编号",
     room_id: "房间", live_id: "录播编号", live_ids: "录播编号", uid: "账户",
     path: "文件夹", title: "标题", output_title: "输出标题", tid: "投稿分区",
     timestamps: "时间点（秒）", max_frames: "最多帧数",
@@ -64,6 +65,11 @@
         <div><dt>{name}</dt><dd>{value}</dd></div>
       {/each}
     </dl>
+  {/if}
+  {#if call.name === "design_upload_cover_ai"}
+    <p>将从整段素材抽取候选帧，和封面标题一起发送给已配置的视觉模型，可能包括切片未保留的画面。请确认允许发送。</p>
+  {:else if call.name === "apply_upload_cover"}
+    <p>将替换草稿的两张封面和可编辑的封面工程，不会发布。</p>
   {/if}
   {#if call.name === "delete_video"}
     <p>这不只是删除记录：工程中引用它的片段也会移除，并会尝试删除本地素材文件、封面和附属文件。</p>
