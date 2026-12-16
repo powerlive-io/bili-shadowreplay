@@ -8,7 +8,7 @@ use skia_safe::{
         FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextShadow, TextStyle,
     },
     Canvas, Codec, Color, Data, EncodedImageFormat, FilterMode, FontMgr, FontStyle, Image, Paint,
-    Rect,
+    PictureRecorder, Rect,
 };
 use std::collections::BTreeMap;
 use unicode_segmentation::UnicodeSegmentation;
@@ -107,7 +107,11 @@ fn image(url: &str, side: i32) -> Result<Image> {
         _ => return Err("不支持的封面图片格式".into()),
     };
     let bytes = STANDARD.decode(data).map_err(|_| "封面图片编码损坏")?;
-    let mut codec = Codec::from_data(Data::new_copy(&bytes)).ok_or("封面图片损坏")?;
+    decode_image(&bytes, expected, side)
+}
+
+fn decode_image(bytes: &[u8], expected: EncodedImageFormat, side: i32) -> Result<Image> {
+    let mut codec = Codec::from_data(Data::new_copy(bytes)).ok_or("封面图片损坏")?;
     let d = codec.dimensions();
     if codec.encoded_format() != expected || d.width.max(d.height) > side {
         return Err("封面图片格式或尺寸不正确".into());
@@ -168,7 +172,14 @@ fn line(text: &str, style: &TextStyle, fonts: &FontCollection) -> Paragraph {
     p
 }
 
-fn draw_text(canvas: &Canvas, text: &Text, fonts: &FontCollection) -> Result<()> {
+struct Bounds {
+    width: f32,
+    height: f32,
+    margin: f32,
+    missing_glyphs: bool,
+}
+
+fn draw_text(canvas: &Canvas, text: &Text, fonts: &FontCollection) -> Result<Bounds> {
     let size = text.font_size;
     let ink = &text.ink;
     if !(12.0..=800.).contains(&size)
@@ -234,7 +245,9 @@ fn draw_text(canvas: &Canvas, text: &Text, fonts: &FontCollection) -> Result<()>
         }
         canvas.draw_round_rect(rect, size * 0.18, size * 0.18, &paint);
     }
-    for (i, (s, p)) in lines.into_iter().enumerate() {
+    let mut missing_glyphs = false;
+    for (i, (s, mut p)) in lines.into_iter().enumerate() {
+        missing_glyphs |= p.unresolved_glyphs().is_some_and(|count| count > 0);
         let w = p.longest_line();
         let x = match text.align {
             Align::Left => -width / 2.,
@@ -247,11 +260,119 @@ fn draw_text(canvas: &Canvas, text: &Text, fonts: &FontCollection) -> Result<()>
         }
         p.paint(canvas, (x, y));
     }
-    Ok(())
+    let stroke = if ink.stroke.is_some() {
+        ink.stroke_width
+    } else {
+        0.
+    };
+    let (pad_x, pad_y) = if ink.background.is_some() {
+        (0.35, 0.12)
+    } else {
+        (stroke + 0.05, stroke)
+    };
+    Ok(Bounds {
+        width: width + size * pad_x * 2.,
+        height: height + size * pad_y * 2.,
+        margin: size * if ink.shadow { 0.3 } else { 0.08 },
+        missing_glyphs,
+    })
 }
 
 fn draw_image(canvas: &Canvas, img: &Image, rect: Rect, paint: &Paint) {
     canvas.draw_image_rect_with_sampling_options(img, None, rect, FilterMode::Linear, paint);
+}
+
+/// A transparent, centered PNG and its top left in the editor's coordinate space.
+pub struct OverlayImage {
+    pub image: String,
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Element {
+    fn draw(
+        &self,
+        canvas: &Canvas,
+        fonts: &FontCollection,
+        sticker: impl FnOnce(&str) -> Result<Image>,
+    ) -> Result<Bounds> {
+        canvas.rotate(self.rotation, None);
+        match &self.layer {
+            Layer::Text(t) => draw_text(canvas, t, fonts),
+            Layer::Sticker {
+                src,
+                size,
+                aspect,
+                flip,
+            } => {
+                if !(1.0..=1600.).contains(size) || !aspect.is_finite() || *aspect <= 0. {
+                    return Err("无效的贴纸尺寸".into());
+                }
+                let img = sticker(src)?;
+                let (w, h) = (size * aspect.min(1.), size / aspect.max(1.));
+                if *flip {
+                    canvas.scale((-1., 1.));
+                }
+                draw_image(
+                    canvas,
+                    &img,
+                    Rect::from_xywh(-w / 2., -h / 2., w, h),
+                    &Paint::default(),
+                );
+                Ok(Bounds {
+                    width: w,
+                    height: h,
+                    margin: 2.,
+                    missing_glyphs: false,
+                })
+            }
+        }
+    }
+
+    /// As in overlay-render.ts, crop symmetrically *before* the video renderer
+    /// scales and clips the overlay. Record once to measure the actual shaped text.
+    pub fn render_overlay(
+        &self,
+        sticker_png: impl FnOnce(&str) -> Result<Vec<u8>>,
+    ) -> Result<OverlayImage> {
+        if !self.x.is_finite() || !self.y.is_finite() || self.rotation.abs() > 360. {
+            return Err("无效的图层位置或角度".into());
+        }
+        let mut recorder = PictureRecorder::new();
+        let canvas = recorder.begin_recording(Rect::new(-2048., -2048., 2048., 2048.), None);
+        let bounds = self.draw(canvas, &fonts(), |src| {
+            decode_image(&sticker_png(src)?, EncodedImageFormat::PNG, 1024)
+        })?;
+        if bounds.missing_glyphs {
+            return Err("缺少文字字形，请在 BSR 所在机器安装相应的字体".into());
+        }
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        let radius =
+            |w: f32, h: f32| ((w * cos.abs() + h * sin.abs()) / 2. + bounds.margin).ceil() as i32;
+        let rx = radius(bounds.width, bounds.height);
+        let ry = radius(bounds.height, bounds.width);
+        if !(1..=2048).contains(&rx) || !(1..=2048).contains(&ry) {
+            return Err("图层画面超过 4096 × 4096，请缩小元素".into());
+        }
+        let picture = recorder
+            .finish_recording_as_picture(None)
+            .ok_or("无法绘制图层")?;
+        let mut surface =
+            surfaces::raster_n32_premul((rx * 2, ry * 2)).ok_or("无法分配图层画布")?;
+        let canvas = surface.canvas();
+        canvas.clear(Color::TRANSPARENT);
+        canvas.translate((rx as f32, ry as f32));
+        canvas.draw_picture(picture, None, None);
+        let png = surface
+            .image_snapshot()
+            .encode(None, EncodedImageFormat::PNG, 100)
+            .ok_or("图层 PNG 编码失败")?;
+        Ok(OverlayImage {
+            image: format!("data:image/png;base64,{}", STANDARD.encode(png.as_bytes())),
+            x: self.x as f64 - rx as f64,
+            y: self.y as f64 - ry as f64,
+        })
+    }
 }
 
 fn render(
@@ -323,26 +444,12 @@ fn render(
         }
         canvas.save();
         canvas.translate((e.x, e.y));
-        canvas.rotate(e.rotation, None);
-        match &e.layer {
-            Layer::Text(t) => draw_text(canvas, t, fonts)?,
-            Layer::Sticker {
-                src,
-                size,
-                aspect,
-                flip,
-            } => {
-                if !(1.0..=1600.).contains(size) || *aspect <= 0. {
-                    return Err("无效的贴纸尺寸".into());
-                }
-                let img = stickers.get(src).ok_or("工程缺少贴纸素材")?;
-                let (w, h) = (size * aspect.min(1.), size / aspect.max(1.));
-                if *flip {
-                    canvas.scale((-1., 1.));
-                }
-                draw_image(canvas, img, Rect::from_xywh(-w / 2., -h / 2., w, h), &paint);
-            }
-        }
+        e.draw(canvas, fonts, |src| {
+            stickers
+                .get(src)
+                .cloned()
+                .ok_or_else(|| "工程缺少贴纸素材".into())
+        })?;
         canvas.restore();
     }
     surface

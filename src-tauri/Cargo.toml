@@ -51,6 +51,9 @@ simplelog = "0.12.2"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
 rand = { workspace = true }
 base64 = { workspace = true }
+# Rasterize only the bundled, path-based emoji artwork for saved project exports.
+include_dir = "0.7.4"
+resvg = { version = "0.46.0", default-features = false }
 ring = "0.17"
 keyring = { version = "4.2", optional = true }
 async-trait = { workspace = true }

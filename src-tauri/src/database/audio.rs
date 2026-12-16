@@ -75,4 +75,36 @@ impl Database {
         self.notify_change(DataChange::Audio);
         Ok(())
     }
+
+    /// Automation may delete an unused library entry but must not remove
+    /// project items. Check all saved timelines under the same writer lock
+    /// as the deletion, and fail closed on an unreadable project.
+    pub(crate) async fn delete_unused_audio_file(&self, audio: &AudioRow) -> Result<(), String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(DatabaseError::from)?;
+        let timelines: Vec<String> = sqlx::query_scalar("SELECT timeline FROM projects")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(DatabaseError::from)?;
+        for timeline in timelines {
+            if crate::project::Timeline::parse(&timeline)?.uses_audio(audio.id) {
+                return Err("Audio is in use; check get_audio_usage before deleting".into());
+            }
+        }
+        let deleted = sqlx::query("DELETE FROM audio_files WHERE id = ? AND file = ?")
+            .bind(audio.id)
+            .bind(&audio.file)
+            .execute(&mut *tx)
+            .await
+            .map_err(DatabaseError::from)?;
+        if deleted.rows_affected() != 1 {
+            return Err(DatabaseError::NotFound.into());
+        }
+        tx.commit().await.map_err(DatabaseError::from)?;
+        self.notify_change(DataChange::Audio);
+        Ok(())
+    }
 }

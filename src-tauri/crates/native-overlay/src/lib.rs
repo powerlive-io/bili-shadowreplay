@@ -21,6 +21,11 @@ pub struct AssSource {
     pub kind: SourceKind,
 }
 
+/// Check a generated document before queueing, without allocating a renderer.
+pub fn validate_subtitle_ass(text: &str) -> Result<(), String> {
+    ass::parse(text, SourceKind::Subtitle).map(drop)
+}
+
 /// An independently moving image event. Coordinates and dimensions use
 /// normalized 1920 × 1080 canvas pixels.
 #[derive(Clone, Debug)]

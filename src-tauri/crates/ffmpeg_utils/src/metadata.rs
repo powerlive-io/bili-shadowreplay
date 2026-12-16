@@ -90,6 +90,13 @@ pub async fn extract_video_metadata(file_path: &Path) -> Result<VideoMetadata, S
     probe_media(file_path).await.map(|probe| probe.metadata)
 }
 
+/// Probe a library file without allowing playlist demuxers or network protocols.
+pub async fn probe_local_media(file_path: &Path) -> Result<VideoMetadata, String> {
+    run_probe(ProbeSource::LocalFile(file_path.to_path_buf()))
+        .await
+        .map(|probe| probe.metadata)
+}
+
 /// Probe owned recording bytes (TS, MP4/MOV, FLV or Matroska/WebM).
 /// Playlists and external media references are not allowed.
 pub async fn extract_video_metadata_from_bytes(data: Vec<u8>) -> Result<VideoMetadata, String> {
@@ -123,6 +130,7 @@ pub async fn extract_video_metadata_with_init(
 
 enum ProbeSource {
     File(PathBuf),
+    LocalFile(PathBuf),
     Fragment { init: PathBuf, media: PathBuf },
     Bytes { init: Vec<u8>, media: Vec<u8> },
 }
@@ -212,8 +220,9 @@ fn open_source(
         return Err("媒体探测已取消".into());
     }
     let bounded_bytes = matches!(&source, ProbeSource::Bytes { .. });
+    let local_file = matches!(&source, ProbeSource::LocalFile(_));
     let (filename, mut io) = match source {
-        ProbeSource::File(path) => {
+        ProbeSource::File(path) | ProbeSource::LocalFile(path) => {
             let filename = CString::new(path_str(&path)?)
                 .map_err(|_| format!("媒体路径包含 NUL: {}", path.display()))?;
             (Some(filename), None)
@@ -250,6 +259,12 @@ fn open_source(
         // needs no protocol. Leave file callers' historical behavior unchanged.
         options.set("format_whitelist", "mpegts,mov,matroska,webm,flv");
         options.set("protocol_whitelist", "");
+    } else if local_file {
+        options.set(
+            "format_whitelist",
+            "mpegts,mov,matroska,webm,flv,avi,wav,flac,mp3,ogg",
+        );
+        options.set("protocol_whitelist", "file");
     }
     unsafe {
         (*opening.0).interrupt_callback = interrupt.interrupt;
@@ -781,16 +796,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn byte_metadata_rejects_manifests_without_opening_nested_inputs() {
+    async fn restricted_probes_reject_manifests_without_opening_nested_inputs() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/segment.ts", listener.local_addr().unwrap());
         let local = segment_fixture("probe-h264.ts");
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("clip.mp4");
         for target in [url, local.to_str().unwrap().to_owned()] {
             for manifest in [
                 format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n{target}\n#EXT-X-ENDLIST\n"),
                 format!("ffconcat version 1.0\nfile '{target}'\n"),
             ] {
+                std::fs::write(&file, &manifest).unwrap();
+                assert!(probe_local_media(&file).await.is_err());
                 let concat = manifest.starts_with("ffconcat");
                 let error = extract_video_metadata_from_bytes(manifest.into_bytes())
                     .await

@@ -250,7 +250,7 @@ async fn message(State(context): State<RpcContext>, headers: HeaderMap, body: By
                     StatusCode::OK,
                 );
             }
-            json!({"tools": context.backend.definitions()})
+            tool_list(context.backend.definitions())
         }
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
@@ -292,6 +292,20 @@ async fn message(State(context): State<RpcContext>, headers: HeaderMap, body: By
     Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
 }
 
+/// An explicit remote-consent parameter always implies network access,
+/// even if a backend supplies a more restrictive default annotation.
+pub(super) fn tool_list(mut tools: Vec<Value>) -> Value {
+    for tool in &mut tools {
+        if tool["inputSchema"]["properties"]
+            .get("allow_remote")
+            .is_some()
+        {
+            tool["annotations"]["openWorldHint"] = json!(true);
+        }
+    }
+    json!({"tools": tools})
+}
+
 fn tool_result(value: Value) -> Value {
     let data = value
         .get("response")
@@ -317,7 +331,7 @@ fn tool_result(value: Value) -> Value {
 
 /// Validate the subset of JSON Schema used by BSR's tool definitions recursively.
 /// Keeping it here means malformed inputs never reach a state-changing handler.
-fn validate_arguments(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+pub(super) fn validate_arguments(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
     let valid_type = match schema["type"].as_str() {
         Some("object") => value.is_object(),
         Some("array") => value.is_array(),

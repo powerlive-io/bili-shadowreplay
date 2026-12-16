@@ -1,9 +1,9 @@
-//! BSR operations exposed to external MCP clients. Shared schemas and data
-//! readers keep this catalog aligned with the in-app assistant; writes use the
-//! same handlers as the application UI after the user enables the MCP server.
+//! The in-process BSR tool catalog and dispatcher. The optional HTTP listener
+//! and Rig are clients of this module; neither needs the other to be running.
 
 use base64::Engine;
 use recorder::platforms::PlatformType;
+use rig_core::completion::ToolDefinition;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -21,6 +21,41 @@ enum Action {
     RemoveAccount,
     AddRecorder,
     RemoveRecorder,
+    GetRecorderStatus,
+    SetRecorderEnabled,
+    SetRecorderAudioOnly,
+    GetRecordingStorageBackends,
+    SetRecorderStorage,
+    GetLibraryStats,
+    GetArchivesByParentId,
+    GenerateWholeClip,
+    GetArchiveSummaryStatuses,
+    GetArchiveSummary,
+    GenerateArchiveSummary,
+    DeleteArchiveSummary,
+    UpdateVideoNote,
+    GetMaterialUsage,
+    GetMaterialDanmu,
+    GetAudioFiles,
+    RenameAudioFile,
+    GetAudioUsage,
+    DeleteAudioFile,
+    GetCoverStickers,
+    ListRecordingScreenshots,
+    GetRecordingScreenshot,
+    SaveRecordingScreenshot,
+    DeleteRecordingScreenshot,
+    UpdateUploadRenderSettings,
+    GetWorkflowSettings,
+    UpdateAutoGenerate,
+    UpdateStreamIpv4Only,
+    UpdateStatusCheckInterval,
+    UpdateDanmuAssOptions,
+    UpdateSubtitleSetting,
+    GetPowerliveHotwords,
+    UpdatePowerliveHotwords,
+    UpdatePowerliveSentenceMaxLength,
+    UpdateNotify,
     DeleteArchive,
     DeleteArchives,
     DeleteBackgroundTask,
@@ -43,18 +78,23 @@ enum Action {
     GetTask,
     CancelTask,
     GenerateMaterials,
-    GetProjects,
     GetProject,
     CreateProject,
     SetProjectClips,
+    GetProjectComposition,
+    EditProjectComposition,
     UpdateProjectInfo,
     UpdateProjectOutputSettings,
     DeleteProject,
+    ExportProject,
     GetVideoTypelist,
     GetUploads,
     GetUpload,
     CreateUploadDraft,
     UpdateUploadDraft,
+    DesignUploadCover,
+    DesignUploadCoverAi,
+    ApplyUploadCover,
     UpdateUploadDanmu,
     DeleteUpload,
 }
@@ -72,6 +112,7 @@ impl Action {
             | "get_videos"
             | "get_all_videos"
             | "get_video"
+            | "get_projects"
             | "get_background_tasks"
             | "get_archive_subtitle"
             | "get_danmu_record"
@@ -80,6 +121,41 @@ impl Action {
             "remove_account" => Self::RemoveAccount,
             "add_recorder" => Self::AddRecorder,
             "remove_recorder" => Self::RemoveRecorder,
+            "get_recorder_status" => Self::GetRecorderStatus,
+            "set_recorder_enabled" => Self::SetRecorderEnabled,
+            "set_recorder_audio_only" => Self::SetRecorderAudioOnly,
+            "get_recording_storage_backends" => Self::GetRecordingStorageBackends,
+            "set_recorder_storage" => Self::SetRecorderStorage,
+            "get_library_stats" => Self::GetLibraryStats,
+            "get_archives_by_parent_id" => Self::GetArchivesByParentId,
+            "generate_whole_clip" => Self::GenerateWholeClip,
+            "get_archive_summary_statuses" => Self::GetArchiveSummaryStatuses,
+            "get_archive_summary" => Self::GetArchiveSummary,
+            "generate_archive_summary" => Self::GenerateArchiveSummary,
+            "delete_archive_summary" => Self::DeleteArchiveSummary,
+            "update_video_note" => Self::UpdateVideoNote,
+            "get_material_usage" => Self::GetMaterialUsage,
+            "get_material_danmu" => Self::GetMaterialDanmu,
+            "get_audio_files" => Self::GetAudioFiles,
+            "rename_audio_file" => Self::RenameAudioFile,
+            "get_audio_usage" => Self::GetAudioUsage,
+            "delete_audio_file" => Self::DeleteAudioFile,
+            "get_cover_stickers" => Self::GetCoverStickers,
+            "list_recording_screenshots" => Self::ListRecordingScreenshots,
+            "get_recording_screenshot" => Self::GetRecordingScreenshot,
+            "save_recording_screenshot" => Self::SaveRecordingScreenshot,
+            "delete_recording_screenshot" => Self::DeleteRecordingScreenshot,
+            "update_upload_render_settings" => Self::UpdateUploadRenderSettings,
+            "get_workflow_settings" => Self::GetWorkflowSettings,
+            "update_auto_generate" => Self::UpdateAutoGenerate,
+            "update_stream_ipv4_only" => Self::UpdateStreamIpv4Only,
+            "update_status_check_interval" => Self::UpdateStatusCheckInterval,
+            "update_danmu_ass_options" => Self::UpdateDanmuAssOptions,
+            "update_subtitle_setting" => Self::UpdateSubtitleSetting,
+            "get_powerlive_hotwords" => Self::GetPowerliveHotwords,
+            "update_powerlive_hotwords" => Self::UpdatePowerliveHotwords,
+            "update_powerlive_sentence_max_length" => Self::UpdatePowerliveSentenceMaxLength,
+            "update_notify" => Self::UpdateNotify,
             "delete_archive" => Self::DeleteArchive,
             "delete_archives" => Self::DeleteArchives,
             "delete_background_task" => Self::DeleteBackgroundTask,
@@ -102,18 +178,23 @@ impl Action {
             "get_task" => Self::GetTask,
             "cancel_task" => Self::CancelTask,
             "generate_materials" => Self::GenerateMaterials,
-            "get_projects" => Self::GetProjects,
             "get_project" => Self::GetProject,
             "create_project" => Self::CreateProject,
             "set_project_clips" => Self::SetProjectClips,
+            "get_project_composition" => Self::GetProjectComposition,
+            "edit_project_composition" => Self::EditProjectComposition,
             "update_project_info" => Self::UpdateProjectInfo,
             "update_project_output_settings" => Self::UpdateProjectOutputSettings,
             "delete_project" => Self::DeleteProject,
+            "export_project" => Self::ExportProject,
             "get_video_typelist" => Self::GetVideoTypelist,
             "get_uploads" => Self::GetUploads,
             "get_upload" => Self::GetUpload,
             "create_upload_draft" => Self::CreateUploadDraft,
             "update_upload_draft" => Self::UpdateUploadDraft,
+            "design_upload_cover" => Self::DesignUploadCover,
+            "design_upload_cover_ai" => Self::DesignUploadCoverAi,
+            "apply_upload_cover" => Self::ApplyUploadCover,
             "update_upload_danmu" => Self::UpdateUploadDanmu,
             "delete_upload" => Self::DeleteUpload,
             _ => return None,
@@ -123,15 +204,31 @@ impl Action {
     fn readonly(self) -> bool {
         match self {
             Self::Read
+            | Self::GetRecorderStatus
+            | Self::GetRecordingStorageBackends
+            | Self::GetLibraryStats
+            | Self::GetArchivesByParentId
+            | Self::GetArchiveSummaryStatuses
+            | Self::GetArchiveSummary
+            | Self::GetMaterialUsage
+            | Self::GetMaterialDanmu
+            | Self::GetAudioFiles
+            | Self::GetAudioUsage
+            | Self::GetCoverStickers
+            | Self::ListRecordingScreenshots
+            | Self::GetRecordingScreenshot
+            | Self::GetWorkflowSettings
+            | Self::GetPowerliveHotwords
             | Self::GetVideoCover
             | Self::GetVideoSubtitle
             | Self::ExtractVideoFrames
             | Self::GetTask
-            | Self::GetProjects
             | Self::GetProject
+            | Self::GetProjectComposition
             | Self::GetVideoTypelist
             | Self::GetUploads
-            | Self::GetUpload => true,
+            | Self::GetUpload
+            | Self::DesignUploadCover => true,
             #[cfg(feature = "gui")]
             Self::GetVideoMetadata | Self::GetArchiveMetadata => true,
             _ => false,
@@ -143,6 +240,12 @@ impl Action {
             self,
             Self::RemoveAccount
                 | Self::RemoveRecorder
+                | Self::SetRecorderEnabled
+                | Self::GenerateArchiveSummary
+                | Self::DeleteArchiveSummary
+                | Self::DeleteAudioFile
+                | Self::DeleteRecordingScreenshot
+                | Self::UpdatePowerliveHotwords
                 | Self::DeleteArchive
                 | Self::DeleteArchives
                 | Self::DeleteBackgroundTask
@@ -150,9 +253,22 @@ impl Action {
                 | Self::GenerateVideoSubtitle
                 | Self::GenerateArchiveSubtitle
                 | Self::SetProjectClips
+                | Self::EditProjectComposition
                 | Self::DeleteProject
+                | Self::ApplyUploadCover
                 | Self::DeleteUpload
         )
+    }
+}
+
+pub(crate) fn readonly(_state: &State) -> bool {
+    #[cfg(feature = "headless")]
+    {
+        _state.readonly
+    }
+    #[cfg(not(feature = "headless"))]
+    {
+        false
     }
 }
 
@@ -164,56 +280,89 @@ fn resolve_action(name: &str, readonly: bool) -> Result<Action, String> {
     Ok(action)
 }
 
-pub(super) fn definitions(readonly: bool) -> Vec<Value> {
-    let shared = agent::bsr_tool_definitions();
-    let clip_range_params = shared
+/// Only reviewed, ordinary queries can run inside the model loop. A new
+/// read-only tool might send a screenshot or a private form to the provider:
+/// read-only server access is not permission to do so without asking.
+pub(crate) fn requires_confirmation(name: &str, readonly: bool) -> Result<bool, String> {
+    let action = resolve_action(name, readonly)?;
+    Ok(!matches!(
+        action,
+        Action::Read | Action::GetTask | Action::GetProject
+    ))
+}
+
+/// MCP validates the advertised JSON schema at the RPC boundary. Rig and
+/// approved IPC calls bypass that transport, so enforce the same contract
+/// both before making a proposal and when replaying it from a saved chat.
+pub(crate) fn check_agent_call(state: &State, name: &str, args: &Value) -> Result<bool, String> {
+    let readonly = readonly(state);
+    let confirm = requires_confirmation(name, readonly)?;
+    let definition = agent_definitions(readonly)
+        .find(|tool| tool.name == name)
+        .ok_or_else(|| format!("Unknown BSR tool: {name}"))?;
+    super::protocol::validate_arguments(&definition.parameters, args, "arguments")?;
+    Ok(confirm)
+}
+
+fn catalog(readonly: bool) -> impl Iterator<Item = (Action, ToolDefinition)> {
+    let base = agent::base_tool_definitions();
+    let clip_range_params = base
         .iter()
         .find(|tool| tool.name == "clip_range")
         .map(|tool| tool.parameters["properties"]["clip_range_params"].clone())
-        .unwrap_or_default();
-    let own = workflow::definitions(clip_range_params);
-    let own_names: Vec<&str> = own.iter().map(|(name, _, _)| *name).collect();
-    shared
-        .into_iter()
-        .filter_map(|tool| {
-            let name = tool.name;
-            // Tools defined for MCP replace the assistant's of the same name.
-            if own_names.contains(&name.as_str()) {
-                return None;
+        .expect("clip_range provides the generate_materials schema");
+    let workflow = workflow::definitions(clip_range_params).into_iter().map(
+        |(name, description, mut parameters)| {
+            include_supported_platforms(&mut parameters);
+            ToolDefinition {
+                name: name.into(),
+                description,
+                parameters,
             }
-            // Confirmation is provided by external clients. The in-app
-            // assistant retains its own, separate confirmation behavior.
-            let mut description = tool.description
-                .replace(" after user confirmation because the result is handled locally", "")
-                .replace(" after user confirmation", "");
-            match name.as_str() {
-                "get_video_cover" => description = "Get a video's cover as an image, with its ID and stored cover filename as metadata.".into(),
-                "clip_range" => description = "Cut one material joining one or more archive ranges, in the background. Returns a task_id; poll get_task, whose metadata.result has video_id once it succeeds. generate_materials cuts one material per range instead.".into(),
-                "generate_video_subtitle" => description = "Recognize and save a video's subtitles, overwriting existing ones, in the background. Returns a task_id; read them with get_video_subtitle once get_task reports success.".into(),
-                "generate_archive_subtitle" => description = "Recognize and save an archive's subtitles, overwriting existing ones, in the background. Returns a task_id; read them with get_archive_subtitle once get_task reports success.".into(),
-                _ => {}
-            }
-            Some((name, description, tool.parameters))
+        },
+    );
+    base.into_iter()
+        .chain(workflow)
+        .filter_map(move |mut tool| {
+            let action = resolve_action(&tool.name, readonly).ok()?;
+            constrain_schema(&tool.name, &mut tool.parameters);
+            Some((action, tool))
         })
-        .chain(
-            own.into_iter()
-                .map(|(name, description, schema)| (name.to_string(), description, schema)),
-        )
-        .filter_map(|(name, description, mut input_schema)| {
-            let action = resolve_action(&name, readonly).ok()?;
-            include_supported_platforms(&mut input_schema);
-            constrain_schema(&name, &mut input_schema);
-            Some(json!({
-                "name": name,
-                "description": description,
-                "inputSchema": input_schema,
+}
+
+pub(crate) fn agent_definitions(readonly: bool) -> impl Iterator<Item = ToolDefinition> {
+    catalog(readonly).map(|(_, tool)| tool)
+}
+
+pub(super) fn definitions(readonly: bool) -> Vec<Value> {
+    catalog(readonly)
+        .map(|(action, tool)| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.parameters,
                 "annotations": {
                     "readOnlyHint": action.readonly(),
                     "destructiveHint": action.destructive(),
                     "idempotentHint": action.readonly(),
-                    "openWorldHint": matches!(action, Action::AddRecorder | Action::RemoveAccount | Action::GenerateArchiveSubtitle | Action::GenerateVideoSubtitle | Action::GetVideoTypelist)
+                    "openWorldHint": matches!(
+                        action,
+                        Action::AddRecorder
+                            | Action::SetRecorderEnabled
+                            | Action::SetRecorderAudioOnly
+                            | Action::SetRecorderStorage
+                            | Action::GenerateWholeClip
+                            | Action::GenerateArchiveSummary
+                            | Action::DeleteArchiveSummary
+                            | Action::UpdateAutoGenerate
+                            | Action::UpdateSubtitleSetting
+                            | Action::RemoveAccount
+                            | Action::GenerateArchiveSubtitle
+                            | Action::GenerateVideoSubtitle
+                            | Action::GetVideoTypelist
+                    )
                 }
-            }))
+            })
         })
         .collect()
 }
@@ -235,10 +384,6 @@ fn include_supported_platforms(schema: &mut Value) {
 fn constrain_schema(name: &str, schema: &mut Value) {
     let properties = &mut schema["properties"];
     match name {
-        "remove_account" => {
-            // Account IDs are opaque strings on several supported platforms.
-            properties["uid"]["type"] = json!("string");
-        }
         "get_archives" | "get_recent_record" | "get_recent_record_all" => {
             properties["offset"]["minimum"] = json!(0);
             properties["limit"]["minimum"] = json!(1);
@@ -262,13 +407,7 @@ fn constrain_schema(name: &str, schema: &mut Value) {
             properties["srt_style"]["maxLength"] = json!(2048);
         }
         "clip_range" => {
-            if let Some(properties) = properties.as_object_mut() {
-                properties.remove("reason");
-            }
             constrain_clip_range_params(&mut properties["clip_range_params"]);
-            if let Some(required) = schema["required"].as_array_mut() {
-                required.retain(|name| name != "reason");
-            }
         }
         "generate_materials" => {
             constrain_clip_range_params(&mut properties["clip_range_params"]);
@@ -551,6 +690,19 @@ fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// `extra` may include a generated RTMP stream key. Only share the visible
+/// recording preferences, never the raw database row, with either client.
+fn recorder_result(recorder: &crate::database::recorder::RecorderRow) -> Value {
+    json!({ "recorder": {
+        "platform": recorder.platform,
+        "room_id": recorder.room_id,
+        "created_at": recorder.created_at,
+        "auto_start": recorder.auto_start,
+        "audio_only": recorder.audio_only,
+        "storage_backend_id": recorder.storage_backend_id,
+    } })
+}
+
 /// Read current file-backed covers and legacy inline covers without duplicating
 /// the image bytes in the text/structured metadata.
 async fn video_cover_result(output_dir: &Path, id: i64, cover: &str) -> Result<Value, String> {
@@ -611,12 +763,8 @@ async fn video_cover_result(output_dir: &Path, id: i64, cover: &str) -> Result<V
     }))
 }
 
-pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
-    #[cfg(feature = "headless")]
-    let readonly = state.readonly;
-    #[cfg(not(feature = "headless"))]
-    let readonly = false;
-    let action = resolve_action(name, readonly)?;
+pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
+    let action = resolve_action(name, readonly(state))?;
     validate_arguments(name, &args)?;
     if action == Action::Read {
         return agent::execute_bsr_read_tool(state, name, args).await;
@@ -647,7 +795,7 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
                 None,
             )
             .await?;
-            Ok(json!({ "recorder": recorder }))
+            Ok(recorder_result(&recorder))
         }
         Action::RemoveRecorder => {
             handlers::recorder::remove_recorder(
@@ -658,6 +806,77 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
             .await?;
             Ok(json!({ "success": true }))
         }
+        Action::GetRecorderStatus => workflow::library::get_recorder_status(state, &args).await,
+        Action::SetRecorderEnabled => workflow::library::set_recorder_enabled(state, &args).await,
+        Action::SetRecorderAudioOnly => {
+            workflow::library::set_recorder_audio_only(state, &args).await
+        }
+        Action::GetRecordingStorageBackends => {
+            workflow::library::get_recording_storage_backends(state).await
+        }
+        Action::SetRecorderStorage => workflow::library::set_recorder_storage(state, &args).await,
+        Action::GetLibraryStats => workflow::library::get_library_stats(state).await,
+        Action::GetArchivesByParentId => {
+            workflow::library::get_archives_by_parent_id(state, &args).await
+        }
+        Action::GenerateWholeClip => workflow::library::generate_whole_clip(state, &args).await,
+        Action::GetArchiveSummaryStatuses => {
+            workflow::library::get_archive_summary_statuses(state, &args).await
+        }
+        Action::GetArchiveSummary => workflow::library::get_archive_summary(state, &args).await,
+        Action::GenerateArchiveSummary => {
+            workflow::library::generate_archive_summary(state, &args).await
+        }
+        Action::DeleteArchiveSummary => {
+            workflow::library::delete_archive_summary(state, &args).await
+        }
+        Action::UpdateVideoNote => workflow::library::update_video_note(state, &args).await,
+        Action::GetMaterialUsage => workflow::library::get_material_usage(state, &args).await,
+        Action::GetMaterialDanmu => workflow::library::get_material_danmu(state, &args).await,
+        Action::GetAudioFiles => workflow::library::get_audio_files(state, &args).await,
+        Action::RenameAudioFile => workflow::library::rename_audio_file(state, &args).await,
+        Action::GetAudioUsage => workflow::library::get_audio_usage(state, &args).await,
+        Action::DeleteAudioFile => workflow::library::delete_audio_file(state, &args).await,
+        Action::GetCoverStickers => workflow::library::get_cover_stickers(state, &args).await,
+        Action::ListRecordingScreenshots => {
+            workflow::library::list_recording_screenshots(state, &args).await
+        }
+        Action::GetRecordingScreenshot => {
+            workflow::library::get_recording_screenshot(state, &args).await
+        }
+        Action::SaveRecordingScreenshot => {
+            workflow::library::save_recording_screenshot(state, &args).await
+        }
+        Action::DeleteRecordingScreenshot => {
+            workflow::library::delete_recording_screenshot(state, &args).await
+        }
+        Action::UpdateUploadRenderSettings => {
+            workflow::library::update_upload_render_settings(state, &args).await
+        }
+        Action::GetWorkflowSettings => workflow::library::get_workflow_settings(state).await,
+        Action::UpdateAutoGenerate => workflow::library::update_auto_generate(state, &args).await,
+        Action::UpdateStreamIpv4Only => {
+            workflow::library::update_stream_ipv4_only(state, &args).await
+        }
+        Action::UpdateStatusCheckInterval => {
+            workflow::library::update_status_check_interval(state, &args).await
+        }
+        Action::UpdateDanmuAssOptions => {
+            workflow::library::update_danmu_ass_options(state, &args).await
+        }
+        Action::UpdateSubtitleSetting => {
+            workflow::library::update_subtitle_setting(state, &args).await
+        }
+        Action::GetPowerliveHotwords => {
+            workflow::library::get_powerlive_hotwords(state, &args).await
+        }
+        Action::UpdatePowerliveHotwords => {
+            workflow::library::update_powerlive_hotwords(state, &args).await
+        }
+        Action::UpdatePowerliveSentenceMaxLength => {
+            workflow::library::update_powerlive_sentence_max_length(state, &args).await
+        }
+        Action::UpdateNotify => workflow::library::update_notify(state, &args).await,
         Action::DeleteArchive => {
             handlers::recorder::delete_archive(
                 command_state,
@@ -812,10 +1031,11 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
             handlers::video::cancel(command_state, id.clone()).await?;
             jobs::task(state, &id).await
         }
-        Action::GetProjects => workflow::get_projects(state, &args).await,
         Action::GetProject => workflow::get_project(state, &args).await,
         Action::CreateProject => workflow::create_project(state, &args).await,
         Action::SetProjectClips => workflow::set_project_clips(state, &args).await,
+        Action::GetProjectComposition => workflow::composition::get(state, &args).await,
+        Action::EditProjectComposition => workflow::composition::edit(state, &args).await,
         Action::UpdateProjectInfo => workflow::update_project_info(state, &args).await,
         Action::UpdateProjectOutputSettings => {
             workflow::update_project_output_settings(state, &args).await
@@ -830,6 +1050,19 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
             handlers::project::delete_project(command_state, id).await?;
             Ok(json!({ "success": true }))
         }
+        Action::ExportProject => {
+            let id: i64 = argument(&args, "id")?;
+            if args.as_object().is_none_or(|fields| fields.len() != 1) {
+                return Err("export_project accepts only the saved project id".into());
+            }
+            let started = handlers::project::export_saved_project(state, id).await?;
+            Ok(json!({
+                "task_id": started.task.id,
+                "status": started.task.status,
+                "path": started.path,
+                "download": started.download
+            }))
+        }
         Action::GetVideoTypelist => {
             let typelist = handlers::video::get_video_typelist(command_state).await?;
             Ok(json!({ "typelist": typelist }))
@@ -838,6 +1071,9 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
         Action::GetUpload => workflow::get_upload(state, &args).await,
         Action::CreateUploadDraft => workflow::create_upload_draft(state, &args).await,
         Action::UpdateUploadDraft => workflow::update_upload_draft(state, &args).await,
+        Action::DesignUploadCover => workflow::covers::design(state, &args).await,
+        Action::DesignUploadCoverAi => workflow::covers::design_ai(state, &args).await,
+        Action::ApplyUploadCover => workflow::covers::apply(state, &args).await,
         Action::UpdateUploadDanmu => workflow::update_upload_danmu(state, &args).await,
         Action::DeleteUpload => {
             let id = argument(&args, "id")?;
@@ -925,6 +1161,9 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
         }
     }
 }
+
+#[cfg(all(test, feature = "headless"))]
+mod export_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1039,6 +1278,23 @@ mod tests {
     }
 
     #[test]
+    fn adding_a_recorder_does_not_return_its_private_configuration() {
+        let row = crate::database::recorder::RecorderRow {
+            platform: "rtmp".into(),
+            room_id: "studio".into(),
+            created_at: String::new(),
+            auto_start: true,
+            audio_only: false,
+            extra: "private ingest configuration".into(),
+            storage_backend_id: None,
+        };
+        let result = recorder_result(&row);
+        assert_eq!(result["recorder"]["room_id"], "studio");
+        assert!(result["recorder"].get("extra").is_none());
+        assert!(!result.to_string().contains(&row.extra));
+    }
+
+    #[test]
     fn catalog_contains_only_unique_executable_tools() {
         let tools = definitions(false);
         let mut names = HashSet::new();
@@ -1140,21 +1396,31 @@ mod tests {
                 ["enum"],
             expected
         );
-        // Extending the MCP catalog must not widen the existing assistant's
-        // tool schemas or alter its confirmation behavior.
-        let assistant = agent::bsr_tool_definitions();
-        let recorder = assistant
-            .iter()
-            .find(|tool| tool.name == "add_recorder")
-            .unwrap();
-        assert_eq!(
-            recorder.parameters["properties"]["platform"]["enum"],
-            json!(["bilibili", "douyin", "douyu"])
-        );
     }
 
     #[test]
-    fn mcp_clip_schema_omits_unused_reason_and_preserves_assistant_schema() {
+    fn both_clients_share_the_catalog_and_all_writes_require_confirmation() {
+        for readonly in [false, true] {
+            let mcp = definitions(readonly);
+            let assistant: Vec<_> = agent_definitions(readonly).collect();
+            assert_eq!(mcp.len(), assistant.len());
+            for (external, tool) in mcp.iter().zip(assistant) {
+                assert_eq!(external["name"], tool.name);
+                assert_eq!(external["description"], tool.description);
+                assert_eq!(external["inputSchema"], tool.parameters);
+                let confirmed = requires_confirmation(&tool.name, readonly).unwrap();
+                if external["annotations"]["readOnlyHint"] == false {
+                    assert!(confirmed && !readonly, "{}", tool.name);
+                }
+            }
+            assert!(requires_confirmation("extract_video_frames", readonly).unwrap());
+            assert!(requires_confirmation("get_upload", readonly).unwrap());
+            assert!(!requires_confirmation("get_projects", readonly).unwrap());
+        }
+    }
+
+    #[test]
+    fn clip_schema_omits_unused_reason() {
         let tools = definitions(false);
         let clip = tools
             .iter()
@@ -1164,16 +1430,6 @@ mod tests {
         assert_eq!(
             clip["inputSchema"]["required"],
             json!(["clip_range_params"])
-        );
-        let assistant = agent::bsr_tool_definitions();
-        let clip = assistant
-            .iter()
-            .find(|tool| tool.name == "clip_range")
-            .unwrap();
-        assert!(clip.parameters["properties"].get("reason").is_some());
-        assert_eq!(
-            clip.parameters["required"],
-            json!(["reason", "clip_range_params"])
         );
     }
 
@@ -1328,9 +1584,12 @@ mod tests {
             "get_project",
             "create_project",
             "set_project_clips",
+            "get_project_composition",
+            "edit_project_composition",
             "update_project_info",
             "update_project_output_settings",
             "delete_project",
+            "export_project",
             "get_video_typelist",
             "get_uploads",
             "get_upload",
@@ -1352,6 +1611,7 @@ mod tests {
             "get_task",
             "get_projects",
             "get_project",
+            "get_project_composition",
             "get_uploads",
             "get_upload",
             "get_video_typelist",
@@ -1362,14 +1622,21 @@ mod tests {
             "generate_materials",
             "create_project",
             "set_project_clips",
+            "edit_project_composition",
             "create_upload_draft",
             "delete_upload",
             "cancel_task",
+            "export_project",
         ] {
             assert!(!readonly.contains(name), "read-only mode offers {name}");
             assert!(resolve_action(name, true).is_err());
         }
-        for name in ["set_project_clips", "delete_project", "delete_upload"] {
+        for name in [
+            "set_project_clips",
+            "edit_project_composition",
+            "delete_project",
+            "delete_upload",
+        ] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
             assert_eq!(tool["annotations"]["destructiveHint"], true);
         }
