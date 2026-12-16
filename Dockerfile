@@ -82,6 +82,7 @@ RUN cargo chef cook \
 
 COPY public/stickers /app/public/stickers
 COPY src-tauri .
+COPY src/lib/components/cover/stickers.json /app/src/lib/components/cover/stickers.json
 
 # Sentry DSN baked into the binary at build time (option_env! in main.rs).
 # Empty by default so Sentry stays disabled unless a DSN is provided.
