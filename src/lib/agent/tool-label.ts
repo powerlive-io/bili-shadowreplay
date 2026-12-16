@@ -25,7 +25,12 @@ const labels: Record<string, string> = {
   update_powerlive_sentence_max_length: "设置 PowerLive 字幕行长",
   get_video_cover: "读取素材封面", delete_video: "删除素材", get_video_typelist: "读取投稿分区",
   get_video_subtitle: "读取素材字幕", generate_video_subtitle: "生成素材字幕", encode_video_subtitle: "压制素材字幕",
-  post_video_to_bilibili: "投稿到 B 站", open_clip: "打开素材预览", list_folder: "查看文件夹",
+  get_task: "查看任务进度", cancel_task: "取消任务", generate_materials: "按选区生成素材",
+  get_project: "读取切片时间轴", create_project: "新建切片", set_project_clips: "替换切片主轨",
+  update_project_info: "修改切片信息", update_project_output_settings: "修改切片导出设置",
+  delete_project: "删除切片及导出文件", get_uploads: "查看投稿列表", get_upload: "查看投稿信息",
+  create_upload_draft: "新建投稿草稿", update_upload_draft: "修改投稿草稿",
+  update_upload_danmu: "修改投稿弹幕设置", delete_upload: "删除投稿记录及关联文件",
   extract_video_frames: "提取画面", get_video_metadata: "读取素材信息", merge_videos: "合并素材",
   extract_video_audio: "提取音频", get_archive_metadata: "读取录播信息",
 };
