@@ -23,6 +23,17 @@ async fn named_tools_share_trace_state_and_do_not_bypass_confirmation() {
         serde_json::from_str::<Value>(&read).unwrap(),
         json!({"accounts":[]})
     );
+    // Invalid nested options cannot become actionable proposals or be
+    // smuggled into a replay of a previously approved operation.
+    let invalid = json!({"id":1,"clips":[{"material_id":2,"path":"other.mp4"}]});
+    assert!(tools["set_project_clips"]
+        .call(invalid.to_string())
+        .await
+        .is_err());
+    let error = confirm_agent_tool(backend.state.clone(), "set_project_clips".into(), invalid)
+        .await
+        .unwrap_err();
+    assert!(error.contains("unknown argument path"), "{error}");
     let proposal = tools["delete_video"]
         .call(r#"{"id":123}"#.into())
         .await

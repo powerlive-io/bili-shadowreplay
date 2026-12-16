@@ -173,22 +173,28 @@ fn resolve_action(name: &str, readonly: bool) -> Result<Action, String> {
     Ok(action)
 }
 
-/// Only ordinary queries can run inside the model loop. Even in read-only
-/// mode, sending media or private upload forms to a provider needs consent.
+/// Only reviewed, ordinary queries can run inside the model loop. A new
+/// read-only tool might send a screenshot or a private form to the provider:
+/// read-only server access is not permission to do so without asking.
 pub(crate) fn requires_confirmation(name: &str, readonly: bool) -> Result<bool, String> {
     let action = resolve_action(name, readonly)?;
-    Ok(!action.readonly()
-        || match action {
-            Action::GetVideoCover
-            | Action::GetVideoSubtitle
-            | Action::ExtractVideoFrames
-            | Action::GetVideoTypelist
-            | Action::GetUpload
-            | Action::GetUploads => true,
-            #[cfg(feature = "gui")]
-            Action::GetVideoMetadata | Action::GetArchiveMetadata => true,
-            _ => false,
-        })
+    Ok(!matches!(
+        action,
+        Action::Read | Action::GetTask | Action::GetProject
+    ))
+}
+
+/// MCP validates the advertised JSON schema at the RPC boundary. Rig and
+/// approved IPC calls bypass that transport, so enforce the same contract
+/// both before making a proposal and when replaying it from a saved chat.
+pub(crate) fn check_agent_call(state: &State, name: &str, args: &Value) -> Result<bool, String> {
+    let readonly = readonly(state);
+    let confirm = requires_confirmation(name, readonly)?;
+    let definition = agent_definitions(readonly)
+        .find(|tool| tool.name == name)
+        .ok_or_else(|| format!("Unknown BSR tool: {name}"))?;
+    super::protocol::validate_arguments(&definition.parameters, args, "arguments")?;
+    Ok(confirm)
 }
 
 fn catalog(readonly: bool) -> impl Iterator<Item = (Action, ToolDefinition)> {
@@ -562,6 +568,19 @@ fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// `extra` may include a generated RTMP stream key. Only share the visible
+/// recording preferences, never the raw database row, with either client.
+fn recorder_result(recorder: &crate::database::recorder::RecorderRow) -> Value {
+    json!({ "recorder": {
+        "platform": recorder.platform,
+        "room_id": recorder.room_id,
+        "created_at": recorder.created_at,
+        "auto_start": recorder.auto_start,
+        "audio_only": recorder.audio_only,
+        "storage_backend_id": recorder.storage_backend_id,
+    } })
+}
+
 /// Read current file-backed covers and legacy inline covers without duplicating
 /// the image bytes in the text/structured metadata.
 async fn video_cover_result(output_dir: &Path, id: i64, cover: &str) -> Result<Value, String> {
@@ -654,7 +673,7 @@ pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value
                 None,
             )
             .await?;
-            Ok(json!({ "recorder": recorder }))
+            Ok(recorder_result(&recorder))
         }
         Action::RemoveRecorder => {
             handlers::recorder::remove_recorder(
@@ -1042,6 +1061,23 @@ mod tests {
                 .unwrap_err()
                 .contains("must be a relative path"));
         }
+    }
+
+    #[test]
+    fn adding_a_recorder_does_not_return_its_private_configuration() {
+        let row = crate::database::recorder::RecorderRow {
+            platform: "rtmp".into(),
+            room_id: "studio".into(),
+            created_at: String::new(),
+            auto_start: true,
+            audio_only: false,
+            extra: "private ingest configuration".into(),
+            storage_backend_id: None,
+        };
+        let result = recorder_result(&row);
+        assert_eq!(result["recorder"]["room_id"], "studio");
+        assert!(result["recorder"].get("extra").is_none());
+        assert!(!result.to_string().contains(&row.extra));
     }
 
     #[test]

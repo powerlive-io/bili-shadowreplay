@@ -86,7 +86,7 @@ interface AgentRequest {
 
 Rust Agent 将每项能力注册为独立的具名工具。模型直接调用 `get_danmu_record` 等工具，只传该工具自己的参数，不传 `bsr` 或 `{ action, args }`。助手和 [MCP 工具列表](../../usage/features/mcp.md#可用操作) 来自 `src-tauri/src/mcp/tools.rs` 的同一个目录，使用相同的参数、平台限制、只读过滤、任务状态和结果。助手在进程内调用，不需要开启 MCP Server。
 
-新增工具时，为操作定义参数和说明，在 `Action` 中登记名称、风险和执行分支，补充 `src/lib/agent/tool-label.ts` 的中文名称。写操作默认需要确认，涉及本地媒体或投稿资料的读取也需要确认。不要把操作名直接作为 IPC 命令或 HTTP 路由。旧对话里已移除的文件夹浏览、打开窗口、直接投稿和任意 FFmpeg 命令均不能通过确认入口执行；预览由用户在结果卡片上点击，投稿通过草稿审核。
+新增工具时，为操作定义参数和说明，在 `Action` 中登记名称、风险和执行分支，补充 `src/lib/agent/tool-label.ts` 的中文名称。只有已审核的普通查询会在模型循环内执行；新增的独立操作默认需要确认，即使只读也不会自动把截图等信息发给模型。提出请求和确认执行时均按 MCP 的参数规则校验。不要把操作名直接作为 IPC 命令或 HTTP 路由。旧对话里已移除的文件夹浏览、打开窗口、直接投稿和任意 FFmpeg 命令均不能通过确认入口执行；预览由用户在结果卡片上点击，投稿通过草稿审核。
 
 工具在 Rust 进程内直接访问 `Database` 和 `RecorderManager`。`get_accounts` 返回前会屏蔽 Cookie，避免凭据进入模型上下文。
 

@@ -888,8 +888,7 @@ impl BsrTool {
         let args = args.normalize()?;
         let id = Self::tool_call_id();
         let needs_confirmation =
-            tools::requires_confirmation(&args.action, tools::readonly(&self.state))
-                .map_err(BsrToolError)?;
+            tools::check_agent_call(&self.state, &args.action, &args.args).map_err(BsrToolError)?;
         let mut call = ExecutedToolCall {
             id: id.clone(),
             name: args.action.clone(),
@@ -1230,7 +1229,7 @@ pub async fn confirm_agent_tool(
     name: String,
     args: Value,
 ) -> Result<Value, String> {
-    if !tools::requires_confirmation(&name, tools::readonly(&state))? {
+    if !tools::check_agent_call(&state, &name, &args)? {
         return Err(format!("Not a confirmable BSR tool: {name}"));
     }
     tools::call(&state, &name, args).await

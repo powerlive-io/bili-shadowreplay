@@ -9,6 +9,9 @@
   } = $props();
 
   const fieldNames = new Map(Object.entries({
+    enabled: "启用", force: "清除已有结果并重新生成", name: "名称",
+    parent_id: "场次编号", selected_live_ids: "录播分段", storage_backend_id: "录制存储",
+    use_default: "使用默认存储", auto_subtitle: "自动生成字幕", encode_danmu: "压制弹幕",
     id: "编号", video_id: "素材编号", video_ids: "素材编号", platform: "平台",
     room_id: "房间", live_id: "录播编号", live_ids: "录播编号", uid: "账户",
     path: "文件夹", title: "标题", output_title: "输出标题", tid: "投稿分区",
@@ -28,7 +31,7 @@
   let fields = $derived.by(() => {
     const params = call.args.clip_range_params;
     const source = (call.name === "clip_range" || call.name === "generate_materials") && params && typeof params === "object"
-      ? { ...call.args, ...params } : call.args;
+      ? { ...params, merge: call.args.merge, create_project: call.args.create_project } : call.args;
     return Object.entries(source).flatMap(([key, value]) => {
       const name = fieldNames.get(key);
       if (!name || value == null || (materialTarget && key === "id")) return [];
