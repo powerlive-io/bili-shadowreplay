@@ -17,7 +17,7 @@ use crate::errors::RecorderError;
 use crate::platforms::common::{DanmuConfig, DanmuSpawn, PlatformApi, RoomPoll, StreamPull};
 use crate::platforms::huya::extractor::{PullUrl, StreamInfo};
 use crate::platforms::PlatformType;
-use crate::traits::RecorderTrait;
+use crate::traits::{RecorderBasicTrait, RecorderTrait};
 use crate::Recorder;
 
 pub type HuyaRecorder = Recorder<HuyaExtra>;
@@ -97,7 +97,7 @@ impl PlatformApi for HuyaRecorder {
         // Probe and record with the same HTTP identity, so a validated URL
         // cannot start failing only because ffmpeg presents differently.
         let (user_agent, http_headers) = api::pull_http_identity();
-        let pull_url = api::pick_pull_url(&self.client, &stream, &user_agent)
+        let pull_url = api::pick_pull_url(self.stream_client(), &stream, &user_agent)
             .await
             .map_err(|error| RecorderError::ApiError {
                 error: error.to_string(),

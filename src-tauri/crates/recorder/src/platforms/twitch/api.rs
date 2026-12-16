@@ -172,11 +172,27 @@ async fn get_room_info_at(
 }
 
 pub async fn get_stream_url(client: &Client, channel: &str) -> Result<StreamInfo, RecorderError> {
-    get_stream_url_at(client, channel, TWITCH_GQL_ENDPOINT, TWITCH_USHER_ENDPOINT).await
+    get_stream_url_with_clients(client, client, channel).await
+}
+
+pub(super) async fn get_stream_url_with_clients(
+    client: &Client,
+    stream_client: &Client,
+    channel: &str,
+) -> Result<StreamInfo, RecorderError> {
+    get_stream_url_at(
+        client,
+        stream_client,
+        channel,
+        TWITCH_GQL_ENDPOINT,
+        TWITCH_USHER_ENDPOINT,
+    )
+    .await
 }
 
 async fn get_stream_url_at(
     client: &Client,
+    stream_client: &Client,
     channel: &str,
     graphql_endpoint: &str,
     usher_endpoint: &str,
@@ -234,7 +250,7 @@ async fn get_stream_url_at(
 
     let master_url = url.to_string();
     Ok(StreamInfo {
-        hls_url: select_best_variant(client, &master_url).await?,
+        hls_url: select_best_variant(stream_client, &master_url).await?,
         expires,
     })
 }
@@ -449,6 +465,7 @@ mod tests {
 
         let stream = get_stream_url_at(
             &Client::new(),
+            &Client::new(),
             "ninja",
             &format!("{}/gql", server.uri()),
             &format!("{}/hls", server.uri()),
@@ -473,6 +490,7 @@ mod tests {
             .await;
 
         let result = get_stream_url_at(
+            &Client::new(),
             &Client::new(),
             "ninja",
             &format!("{}/gql", server.uri()),

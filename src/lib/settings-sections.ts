@@ -5,6 +5,7 @@ import {
   DiscAlbum,
   FileText,
   HardDrive,
+  Network,
   Plug,
   SquareBottomDashedScissors,
   UserRound,
@@ -42,6 +43,13 @@ export const settingsSections = {
     icon: FileText,
     availability: "web",
     options: [{ id: "api-endpoint", title: "API 服务器地址", keywords: ["api", "server", "endpoint"] }],
+  },
+  network: {
+    title: "网络设置",
+    icon: Network,
+    options: [
+      { id: "stream-ipv4-only", title: "直播流下载仅使用 IPv4", keywords: ["network", "IPv6", "CDN", "分片", "超时"] },
+    ],
   },
   mcp: {
     title: "MCP Server",

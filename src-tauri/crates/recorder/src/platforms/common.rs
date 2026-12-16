@@ -448,6 +448,10 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
         live_id: &str,
         trace: &RecordingTrace,
     ) -> Result<(), RecorderError> {
+        log::info!(
+            "{trace} Stream download IPv4 only: {}",
+            self.ipv4_stream_client().is_some()
+        );
         // Fail before any setup when there is no stream to record.
         let pull = trace.stage("stream_open", self.open_pull(live_id)).await?;
 
@@ -517,7 +521,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                         HlsRecorder::new_traced(
                             self.room_id(),
                             stream,
-                            self.client().clone(),
+                            self.stream_client().clone(),
                             cookies,
                             self.event_channel().clone(),
                             storage,
@@ -549,6 +553,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                     live_id.to_string(),
                 )
                 .with_trace(trace.clone())
+                .with_ipv4_only(self.ipv4_stream_client().is_some())
                 .with_mode(mode);
                 if let Some(timeout) = read_timeout {
                     flv_recorder = flv_recorder.with_read_timeout(timeout);
@@ -660,7 +665,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
             self.spawn_danmu_task().await;
         }
 
-        let recorder = self.clone();
+        let mut recorder = self.clone();
         *self.record_task().lock().await = Some(tokio::spawn(async move {
             let platform = recorder.platform().as_str();
             let room_id = recorder.room_id();
@@ -669,13 +674,24 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
             let mut backoff = ReconnectBackoff::default();
             while !recorder.quit().load(Ordering::Relaxed) {
                 let availability = recorder.check_live().await;
+                // Snapshot once before discovery, so CDN probes, playlists and
+                // media use the same address family even if settings change.
+                let network_ready = availability == RoomAvailability::Live
+                    && recorder
+                        .prepare_stream_client()
+                        .inspect_err(|error| {
+                            log::error!(
+                                "[{platform}][{room_id}] Stream client setup failed: {error}"
+                            );
+                        })
+                        .is_ok();
                 // The in-flight status check covers earlier enables. Subscribe
                 // before reading the flag so an enable cannot race the wait.
                 let mut on_enable = recorder.poll_on_enable().notified();
                 let recovering =
                     availability != RoomAvailability::Idle && recorder.should_record().await;
                 let (has_media, immediate) = if recovering
-                    && availability == RoomAvailability::Live
+                    && network_ready
                     && recorder.poll_stream().await
                     && recorder.should_record().await
                 {

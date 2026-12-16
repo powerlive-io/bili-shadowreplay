@@ -21,6 +21,16 @@ pub trait RecorderBasicTrait {
     fn room_id(&self) -> String;
     fn account(&self) -> &Account;
     fn client(&self) -> &reqwest::Client;
+    fn set_stream_ipv4_preference(&mut self, _preference: Arc<atomic::AtomicBool>) {}
+    fn prepare_stream_client(&mut self) -> Result<(), reqwest::Error> {
+        Ok(())
+    }
+    fn ipv4_stream_client(&self) -> Option<&reqwest::Client> {
+        None
+    }
+    fn stream_client(&self) -> &reqwest::Client {
+        self.ipv4_stream_client().unwrap_or_else(|| self.client())
+    }
     fn event_channel(&self) -> &crate::events::RecorderEventSender;
     fn set_preview_sink(&self, sink: crate::events::PreviewEventSink);
     fn emit_preview_event(&self, event: RecorderEvent);

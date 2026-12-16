@@ -802,6 +802,15 @@ pub async fn get_stream_url(
     account: &Account,
     room_id: &str,
 ) -> Result<StreamInfo, RecorderError> {
+    get_stream_url_with_clients(client, client, account, room_id).await
+}
+
+pub(super) async fn get_stream_url_with_clients(
+    client: &Client,
+    stream_client: &Client,
+    account: &Account,
+    room_id: &str,
+) -> Result<StreamInfo, RecorderError> {
     let mut headers = generate_user_agent_header();
     headers.insert(
         "Referer",
@@ -859,7 +868,8 @@ pub async fn get_stream_url(
 
         if let Some(live_room_info) = extract_live_room_user_info(&sigi_value) {
             let candidates = extract_stream_candidates(&live_room_info);
-            if let Some(stream_info) = select_accessible_stream(client, &headers, &candidates).await
+            if let Some(stream_info) =
+                select_accessible_stream(stream_client, &headers, &candidates).await
             {
                 return Ok(stream_info);
             }
@@ -886,7 +896,7 @@ pub async fn get_stream_url(
                 rtmp_url: stream_url.rtmp_pull_url,
             };
             if let Some(hls_url) = info.hls_url.as_deref() {
-                if !check_hls_stream_accessible(client, &headers, hls_url).await {
+                if !check_hls_stream_accessible(stream_client, &headers, hls_url).await {
                     info.hls_url = None;
                 }
             }

@@ -200,8 +200,11 @@ where
     room_id: String,
     /// The account for the recorder
     account: Account,
-    /// The client for the recorder
+    /// Platform APIs and assets always use the default network policy.
     client: reqwest::Client,
+    stream_ipv4_preference: Arc<atomic::AtomicBool>,
+    /// Pinned on the recording loop's clone for the entire pull, including probes.
+    ipv4_stream_client: Option<reqwest::Client>,
     /// The event channel for the recorder
     event_channel: crate::events::RecorderEventSender,
     preview_sink: Arc<std::sync::RwLock<Option<events::PreviewEventSink>>>,
@@ -267,6 +270,8 @@ impl<T: Send + Sync> Recorder<T> {
             room_id: room_id.to_string(),
             account: account.clone(),
             client: reqwest::Client::new(),
+            stream_ipv4_preference: Default::default(),
+            ipv4_stream_client: None,
             event_channel: event_channel.into(),
             preview_sink: Arc::new(std::sync::RwLock::new(None)),
             storage: storage.into(),
@@ -311,6 +316,28 @@ impl<T: Send + Sync> traits::RecorderBasicTrait for Recorder<T> {
 
     fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    fn set_stream_ipv4_preference(&mut self, preference: Arc<atomic::AtomicBool>) {
+        self.stream_ipv4_preference = preference;
+    }
+
+    fn prepare_stream_client(&mut self) -> Result<(), reqwest::Error> {
+        if !self.stream_ipv4_preference.load(atomic::Ordering::Relaxed) {
+            self.ipv4_stream_client = None;
+        } else if self.ipv4_stream_client.is_none() {
+            // Bind the address family, not a specific interface or CDN address.
+            self.ipv4_stream_client = Some(
+                reqwest::Client::builder()
+                    .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+                    .build()?,
+            );
+        }
+        Ok(())
+    }
+
+    fn ipv4_stream_client(&self) -> Option<&reqwest::Client> {
+        self.ipv4_stream_client.as_ref()
     }
 
     fn event_channel(&self) -> &crate::events::RecorderEventSender {

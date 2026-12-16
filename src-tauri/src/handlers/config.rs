@@ -1070,6 +1070,13 @@ pub async fn update_auto_generate(
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
+pub async fn update_stream_ipv4_only(state: state_type!(), enabled: bool) -> Result<(), String> {
+    state.config.write().await.set_stream_ipv4_only(enabled)?;
+    log::info!("IPv4-only stream downloads: {enabled}");
+    Ok(())
+}
+
+#[cfg_attr(feature = "gui", tauri::command)]
 pub async fn update_status_check_interval(
     state: state_type!(),
     interval: u64,
