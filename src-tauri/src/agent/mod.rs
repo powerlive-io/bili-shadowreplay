@@ -35,8 +35,8 @@ use tauri::State as TauriState;
 
 use crate::{
     config::{LlmConfig, LlmConnection, LlmProvider},
-    database::{account::AccountRow, Database},
-    recorder_manager::RecorderManager,
+    database::account::AccountRow,
+    mcp::tools,
     state::State,
     state_type,
 };
@@ -52,7 +52,9 @@ BSR 用 Recorder 表示监控的直播间，Archive 表示录播，Video 表示�
 
 使用请求中提供的具名工具读取和管理 BSR 数据。剪辑高光时，先读取 Archive、字幕和弹幕，再交叉验证字幕、弹幕密度和关键词；不要臆造时间点。所有时长尽量使用中文可读形式。
 
-只读工具会立即执行。删除、上传、修改配置、生成文件或启动外部操作等工具会返回 confirmation_required=true，此时你必须立即向用户清楚说明待执行的工具及参数，然后停止，不得重复调用该工具、继续调用其他工具或声称操作已完成。前端会让用户手动确认或拒绝；收到对应 tool result 后，再根据实际结果继续回复。每次只申请一个需要确认的操作。
+可用工具以本次请求为准。生成素材后可编排切片，再创建投稿草稿，由用户在投稿页审核并发布。不能直接发布，也不能访问任意本地路径。后台操作返回 task_id 时，用 get_task 查询状态，只有 success 才算完成，结果见 metadata.result。
+
+修改数据、生成文件、读取本地媒体和投稿详情等工具会返回 confirmation_required=true，此时你必须立即向用户清楚说明待执行的工具及参数，然后停止，不得重复调用该工具、继续调用其他工具或声称操作已完成。前端会让用户手动确认或拒绝；收到对应 tool result 后，再根据实际结果继续回复。每次只申请一个需要确认的操作。
 
 斗鱼录制和弹幕使用游客身份，BSR 不提供斗鱼账号登录入口；用户问怎么登录斗鱼账号时，应说明这一点，不要编造扫码或内置浏览器登录步骤。
 "#;
@@ -211,8 +213,7 @@ pub struct ExecutedToolCall {
 
 #[derive(Clone)]
 struct BsrTool {
-    db: Arc<Database>,
-    recorder_manager: Arc<RecorderManager>,
+    state: State,
     calls: Arc<Mutex<Vec<ExecutedToolCall>>>,
     frames: Option<FrameSender>,
 }
@@ -308,34 +309,6 @@ impl BsrTool {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn requires_confirmation(action: &str) -> bool {
-        matches!(
-            action,
-            "remove_account"
-                | "add_recorder"
-                | "remove_recorder"
-                | "delete_archive"
-                | "delete_archives"
-                | "delete_background_task"
-                | "get_video_cover"
-                | "delete_video"
-                | "get_video_typelist"
-                | "get_video_subtitle"
-                | "generate_video_subtitle"
-                | "encode_video_subtitle"
-                | "post_video_to_bilibili"
-                | "clip_range"
-                | "open_clip"
-                | "list_folder"
-                | "generate_archive_subtitle"
-                | "extract_video_frames"
-                | "get_video_metadata"
-                | "merge_videos"
-                | "extract_video_audio"
-                | "get_archive_metadata"
-        )
-    }
-
     fn action_schema(
         action: &str,
         description: &str,
@@ -390,12 +363,13 @@ impl BsrTool {
 
     /// The archive named by `args`, with danmaku times in milliseconds from
     /// the start of the recording like the ranges `clip_range` takes.
-    async fn archive_danmus(&self, args: &Value) -> Result<Vec<DanmuEntry>, BsrToolError> {
+    async fn archive_danmus(state: &State, args: &Value) -> Result<Vec<DanmuEntry>, BsrToolError> {
         use recorder::platforms::PlatformType;
         use std::str::FromStr;
         let platform = PlatformType::from_str(&Self::string_arg(args, "platform")?)
             .map_err(|e| BsrToolError(e.to_string()))?;
-        self.recorder_manager
+        state
+            .recorder_manager
             .archive_danmus(
                 platform,
                 &Self::string_arg(args, "room_id")?,
@@ -405,11 +379,10 @@ impl BsrTool {
             .map_err(|e| BsrToolError(e.to_string()))
     }
 
-    async fn execute(&self, input: BsrToolArgs) -> Result<Value, BsrToolError> {
-        let args = &input.args;
-        match input.action.as_str() {
+    async fn query(state: &State, action: &str, args: &Value) -> Result<Value, BsrToolError> {
+        match action {
             "get_accounts" => {
-                let accounts = self
+                let accounts = state
                     .db
                     .get_accounts()
                     .await
@@ -417,7 +390,7 @@ impl BsrTool {
                 Ok(Self::account_result(accounts))
             }
             "get_recorder_list" => Ok(serde_json::to_value(
-                self.recorder_manager.get_recorder_list().await,
+                state.recorder_manager.get_recorder_list().await,
             )
             .unwrap_or(Value::Null)),
             "get_recorder_info" => {
@@ -426,7 +399,7 @@ impl BsrTool {
                 let platform = PlatformType::from_str(&Self::string_arg(args, "platform")?)
                     .map_err(|e| BsrToolError(e.to_string()))?;
                 let room_id = Self::string_arg(args, "room_id")?;
-                let info = self
+                let info = state
                     .recorder_manager
                     .get_recorder_info(platform, &room_id)
                     .await
@@ -434,7 +407,7 @@ impl BsrTool {
                 Ok(serde_json::to_value(info).unwrap_or(Value::Null))
             }
             "get_archives" => {
-                let rows = self
+                let rows = state
                     .db
                     .get_room_records(
                         &Self::string_arg(args, "platform")?,
@@ -447,7 +420,7 @@ impl BsrTool {
                 Ok(json!({ "archives": rows }))
             }
             "get_archive" => {
-                let row = self
+                let row = state
                     .db
                     .get_record(
                         &Self::string_arg(args, "platform")?,
@@ -459,7 +432,7 @@ impl BsrTool {
                 Ok(serde_json::to_value(row).unwrap_or(Value::Null))
             }
             "get_recent_record" => {
-                let rows = self
+                let rows = state
                     .db
                     .get_room_records(
                         &Self::string_arg(args, "platform")?,
@@ -472,7 +445,7 @@ impl BsrTool {
                 Ok(json!({ "records": rows }))
             }
             "get_recent_record_all" => {
-                let rows = self
+                let rows = state
                     .db
                     .get_recent_records(
                         Self::i64_arg(args, "offset")?,
@@ -483,13 +456,13 @@ impl BsrTool {
                 Ok(json!({ "records": rows }))
             }
             "get_videos" => Ok(
-                json!({ "videos": self.db.get_videos(&Self::string_arg(args, "platform")?, &Self::string_arg(args, "room_id")?).await.map_err(|e| BsrToolError(e.to_string()))? }),
+                json!({ "videos": state.db.get_videos(&Self::string_arg(args, "platform")?, &Self::string_arg(args, "room_id")?).await.map_err(|e| BsrToolError(e.to_string()))? }),
             ),
             "get_all_videos" => Ok(
-                json!({ "videos": self.db.get_all_videos().await.map_err(|e| BsrToolError(e.to_string()))? }),
+                json!({ "videos": state.db.get_all_videos().await.map_err(|e| BsrToolError(e.to_string()))? }),
             ),
             "get_video" => Ok(
-                json!({ "video": self.db.get_video(Self::i64_arg(args, "id")?).await.map_err(|e| BsrToolError(e.to_string()))? }),
+                json!({ "video": state.db.get_video(Self::i64_arg(args, "id")?).await.map_err(|e| BsrToolError(e.to_string()))? }),
             ),
             "get_projects" => {
                 use recorder::platforms::PlatformType;
@@ -518,22 +491,22 @@ impl BsrTool {
                         ));
                     }
                 };
-                let rows = self
+                let rows = state
                     .db
                     .project_index(room, offset, limit)
                     .await
                     .map_err(|e| BsrToolError(e.to_string()))?;
                 Ok(json!({ "projects": rows }))
             }
-            "get_background_tasks" | "get_tasks" => Ok(
-                json!({ "tasks": self.db.get_tasks().await.map_err(|e| BsrToolError(e.to_string()))? }),
+            "get_background_tasks" => Ok(
+                json!({ "tasks": state.db.get_tasks().await.map_err(|e| BsrToolError(e.to_string()))? }),
             ),
             "get_archive_subtitle" => {
                 use recorder::platforms::PlatformType;
                 use std::str::FromStr;
                 let platform = PlatformType::from_str(&Self::string_arg(args, "platform")?)
                     .map_err(|e| BsrToolError(e.to_string()))?;
-                let text = self
+                let text = state
                     .recorder_manager
                     .get_archive_subtitle(
                         platform,
@@ -547,7 +520,7 @@ impl BsrTool {
             "get_danmu_record" => {
                 let start = args.get("start").and_then(Value::as_f64).unwrap_or(0.0);
                 let end = args.get("end").and_then(Value::as_f64);
-                let rows = self.archive_danmus(args).await?;
+                let rows = Self::archive_danmus(state, args).await?;
                 let records = rows
                     .into_iter()
                     .filter(|row| {
@@ -577,7 +550,7 @@ impl BsrTool {
                 let minimum = usize::try_from(minimum).map_err(|_| {
                     BsrToolError("min_density must be a non-negative integer".into())
                 })?;
-                let rows = self.archive_danmus(args).await?;
+                let rows = Self::archive_danmus(state, args).await?;
                 Ok(json!({ "highlights": danmu_highlights(&rows, window, minimum) }))
             }
             "search_danmu_keywords" => {
@@ -589,7 +562,7 @@ impl BsrTool {
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>();
                 let context = Self::f64_arg(args, "context_seconds")?;
-                let rows = self.archive_danmus(args).await?;
+                let rows = Self::archive_danmus(state, args).await?;
                 let matches = rows.iter().flat_map(|row| keywords.iter().filter(move |keyword| row.content.contains(**keyword)).take(1).map(move |keyword| {
                     let timestamp = row.ts as f64 / 1000.0;
                     json!({ "timestamp": timestamp, "content": row.content, "keyword": keyword, "context_start": (timestamp - context).max(0.0), "context_end": timestamp + context })
@@ -601,9 +574,8 @@ impl BsrTool {
     }
 
     fn action_definitions() -> Vec<ToolDefinition> {
-        let platform = || json!({ "type": "string", "enum": ["bilibili", "douyin", "douyu"] });
-        let archive_platform = || json!({ "type": "string", "enum": recorder::platforms::PlatformType::ALL.map(|p| p.as_str()) });
         let string = || json!({ "type": "string" });
+        let platform = || json!({ "type": "string", "enum": recorder::platforms::PlatformType::ALL.map(|p| p.as_str()) });
         let integer = || json!({ "type": "integer" });
         let number = || json!({ "type": "number" });
         let boolean = || json!({ "type": "boolean" });
@@ -614,7 +586,7 @@ impl BsrTool {
                     "codec": { "type": "string", "enum": ["hevc", "h264"] },
                     "priority": { "type": "string", "enum": ["speed", "quality"] },
                     "bitrate_kbps": { "type": "integer", "minimum": 500, "maximum": 100000 },
-                    "resolution": { "type": "string", "enum": ["original", "4k", "2k", "1080p"], "default": "original", "description": "Original preserves source dimensions; presets follow the source orientation." }
+                    "resolution": { "type": "string", "enum": ["original", "4k", "2k", "1080p"], "default": "original", "description": "Original preserves source dimensions; presets use fixed landscape canvases." }
                 },
                 "additionalProperties": false
             })
@@ -634,19 +606,19 @@ impl BsrTool {
             ),
             Self::action_schema(
                 "remove_account",
-                "Remove an account after user confirmation.",
-                json!({ "platform": platform(), "uid": integer() }),
+                "Remove an account.",
+                json!({ "platform": platform(), "uid": string() }),
                 &["platform", "uid"],
             ),
             Self::action_schema(
                 "add_recorder",
-                "Add a monitored live room after user confirmation.",
+                "Add a monitored live room.",
                 json!({ "platform": platform(), "room_id": string(), "extra": string() }),
                 &["platform", "room_id", "extra"],
             ),
             Self::action_schema(
                 "remove_recorder",
-                "Stop monitoring a live room after user confirmation.",
+                "Stop monitoring a live room.",
                 json!({ "platform": platform(), "room_id": string() }),
                 &["platform", "room_id"],
             ),
@@ -665,24 +637,24 @@ impl BsrTool {
             Self::action_schema(
                 "get_archives",
                 "List archives for a room.",
-                json!({ "platform": archive_platform(), "room_id": string(), "offset": integer(), "limit": integer() }),
+                json!({ "platform": platform(), "room_id": string(), "offset": integer(), "limit": integer() }),
                 &["platform", "room_id", "offset", "limit"],
             ),
             Self::action_schema(
                 "get_archive",
                 "Get one archive.",
-                json!({ "platform": archive_platform(), "room_id": string(), "live_id": string() }),
+                json!({ "platform": platform(), "room_id": string(), "live_id": string() }),
                 &["platform", "room_id", "live_id"],
             ),
             Self::action_schema(
                 "delete_archive",
-                "Delete one archive after user confirmation.",
+                "Delete one archive.",
                 json!({ "platform": platform(), "room_id": string(), "live_id": string() }),
                 &["platform", "room_id", "live_id"],
             ),
             Self::action_schema(
                 "delete_archives",
-                "Delete multiple archives after user confirmation.",
+                "Delete multiple archives.",
                 json!({ "platform": platform(), "room_id": string(), "live_ids": { "type": "array", "items": string() } }),
                 &["platform", "room_id", "live_ids"],
             ),
@@ -694,14 +666,14 @@ impl BsrTool {
             ),
             Self::action_schema(
                 "delete_background_task",
-                "Delete a background task after user confirmation.",
+                "Delete a background task record.",
                 json!({ "id": string() }),
                 &["id"],
             ),
             Self::action_schema(
                 "get_videos",
                 "List videos for a room.",
-                json!({ "platform": archive_platform(), "room_id": string() }),
+                json!({ "platform": platform(), "room_id": string() }),
                 &["platform", "room_id"],
             ),
             Self::action_schema(
@@ -718,51 +690,39 @@ impl BsrTool {
             ),
             Self::action_schema(
                 "get_projects",
-                "List clip editing projects (切片, not video materials), newest edit first. For one room supply both platform and room_id; omit both to list across rooms. Use their ids for ProjectList.",
-                json!({ "platform": archive_platform(), "room_id": string(), "offset": {"type":"integer","minimum":0}, "limit":{"type":"integer","minimum":1,"maximum":100} }),
+                "List projects (切片, not materials), newest edit first. Supply both platform and room_id or neither. Use get_project for the timeline and output details.",
+                json!({ "platform": platform(), "room_id": string(), "offset": {"type":"integer","minimum":0,"default":0}, "limit":{"type":"integer","minimum":1,"maximum":100,"default":20} }),
                 &[],
             ),
             Self::action_schema(
                 "get_video_cover",
-                "Get a video cover after user confirmation because the result is handled locally.",
+                "Get a video's cover as an image, with its ID and stored cover filename as metadata.",
                 json!({ "id": integer() }),
                 &["id"],
             ),
             Self::action_schema(
                 "delete_video",
-                "Delete a material after user confirmation: remove its record and clips referencing it from projects, and attempt to delete the local media, cover and sidecar files. This is not a record-only operation. If the user asks to delete only the record, explain the difference instead of requesting this tool.",
+                "Delete a material: remove its record and clips referencing it from projects, and attempt to delete the local media, cover and sidecar files. This is not a record-only operation. If the user asks to delete only the record, explain the difference instead of requesting this tool.",
                 json!({ "id": integer() }),
                 &["id"],
             ),
             Self::action_schema(
-                "get_video_typelist",
-                "Get Bilibili video categories after user confirmation.",
-                json!({}),
-                &[],
-            ),
-            Self::action_schema(
                 "get_video_subtitle",
-                "Get a generated video subtitle after user confirmation.",
+                "Get a generated video subtitle.",
                 json!({ "id": integer() }),
                 &["id"],
             ),
             Self::action_schema(
                 "generate_video_subtitle",
-                "Generate or overwrite a video subtitle after user confirmation.",
+                "Recognize and overwrite a video's subtitles in the background. Poll get_task with task_id, then read with get_video_subtitle.",
                 json!({ "id": integer() }),
                 &["id"],
             ),
             Self::action_schema(
                 "encode_video_subtitle",
-                "Queue a subtitle burn-in job after user confirmation. Returns a pending task immediately; use get_background_tasks to check completion.",
+                "Queue a subtitle burn-in job. Returns a pending task immediately; use get_task to check completion.",
                 json!({ "id": integer(), "srt_style": string(), "render_settings": render_settings() }),
                 &["id", "srt_style"],
-            ),
-            Self::action_schema(
-                "post_video_to_bilibili",
-                "Upload a video to Bilibili after user confirmation.",
-                json!({ "uid": integer(), "room_id": string(), "video_id": integer(), "title": string(), "desc": string(), "tag": string(), "tid": integer() }),
-                &["uid", "room_id", "video_id", "title", "desc", "tag", "tid"],
             ),
             Self::action_schema(
                 "get_danmu_record",
@@ -772,9 +732,8 @@ impl BsrTool {
             ),
             Self::action_schema(
                 "clip_range",
-                "Create a material video from one or more archive ranges after user confirmation. Danmaku is kept alongside the material unless danmu is true, which burns it into the video and keeps no separate danmaku.",
+                "Join archive ranges into one material in the background. Poll get_task with task_id for metadata.result.video_id. Use generate_materials for one material per range.",
                 json!({
-                    "reason": string(),
                     "clip_range_params": {
                         "type": "object",
                         "properties": {
@@ -786,12 +745,12 @@ impl BsrTool {
                         "additionalProperties": false
                     }
                 }),
-                &["reason", "clip_range_params"],
+                &["clip_range_params"],
             ),
             Self::action_schema(
                 "get_recent_record",
                 "List recent archives for a room.",
-                json!({ "platform": archive_platform(), "room_id": string(), "offset": integer(), "limit": integer() }),
+                json!({ "platform": platform(), "room_id": string(), "offset": integer(), "limit": integer() }),
                 &["platform", "room_id", "offset", "limit"],
             ),
             Self::action_schema(
@@ -801,18 +760,6 @@ impl BsrTool {
                 &["offset", "limit"],
             ),
             Self::action_schema(
-                "open_clip",
-                "Open a local video preview after user confirmation.",
-                json!({ "video_id": integer() }),
-                &["video_id"],
-            ),
-            Self::action_schema(
-                "list_folder",
-                "List a local folder after user confirmation.",
-                json!({ "path": string() }),
-                &["path"],
-            ),
-            Self::action_schema(
                 "get_archive_subtitle",
                 "Get an archive subtitle.",
                 json!({ "platform": platform(), "room_id": string(), "live_id": string() }),
@@ -820,19 +767,19 @@ impl BsrTool {
             ),
             Self::action_schema(
                 "generate_archive_subtitle",
-                "Generate or overwrite an archive subtitle after user confirmation.",
+                "Recognize and overwrite an archive's subtitles in the background. Poll get_task with task_id, then read with get_archive_subtitle.",
                 json!({ "platform": platform(), "room_id": string(), "live_id": string() }),
                 &["platform", "room_id", "live_id"],
             ),
             Self::action_schema(
                 "extract_video_frames",
-                "Extract local video frames after user confirmation.",
+                "Extract local video frames as JPEG images with timestamps in seconds.",
                 json!({ "video_id": integer(), "timestamps": { "type": "array", "items": number() }, "max_frames": integer() }),
                 &["video_id"],
             ),
             Self::action_schema(
                 "get_video_metadata",
-                "Inspect local video metadata after user confirmation.",
+                "Inspect local video metadata.",
                 json!({ "video_id": integer() }),
                 &["video_id"],
             ),
@@ -862,19 +809,19 @@ impl BsrTool {
             ),
             Self::action_schema(
                 "merge_videos",
-                "Merge videos after user confirmation.",
+                "Merge videos.",
                 json!({ "video_ids": { "type": "array", "items": integer() }, "output_title": string(), "output_note": string(), "transition": transition(), "render_settings": render_settings() }),
                 &["video_ids", "output_title", "output_note"],
             ),
             Self::action_schema(
                 "extract_video_audio",
-                "Extract audio from a video after user confirmation.",
+                "Extract audio from a video.",
                 json!({ "video_id": integer() }),
                 &["video_id"],
             ),
             Self::action_schema(
                 "get_archive_metadata",
-                "Inspect local archive metadata after user confirmation.",
+                "Inspect local archive metadata.",
                 json!({ "platform": platform(), "room_id": string(), "live_id": string() }),
                 &["platform", "room_id", "live_id"],
             ),
@@ -907,39 +854,25 @@ fn danmu_highlights(rows: &[DanmuEntry], window: f64, minimum: usize) -> Vec<Val
         .collect()
 }
 
-/// Reuse the same BSR action schemas for the local MCP server.
-/// The MCP catalog filters actions to those its executor supports.
-pub(crate) fn bsr_tool_definitions() -> Vec<ToolDefinition> {
+/// Base operations before the shared catalog adds workflow tools and limits.
+pub(crate) fn base_tool_definitions() -> Vec<ToolDefinition> {
     BsrTool::action_definitions()
 }
 
-/// Run the shared data-reading implementation without entering Rig's agent
-/// loop. Mutating operations remain behind the built-in assistant's existing
-/// confirmation boundary and are implemented separately by MCP.
+/// Data queries used by the dispatcher, independent of the model loop.
 pub(crate) async fn execute_bsr_read_tool(
     state: &State,
     action: &str,
     args: Value,
 ) -> Result<Value, String> {
-    let tool = BsrTool {
-        db: state.db.clone(),
-        recorder_manager: state.recorder_manager.clone(),
-        calls: Arc::new(Mutex::new(Vec::new())),
-        frames: None,
-    };
-    let input = BsrToolArgs {
-        action: action.to_string(),
-        args,
-    }
-    .normalize()
-    .map_err(|error| error.to_string())?;
-    tool.execute(input).await.map_err(|error| error.to_string())
+    BsrTool::query(state, action, &args)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 impl BsrTool {
     fn named_tools(&self) -> Vec<Box<dyn ToolDyn>> {
-        bsr_tool_definitions()
-            .into_iter()
+        tools::agent_definitions(tools::readonly(&self.state))
             .map(|definition| {
                 Box::new(NamedBsrTool {
                     definition,
@@ -954,7 +887,8 @@ impl BsrTool {
         // every provider-triggered tool call can be captured for the UI.
         let args = args.normalize()?;
         let id = Self::tool_call_id();
-        let needs_confirmation = Self::requires_confirmation(&args.action);
+        let needs_confirmation =
+            tools::check_agent_call(&self.state, &args.action, &args.args).map_err(BsrToolError)?;
         let mut call = ExecutedToolCall {
             id: id.clone(),
             name: args.action.clone(),
@@ -979,7 +913,9 @@ impl BsrTool {
                     })
                     .await;
             }
-            self.execute(args).await
+            tools::call(&self.state, &args.action, args.args)
+                .await
+                .map_err(BsrToolError)
         };
         // A dropped in-flight read is not a completed trace or a confirmation request.
         call.error = result.as_ref().err().map(ToString::to_string);
@@ -1285,6 +1221,20 @@ pub async fn agent_chat(
     run_chat(&state, request, None).await
 }
 
+/// Called by the UI only after approval, never registered as a model tool.
+/// Re-check the current build/mode and policy, including for saved conversations.
+#[cfg_attr(feature = "gui", tauri::command)]
+pub async fn confirm_agent_tool(
+    state: state_type!(),
+    name: String,
+    args: Value,
+) -> Result<Value, String> {
+    if !tools::check_agent_call(&state, &name, &args)? {
+        return Err(format!("Not a confirmable BSR tool: {name}"));
+    }
+    tools::call(&state, &name, args).await
+}
+
 /// Read-only lookup for a rendered report, not an agent tool. The existing
 /// report format predates platform-qualified room queries.
 #[cfg_attr(feature = "gui", tauri::command)]
@@ -1350,8 +1300,7 @@ async fn run_chat_with_model(
     model: &str,
 ) -> Result<AgentResponse, String> {
     let tool = BsrTool {
-        db: state.db.clone(),
-        recorder_manager: state.recorder_manager.clone(),
+        state: state.clone(),
         calls: Arc::new(Mutex::new(Vec::new())),
         frames,
     };
@@ -1414,14 +1363,16 @@ mod tests {
 
     #[test]
     fn media_tools_use_structured_actions_instead_of_arbitrary_commands() {
-        let definitions = BsrTool::action_definitions();
+        let definitions: Vec<_> = tools::agent_definitions(false).collect();
         let definition = |action: &str| definitions.iter().find(|tool| tool.name == action);
         assert!(definition("generic_ffmpeg_command").is_none());
-        assert!(!BsrTool::requires_confirmation("generic_ffmpeg_command"));
+        assert!(tools::requires_confirmation("generic_ffmpeg_command", false).is_err());
         for (action, argument) in [
             ("clip_range", "clip_range_params"),
             ("extract_video_frames", "video_id"),
+            #[cfg(feature = "gui")]
             ("merge_videos", "video_ids"),
+            #[cfg(feature = "gui")]
             ("extract_video_audio", "video_id"),
             ("encode_video_subtitle", "id"),
         ] {
@@ -1429,7 +1380,10 @@ mod tests {
             let args = &schema.parameters;
             assert_eq!(args["additionalProperties"], false);
             assert!(args["properties"][argument].is_object(), "{action}");
-            assert!(BsrTool::requires_confirmation(action), "{action}");
+            assert!(
+                tools::requires_confirmation(action, false).unwrap(),
+                "{action}"
+            );
         }
     }
 
