@@ -166,15 +166,37 @@ pub async fn delete_audio_file(state: state_type!(), id: i64) -> Result<(), Stri
         edit_project_timeline(&state.db, project.id, |timeline| timeline.remove_audio(id)).await?;
     }
     state.db.delete_audio_file(id).await?;
-    let path = output_dir(&state).await.join(&audio.file);
-    for file in [path.clone(), crate::material::peaks_path(&path)] {
+    remove_audio_assets(&output_dir(&state).await.join(&audio.file)).await;
+    Ok(())
+}
+
+/// Unlike explicit deletion in the editor, tool calls never cascade into projects.
+pub(crate) async fn delete_unused_audio_file(state: &State, id: i64) -> Result<(), String> {
+    let _operation = crate::material::output_operation().await;
+    let audio = state.db.get_audio_file(id).await?;
+    if !audio
+        .file
+        .strip_prefix("audio/")
+        .is_some_and(|name| crate::archive_storage::validate_component(name).is_ok())
+    {
+        return Err("Invalid audio library filename".into());
+    }
+    let output = output_dir(state).await;
+    super::migrate::check_directory(&output, Path::new(AUDIO_DIR))
+        .map_err(|_| "Invalid audio library directory")?;
+    state.db.delete_unused_audio_file(&audio).await?;
+    remove_audio_assets(&output.join(audio.file)).await;
+    Ok(())
+}
+
+async fn remove_audio_assets(path: &Path) {
+    for file in [path.to_path_buf(), crate::material::peaks_path(path)] {
         if let Err(e) = tokio::fs::remove_file(&file).await {
             if e.kind() != std::io::ErrorKind::NotFound {
                 log::warn!("删除声音文件失败: {} - {e}", file.display());
             }
         }
     }
-    Ok(())
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]

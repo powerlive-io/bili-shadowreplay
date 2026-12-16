@@ -1,6 +1,8 @@
-//! MCP tools for the steps after cutting materials: projects (切片) and
-//! upload drafts (投稿草稿). External clients prepare drafts only; a person
+//! MCP tools for the recording library, projects (切片) and upload drafts
+//! (投稿草稿). External clients prepare drafts only; a person
 //! reviews and posts them from the uploads page.
+
+pub(super) mod library;
 
 use serde_json::{json, Value};
 
@@ -37,6 +39,18 @@ fn id_schema(description: &str) -> Value {
     )
 }
 
+fn render_settings_schema() -> Value {
+    schema(
+        json!({
+            "resolution": { "type": "string", "enum": ["original", "4k", "2k", "1080p"], "default": "original" },
+            "codec": { "type": "string", "enum": ["hevc", "h264"], "default": "hevc" },
+            "priority": { "type": "string", "enum": ["speed", "quality"], "default": "speed" },
+            "bitrate_kbps": { "type": "integer", "minimum": 500, "maximum": 100000, "default": 10000, "description": "Target video bitrate in Kbps." }
+        }),
+        &["codec", "priority", "bitrate_kbps"],
+    )
+}
+
 /// The upload form fields clients may fill.
 fn profile_properties() -> serde_json::Map<String, Value> {
     let Value::Object(properties) = json!({
@@ -54,6 +68,13 @@ fn profile_properties() -> serde_json::Map<String, Value> {
 
 /// Tool name, description and input schema of each tool defined here.
 pub(super) fn definitions(clip_range_params: Value) -> Vec<(&'static str, String, Value)> {
+    library::definitions()
+        .into_iter()
+        .chain(editing_definitions(clip_range_params))
+        .collect()
+}
+
+fn editing_definitions(clip_range_params: Value) -> Vec<(&'static str, String, Value)> {
     let mut create_upload = profile_properties();
     create_upload.insert(
         "source".into(),
@@ -92,21 +113,16 @@ pub(super) fn definitions(clip_range_params: Value) -> Vec<(&'static str, String
             ),
         ),
         (
-            "get_projects",
-            "List projects (切片), the edits that combine materials, without their timelines.".into(),
-            schema(json!({ "room_id": text("Only projects of this room.") }), &[]),
-        ),
-        (
             "get_project",
             "Get a project with its timeline: clips play back to back in order; start and end are in and out points within each clip's material, in seconds. Subtitles are anchored to clips in material time.".into(),
             id_schema("Project id."),
         ),
         (
             "create_project",
-            "Create a project with one full-length clip per material, in order. Clips get their materials' recognized subtitles.".into(),
+            "Create a project with one full-length clip per material, in order. Clips get their materials' recognized subtitles. Pass an empty array for a blank project.".into(),
             schema(
                 json!({
-                    "material_ids": { "type": "array", "items": integer(), "minItems": 1 },
+                    "material_ids": { "type": "array", "items": integer() },
                     "title": text("Defaults to the first material's title."),
                     "room_id": text("Defaults to the first material's room."),
                     "platform": text("Defaults to the first material's platform.")
@@ -159,17 +175,7 @@ pub(super) fn definitions(clip_range_params: Value) -> Vec<(&'static str, String
                 json!({
                     "id": { "type": "integer", "description": "Project id." },
                     "danmu": { "type": "boolean", "description": "Burn the materials' danmaku." },
-                    "render_settings": {
-                        "type": "object",
-                        "properties": {
-                            "resolution": { "type": "string", "enum": ["original", "4k", "2k", "1080p"], "default": "original" },
-                            "codec": { "type": "string", "enum": ["hevc", "h264"], "default": "hevc" },
-                            "priority": { "type": "string", "enum": ["speed", "quality"], "default": "speed" },
-                            "bitrate_kbps": { "type": "integer", "minimum": 500, "maximum": 100000, "default": 10000, "description": "Target video bitrate in Kbps." }
-                        },
-                        "required": ["codec", "priority", "bitrate_kbps"],
-                        "additionalProperties": false
-                    }
+                    "render_settings": render_settings_schema()
                 }),
                 &["id"],
             ),
@@ -242,28 +248,6 @@ fn to_value(value: impl serde::Serialize) -> Result<Value, String> {
 
 fn optional<T: serde::de::DeserializeOwned>(args: &Value, name: &str) -> Result<Option<T>, String> {
     args.get(name).map(|_| argument(args, name)).transpose()
-}
-
-pub(super) async fn get_projects(state: &State, args: &Value) -> Result<Value, String> {
-    let room_id: Option<String> = optional(args, "room_id")?;
-    let projects = handlers::project::get_projects(command_state!(state)).await?;
-    let projects = projects
-        .into_iter()
-        .filter(|view| {
-            room_id
-                .as_ref()
-                .is_none_or(|room| *room == view.project.room_id)
-        })
-        .map(|view| {
-            let mut value = to_value(view)?;
-            if let Some(fields) = value.as_object_mut() {
-                fields.remove("timeline");
-                fields.remove("profile");
-            }
-            Ok(value)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(json!({ "projects": projects }))
 }
 
 fn project_result(view: handlers::project::ProjectView) -> Result<Value, String> {

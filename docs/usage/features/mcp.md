@@ -49,7 +49,9 @@ BSR 必须保持运行。客户端连接后会自动发现当前可用工具，�
 
 ## 可用操作
 
-桌面模式和 headless 模式提供以下工具。只读 headless 模式会隐藏并拒绝执行其中的修改工具。
+同一运行模式下，内置助手和 MCP 使用相同的工具名、参数和处理逻辑。内置助手不需要开启 MCP 服务。修改、读取本地媒体或投稿资料前，助手会显示确认卡片；外部客户端则负责自行确认。只读 headless 模式下，两端都隐藏并拒绝执行修改工具。
+
+`get_projects` 按最后编辑时间倒序分页，`offset` 默认 0，`limit` 默认 20、最多 100。按房间筛选时须同时传入 `platform` 和 `room_id`，不能只传房间号。列表仅返回标识、标题、备注和更新时间；详情用 `get_project` 查询。`create_project` 传 `material_ids: []` 可新建空白切片。
 
 | 范围 | 操作 | 工具 |
 | --- | --- | --- |
@@ -63,6 +65,31 @@ BSR 必须保持运行。客户端连接后会自动发现当前可用工具，�
 | 切片时间轴 | 查看合成帧率、片段和各轨内容，按帧试排或保存局部修改 | `get_project_composition`、`edit_project_composition` |
 | 投稿草稿 | 查询分区，查询投稿记录，创建和修改草稿，设置是否压制弹幕，删除记录 | `get_video_typelist`、`get_uploads`、`get_upload`、`create_upload_draft`、`update_upload_draft`、`update_upload_danmu`、`delete_upload` |
 | 后台任务 | 查询任务列表或单个任务、取消任务、删除任务记录 | `get_background_tasks`、`get_task`、`cancel_task`、`delete_background_task` |
+
+### 录制与素材库
+
+| 范围 | 操作 | 工具 |
+| --- | --- | --- |
+| 录制偏好 | 查看房间状态、启停录制、设置仅录音频、查询和选择录制存储 | `get_recorder_status`、`set_recorder_enabled`、`set_recorder_audio_only`、`get_recording_storage_backends`、`set_recorder_storage` |
+| 录播库 | 查看总大小（字节）、总时长（秒）和今日录制数，查找同场分段，生成整场素材 | `get_library_stats`、`get_archives_by_parent_id`、`generate_whole_clip` |
+| 录播总结 | 查询状态、查看总结和高光、生成或删除单条总结 | `get_archive_summary_statuses`、`get_archive_summary`、`generate_archive_summary`、`delete_archive_summary` |
+| 素材 | 修改备注、查询引用它的切片、读取素材弹幕 | `update_video_note`、`get_material_usage`、`get_material_danmu` |
+| 音频库 | 查询音频、修改显示名、查看引用、删除未使用的音频 | `get_audio_files`、`rename_audio_file`、`get_audio_usage`、`delete_audio_file` |
+| 封面与图库 | 列出导入的贴纸，查找、查看、保存或删除单张录播截图 | `get_cover_stickers`、`list_recording_screenshots`、`get_recording_screenshot`、`save_recording_screenshot`、`delete_recording_screenshot` |
+| 投稿草稿 | 修改压制参数，不发布 | `update_upload_render_settings` |
+
+- **房间**：用 `platform` 和 `room_id` 指定房间。`get_recorder_status` 中，`enabled` 是当前运行状态，`auto_start` 是已保存的开关；关闭开关可能中断正在进行的录制。仅录音频和存储偏好用于后续录制。选择存储时传入已有的 `storage_backend_id`，或只传 `use_default: true` 恢复跟随默认存储；不会迁移已有录播，也不会返回存储路径、端点或密钥。
+- **整场素材**：从 `get_archives` 取 `parent_id`，用 `get_archives_by_parent_id` 查看同场分段，再调用 `generate_whole_clip`。默认按时间顺序合并整场，也可用 `selected_live_ids` 指定分段及顺序，每次最多 100 段，不可重复。`encode_danmu` 默认关闭，`output_name` 只接受文件名。用返回的 `task_id` 查询 `get_task`，成功后通过 `get_videos` 查看新素材。
+- **录播总结**：对已结束的录播调用 `generate_archive_summary` 时，可能向已配置的转写服务和大模型发送音频或转写文本。`force: true` 会先清除原总结和缓存的转写内容。通过 `get_task` 查询进度，完成后用 `get_archive_summary` 获取正文和 `highlights`（起止时间为录播内秒数）。删除总结不会删除原录播，生成中不能删除。
+- **素材与音频**：`get_material_danmu` 的 `ts`、`start`（含）和 `end`（不含）是从**素材开头**算起的秒数。画面中已压制的弹幕可能没有独立数据。删除音频前先用 `get_audio_usage` 查看引用；若已保存的切片仍使用该音频，工具会拒绝删除。
+- **图库**：查看和删除时只传图库列表中的 PNG 文件名。保存时传入 `录播截图_` 开头的 `.png` 文件名及 Base64 PNG data URL，同名时自动另存。读取和保存的图片上限为 8 MiB。截图、贴纸、音频、总结状态及素材弹幕列表支持 `offset` 和 `limit`（默认 100，最多 500），`has_more` 表示是否还有下一页。
+- **压制参数**：`update_upload_render_settings`、`generate_whole_clip` 和 `update_auto_generate` 的 `render_settings` 与切片输出设置相同。例如 `{"codec":"h264","priority":"quality","bitrate_kbps":10000,"resolution":"1080p"}`。修改切片草稿会同步修改切片本身；素材草稿在需要压制弹幕时才使用这些参数。
+
+### 工作流设置
+
+先用 `get_workflow_settings` 查看当前偏好。`update_status_check_interval` 设置开播检查间隔（10–3600 秒），`update_stream_ipv4_only` 设置直播流下载是否仅使用 IPv4，`update_notify` 同时设置开播、下播、素材生成和投稿通知。`update_auto_generate` 设置下播后是否自动生成完整素材及压制弹幕，`update_subtitle_setting` 设置是否自动生成素材字幕（可能向已配置的服务发送音频），`update_danmu_ass_options` 设置预览和压制用的字号、不透明度和显示区域。这些设置全局生效。
+
+`get_powerlive_hotwords` 和 `update_powerlive_hotwords` 默认读取或替换全局热词表；同时传入 `platform` 和 `room_id` 则只操作该房间的热词表。更新前请先读取，空数组会清空选中的词表。`update_powerlive_sentence_max_length` 设置 PowerLive 每行字幕的最大字数（4–50）。这些工具不提供登录凭据、服务地址或密钥的读写。
 
 ### 时间基准
 

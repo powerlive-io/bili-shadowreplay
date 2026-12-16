@@ -1064,6 +1064,20 @@ async fn handler_agent_chat(
 }
 
 #[derive(Deserialize)]
+struct ConfirmAgentToolRequest {
+    name: String,
+    args: serde_json::Value,
+}
+
+async fn handler_confirm_agent_tool(
+    axum::extract::State(state): axum::extract::State<State>,
+    Json(request): Json<ConfirmAgentToolRequest>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, ApiError> {
+    let result = crate::agent::confirm_agent_tool(state, request.name, request.args).await?;
+    Ok(Json(ApiResponse::success(result)))
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AgentArchiveRequest {
     room_id: String,
@@ -3316,6 +3330,9 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
         .route("/api/upload_file", post(handler_upload_file))
         .route("/api/agent_chat", post(handler_agent_chat))
         .route("/api/agent_chat_stream", post(handler_agent_chat_stream))
+        // Local media reads also require approval in read-only mode. The
+        // shared dispatcher rejects writes there regardless of the client.
+        .route("/api/confirm_agent_tool", post(handler_confirm_agent_tool))
         .route("/api/get_agent_archive", post(handler_agent_archive))
         .route("/api/image/:video_id", get(handler_image_base64))
         .route("/hls/*uri", get(handler_hls));
@@ -3373,6 +3390,48 @@ mod headless_http_tests {
             request = request.header(header::ORIGIN, origin);
         }
         request.body(Body::from("{}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn assistant_approvals_only_dispatch_current_confirmable_tools() {
+        use serde_json::{json, Value};
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::state::test_state(dir.path()).await;
+        for readonly in [true, false] {
+            state.readonly = readonly;
+            let api = api_router(state.clone(), ApiAccess::for_test(&[])).await;
+            for name in [
+                "get_accounts",
+                "list_folder",
+                "generic_ffmpeg_command",
+                "post_video_to_bilibili",
+                "confirm_agent_tool",
+                "create_project",
+            ] {
+                let mut req = request(
+                    Method::POST,
+                    "/api/confirm_agent_tool",
+                    "localhost:3000",
+                    None,
+                );
+                *req.body_mut() =
+                    Body::from(json!({"name":name,"args":{"material_ids":[]}}).to_string());
+                let response = api.clone().oneshot(req).await.unwrap();
+                let body = axum::body::to_bytes(response.into_body(), 8192)
+                    .await
+                    .unwrap();
+                let response: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    response["code"] == 0,
+                    name == "create_project" && !readonly,
+                    "{name}: {response}"
+                );
+            }
+            assert_eq!(
+                state.db.get_projects().await.unwrap().len(),
+                usize::from(!readonly)
+            );
+        }
     }
 
     #[tokio::test]
