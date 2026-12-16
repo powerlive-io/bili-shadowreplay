@@ -447,11 +447,19 @@ pub(super) fn srt_to_ass(content: &str, force_style: &str) -> Result<String, Str
         cues.push((start, order, centiseconds(start)?, centiseconds(end)?, text));
     }
     cues.sort_by_key(|cue| (cue.0, cue.1));
+    Ok(ass_document(
+        &values,
+        cues.into_iter()
+            .map(|(_, _, start, end, text)| (start, end, text)),
+    ))
+}
+
+fn ass_document(values: &[String], cues: impl Iterator<Item = (u64, u64, String)>) -> String {
     let mut output = format!(
         "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\nScaledBorderAndShadow: yes\nYCbCr Matrix: None\n\n[V4+ Styles]\nFormat: {}\nStyle: {}\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
         FIELDS.join(", "), values.join(",")
     );
-    for (_, _, start, end, text) in cues {
+    for (start, end, text) in cues {
         if end <= start {
             continue;
         }
@@ -463,12 +471,151 @@ pub(super) fn srt_to_ass(content: &str, force_style: &str) -> Result<String, Str
             text
         ));
     }
-    Ok(output)
+    output
+}
+
+// The editor stores one canonical V4+ row, or (on older projects) the fields
+// in 384 × 288 units. An absent style uses DEFAULT_SUBTITLE_STYLE, not the
+// different FFmpeg SRT defaults. Room-specific browser storage isn't available.
+fn project_style(style: Option<&serde_json::Value>) -> Result<Vec<String>, String> {
+    let Some(style) = style else {
+        return normalized_style("FontSize=18,Outline=2,MarginL=20,MarginR=20,MarginV=20");
+    };
+    if let Some(code) = style.get("assStyle") {
+        let prefix = format!("[V4+ Styles]\nFormat: {}\nStyle: ", FIELDS.join(", "));
+        let row = code
+            .as_str()
+            .and_then(|code| code.strip_prefix(&prefix))
+            .filter(|row| row.len() <= 16_384 && !row.contains(['\r', '\n', '\0']))
+            .ok_or("请在编辑器重新保存标准 V4+ 字幕样式")?;
+        let values: Vec<_> = row.split(',').map(|v| v.trim().to_owned()).collect();
+        if values.len() != FIELDS.len() {
+            return Err("字幕 Style 需要 23 个字段".into());
+        }
+        // Only the style name is interpolated into events. The native parser
+        // validates the entire row and the generated events before queueing.
+        safe_name(&values[0])?;
+        return Ok(values);
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct LegacyStyle {
+        font_name: String,
+        font_size: f64,
+        font_color: String,
+        outline_color: String,
+        outline_width: f64,
+        alignment: u8,
+        margin_l: f64,
+        margin_r: f64,
+        margin_v: f64,
+    }
+    let style: LegacyStyle = serde_json::from_value(style.clone()).map_err(|e| e.to_string())?;
+    normalized_style(&format!(
+        "Fontname={},Fontsize={},PrimaryColour={},OutlineColour={},Outline={},Alignment={},MarginL={},MarginR={},MarginV={}",
+        safe_name(style.font_name.trim())?, style.font_size, ass_color(&style.font_color)?,
+        ass_color(&style.outline_color)?, style.outline_width, style.alignment,
+        style.margin_l, style.margin_r, style.margin_v
+    ))
+}
+
+/// Match project-timeline.ts `projectCues`: trim to each anchor, order by
+/// visible start, and move boundaries between frames before rounding to ASS.
+pub(crate) fn project_subtitle_ass(
+    timeline: &crate::project::Timeline,
+    fps: f64,
+) -> Result<Option<String>, String> {
+    let mut visible: Vec<_> = timeline
+        .subtitles
+        .iter()
+        .filter_map(|cue| {
+            let (start, end) = timeline.subtitle_span(cue)?;
+            (!cue.text.trim().is_empty()).then_some((start, end, cue))
+        })
+        .collect();
+    if visible.is_empty() {
+        return Ok(None);
+    }
+    visible.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let values = project_style(timeline.subtitle_style.as_ref())?;
+    let mid_frame = |time: f64| {
+        let frame = (time * fps - 1e-6).ceil();
+        (((frame - 0.5) / fps).max(0.) * 100.).round() as u64
+    };
+    let mut cues = Vec::with_capacity(visible.len());
+    for (start, end, cue) in visible {
+        let text = cue_text(&cue.text).map_err(|e| format!("字幕 {}: {e}", cue.id))?;
+        // The editor interprets only color on <font>, not SRT face or size.
+        if text.contains("{\\fn") || text.contains("{\\fs") {
+            return Err(format!("字幕 {} 含有不支持的字体或字号标签", cue.id));
+        }
+        if text.len() > 1024 * 1024 {
+            return Err(format!("字幕 {} 过长，请拆分后再导出", cue.id));
+        }
+        cues.push((mid_frame(start), mid_frame(end), text));
+    }
+    if !cues.iter().any(|(start, end, _)| start < end) {
+        return Err("字幕未覆盖任何输出帧，请在编辑器中调整时长".into());
+    }
+    let document = ass_document(&values, cues.into_iter());
+    native_overlay::validate_subtitle_ass(&document)?;
+    Ok(Some(document))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_cues_are_trimmed_ordered_and_quantized_on_render_frames() {
+        let mut timeline: crate::project::Timeline = serde_json::from_value(serde_json::json!({
+            "clips": [
+                {"id":"a","material_id":1,"start":4,"end":5},
+                {"id":"b","material_id":1,"start":2,"end":3}
+            ],
+            "subtitles": [
+                {"id":"last","clip_id":"b","start":2.001,"end":4,"text":"{\\pos(1,2)}\n<b>X</b>"},
+                {"id":"first","clip_id":"a","start":3,"end":4.5,"text":"First"},
+                {"id":"trimmed","clip_id":"a","start":6,"end":7,"text":"Hidden"}
+            ]
+        }))
+        .unwrap();
+        let ass = project_subtitle_ass(&timeline, 30.).unwrap().unwrap();
+        assert!(ass.contains("Style: Default,Arial,67.5,"));
+        assert!(ass.ends_with(concat!(
+            "Dialogue: 0,0:00:00.00,0:00:00.48,Default,,0,0,0,,First\n",
+            "Dialogue: 0,0:00:01.02,0:00:01.98,Default,,0,0,0,,\\{\\\u{2060}pos(1,2)\\}\\N{\\b1}X{\\b0}\n"
+        )), "{ass}");
+        let style = ass
+            .split("\n\n")
+            .nth(1)
+            .unwrap()
+            .replace("Default,Arial,67.5", "Top,Arial,56");
+        timeline.subtitle_style = Some(serde_json::json!({"assStyle":style}));
+        let styled = project_subtitle_ass(&timeline, 30.).unwrap().unwrap();
+        assert!(styled.contains("Style: Top,Arial,56,"));
+        assert!(styled.contains(",Top,,0,0,0,,First"));
+        for invalid in [style.replace("56,", "-1,"), format!("{style}\n[Events]")] {
+            timeline.subtitle_style = Some(serde_json::json!({"assStyle":invalid}));
+            assert!(project_subtitle_ass(&timeline, 30.).is_err());
+        }
+        timeline.subtitles.drain(..2);
+        assert!(project_subtitle_ass(&timeline, 30.).unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_project_style_uses_editor_units_and_rejects_field_injection() {
+        let mut style = serde_json::json!({
+            "fontName":"Arial", "fontSize":16, "fontColor":"#112233", "outlineColor":"#000000",
+            "outlineWidth":2, "alignment":6, "marginL":10, "marginR":20, "marginV":30
+        });
+        let values = project_style(Some(&style)).unwrap();
+        assert_eq!(values[3], "&H00332211");
+        assert_eq!(values[16..22], ["7.5", "0", "8", "50", "100", "113"]);
+        style["fontName"] = serde_json::json!("Arial,Shadow=3");
+        assert!(project_style(Some(&style)).is_err());
+    }
 
     fn srt(text: &str) -> String {
         format!("1\n00:00:00,000 --> 00:00:01,000\n{text}\n")

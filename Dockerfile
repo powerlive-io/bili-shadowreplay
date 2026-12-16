@@ -80,6 +80,7 @@ RUN cargo chef cook \
     --release \
     --recipe-path recipe.json
 
+COPY public/stickers /app/public/stickers
 COPY src-tauri .
 COPY src/lib/components/cover/stickers.json /app/src/lib/components/cover/stickers.json
 
