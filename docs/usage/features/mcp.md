@@ -62,6 +62,7 @@ BSR 必须保持运行。客户端连接后会自动发现当前可用工具，�
 | 素材 | 查询列表、详情和封面，从录播生成素材，删除素材 | `get_videos`、`get_all_videos`、`get_video`、`get_video_cover`、`generate_materials`、`clip_range`、`delete_video` |
 | 字幕 | 读取或生成录播及素材字幕、将字幕压制到素材 | `get_archive_subtitle`、`get_video_subtitle`、`generate_archive_subtitle`、`generate_video_subtitle`、`encode_video_subtitle` |
 | 切片 | 查询、新建和删除切片，设置主轨片段，修改标题备注，设置弹幕压制和画质码率 | `get_projects`、`get_project`、`create_project`、`set_project_clips`、`update_project_info`、`update_project_output_settings`、`delete_project` |
+| 切片时间轴 | 查看合成帧率、片段和各轨内容，按帧试排或保存局部修改 | `get_project_composition`、`edit_project_composition` |
 | 投稿草稿 | 查询分区，查询投稿记录，创建和修改草稿，设置是否压制弹幕，删除记录 | `get_video_typelist`、`get_uploads`、`get_upload`、`create_upload_draft`、`update_upload_draft`、`update_upload_danmu`、`delete_upload` |
 | 后台任务 | 查询任务列表或单个任务、取消任务、删除任务记录 | `get_background_tasks`、`get_task`、`cancel_task`、`delete_background_task` |
 
@@ -115,6 +116,37 @@ BSR 必须保持运行。客户端连接后会自动发现当前可用工具，�
 `create_project` 为每个素材创建一个完整长度的片段，片段会自动带上素材已识别的字幕。`get_project` 返回解析后的时间轴：`clips` 依次首尾相接播放，`start`、`end` 是片段在素材内的入点和出点（秒）。
 
 `set_project_clips` 按给定顺序替换整条主轨。传入已有片段的 `clip_id`（且素材相同）时保留该片段，锚定在它上面的字幕、文字、贴纸、画中画和音频随之保留；未传入的片段及锚定在其上的内容会被移除。新片段会自动带上素材已识别的字幕。切片正在编辑窗口中打开时不要调用，编辑窗口保存时会覆盖这次修改。
+
+#### 按帧编辑时间轴
+
+先用 `get_project_composition` 传入切片 `id`，读取已保存时间轴的版本 `revision`、导出帧率 `fps`、输出尺寸、主轨长度 `main_duration_frames` 和合成总长度 `duration_frames`。`clips` 按播放顺序列出片段，`items` 依次列出叠加轨（从下到上）、音频轨和字幕。用 `offset` 和 `limit` 翻页查看 `items`（每页默认 100 条，最多 200 条），总数见 `total_items`。被裁剪完全隐藏的内容标记为 `hidden: true`，仍可按 ID 编辑。
+
+`edit_project_composition` 每次接受 1–100 项 `edits`，默认只试排（`dry_run: true`）。例如切片为 30 fps 时，以下请求在第 1 秒加上持续 2 秒的标题，并从片头播放 3 秒配乐，首尾各淡入、淡出半秒：
+
+```json
+{
+  "id": 12,
+  "revision": "替换为刚读到的版本",
+  "dry_run": true,
+  "edits": [
+    {
+      "op": "add", "from_frame": 30, "duration_frames": 60,
+      "item": { "kind": "text", "text": "精彩回放", "style": "yellow", "position": { "x": 960, "y": 180 } }
+    },
+    {
+      "op": "add", "from_frame": 0, "duration_frames": 90,
+      "item": { "kind": "audio", "audio_id": 7, "volume": 0.4, "fade_in_frames": 15, "fade_out_frames": 15 }
+    }
+  ]
+}
+```
+
+- 帧号从 0 开始，结束帧不包含在内。`from_frame` 是**切片时间轴**上的起点，不是片段内的偏移。`source_start_frame` 是素材或音频内的入点，也用切片的 `fps` 换算。新增或重新定时要同时传入起点和时长，起点须在主轨上且距末尾至少 0.1 秒，时长为 0.1 秒至 24 小时。字幕（`subtitle`）不能跨片段；其他内容可以跨片段，超过主轨的部分以黑底继续播放。
+- `text`、`sticker`、`video`（画中画）的位置是 1920×1080 坐标系中的中心点。贴纸用内置 ID（如 `builtin:1f600`）或已导入的贴纸 ID；画中画用 `material_id`。音频用音频库 `audio_id` 或带声音的 `material_id`，二选一。音量 `volume` 为 0–1.5，1 为原声。工具不接受文件路径、图片网址、脚本或整条时间轴 JSON。
+- `update` 传已有 `id` 和相同的 `item.kind`，只改指定字段；`remove` 只传 `op` 和要删除的项目 `id`。同一 ID 每批只能编辑一次。主轨片段（`clip`）只允许 `update`，须排在其他操作之前；可用 `item.index` 调整顺序（从 0 起），用 `item.source_start_frame` 和外层 `duration_frames` 裁剪，也可调整原声音量。后续操作按调整后的时间轴定位。
+- 试排结果包含修改后的片段和本次编辑的项目，`edited_ids` 按请求顺序返回。确认后将原请求改为 `dry_run: false` 保存，以保存结果中的 ID 为准。任一操作无效或版本已变化，整批均不保存。版本过期时重新读取、核对并试排，不要直接替换版本重试。操作前请先保存并关闭编辑窗口，避免与未保存的修改冲突。
+
+按帧编辑只保存工程，不会生成视频文件或投稿。需要核对字幕样式和文字、贴纸的位置时，可在 BSR 中打开保存后的切片预览并导出。
 
 ### 投稿草稿
 
