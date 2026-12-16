@@ -115,9 +115,10 @@ class FakeClock {
   loaded() {
     for (const resolve of this.pending.splice(0)) resolve();
   }
-  start(time) {
+  start(time, end) {
     this.running = true;
     this.time = time;
+    this.end = end;
     this.started.push(time);
   }
   stop() {
@@ -568,6 +569,125 @@ test("the clock reaching the end of the project ends playing there", async () =>
   assert.equal(instance.paused, true);
   assert.equal(clock.running, false);
   assert.equal(events.at(-1), "ended");
+});
+
+test("short frame seeks move the picture and playing the last frame does not rewind early", async () => {
+  const { instance, video } = player();
+  instance.seek(1 / 120);
+  assert.equal(video.currentTime, 100 + 1 / 120);
+  video.land();
+  instance.seek(instance.duration - 1 / 60);
+  video.land();
+  void instance.play();
+  assert.equal(instance.currentTime, 300 - 1 / 60);
+  instance.pause();
+  instance.seek(instance.duration);
+  void instance.play();
+  assert.equal(instance.currentTime, 0);
+  instance.dispose();
+});
+
+test("a preview plays through its out frame, holds it across a cut and replays from the in point", async () => {
+  const { instance, active, clock, started } = await playing();
+  const range = { start: 8, last: 10 - 1 / 60, end: 10 };
+  instance.setPreviewRange(range, false);
+  assert.equal(instance.paused, true, "setting a range outside the pending playhead stops it");
+  const play = instance.play();
+  active.land();
+  runTimers();
+  clock.loaded();
+  await Promise.all([started, play]);
+  assert.deepEqual(clock.started, [8]);
+  assert.equal(clock.end, 10);
+  active.position = 109.99;
+  tick(clock, active, 9.99);
+  assert.equal(instance.paused, false);
+  tick(clock, active, 10.02);
+  assert.equal(instance.currentTime, range.last);
+  assert.equal(instance.activeClipId, "a");
+  assert.equal(instance.paused, true);
+  assert.equal(clock.running, false);
+  assert.equal(active.currentTime, 100 + range.last);
+  void instance.play();
+  assert.equal(instance.currentTime, 8);
+  instance.dispose();
+});
+
+test("a range at the project end loops via the clock; seeking out cancels a waiting restart", async () => {
+  const { instance, active, clock, events, started } = await playing();
+  instance.setLength(21);
+  instance.setPreviewRange({ start: 0, last: 20.96, end: 21 }, true);
+  clock.loaded();
+  await started;
+  await flush();
+  tick(clock, active, 21.03);
+  assert.equal(instance.currentTime, 0);
+  assert.equal(instance.paused, false);
+  assert.equal(clock.running, false);
+  clock.loaded();
+  await flush();
+  assert.deepEqual(clock.started, [0, 0]);
+  assert.ok(!events.includes("ended"));
+  tick(clock, active, 21.01);
+  instance.seek(21);
+  clock.loaded();
+  await flush();
+  assert.deepEqual(clock.started, [0, 0]);
+  assert.equal(instance.currentTime, 21);
+  assert.equal(instance.paused, true);
+  instance.dispose();
+});
+
+test("a single-frame preview holds the picture and a late out mark stops on the displayed frame", async () => {
+  const { instance, active, clock, started } = await playing();
+  const range = { start: 0, last: 0, end: 1 / 60 };
+  instance.setPreviewRange(range, false);
+  clock.loaded();
+  await started;
+  await flush();
+  assert.equal(clock.running, true);
+  assert.equal(active.paused, true);
+  tick(clock, active, range.end);
+  assert.equal(instance.paused, true);
+  instance.setPreviewRange(null, false);
+  const play = instance.play();
+  clock.loaded();
+  await play;
+  tick(clock, active, 0.02);
+  instance.setPreviewRange(range, false);
+  assert.equal(instance.currentTime, 0);
+  assert.equal(instance.paused, true);
+  instance.dispose();
+});
+
+test("subtitle auditions ignore looping marks; clearing the range lifts the clock limit", async () => {
+  const { instance, active, clock, started } = await playing();
+  instance.pause();
+  instance.setPreviewRange({ start: 0, last: 1.96, end: 2 }, true);
+  instance.seek(3);
+  active.land();
+  const audition = instance.play(3.5);
+  clock.loaded();
+  await Promise.all([started, audition]);
+  assert.equal(clock.end, 3.5);
+  tick(clock, active, 3.51);
+  assert.equal(instance.currentTime, 3.5);
+  assert.equal(instance.paused, true);
+  active.land();
+  const play = instance.play();
+  active.land();
+  runTimers();
+  clock.loaded();
+  await play;
+  assert.equal(instance.currentTime, 0);
+  assert.equal(clock.end, 2);
+  instance.setPreviewRange(null, false);
+  clock.loaded();
+  await flush();
+  assert.equal(clock.end, undefined);
+  tick(clock, active, 4);
+  assert.equal(instance.currentTime, 4);
+  instance.dispose();
 });
 
 test("past the last clip the clock plays on to the end of what runs on, holding the clip's last frame", async () => {

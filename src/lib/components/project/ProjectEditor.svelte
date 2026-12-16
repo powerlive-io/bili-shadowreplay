@@ -15,10 +15,13 @@
     Play,
     Plus,
     Redo2,
+    Repeat2,
     RotateCcw,
     Scissors,
     Settings,
     Smile,
+    StepBack,
+    StepForward,
     Trash2,
     Type,
     Undo2,
@@ -82,6 +85,7 @@
     idsAt,
     insertClips,
     mainDuration,
+    markPreview,
     mergeRemoteTimeline,
     mergeSavedEdits,
     parseSrt,
@@ -89,6 +93,7 @@
     placeAudio,
     placeClips,
     placeOverlays,
+    previewFrames,
     projectCues,
     removeAudio,
     removeClip,
@@ -111,6 +116,7 @@
     type AudioContent,
     type OverlayContent,
     type OverlayTarget,
+    type PreviewMarks,
   } from "../../project-timeline";
   import { createProjectMaterialData } from "../../project-material-data";
   import { ProjectPlayer, type PlayerSegment } from "../../project-player";
@@ -285,7 +291,6 @@
   });
   let previewAspect = $derived(outputDimensions.width / outputDimensions.height);
   let frame = 0;
-  let stopRange: (() => void) | null = null;
   let editBefore: ProjectTimeline | null = null;
   let unlistenClose: (() => void) | null = null;
 
@@ -432,6 +437,15 @@
     return { query, key: `${query.materialIds.join(",")}|${query.danmu}` };
   });
   let frameRateKey = "";
+  // Don't navigate on the previous materials' grid while the new rate is being probed.
+  let resolvedRateKey = $state("");
+  let frames = $derived(previewFrames(duration, resolvedRateKey === frameRateSource.key ? frameRate : 0));
+  let currentFrame = $derived(frames?.at(time));
+  let frameInput: HTMLInputElement;
+  let frameDraft: string | null = $state(null);
+  let previewMarks: PreviewMarks = $state.raw({});
+  let previewRange = $derived(frames?.range(previewMarks) ?? null);
+  let looping = $state(false);
 
   $effect(() => {
     const source = frameRateSource;
@@ -452,6 +466,7 @@
       );
       if (frameRateKey !== source.key) return;
       frameRate = typeof timing === "number" ? timing : timing.frame_rate;
+      resolvedRateKey = source.key;
       player?.setVideoStarts(typeof timing === "number" ? {} : timing.video_starts);
     } catch (error) {
       if (frameRateKey === source.key) frameRateKey = "";
@@ -722,7 +737,6 @@
     destroyed = true;
     cancelAnimationFrame(frame);
     if (overlayEditTimer) clearTimeout(overlayEditTimer);
-    stopRange?.();
     player?.dispose();
     previewAudio?.dispose();
     unlistenClose?.();
@@ -739,6 +753,11 @@
   $effect(() => {
     const length = duration;
     player?.setLength(length);
+    if (!length) clearPreview();
+  });
+
+  $effect(() => {
+    player?.setPreviewRange(previewRange, looping);
   });
 
   $effect(() => {
@@ -1419,42 +1438,44 @@
   // ---- Playback ------------------------------------------------------------
 
   function seek(target: number) {
-    stopRange?.();
     time = Math.max(0, Math.min(target, duration));
     player?.seek(time);
   }
 
   function togglePlay() {
-    stopRange?.();
     player?.toggle();
   }
 
-  /** Play `start..end` of the project and stop there. */
-  async function playRange(start: number, end: number) {
-    if (!player) return;
-    stopRange?.();
-    player.pause();
-    player.seek(start);
-    time = start;
-    let stopped = false;
-    let check = 0;
-    const stop = () => {
-      stopped = true;
-      cancelAnimationFrame(check);
-      if (stopRange === stop) stopRange = null;
-    };
-    stopRange = stop;
-    await player.play();
-    const watch = () => {
-      if (stopped) return;
-      if (!playing) return stop();
-      if (player.currentTime >= end) {
-        player.pause();
-        return stop();
-      }
-      check = requestAnimationFrame(watch);
-    };
-    check = requestAnimationFrame(watch);
+  function stepFrame(direction: -1 | 1) {
+    if (!frames) return;
+    player?.pause();
+    seek(frames.step(time, direction));
+  }
+
+  function editFrame(event: KeyboardEvent) {
+    if (event.isComposing || (event.key !== "Enter" && event.key !== "Escape")) return;
+    event.preventDefault();
+    event.stopPropagation(); // Escape cancels only this edit, not a timeline selection.
+    const value = frameInput.value.trim();
+    frameDraft = null;
+    if (event.key === "Enter" && frames && /^-?\d+$/.test(value) && Number.isSafeInteger(Number(value))) {
+      player?.pause();
+      seek(frames.timeOf(Number(value)));
+    }
+    frameInput.blur();
+  }
+
+  function setPreview(edge: "start" | "end") {
+    if (frames) previewMarks = markPreview(previewMarks, edge, frames.timeOf(currentFrame));
+  }
+
+  function clearPreview() {
+    previewMarks = {};
+    looping = false;
+  }
+
+  function toggleLoop() {
+    if (previewRange) looping = !looping;
   }
 
   // ---- Subtitles -----------------------------------------------------------
@@ -1543,7 +1564,11 @@
       end: [Math.max(end - span, start), end],
     };
     const [from, to] = ranges[part];
-    if (to - Math.max(0, from) > 0.01) void playRange(Math.max(0, from), Math.min(to, duration));
+    const until = Math.min(to, duration);
+    if (until - Math.max(0, from) <= 0.01) return;
+    player?.pause();
+    seek(from);
+    void player?.play(until);
   }
 
   function setSubtitleBoundary(edge: "start" | "end") {
@@ -1824,7 +1849,7 @@
         // Kept for the edits after, as when the editor learns it itself.
         if (!frameRate && frameRateSource.key === source.key) {
           frameRate = fps;
-          frameRateKey = source.key;
+          resolvedRateKey = frameRateKey = source.key;
         }
       } catch (error) {
         console.warn("Failed to load the project's frame rate:", error);
@@ -1921,6 +1946,7 @@
   // ---- Keyboard ------------------------------------------------------------
 
   function handleKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing) return;
     if (showAiModal && event.key === "Escape") {
       event.preventDefault();
       showAiModal = false;
@@ -1935,9 +1961,10 @@
     }
     if (showStyleEditor || showShortcutHelp || showAiModal || uploadDraft) return;
     const target = event.target instanceof Element ? event.target : null;
-    if (target?.closest("input, textarea, select, [contenteditable], [data-hotkey-block]") || event.altKey) {
+    if (target?.closest("input, textarea, select, [contenteditable], [data-hotkey-block], [role=dialog]") || event.altKey) {
       return;
     }
+    if (event.key === "Enter" && target?.closest(".transport button")) return;
     if (event.key === "Escape" && selectedOverlayId) {
       event.preventDefault();
       selectOverlay(null);
@@ -1971,12 +1998,18 @@
       }
       return;
     }
-    if (event.shiftKey && !event.code.startsWith("Arrow")) return;
-    const step = event.shiftKey ? 1 / 30 : 5;
-    const handled = {
+    const handled = event.shiftKey ? {
+      ArrowLeft: () => stepFrame(-1),
+      ArrowRight: () => stepFrame(1),
+      KeyX: clearPreview,
+      KeyL: toggleLoop,
+    }[event.code] : {
       Space: togglePlay,
-      ArrowLeft: () => seek(time - step),
-      ArrowRight: () => seek(time + step),
+      ArrowLeft: () => seek(time - 5),
+      ArrowRight: () => seek(time + 5),
+      KeyG: () => frameInput.focus(),
+      KeyI: () => setPreview("start"),
+      KeyO: () => setPreview("end"),
       Delete: deleteSelection,
       Backspace: deleteSelection,
       Enter: () => {
@@ -2402,8 +2435,43 @@
           <Plus class="h-4 w-4" />
           字幕
         </button>
+        <span class="mx-1 h-4 w-px bg-[#344052]"></span>
+        <button
+          class="icon-button"
+          title="将当前帧设为预览入点 (I)"
+          aria-label="设置预览入点"
+          disabled={!frames}
+          onclick={() => setPreview("start")}
+        >
+          入点{#if previewRange}<span class="mark" class:explicit={previewMarks.start != null}>{previewRange.from}</span>{/if}
+        </button>
+        <button
+          class="icon-button"
+          title="将当前帧设为预览出点，包含此帧 (O)"
+          aria-label="设置预览出点"
+          disabled={!frames}
+          onclick={() => setPreview("end")}
+        >
+          出点{#if previewRange}<span class="mark" class:explicit={previewMarks.end != null}>{previewRange.to}</span>{/if}
+        </button>
+        <button
+          class="icon-button"
+          title="循环播放预览范围 (Shift+L)"
+          aria-label="循环播放预览范围"
+          aria-pressed={looping}
+          disabled={!previewRange}
+          onclick={toggleLoop}
+        >
+          <Repeat2 class="h-4 w-4" />
+        </button>
+        <button class="icon-button" title="清除预览范围 (Shift+X)" aria-label="清除预览范围" disabled={!previewRange} onclick={clearPreview}>
+          <X class="h-4 w-4" />
+        </button>
       </div>
-      <div class="flex items-center gap-3">
+      <div class="flex items-center gap-1">
+        <button class="icon-button" title="上一帧 (Shift+←)" aria-label="上一帧" disabled={!frames} onclick={() => stepFrame(-1)}>
+          <StepBack class="h-4 w-4" />
+        </button>
         <button class="play-button" title="播放/暂停 (空格)" onclick={togglePlay} disabled={duration === 0}>
           {#if playing}
             <Pause class="h-4 w-4" />
@@ -2411,7 +2479,30 @@
             <Play class="h-4 w-4" />
           {/if}
         </button>
-        <span class="clock">{formatTimecode(time)} / {formatTimecode(duration)}</span>
+        <button class="icon-button" title="下一帧 (Shift+→)" aria-label="下一帧" disabled={!frames} onclick={() => stepFrame(1)}>
+          <StepForward class="h-4 w-4" />
+        </button>
+        <span class="clock mx-1">{formatTimecode(time, 3)} / {formatTimecode(duration, 3)}</span>
+        <input
+          bind:this={frameInput}
+          class="frame-input"
+          aria-label="当前帧，输入帧号跳转"
+          title={frames ? `跳转到帧 (G)，输入 0–${frames.count - 1} 后按 Enter` : "暂无工程帧率或时间轴为空"}
+          inputmode="numeric"
+          disabled={!frames}
+          value={frameDraft ?? currentFrame ?? "—"}
+          onfocus={() => {
+            frameDraft = frameInput.value;
+            frameInput.select();
+          }}
+          oninput={() => (frameDraft = frameInput.value)}
+          onkeydown={editFrame}
+          onblur={() => (frameDraft = null)}
+        />
+        <span class="text-[11px] tabular-nums text-gray-400">
+          / {frames?.count ?? "—"} 帧
+          {#if frames}<span class="ml-1">{Number(frameRate.toFixed(3))} fps</span>{/if}
+        </span>
       </div>
       <div class="flex items-center justify-end gap-2">
         <span class="text-[11px] text-gray-400">缩放</span>
@@ -2434,6 +2525,7 @@
       {audioFiles}
       {audioPeaks}
       {frameRate}
+      {previewRange}
       {time}
       {zoom}
       {selectedClipId}
@@ -2796,10 +2888,54 @@
     display: grid;
     grid-template-columns: 1fr auto 1fr;
     align-items: center;
-    gap: 12px;
+    gap: 8px;
+    white-space: nowrap;
     border-top: 1px solid rgb(31 41 55 / 50%);
     background: #1c1c1e;
     padding: 6px 12px;
+  }
+
+  .mark {
+    font-variant-numeric: tabular-nums;
+    color: #9ca3af;
+  }
+
+  .mark.explicit,
+  .transport .icon-button[aria-pressed="true"] {
+    color: #55b9ff;
+  }
+
+  .transport .icon-button[aria-pressed="true"] {
+    background: rgb(53 167 255 / 16%);
+  }
+
+  .frame-input {
+    width: 9ch;
+    border: 1px solid #344052;
+    border-radius: 6px;
+    background: #0f131a;
+    padding: 3px 5px;
+    color: #dce5f3;
+    font: 12px ui-monospace, monospace;
+    text-align: right;
+  }
+
+  .frame-input:focus {
+    outline: 1px solid #35a7ff;
+  }
+
+  @media (max-width: 1200px) {
+    .transport input[type="range"] {
+      width: 64px;
+    }
+  }
+
+  @media (max-width: 1079px) {
+    .transport {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+    }
   }
 
   .titlebar-button {

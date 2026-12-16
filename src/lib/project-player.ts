@@ -29,13 +29,20 @@ export interface PlayerSegment {
   offset: number;
 }
 
+/** Project seconds: play through the last frame, stopping on it or looping at its end. */
+export interface PreviewRange {
+  start: number;
+  last: number;
+  end: number;
+}
+
 /** What plays the project's sound and tells the time it is at, while started. */
 export interface PlaybackClock {
   /** Project time heard now; held where it started until the sound is heard. */
   readonly time: number;
   /** Load what is heard from project time `time`, to start there without a gap. */
   prepare(time: number): Promise<void>;
-  start(time: number): void;
+  start(time: number, end?: number): void;
   stop(): void;
   /** Called while handling a user's input: browsers start sound only then. */
   resume?(): void;
@@ -52,8 +59,8 @@ export interface MediaClock extends EventTarget {
   readonly playbackRate: number;
 }
 
-// Played from the start again when asked to play this close to the end.
-const SWITCH_EARLY = 1 / 60;
+// The frame grid and sums of segment lengths can differ by floating-point noise at a cut.
+const EPSILON = 1e-6;
 const TIME_UPDATE_INTERVAL_MS = 100;
 /** Playing starts without the picture once it has waited this long for it. */
 const READY_TIMEOUT_MS = 3000;
@@ -72,7 +79,7 @@ const READY_POLL_MS = 30;
 // `CATCH_UP_STEP` off, until within `IN_STEP_DRIFT` again. Media elements tell
 // their time in steps, which the two apart leave room for.
 const SEEK_DRIFT = 1;
-const PAUSED_DRIFT = 0.02;
+const PAUSED_DRIFT = 0.001;
 const CATCH_UP_DRIFT = 0.04;
 const IN_STEP_DRIFT = 0.01;
 const CATCH_UP_STEP = 0.1;
@@ -152,7 +159,7 @@ export class VideoFollower {
 
 /** The time in its material a segment shows at project time `time`; past its end, its last. */
 function sourceTime(segment: PlayerSegment, time: number) {
-  return Math.min(segment.start + time - segment.offset, segment.end);
+  return Math.min(segment.start + Math.max(0, time - segment.offset), segment.end);
 }
 
 export class ProjectPlayer extends EventTarget implements MediaClock {
@@ -166,6 +173,10 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
   private index = -1;
   private time = 0;
   private playing = false;
+  private preview: PreviewRange | null = null;
+  private looping = false;
+  /** A subtitle audition takes precedence over the preview until paused or seeked. */
+  private auditionEnd: number | null = null;
   /** Playing, but waiting for the sound and the picture to load before the clock starts. */
   private waiting = false;
   /** Counts each start of playing, so one waiting to start knows it was overtaken. */
@@ -232,7 +243,7 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
 
   get duration() {
     const last = this.segments[this.segments.length - 1];
-    return last ? Math.max(last.offset + last.end - last.start, this.length) : 0;
+    return last ? Math.max(last.offset + (last.end - last.start), this.length) : 0;
   }
 
   /** The element showing the current clip. */
@@ -282,10 +293,26 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
     if (this.time > this.duration) this.seek(this.duration);
   }
 
-  async play() {
+  setPreviewRange(range: PreviewRange | null, loop: boolean) {
+    const previous = this.preview;
+    this.preview = range;
+    this.looping = loop;
+    if (!this.playing || this.auditionEnd !== null) return;
+    // The clock can already be past an out point set on the displayed frame.
+    if (range && this.time >= range.end) return this.finishPreview(range);
+    // An end change invalidates audio already scheduled. Toggling loop alone doesn't.
+    if (previous?.end !== range?.end || (range && this.time < range.start)) this.seek(this.time);
+  }
+
+  async play(auditionEnd: number | null = null) {
     if (this.disposed || this.segments.length === 0 || this.playing) return;
     this.clock.resume?.();
-    if (this.time >= this.duration - SWITCH_EARLY) this.seek(0);
+    if (auditionEnd === null) {
+      if (this.preview) {
+        if (this.time < this.preview.start || this.time >= this.preview.last) this.seek(this.preview.start);
+      } else if (this.time >= this.duration) this.seek(0);
+    }
+    this.auditionEnd = auditionEnd;
     this.playing = true;
     this.dispatchEvent(new Event("play"));
     await this.begin();
@@ -293,18 +320,22 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
 
   pause() {
     if (!this.playing) return;
+    let time = this.waiting ? this.time : this.clock.time;
+    if (this.auditionEnd !== null) time = Math.min(time, this.auditionEnd);
+    else if (this.preview && time >= this.preview.end) time = this.preview.last;
+    this.stopAt(time);
+  }
+
+  private stopAt(time: number) {
     this.run += 1;
-    if (!this.waiting) this.time = Math.min(this.clock.time, this.duration);
     this.clock.stop();
     this.playing = false;
+    this.auditionEnd = null;
     this.waiting = false;
     this.cancelLoop();
-    for (const follower of this.followers) follower.hold();
-    // Showing the frame where it stopped, which a video catching up may not.
-    const segment = this.segments[this.index];
-    if (segment) this.load(this.elements[this.active], segment, sourceTime(segment, this.time), true);
+    // The clock may have crossed a cut since the last animation frame.
+    this.position(time);
     this.dispatchEvent(new Event("pause"));
-    this.emitTime(true);
   }
 
   toggle() {
@@ -314,13 +345,19 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
 
   seek(time: number) {
     if (this.disposed) return;
+    this.auditionEnd = null;
+    // Let manual seeks inspect any frame, rather than snapping the playhead back.
+    const outside = this.preview && (time < this.preview.start || time >= this.preview.end);
+    if (this.playing && (!this.segments.length || outside)) this.stopAt(time);
+    else this.position(time);
+  }
+
+  private position(time: number) {
     const target = Math.max(0, Math.min(time, this.duration));
     this.time = target;
     const index = this.segmentAt(target);
     this.index = index;
     if (index < 0) {
-      // Stop the clock and invalidate any play still waiting for media.
-      this.pause();
       this.queued.clear();
       let ended = false;
       for (const element of this.elements) {
@@ -382,7 +419,7 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
     await Promise.all([this.clock.prepare(time), this.ready(run)]);
     if (run !== this.run || !this.playing || this.disposed) return;
     this.waiting = false;
-    this.clock.start(time);
+    this.clock.start(time, this.auditionEnd ?? this.preview?.end);
     this.dispatchEvent(new Event("playing"));
     this.emitTime(true);
     this.loop();
@@ -411,7 +448,7 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
   private segmentAt(time: number) {
     for (let index = 0; index < this.segments.length; index++) {
       const segment = this.segments[index];
-      if (time < segment.offset + segment.end - segment.start) return index;
+      if (time < segment.offset + (segment.end - segment.start) - EPSILON) return index;
     }
     return this.segments.length - 1;
   }
@@ -489,7 +526,7 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
     }
     const first = this.firstPicture(segment);
     const target = Math.max(sourceTime, first);
-    if (element.currentTime >= first && Math.abs(element.currentTime - target) < 0.01) return false;
+    if (element.currentTime >= first && Math.abs(element.currentTime - target) < EPSILON) return false;
     if (report) this.trackSeek(element, "seeked", resumed);
     element.currentTime = target;
     return true;
@@ -566,16 +603,24 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
   private loop = () => {
     if (!this.playing || this.disposed) return;
     this.step();
-    this.frame = requestAnimationFrame(this.loop);
+    // A loop seek starts its own animation chain when the clock is ready.
+    if (this.playing && !this.waiting) this.frame = requestAnimationFrame(this.loop);
   };
+
+  private finishPreview(range: PreviewRange) {
+    if (this.looping) this.seek(range.start);
+    else this.stopAt(range.last);
+  }
 
   /** Follow the clock: show the clip at its time, switching at a cut. */
   private step() {
     if (!this.playing || this.waiting || this.index < 0) return;
     const time = this.clock.time;
+    if (this.auditionEnd !== null) {
+      if (time >= this.auditionEnd) return this.stopAt(this.auditionEnd);
+    } else if (this.preview && time >= this.preview.end) return this.finishPreview(this.preview);
     if (time >= this.duration) {
-      this.pause();
-      this.time = this.duration;
+      this.stopAt(this.duration);
       this.dispatchEvent(new Event("ended"));
       return;
     }
@@ -583,7 +628,7 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
     const index = this.segmentAt(time);
     if (index !== this.index) this.switchTo(index);
     const segment = this.segments[this.index];
-    const target = segment.start + time - segment.offset;
+    const target = sourceTime(segment, time);
     const first = this.firstPicture(segment);
     if (target < first) {
       this.followers[this.active].hold();
@@ -596,7 +641,11 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
         }, Math.max(READY_POLL_MS, (first - target) * 1000));
       }
     } else {
-      this.followers[this.active].play(target, segment.end);
+      // Don't let the muted picture run past a single-frame preview while the sound starts.
+      const last = this.preview && this.auditionEnd === null
+        ? sourceTime(segment, this.preview.last)
+        : segment.end;
+      this.followers[this.active].play(target, last);
     }
     this.emitTime(false);
   }

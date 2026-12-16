@@ -66,6 +66,53 @@ test("clips play back to back and the later clip owns a cut", () => {
   assert.equal(api.clipAt(api.emptyTimeline(), 0), null);
 });
 
+test("preview frame navigation waits for a valid project grid and round-trips fractional rates", () => {
+  for (const [duration, fps] of [[0, 30], [10, 0], [1, NaN], [Infinity, 25]]) {
+    assert.equal(api.previewFrames(duration, fps), null);
+  }
+  for (const fps of [24, 30000 / 1001, 59.94, 60, 120]) {
+    const duration = 600 / fps + 1e-12;
+    const frames = api.previewFrames(duration, fps);
+    assert.equal(frames.count, 600);
+    assert.equal(frames.timeOf(-1), 0);
+    assert.equal(frames.timeOf(600), 599 / fps);
+    assert.equal(frames.at(duration), 599);
+    assert.equal(frames.step(duration, -1), 599 / fps);
+    assert.equal(frames.step(599 / fps, 1), 599 / fps);
+    assert.equal(frames.step(0, -1), 0);
+    assert.equal(frames.step(53.75 / fps, 1), 54 / fps);
+    let time = 0;
+    for (let frame = 1; frame < frames.count; frame++) {
+      time = frames.step(time, 1);
+      assert.equal(frames.at(time), frame);
+      assert.equal(frames.step(time, -1), (frame - 1) / fps);
+    }
+  }
+});
+
+test("preview marks include both frames, follow the project grid and never extend past the timeline", () => {
+  const frames = api.previewFrames(2.01, 60);
+  assert.equal(frames.count, 121);
+  assert.equal(frames.range({}), null);
+  const out = api.markPreview({}, "end", 1);
+  assert.deepEqual(plain(frames.range(out)), { from: 0, to: 60, start: 0, last: 1, end: 61 / 60 });
+  const single = api.markPreview(out, "start", 1);
+  assert.deepEqual(plain(frames.range(single)), { from: 60, to: 60, start: 1, last: 1, end: 61 / 60 });
+  const later = api.markPreview(single, "start", 1.5);
+  assert.deepEqual(plain(frames.range(later)), { from: 90, to: 120, start: 1.5, last: 2, end: 2.01 });
+  assert.deepEqual(plain(api.markPreview(later, "end", 1)), { end: 1 });
+  assert.deepEqual(plain(api.previewFrames(1, 24).range(later)), {
+    from: 23, to: 23, start: 23 / 24, last: 23 / 24, end: 1,
+  });
+  assert.equal(api.previewFrames(3, 24).range(later).from, 36);
+});
+
+test("jumping to a fractional cut selects the next clip, not the last instant of the previous one", () => {
+  const t = timeline([clip("a", 1, 0, 0.1), clip("b", 1, 0, 0.2), clip("c", 1, 0, 1)]);
+  const frames = api.previewFrames(api.timelineDuration(t), 60);
+  assert.equal(api.clipAt(t, frames.timeOf(18)).clip.id, "c");
+});
+
 test("subtitles follow their clip, are clipped to it and hide outside it", () => {
   const t = timeline(
     [clip("a", 1, 10, 20), clip("b", 2, 0, 5)],
