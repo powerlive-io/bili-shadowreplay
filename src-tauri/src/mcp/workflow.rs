@@ -1,6 +1,8 @@
-//! MCP tools for the steps after cutting materials: projects (切片) and
-//! upload drafts (投稿草稿). External clients prepare drafts only; a person
+//! MCP tools for the recording library, projects (切片) and upload drafts
+//! (投稿草稿). External clients prepare drafts only; a person
 //! reviews and posts them from the uploads page.
+
+pub(super) mod library;
 
 use serde_json::{json, Value};
 
@@ -35,6 +37,18 @@ fn id_schema(description: &str) -> Value {
     )
 }
 
+fn render_settings_schema() -> Value {
+    schema(
+        json!({
+            "resolution": { "type": "string", "enum": ["original", "4k", "2k", "1080p"], "default": "original" },
+            "codec": { "type": "string", "enum": ["hevc", "h264"], "default": "hevc" },
+            "priority": { "type": "string", "enum": ["speed", "quality"], "default": "speed" },
+            "bitrate_kbps": { "type": "integer", "minimum": 500, "maximum": 100000, "default": 10000, "description": "Target video bitrate in Kbps." }
+        }),
+        &["codec", "priority", "bitrate_kbps"],
+    )
+}
+
 /// The upload form fields clients may fill.
 fn profile_properties() -> serde_json::Map<String, Value> {
     let Value::Object(properties) = json!({
@@ -52,6 +66,13 @@ fn profile_properties() -> serde_json::Map<String, Value> {
 
 /// Tool name, description and input schema of each tool defined here.
 pub(super) fn definitions(clip_range_params: Value) -> Vec<(&'static str, String, Value)> {
+    library::definitions()
+        .into_iter()
+        .chain(editing_definitions(clip_range_params))
+        .collect()
+}
+
+fn editing_definitions(clip_range_params: Value) -> Vec<(&'static str, String, Value)> {
     let mut create_upload = profile_properties();
     create_upload.insert(
         "source".into(),
@@ -157,17 +178,7 @@ pub(super) fn definitions(clip_range_params: Value) -> Vec<(&'static str, String
                 json!({
                     "id": { "type": "integer", "description": "Project id." },
                     "danmu": { "type": "boolean", "description": "Burn the materials' danmaku." },
-                    "render_settings": {
-                        "type": "object",
-                        "properties": {
-                            "resolution": { "type": "string", "enum": ["original", "4k", "2k", "1080p"], "default": "original" },
-                            "codec": { "type": "string", "enum": ["hevc", "h264"], "default": "hevc" },
-                            "priority": { "type": "string", "enum": ["speed", "quality"], "default": "speed" },
-                            "bitrate_kbps": { "type": "integer", "minimum": 500, "maximum": 100000, "default": 10000, "description": "Target video bitrate in Kbps." }
-                        },
-                        "required": ["codec", "priority", "bitrate_kbps"],
-                        "additionalProperties": false
-                    }
+                    "render_settings": render_settings_schema()
                 }),
                 &["id"],
             ),

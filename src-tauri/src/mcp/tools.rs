@@ -21,6 +21,41 @@ enum Action {
     RemoveAccount,
     AddRecorder,
     RemoveRecorder,
+    GetRecorderStatus,
+    SetRecorderEnabled,
+    SetRecorderAudioOnly,
+    GetRecordingStorageBackends,
+    SetRecorderStorage,
+    GetLibraryStats,
+    GetArchivesByParentId,
+    GenerateWholeClip,
+    GetArchiveSummaryStatuses,
+    GetArchiveSummary,
+    GenerateArchiveSummary,
+    DeleteArchiveSummary,
+    UpdateVideoNote,
+    GetMaterialUsage,
+    GetMaterialDanmu,
+    GetAudioFiles,
+    RenameAudioFile,
+    GetAudioUsage,
+    DeleteAudioFile,
+    GetCoverStickers,
+    ListRecordingScreenshots,
+    GetRecordingScreenshot,
+    SaveRecordingScreenshot,
+    DeleteRecordingScreenshot,
+    UpdateUploadRenderSettings,
+    GetWorkflowSettings,
+    UpdateAutoGenerate,
+    UpdateStreamIpv4Only,
+    UpdateStatusCheckInterval,
+    UpdateDanmuAssOptions,
+    UpdateSubtitleSetting,
+    GetPowerliveHotwords,
+    UpdatePowerliveHotwords,
+    UpdatePowerliveSentenceMaxLength,
+    UpdateNotify,
     DeleteArchive,
     DeleteArchives,
     DeleteBackgroundTask,
@@ -80,6 +115,41 @@ impl Action {
             "remove_account" => Self::RemoveAccount,
             "add_recorder" => Self::AddRecorder,
             "remove_recorder" => Self::RemoveRecorder,
+            "get_recorder_status" => Self::GetRecorderStatus,
+            "set_recorder_enabled" => Self::SetRecorderEnabled,
+            "set_recorder_audio_only" => Self::SetRecorderAudioOnly,
+            "get_recording_storage_backends" => Self::GetRecordingStorageBackends,
+            "set_recorder_storage" => Self::SetRecorderStorage,
+            "get_library_stats" => Self::GetLibraryStats,
+            "get_archives_by_parent_id" => Self::GetArchivesByParentId,
+            "generate_whole_clip" => Self::GenerateWholeClip,
+            "get_archive_summary_statuses" => Self::GetArchiveSummaryStatuses,
+            "get_archive_summary" => Self::GetArchiveSummary,
+            "generate_archive_summary" => Self::GenerateArchiveSummary,
+            "delete_archive_summary" => Self::DeleteArchiveSummary,
+            "update_video_note" => Self::UpdateVideoNote,
+            "get_material_usage" => Self::GetMaterialUsage,
+            "get_material_danmu" => Self::GetMaterialDanmu,
+            "get_audio_files" => Self::GetAudioFiles,
+            "rename_audio_file" => Self::RenameAudioFile,
+            "get_audio_usage" => Self::GetAudioUsage,
+            "delete_audio_file" => Self::DeleteAudioFile,
+            "get_cover_stickers" => Self::GetCoverStickers,
+            "list_recording_screenshots" => Self::ListRecordingScreenshots,
+            "get_recording_screenshot" => Self::GetRecordingScreenshot,
+            "save_recording_screenshot" => Self::SaveRecordingScreenshot,
+            "delete_recording_screenshot" => Self::DeleteRecordingScreenshot,
+            "update_upload_render_settings" => Self::UpdateUploadRenderSettings,
+            "get_workflow_settings" => Self::GetWorkflowSettings,
+            "update_auto_generate" => Self::UpdateAutoGenerate,
+            "update_stream_ipv4_only" => Self::UpdateStreamIpv4Only,
+            "update_status_check_interval" => Self::UpdateStatusCheckInterval,
+            "update_danmu_ass_options" => Self::UpdateDanmuAssOptions,
+            "update_subtitle_setting" => Self::UpdateSubtitleSetting,
+            "get_powerlive_hotwords" => Self::GetPowerliveHotwords,
+            "update_powerlive_hotwords" => Self::UpdatePowerliveHotwords,
+            "update_powerlive_sentence_max_length" => Self::UpdatePowerliveSentenceMaxLength,
+            "update_notify" => Self::UpdateNotify,
             "delete_archive" => Self::DeleteArchive,
             "delete_archives" => Self::DeleteArchives,
             "delete_background_task" => Self::DeleteBackgroundTask,
@@ -123,6 +193,21 @@ impl Action {
     fn readonly(self) -> bool {
         match self {
             Self::Read
+            | Self::GetRecorderStatus
+            | Self::GetRecordingStorageBackends
+            | Self::GetLibraryStats
+            | Self::GetArchivesByParentId
+            | Self::GetArchiveSummaryStatuses
+            | Self::GetArchiveSummary
+            | Self::GetMaterialUsage
+            | Self::GetMaterialDanmu
+            | Self::GetAudioFiles
+            | Self::GetAudioUsage
+            | Self::GetCoverStickers
+            | Self::ListRecordingScreenshots
+            | Self::GetRecordingScreenshot
+            | Self::GetWorkflowSettings
+            | Self::GetPowerliveHotwords
             | Self::GetVideoCover
             | Self::GetVideoSubtitle
             | Self::ExtractVideoFrames
@@ -143,6 +228,12 @@ impl Action {
             self,
             Self::RemoveAccount
                 | Self::RemoveRecorder
+                | Self::SetRecorderEnabled
+                | Self::GenerateArchiveSummary
+                | Self::DeleteArchiveSummary
+                | Self::DeleteAudioFile
+                | Self::DeleteRecordingScreenshot
+                | Self::UpdatePowerliveHotwords
                 | Self::DeleteArchive
                 | Self::DeleteArchives
                 | Self::DeleteBackgroundTask
@@ -211,7 +302,22 @@ pub(super) fn definitions(readonly: bool) -> Vec<Value> {
                     "readOnlyHint": action.readonly(),
                     "destructiveHint": action.destructive(),
                     "idempotentHint": action.readonly(),
-                    "openWorldHint": matches!(action, Action::AddRecorder | Action::RemoveAccount | Action::GenerateArchiveSubtitle | Action::GenerateVideoSubtitle | Action::GetVideoTypelist)
+                    "openWorldHint": matches!(
+                        action,
+                        Action::AddRecorder
+                            | Action::SetRecorderEnabled
+                            | Action::SetRecorderAudioOnly
+                            | Action::SetRecorderStorage
+                            | Action::GenerateWholeClip
+                            | Action::GenerateArchiveSummary
+                            | Action::DeleteArchiveSummary
+                            | Action::UpdateAutoGenerate
+                            | Action::UpdateSubtitleSetting
+                            | Action::RemoveAccount
+                            | Action::GenerateArchiveSubtitle
+                            | Action::GenerateVideoSubtitle
+                            | Action::GetVideoTypelist
+                    )
                 }
             }))
         })
@@ -658,6 +764,77 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
             .await?;
             Ok(json!({ "success": true }))
         }
+        Action::GetRecorderStatus => workflow::library::get_recorder_status(state, &args).await,
+        Action::SetRecorderEnabled => workflow::library::set_recorder_enabled(state, &args).await,
+        Action::SetRecorderAudioOnly => {
+            workflow::library::set_recorder_audio_only(state, &args).await
+        }
+        Action::GetRecordingStorageBackends => {
+            workflow::library::get_recording_storage_backends(state).await
+        }
+        Action::SetRecorderStorage => workflow::library::set_recorder_storage(state, &args).await,
+        Action::GetLibraryStats => workflow::library::get_library_stats(state).await,
+        Action::GetArchivesByParentId => {
+            workflow::library::get_archives_by_parent_id(state, &args).await
+        }
+        Action::GenerateWholeClip => workflow::library::generate_whole_clip(state, &args).await,
+        Action::GetArchiveSummaryStatuses => {
+            workflow::library::get_archive_summary_statuses(state, &args).await
+        }
+        Action::GetArchiveSummary => workflow::library::get_archive_summary(state, &args).await,
+        Action::GenerateArchiveSummary => {
+            workflow::library::generate_archive_summary(state, &args).await
+        }
+        Action::DeleteArchiveSummary => {
+            workflow::library::delete_archive_summary(state, &args).await
+        }
+        Action::UpdateVideoNote => workflow::library::update_video_note(state, &args).await,
+        Action::GetMaterialUsage => workflow::library::get_material_usage(state, &args).await,
+        Action::GetMaterialDanmu => workflow::library::get_material_danmu(state, &args).await,
+        Action::GetAudioFiles => workflow::library::get_audio_files(state, &args).await,
+        Action::RenameAudioFile => workflow::library::rename_audio_file(state, &args).await,
+        Action::GetAudioUsage => workflow::library::get_audio_usage(state, &args).await,
+        Action::DeleteAudioFile => workflow::library::delete_audio_file(state, &args).await,
+        Action::GetCoverStickers => workflow::library::get_cover_stickers(state, &args).await,
+        Action::ListRecordingScreenshots => {
+            workflow::library::list_recording_screenshots(state, &args).await
+        }
+        Action::GetRecordingScreenshot => {
+            workflow::library::get_recording_screenshot(state, &args).await
+        }
+        Action::SaveRecordingScreenshot => {
+            workflow::library::save_recording_screenshot(state, &args).await
+        }
+        Action::DeleteRecordingScreenshot => {
+            workflow::library::delete_recording_screenshot(state, &args).await
+        }
+        Action::UpdateUploadRenderSettings => {
+            workflow::library::update_upload_render_settings(state, &args).await
+        }
+        Action::GetWorkflowSettings => workflow::library::get_workflow_settings(state).await,
+        Action::UpdateAutoGenerate => workflow::library::update_auto_generate(state, &args).await,
+        Action::UpdateStreamIpv4Only => {
+            workflow::library::update_stream_ipv4_only(state, &args).await
+        }
+        Action::UpdateStatusCheckInterval => {
+            workflow::library::update_status_check_interval(state, &args).await
+        }
+        Action::UpdateDanmuAssOptions => {
+            workflow::library::update_danmu_ass_options(state, &args).await
+        }
+        Action::UpdateSubtitleSetting => {
+            workflow::library::update_subtitle_setting(state, &args).await
+        }
+        Action::GetPowerliveHotwords => {
+            workflow::library::get_powerlive_hotwords(state, &args).await
+        }
+        Action::UpdatePowerliveHotwords => {
+            workflow::library::update_powerlive_hotwords(state, &args).await
+        }
+        Action::UpdatePowerliveSentenceMaxLength => {
+            workflow::library::update_powerlive_sentence_max_length(state, &args).await
+        }
+        Action::UpdateNotify => workflow::library::update_notify(state, &args).await,
         Action::DeleteArchive => {
             handlers::recorder::delete_archive(
                 command_state,
