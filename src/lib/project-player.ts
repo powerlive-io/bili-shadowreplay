@@ -189,7 +189,7 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
   /** The seek each element makes once its file's metadata is in: only the last asked. */
   private onMetadata = new Map<HTMLVideoElement, () => void>();
   private frame = 0;
-  private firstPictureTimer: ReturnType<typeof setTimeout> | undefined;
+  private heldVideoTimer: ReturnType<typeof setTimeout> | undefined;
   private lastTimeUpdate = 0;
   private disposed = false;
   private readonly forward = (event: Event) => {
@@ -596,8 +596,20 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
 
   private cancelLoop() {
     cancelAnimationFrame(this.frame);
-    clearTimeout(this.firstPictureTimer);
-    this.firstPictureTimer = undefined;
+    clearTimeout(this.heldVideoTimer);
+    this.heldVideoTimer = undefined;
+  }
+
+  // A held video emits no timeupdate in a hidden window where animation frames
+  // have stopped. Recheck the audio clock when the picture or playback is due.
+  private wakeForHeldVideo(gap = Infinity) {
+    if (this.heldVideoTimer !== undefined) return;
+    const end = Math.min(this.duration, this.auditionEnd ?? this.preview?.end ?? Infinity);
+    const delay = Math.min(gap, end - this.time);
+    this.heldVideoTimer = setTimeout(() => {
+      this.heldVideoTimer = undefined;
+      this.step();
+    }, Math.ceil(delay * 1000));
   }
 
   private loop = () => {
@@ -632,20 +644,14 @@ export class ProjectPlayer extends EventTarget implements MediaClock {
     const first = this.firstPicture(segment);
     if (target < first) {
       this.followers[this.active].hold();
-      // A held video emits no timeupdate to wake a hidden window whose
-      // animation frames have stopped. Recheck the audio clock at the boundary.
-      if (this.firstPictureTimer === undefined) {
-        this.firstPictureTimer = setTimeout(() => {
-          this.firstPictureTimer = undefined;
-          this.step();
-        }, Math.max(READY_POLL_MS, (first - target) * 1000));
-      }
+      this.wakeForHeldVideo(first - target);
     } else {
       // Don't let the muted picture run past a single-frame preview while the sound starts.
       const last = this.preview && this.auditionEnd === null
         ? sourceTime(segment, this.preview.last)
         : segment.end;
       this.followers[this.active].play(target, last);
+      if (target >= last) this.wakeForHeldVideo();
     }
     this.emitTime(false);
   }

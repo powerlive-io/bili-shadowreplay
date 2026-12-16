@@ -660,6 +660,36 @@ test("a single-frame preview holds the picture and a late out mark stops on the 
   instance.dispose();
 });
 
+for (const loop of [false, true]) {
+  test(`a single-frame preview ${loop ? "restarts" : "stops"} without animation frames or media events`, async () => {
+    const { instance, active, clock, started } = await playing();
+    const range = { start: 0, last: 0, end: 1 / 60 };
+    instance.setPreviewRange(range, loop);
+    clock.loaded();
+    await started;
+    await flush();
+    assert.equal(active.paused, true);
+    assert.equal(clock.running, true);
+
+    // The first wakeup can precede the sound reaching the out point.
+    clock.time = range.end / 2;
+    runTimers();
+    assert.equal(clock.running, true);
+    clock.time = range.end + 0.01;
+    runTimers();
+    assert.equal(clock.running, false);
+    assert.equal(instance.paused, !loop);
+    assert.equal(instance.currentTime, range.last);
+    if (loop) {
+      clock.loaded();
+      await flush();
+      assert.deepEqual(clock.started, [range.start, range.start]);
+      assert.equal(clock.running, true);
+    }
+    instance.dispose();
+  });
+}
+
 test("subtitle auditions ignore looping marks; clearing the range lifts the clock limit", async () => {
   const { instance, active, clock, started } = await playing();
   instance.pause();
