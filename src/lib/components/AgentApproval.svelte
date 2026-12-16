@@ -36,7 +36,8 @@
       return [];
     });
   });
-  let showFullInitially = $derived(!known || (!materialTarget && !fields.length && Object.keys(call.args).length > 0));
+  let compositionEdit = $derived(call.name === "edit_project_composition");
+  let showFullInitially = $derived(compositionEdit || !known || (!materialTarget && !fields.length && Object.keys(call.args).length > 0));
 </script>
 
 <aside class="approval" aria-label="待确认操作">
@@ -45,6 +46,11 @@
     {:else}<CircleHelp size={15} aria-hidden="true" />{/if}
     <strong>{heading}？</strong>
   </div>
+  {#if compositionEdit}
+    <p>{call.args.dry_run === false
+      ? "将保存以下时间轴修改。请先保存并关闭该切片的编辑窗口。"
+      : "仅试排以下修改，不会保存到切片。"}</p>
+  {/if}
   {#if fields.length}
     <dl>
       {#each fields as [name, value]}

@@ -519,7 +519,7 @@ fn overlay_filter_for_canvas(
 }
 
 /// PNG's mandatory IHDR stores its unscaled raster size before image data.
-fn overlay_png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn overlay_png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") || png.get(12..16)? != b"IHDR" {
         return None;
     }

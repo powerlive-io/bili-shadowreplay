@@ -11,6 +11,8 @@ use crate::{
     state::State,
 };
 
+pub(super) mod composition;
+
 fn integer() -> Value {
     json!({ "type": "integer" })
 }
@@ -66,7 +68,7 @@ pub(super) fn definitions(clip_range_params: Value) -> Vec<(&'static str, String
         "id".into(),
         json!({ "type": "integer", "description": "Upload id." }),
     );
-    vec![
+    let mut tools = vec![
         (
             "get_task",
             "Get a background task: status is pending, processing, success, failed or cancelled. Long tools return a task_id; once it succeeds, metadata.result holds what it produced.".into(),
@@ -218,7 +220,9 @@ pub(super) fn definitions(clip_range_params: Value) -> Vec<(&'static str, String
             "Delete an upload record and its files. A posted video stays on Bilibili.".into(),
             id_schema("Upload id."),
         ),
-    ]
+    ];
+    tools.extend(composition::definitions());
+    tools
 }
 
 /// `value` with the JSON text in `key` parsed, as clients read it.

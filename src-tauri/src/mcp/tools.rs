@@ -47,6 +47,8 @@ enum Action {
     GetProject,
     CreateProject,
     SetProjectClips,
+    GetProjectComposition,
+    EditProjectComposition,
     UpdateProjectInfo,
     UpdateProjectOutputSettings,
     DeleteProject,
@@ -106,6 +108,8 @@ impl Action {
             "get_project" => Self::GetProject,
             "create_project" => Self::CreateProject,
             "set_project_clips" => Self::SetProjectClips,
+            "get_project_composition" => Self::GetProjectComposition,
+            "edit_project_composition" => Self::EditProjectComposition,
             "update_project_info" => Self::UpdateProjectInfo,
             "update_project_output_settings" => Self::UpdateProjectOutputSettings,
             "delete_project" => Self::DeleteProject,
@@ -129,6 +133,7 @@ impl Action {
             | Self::GetTask
             | Self::GetProjects
             | Self::GetProject
+            | Self::GetProjectComposition
             | Self::GetVideoTypelist
             | Self::GetUploads
             | Self::GetUpload => true,
@@ -150,6 +155,7 @@ impl Action {
                 | Self::GenerateVideoSubtitle
                 | Self::GenerateArchiveSubtitle
                 | Self::SetProjectClips
+                | Self::EditProjectComposition
                 | Self::DeleteProject
                 | Self::DeleteUpload
         )
@@ -816,6 +822,8 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
         Action::GetProject => workflow::get_project(state, &args).await,
         Action::CreateProject => workflow::create_project(state, &args).await,
         Action::SetProjectClips => workflow::set_project_clips(state, &args).await,
+        Action::GetProjectComposition => workflow::composition::get(state, &args).await,
+        Action::EditProjectComposition => workflow::composition::edit(state, &args).await,
         Action::UpdateProjectInfo => workflow::update_project_info(state, &args).await,
         Action::UpdateProjectOutputSettings => {
             workflow::update_project_output_settings(state, &args).await
@@ -1328,6 +1336,8 @@ mod tests {
             "get_project",
             "create_project",
             "set_project_clips",
+            "get_project_composition",
+            "edit_project_composition",
             "update_project_info",
             "update_project_output_settings",
             "delete_project",
@@ -1352,6 +1362,7 @@ mod tests {
             "get_task",
             "get_projects",
             "get_project",
+            "get_project_composition",
             "get_uploads",
             "get_upload",
             "get_video_typelist",
@@ -1362,6 +1373,7 @@ mod tests {
             "generate_materials",
             "create_project",
             "set_project_clips",
+            "edit_project_composition",
             "create_upload_draft",
             "delete_upload",
             "cancel_task",
@@ -1369,7 +1381,12 @@ mod tests {
             assert!(!readonly.contains(name), "read-only mode offers {name}");
             assert!(resolve_action(name, true).is_err());
         }
-        for name in ["set_project_clips", "delete_project", "delete_upload"] {
+        for name in [
+            "set_project_clips",
+            "edit_project_composition",
+            "delete_project",
+            "delete_upload",
+        ] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
             assert_eq!(tool["annotations"]["destructiveHint"], true);
         }
