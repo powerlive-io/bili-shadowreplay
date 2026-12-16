@@ -1462,6 +1462,7 @@ fn setup_invoke_handlers(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         crate::handlers::video_editing::extract_video_audio,
         crate::agent::agent_chat,
         crate::agent::agent_chat_stream,
+        crate::agent::confirm_agent_tool,
         crate::agent::get_agent_archive,
     ])
 }

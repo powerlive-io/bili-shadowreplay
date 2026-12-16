@@ -2,54 +2,45 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadLibModule } from "./ts-module-fixture.mjs";
 
-async function fixture() {
+async function fixture(result = "completed") {
   const calls = [];
-  const invoker = { invoke: async (command, args) => {
-    calls.push({ command, args });
-    return "completed";
-  } };
   const tools = await loadLibModule("agent/tools", [], {
-    "../invoker": invoker,
-    "../interface": await loadLibModule("interface", [], { "../lib/invoker": invoker }),
+    "../invoker": { invoke: async (command, args) => {
+      calls.push({ command, args });
+      return result;
+    } },
     "./messages": await loadLibModule("agent/messages"),
   });
   return { invoke: tools.invokeToolByName, calls };
 }
 
-test("confirmed subtitle generation sends a new task ID with the material ID", async () => {
+test("approved tools use one fixed command, never a model-selected API route", async () => {
   const f = await fixture();
-  for (let i = 0; i < 2; i++) {
-    assert.equal(await f.invoke("generate_video_subtitle", { id: 42 }), "completed");
+  for (const name of ["generate_video_subtitle", "update_project_info", "generic_ffmpeg_command", "__proto__"]) {
+    await f.invoke(name, { id: 42 });
+    const { command, args } = f.calls.at(-1);
+    assert.equal(command, "confirm_agent_tool");
+    assert.equal(args.name, name);
+    assert.equal(args.args.id, 42);
   }
-  assert.equal(f.calls.length, 2);
-  for (const { command, args } of f.calls) {
-    assert.equal(command, "generate_video_subtitle");
-    assert.equal(args.id, 42);
-    assert.match(args.eventId, /\S/);
-  }
-  assert.notEqual(f.calls[0].args.eventId, f.calls[1].args.eventId);
+  assert.equal(f.calls.length, 4);
 });
 
-test("stale arbitrary-command confirmations cannot invoke the backend", async () => {
-  const f = await fixture();
-  await assert.rejects(
-    f.invoke("generic_ffmpeg_command", { args: ["-version"] }),
-    /not available for frontend confirmation/,
-  );
-  assert.equal(f.calls.length, 0);
-});
-
-test("structured media confirmations retain their operation parameters", async () => {
-  const f = await fixture();
-  assert.equal(await f.invoke("extract_video_audio", { videoId: 42 }), "completed");
-  assert.equal(await f.invoke("merge_videos", {
-    videoIds: [42, 43], outputTitle: "Joined", outputNote: "Notes", transition: "fade",
-  }), "completed");
-  assert.deepEqual(JSON.parse(JSON.stringify(f.calls)), [
-    { command: "extract_video_audio", args: { videoId: 42 } },
-    { command: "merge_videos", args: {
-      videoIds: [42, 43], outputTitle: "Joined", outputNote: "Notes", transition: "fade",
-    } },
+test("media and project confirmations preserve nested options and the backend result", async () => {
+  const result = { response: { timestamps: [0] }, parts: [{ type: "image", data: "AA==" }] };
+  const f = await fixture(result);
+  assert.equal(await f.invoke("extract_video_frames", { videoId: 42 }), result);
+  const settings = { codec: "hevc", priority: "speed", bitrate_kbps: 10000, resolution: "original" };
+  await f.invoke("encode_video_subtitle", { id: 42, srt_style: "", renderSettings: settings });
+  await f.invoke("merge_videos", {
+    videoIds: [42, 43], outputTitle: "Joined", outputNote: "", transition: "fade", renderSettings: settings,
+  });
+  await f.invoke("set_project_clips", { id: 9, clips: [{ clipId: "a", materialId: 42, start: 0 }] });
+  assert.deepEqual(JSON.parse(JSON.stringify(f.calls.map(c => c.args.args))), [
+    { video_id: 42 },
+    { id: 42, srt_style: "", render_settings: settings },
+    { video_ids: [42, 43], output_title: "Joined", output_note: "", transition: "fade", render_settings: settings },
+    { id: 9, clips: [{ clip_id: "a", material_id: 42, start: 0 }] },
   ]);
 });
 
@@ -62,7 +53,7 @@ test("argument keys stay data and canonical names win throughout nested paramete
   for (const args of [source, JSON.parse(source)]) {
     const f = await fixture();
     await f.invoke("clip_range", args);
-    const params = f.calls[0].args.params;
+    const params = f.calls[0].args.args.clip_range_params;
     assert.deepEqual(JSON.parse(JSON.stringify(params)), {
       ["__proto__"]: { title: "inherited" },
       title: "explicit",
@@ -70,17 +61,6 @@ test("argument keys stay data and canonical names win throughout nested paramete
       room_id: "canonical",
       ranges: [{ ["__proto__"]: { start: 99 }, start: 1, end: 2 }, { start: 3, end: 5 }],
     });
-    assert.equal(Object.getPrototypeOf(params.ranges[0]), Object.getPrototypeOf(f.calls[0].args));
+    assert.equal(Object.getPrototypeOf(params.ranges[0]), Object.getPrototypeOf(params));
   }
-});
-
-
-test("subtitle and merge confirmations pass selected resolution to the backend", async () => {
-  const f = await fixture();
-  const settings = { codec: "hevc", priority: "speed", bitrate_kbps: 10000, resolution: "original" };
-  await f.invoke("encode_video_subtitle", { id: 42, srt_style: "", render_settings: settings });
-  await f.invoke("merge_videos", {
-    video_ids: [42, 43], output_title: "Portrait", output_note: "", render_settings: settings,
-  });
-  for (const call of f.calls) assert.deepEqual(JSON.parse(JSON.stringify(call.args.renderSettings)), settings);
 });

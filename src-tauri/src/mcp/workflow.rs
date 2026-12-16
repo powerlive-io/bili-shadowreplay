@@ -90,21 +90,16 @@ pub(super) fn definitions(clip_range_params: Value) -> Vec<(&'static str, String
             ),
         ),
         (
-            "get_projects",
-            "List projects (切片), the edits that combine materials, without their timelines.".into(),
-            schema(json!({ "room_id": text("Only projects of this room.") }), &[]),
-        ),
-        (
             "get_project",
             "Get a project with its timeline: clips play back to back in order; start and end are in and out points within each clip's material, in seconds. Subtitles are anchored to clips in material time.".into(),
             id_schema("Project id."),
         ),
         (
             "create_project",
-            "Create a project with one full-length clip per material, in order. Clips get their materials' recognized subtitles.".into(),
+            "Create a project with one full-length clip per material, in order. Clips get their materials' recognized subtitles. Pass an empty array for a blank project.".into(),
             schema(
                 json!({
-                    "material_ids": { "type": "array", "items": integer(), "minItems": 1 },
+                    "material_ids": { "type": "array", "items": integer() },
                     "title": text("Defaults to the first material's title."),
                     "room_id": text("Defaults to the first material's room."),
                     "platform": text("Defaults to the first material's platform.")
@@ -238,28 +233,6 @@ fn to_value(value: impl serde::Serialize) -> Result<Value, String> {
 
 fn optional<T: serde::de::DeserializeOwned>(args: &Value, name: &str) -> Result<Option<T>, String> {
     args.get(name).map(|_| argument(args, name)).transpose()
-}
-
-pub(super) async fn get_projects(state: &State, args: &Value) -> Result<Value, String> {
-    let room_id: Option<String> = optional(args, "room_id")?;
-    let projects = handlers::project::get_projects(command_state!(state)).await?;
-    let projects = projects
-        .into_iter()
-        .filter(|view| {
-            room_id
-                .as_ref()
-                .is_none_or(|room| *room == view.project.room_id)
-        })
-        .map(|view| {
-            let mut value = to_value(view)?;
-            if let Some(fields) = value.as_object_mut() {
-                fields.remove("timeline");
-                fields.remove("profile");
-            }
-            Ok(value)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(json!({ "projects": projects }))
 }
 
 fn project_result(view: handlers::project::ProjectView) -> Result<Value, String> {

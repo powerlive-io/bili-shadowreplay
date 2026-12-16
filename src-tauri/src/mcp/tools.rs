@@ -1,9 +1,9 @@
-//! BSR operations exposed to external MCP clients. Shared schemas and data
-//! readers keep this catalog aligned with the in-app assistant; writes use the
-//! same handlers as the application UI after the user enables the MCP server.
+//! The in-process BSR tool catalog and dispatcher. The optional HTTP listener
+//! and Rig are clients of this module; neither needs the other to be running.
 
 use base64::Engine;
 use recorder::platforms::PlatformType;
+use rig_core::completion::ToolDefinition;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -43,7 +43,6 @@ enum Action {
     GetTask,
     CancelTask,
     GenerateMaterials,
-    GetProjects,
     GetProject,
     CreateProject,
     SetProjectClips,
@@ -72,6 +71,7 @@ impl Action {
             | "get_videos"
             | "get_all_videos"
             | "get_video"
+            | "get_projects"
             | "get_background_tasks"
             | "get_archive_subtitle"
             | "get_danmu_record"
@@ -102,7 +102,6 @@ impl Action {
             "get_task" => Self::GetTask,
             "cancel_task" => Self::CancelTask,
             "generate_materials" => Self::GenerateMaterials,
-            "get_projects" => Self::GetProjects,
             "get_project" => Self::GetProject,
             "create_project" => Self::CreateProject,
             "set_project_clips" => Self::SetProjectClips,
@@ -127,7 +126,6 @@ impl Action {
             | Self::GetVideoSubtitle
             | Self::ExtractVideoFrames
             | Self::GetTask
-            | Self::GetProjects
             | Self::GetProject
             | Self::GetVideoTypelist
             | Self::GetUploads
@@ -156,6 +154,17 @@ impl Action {
     }
 }
 
+pub(crate) fn readonly(_state: &State) -> bool {
+    #[cfg(feature = "headless")]
+    {
+        _state.readonly
+    }
+    #[cfg(not(feature = "headless"))]
+    {
+        false
+    }
+}
+
 fn resolve_action(name: &str, readonly: bool) -> Result<Action, String> {
     let action = Action::from_name(name).ok_or_else(|| format!("Unknown BSR tool: {name}"))?;
     if readonly && !action.readonly() {
@@ -164,56 +173,74 @@ fn resolve_action(name: &str, readonly: bool) -> Result<Action, String> {
     Ok(action)
 }
 
-pub(super) fn definitions(readonly: bool) -> Vec<Value> {
-    let shared = agent::bsr_tool_definitions();
-    let clip_range_params = shared
+/// Only reviewed, ordinary queries can run inside the model loop. A new
+/// read-only tool might send a screenshot or a private form to the provider:
+/// read-only server access is not permission to do so without asking.
+pub(crate) fn requires_confirmation(name: &str, readonly: bool) -> Result<bool, String> {
+    let action = resolve_action(name, readonly)?;
+    Ok(!matches!(
+        action,
+        Action::Read | Action::GetTask | Action::GetProject
+    ))
+}
+
+/// MCP validates the advertised JSON schema at the RPC boundary. Rig and
+/// approved IPC calls bypass that transport, so enforce the same contract
+/// both before making a proposal and when replaying it from a saved chat.
+pub(crate) fn check_agent_call(state: &State, name: &str, args: &Value) -> Result<bool, String> {
+    let readonly = readonly(state);
+    let confirm = requires_confirmation(name, readonly)?;
+    let definition = agent_definitions(readonly)
+        .find(|tool| tool.name == name)
+        .ok_or_else(|| format!("Unknown BSR tool: {name}"))?;
+    super::protocol::validate_arguments(&definition.parameters, args, "arguments")?;
+    Ok(confirm)
+}
+
+fn catalog(readonly: bool) -> impl Iterator<Item = (Action, ToolDefinition)> {
+    let base = agent::base_tool_definitions();
+    let clip_range_params = base
         .iter()
         .find(|tool| tool.name == "clip_range")
         .map(|tool| tool.parameters["properties"]["clip_range_params"].clone())
-        .unwrap_or_default();
-    let own = workflow::definitions(clip_range_params);
-    let own_names: Vec<&str> = own.iter().map(|(name, _, _)| *name).collect();
-    shared
-        .into_iter()
-        .filter_map(|tool| {
-            let name = tool.name;
-            // Tools defined for MCP replace the assistant's of the same name.
-            if own_names.contains(&name.as_str()) {
-                return None;
+        .expect("clip_range provides the generate_materials schema");
+    let workflow = workflow::definitions(clip_range_params).into_iter().map(
+        |(name, description, mut parameters)| {
+            include_supported_platforms(&mut parameters);
+            ToolDefinition {
+                name: name.into(),
+                description,
+                parameters,
             }
-            // Confirmation is provided by external clients. The in-app
-            // assistant retains its own, separate confirmation behavior.
-            let mut description = tool.description
-                .replace(" after user confirmation because the result is handled locally", "")
-                .replace(" after user confirmation", "");
-            match name.as_str() {
-                "get_video_cover" => description = "Get a video's cover as an image, with its ID and stored cover filename as metadata.".into(),
-                "clip_range" => description = "Cut one material joining one or more archive ranges, in the background. Returns a task_id; poll get_task, whose metadata.result has video_id once it succeeds. generate_materials cuts one material per range instead.".into(),
-                "generate_video_subtitle" => description = "Recognize and save a video's subtitles, overwriting existing ones, in the background. Returns a task_id; read them with get_video_subtitle once get_task reports success.".into(),
-                "generate_archive_subtitle" => description = "Recognize and save an archive's subtitles, overwriting existing ones, in the background. Returns a task_id; read them with get_archive_subtitle once get_task reports success.".into(),
-                _ => {}
-            }
-            Some((name, description, tool.parameters))
+        },
+    );
+    base.into_iter()
+        .chain(workflow)
+        .filter_map(move |mut tool| {
+            let action = resolve_action(&tool.name, readonly).ok()?;
+            constrain_schema(&tool.name, &mut tool.parameters);
+            Some((action, tool))
         })
-        .chain(
-            own.into_iter()
-                .map(|(name, description, schema)| (name.to_string(), description, schema)),
-        )
-        .filter_map(|(name, description, mut input_schema)| {
-            let action = resolve_action(&name, readonly).ok()?;
-            include_supported_platforms(&mut input_schema);
-            constrain_schema(&name, &mut input_schema);
-            Some(json!({
-                "name": name,
-                "description": description,
-                "inputSchema": input_schema,
+}
+
+pub(crate) fn agent_definitions(readonly: bool) -> impl Iterator<Item = ToolDefinition> {
+    catalog(readonly).map(|(_, tool)| tool)
+}
+
+pub(super) fn definitions(readonly: bool) -> Vec<Value> {
+    catalog(readonly)
+        .map(|(action, tool)| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.parameters,
                 "annotations": {
                     "readOnlyHint": action.readonly(),
                     "destructiveHint": action.destructive(),
                     "idempotentHint": action.readonly(),
                     "openWorldHint": matches!(action, Action::AddRecorder | Action::RemoveAccount | Action::GenerateArchiveSubtitle | Action::GenerateVideoSubtitle | Action::GetVideoTypelist)
                 }
-            }))
+            })
         })
         .collect()
 }
@@ -235,10 +262,6 @@ fn include_supported_platforms(schema: &mut Value) {
 fn constrain_schema(name: &str, schema: &mut Value) {
     let properties = &mut schema["properties"];
     match name {
-        "remove_account" => {
-            // Account IDs are opaque strings on several supported platforms.
-            properties["uid"]["type"] = json!("string");
-        }
         "get_archives" | "get_recent_record" | "get_recent_record_all" => {
             properties["offset"]["minimum"] = json!(0);
             properties["limit"]["minimum"] = json!(1);
@@ -262,13 +285,7 @@ fn constrain_schema(name: &str, schema: &mut Value) {
             properties["srt_style"]["maxLength"] = json!(2048);
         }
         "clip_range" => {
-            if let Some(properties) = properties.as_object_mut() {
-                properties.remove("reason");
-            }
             constrain_clip_range_params(&mut properties["clip_range_params"]);
-            if let Some(required) = schema["required"].as_array_mut() {
-                required.retain(|name| name != "reason");
-            }
         }
         "generate_materials" => {
             constrain_clip_range_params(&mut properties["clip_range_params"]);
@@ -551,6 +568,19 @@ fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// `extra` may include a generated RTMP stream key. Only share the visible
+/// recording preferences, never the raw database row, with either client.
+fn recorder_result(recorder: &crate::database::recorder::RecorderRow) -> Value {
+    json!({ "recorder": {
+        "platform": recorder.platform,
+        "room_id": recorder.room_id,
+        "created_at": recorder.created_at,
+        "auto_start": recorder.auto_start,
+        "audio_only": recorder.audio_only,
+        "storage_backend_id": recorder.storage_backend_id,
+    } })
+}
+
 /// Read current file-backed covers and legacy inline covers without duplicating
 /// the image bytes in the text/structured metadata.
 async fn video_cover_result(output_dir: &Path, id: i64, cover: &str) -> Result<Value, String> {
@@ -611,12 +641,8 @@ async fn video_cover_result(output_dir: &Path, id: i64, cover: &str) -> Result<V
     }))
 }
 
-pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
-    #[cfg(feature = "headless")]
-    let readonly = state.readonly;
-    #[cfg(not(feature = "headless"))]
-    let readonly = false;
-    let action = resolve_action(name, readonly)?;
+pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
+    let action = resolve_action(name, readonly(state))?;
     validate_arguments(name, &args)?;
     if action == Action::Read {
         return agent::execute_bsr_read_tool(state, name, args).await;
@@ -647,7 +673,7 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
                 None,
             )
             .await?;
-            Ok(json!({ "recorder": recorder }))
+            Ok(recorder_result(&recorder))
         }
         Action::RemoveRecorder => {
             handlers::recorder::remove_recorder(
@@ -812,7 +838,6 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
             handlers::video::cancel(command_state, id.clone()).await?;
             jobs::task(state, &id).await
         }
-        Action::GetProjects => workflow::get_projects(state, &args).await,
         Action::GetProject => workflow::get_project(state, &args).await,
         Action::CreateProject => workflow::create_project(state, &args).await,
         Action::SetProjectClips => workflow::set_project_clips(state, &args).await,
@@ -1039,6 +1064,23 @@ mod tests {
     }
 
     #[test]
+    fn adding_a_recorder_does_not_return_its_private_configuration() {
+        let row = crate::database::recorder::RecorderRow {
+            platform: "rtmp".into(),
+            room_id: "studio".into(),
+            created_at: String::new(),
+            auto_start: true,
+            audio_only: false,
+            extra: "private ingest configuration".into(),
+            storage_backend_id: None,
+        };
+        let result = recorder_result(&row);
+        assert_eq!(result["recorder"]["room_id"], "studio");
+        assert!(result["recorder"].get("extra").is_none());
+        assert!(!result.to_string().contains(&row.extra));
+    }
+
+    #[test]
     fn catalog_contains_only_unique_executable_tools() {
         let tools = definitions(false);
         let mut names = HashSet::new();
@@ -1140,21 +1182,31 @@ mod tests {
                 ["enum"],
             expected
         );
-        // Extending the MCP catalog must not widen the existing assistant's
-        // tool schemas or alter its confirmation behavior.
-        let assistant = agent::bsr_tool_definitions();
-        let recorder = assistant
-            .iter()
-            .find(|tool| tool.name == "add_recorder")
-            .unwrap();
-        assert_eq!(
-            recorder.parameters["properties"]["platform"]["enum"],
-            json!(["bilibili", "douyin", "douyu"])
-        );
     }
 
     #[test]
-    fn mcp_clip_schema_omits_unused_reason_and_preserves_assistant_schema() {
+    fn both_clients_share_the_catalog_and_all_writes_require_confirmation() {
+        for readonly in [false, true] {
+            let mcp = definitions(readonly);
+            let assistant: Vec<_> = agent_definitions(readonly).collect();
+            assert_eq!(mcp.len(), assistant.len());
+            for (external, tool) in mcp.iter().zip(assistant) {
+                assert_eq!(external["name"], tool.name);
+                assert_eq!(external["description"], tool.description);
+                assert_eq!(external["inputSchema"], tool.parameters);
+                let confirmed = requires_confirmation(&tool.name, readonly).unwrap();
+                if external["annotations"]["readOnlyHint"] == false {
+                    assert!(confirmed && !readonly, "{}", tool.name);
+                }
+            }
+            assert!(requires_confirmation("extract_video_frames", readonly).unwrap());
+            assert!(requires_confirmation("get_upload", readonly).unwrap());
+            assert!(!requires_confirmation("get_projects", readonly).unwrap());
+        }
+    }
+
+    #[test]
+    fn clip_schema_omits_unused_reason() {
         let tools = definitions(false);
         let clip = tools
             .iter()
@@ -1164,16 +1216,6 @@ mod tests {
         assert_eq!(
             clip["inputSchema"]["required"],
             json!(["clip_range_params"])
-        );
-        let assistant = agent::bsr_tool_definitions();
-        let clip = assistant
-            .iter()
-            .find(|tool| tool.name == "clip_range")
-            .unwrap();
-        assert!(clip.parameters["properties"].get("reason").is_some());
-        assert_eq!(
-            clip.parameters["required"],
-            json!(["reason", "clip_range_params"])
         );
     }
 

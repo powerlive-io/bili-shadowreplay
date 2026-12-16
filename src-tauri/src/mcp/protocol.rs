@@ -317,7 +317,7 @@ fn tool_result(value: Value) -> Value {
 
 /// Validate the subset of JSON Schema used by BSR's tool definitions recursively.
 /// Keeping it here means malformed inputs never reach a state-changing handler.
-fn validate_arguments(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+pub(super) fn validate_arguments(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
     let valid_type = match schema["type"].as_str() {
         Some("object") => value.is_object(),
         Some("array") => value.is_array(),
