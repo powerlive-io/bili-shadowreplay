@@ -126,6 +126,8 @@ export class PreviewAudio {
   /** Project time entering the context at `contextStart`. */
   private origin = 0;
   private contextStart = 0;
+  /** Don't schedule sound past a preview out point, even if the next animation frame comes late. */
+  private playbackEnd = Infinity;
   /** The clock as last told, which never goes back. */
   private told = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -198,10 +200,11 @@ export class PreviewAudio {
   }
 
   /** Play from project time `time`. */
-  start(time: number) {
+  start(time: number, end = Infinity) {
     this.stop();
     this.running = true;
     this.origin = time;
+    this.playbackEnd = end;
     this.told = time;
     this.contextStart = this.context.currentTime + START_LEAD;
     this.tick();
@@ -259,7 +262,7 @@ export class PreviewAudio {
     const entering = this.projectTimeOf(now);
     const heard = this.time;
     for (const voice of this.audible()) {
-      if (voice.end <= entering) continue;
+      if (voice.end <= entering || voice.start >= this.playbackEnd || entering >= this.playbackEnd) continue;
       for (const index of chunksOf(voice, heard, heard + PREFETCH)) void this.ensure(voice.file, index);
       const due = chunksOf(voice, entering, entering + LOOKAHEAD);
       if (due.length === 0) continue;
@@ -316,7 +319,7 @@ export class PreviewAudio {
     const fileEnd = Math.min(voice.from + voice.end - voice.start, chunkStart + chunk.buffer.duration);
     let when = this.contextTimeOf(voice.start + fileStart - voice.from);
     let offset = fileStart - chunkStart;
-    let length = fileEnd - fileStart;
+    let length = Math.min(fileEnd - fileStart, this.contextTimeOf(this.playbackEnd) - when);
     // Loaded too late to start on time: heard from now, or from where playing started.
     const earliest = Math.max(now + LATE_LEAD, this.contextStart);
     if (when < earliest) {

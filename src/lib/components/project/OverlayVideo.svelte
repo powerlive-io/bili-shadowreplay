@@ -27,8 +27,8 @@
 
   let { placed, url, time, playing, waiting, unit, unitX, unitY, aspect, onAspect }: Props = $props();
 
-  /** How far before the end of the file its last frame is held. */
-  const LAST_FRAME = 0.05;
+  /** Just inside the file: holding 50 ms early would skip the last two frames at 60 fps. */
+  const END_MARGIN = 0.001;
 
   let video: HTMLVideoElement = $state();
   let follower: VideoFollower | null = null;
@@ -48,10 +48,9 @@
     follower ??= new VideoFollower(video);
     // A material's stored length can run a little past what its file plays.
     // There the last frame is held: playing an ended video restarts it.
-    const last = Number.isFinite(video.duration) && video.duration > 0 ? video.duration - LAST_FRAME : Infinity;
-    if (active && playing && waiting) follower.hold();
-    else if (active && playing) follower.play(target(), last);
-    // Waiting to come in, it holds its first frame.
+    const last = Number.isFinite(video.duration) && video.duration > 0 ? Math.max(0, video.duration - END_MARGIN) : Infinity;
+    if (active && playing && !waiting) follower.play(target(), last);
+    // A seek or loop restart must also reposition the overlay while the clock waits.
     else follower.rest(Math.min(target(), last));
   }
 

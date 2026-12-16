@@ -29,9 +29,17 @@
   const playbackShortcuts: Shortcut[] = $derived([
     { keys: [["Space"]], description: "播放 / 暂停" },
     { keys: [["←"], ["→"]], description: mode === "archive" ? "后退 / 前进 3 秒" : "后退 / 前进 5 秒" },
-    { keys: [["Shift", "←"], ["Shift", "→"]], description: mode === "archive" ? "暂停并后退 / 前进一帧" : "后退 / 前进一帧" },
-    ...(mode === "archive" ? [{ keys: [["S"]], description: "保存当前帧截图" }] : []),
+    { keys: [["Shift", "←"], ["Shift", "→"]], description: "暂停并后退 / 前进一帧" },
+    ...(mode === "archive"
+      ? [{ keys: [["S"]], description: "保存当前帧截图" }]
+      : [{ keys: [["G"]], description: "输入帧号跳转（从 0 开始）" }]),
   ]);
+
+  const previewShortcuts: Shortcut[] = [
+    { keys: [["I"], ["O"]], description: "设置入点 / 出点（含当前帧）" },
+    { keys: [["Shift", "L"]], description: "开启 / 关闭范围循环" },
+    { keys: [["Shift", "X"]], description: "清除预览范围" },
+  ];
 
   const rangeShortcuts: Shortcut[] = [
     { keys: [["["], ["]"]], description: "设置选区起点 / 终点" },
@@ -148,7 +156,10 @@
           </p>
         {:else}
           <div class="grid gap-x-8 gap-y-5 sm:grid-cols-2">
-            {@render shortcutGroup("字幕打轴", timingShortcuts, "与 Aegisub 默认键位一致")}
+            <div class="space-y-5">
+              {@render shortcutGroup("字幕打轴", timingShortcuts, "与 Aegisub 默认键位一致")}
+              {@render shortcutGroup("预览范围", previewShortcuts, "仅本次预览，不影响导出")}
+            </div>
             <div class="space-y-5">
               {@render shortcutGroup("播放", playbackShortcuts)}
               {@render shortcutGroup("剪辑", editShortcuts)}

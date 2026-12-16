@@ -157,6 +157,15 @@ test("chunks are scheduled back to back on the context's time from where playing
   assert.deepEqual(scheduled(context), []);
 });
 
+test("preview audio is scheduled only through the out frame and normal replay is unrestricted", async () => {
+  const { context, audio } = await prepared();
+  audio.start(10, 10.04);
+  assert.deepEqual(scheduled(context), [[0.05, 3, 0.04]]);
+  audio.start(10);
+  assert.deepEqual(scheduled(context), [[0.05, 3, 7]]);
+  audio.dispose();
+});
+
 test("a chunk loaded late is heard from when it comes, cut short at its head", async () => {
   const context = new FakeContext();
   const chunks = loader();

@@ -208,7 +208,7 @@ export function timelineDuration(timeline: ProjectTimeline): number {
 export function clipAt(timeline: ProjectTimeline, time: number): PlacedClip | null {
   const placed = placeClips(timeline);
   for (const item of placed) {
-    if (time < item.offset + item.duration) return item;
+    if (time < item.offset + item.duration - EPSILON) return item;
   }
   return placed[placed.length - 1] ?? null;
 }
@@ -294,6 +294,44 @@ const FRAME_TOLERANCE = 0.01;
 export function frameRateQuery(timeline: ProjectTimeline): { materialIds: number[]; danmu: boolean } {
   const materialIds = [...new Set(timeline.clips.map((clip) => clip.material_id))].sort((a, b) => a - b);
   return { materialIds, danmu: timeline.danmu };
+}
+
+/** Preview marks are project times, not edits. Keep their positions across frame rate changes. */
+export interface PreviewMarks {
+  start?: number;
+  end?: number;
+}
+
+/** Moving one mark past the other drops the old mark. Equal marks preview a single frame. */
+export function markPreview(marks: PreviewMarks, edge: "start" | "end", time: number): PreviewMarks {
+  if (edge === "start" && marks.end != null && time > marks.end) return { start: time };
+  if (edge === "end" && marks.start != null && time < marks.start) return { end: time };
+  return { ...marks, [edge]: time };
+}
+
+/** Zero-based project frames. A partial final frame counts, but the end itself is not a frame. */
+export function previewFrames(duration: number, fps: number) {
+  if (!(duration > 0 && fps > 0 && Number.isFinite(duration * fps))) return null;
+  const count = Math.max(1, Math.ceil(duration * fps - EPSILON));
+  const clamp = (frame: number) => Math.max(0, Math.min(frame, count - 1));
+  const at = (time: number) => clamp(Math.floor(time * fps + EPSILON));
+  const timeOf = (frame: number) => clamp(frame) / fps;
+  return {
+    count,
+    at,
+    timeOf,
+    step(time: number, direction: -1 | 1) {
+      // From the exact project end, step back onto the last frame, not past it.
+      return timeOf((time >= duration ? count : at(time)) + direction);
+    },
+    range(marks: PreviewMarks) {
+      if (marks.start == null && marks.end == null) return null;
+      const from = at(marks.start ?? 0);
+      const to = at(marks.end ?? duration);
+      // The out frame is included; the clock runs up to the next boundary.
+      return { from, to, start: timeOf(from), last: timeOf(to), end: Math.min(duration, (to + 1) / fps) };
+    },
+  };
 }
 
 /** Frames at `fps` of `duration`, short of what does not make a whole frame. */

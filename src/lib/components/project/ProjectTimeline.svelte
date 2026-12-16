@@ -67,6 +67,7 @@
     type PlacedOverlay,
     type PlacedSubtitle,
   } from "../../project-timeline";
+  import type { PreviewRange } from "../../project-player";
   import { formatTimecode } from "../../time-format";
 
   interface Props {
@@ -78,6 +79,7 @@
     audioPeaks: Map<number, MaterialPeaks>;
     /** Trims land on frames at this rate; 0 for none. */
     frameRate: number;
+    previewRange: PreviewRange | null;
     time: number;
     /** 1 fits the whole project into view. */
     zoom: number;
@@ -117,6 +119,7 @@
     audioFiles,
     audioPeaks,
     frameRate,
+    previewRange,
     time,
     zoom,
     selectedClipId,
@@ -1212,6 +1215,13 @@
       {/if}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="ruler" style:height="{RULER_HEIGHT}px" onpointerdown={startScrub}>
+        {#if previewRange}
+          <div
+            class="preview-range"
+            style:left="{previewRange.start * pxPerSecond}px"
+            style:width="{(previewRange.end - previewRange.start) * pxPerSecond}px"
+          ></div>
+        {/if}
         {#each ticks as tick}
           <div class="tick" style:left="{tick * pxPerSecond}px">
             <span>{formatTick(tick)}</span>
@@ -1650,6 +1660,16 @@
     border-bottom: 1px solid rgb(31 41 55 / 70%);
     background: #202022;
     cursor: pointer;
+  }
+
+  .preview-range {
+    position: absolute;
+    inset-block: 0;
+    min-width: 2px;
+    border: solid #55b9ff;
+    border-width: 2px 1px 0;
+    background: rgb(53 167 255 / 15%);
+    pointer-events: none;
   }
 
   .tick {
