@@ -80,6 +80,7 @@ RUN cargo chef cook \
     --release \
     --recipe-path recipe.json
 
+COPY public/stickers /app/public/stickers
 COPY src-tauri .
 
 # Sentry DSN baked into the binary at build time (option_env! in main.rs).

@@ -1135,6 +1135,7 @@ pub(crate) async fn project_upload_video(
         metadata: json!({ "project_id": project.id, "title": project.title }),
         subtitle_ass: subtitle_ass.filter(|_| timeline.has_visible_subtitles()),
         overlay_images,
+        prepared_danmus: None,
         timeline,
         materials: &materials,
         audio: &audio,
@@ -1185,6 +1186,7 @@ pub(crate) async fn material_danmu_video(
         audio: &audio,
         subtitle_ass: None,
         overlay_images: Vec::new(),
+        prepared_danmus: None,
         danmu_options: danmu_options(state).await,
         project: None,
     };
@@ -1311,6 +1313,8 @@ pub(crate) async fn project_cover_file(
 enum ExportTarget {
     /// A file the user asked for, who is told when it is done.
     User(PathBuf),
+    /// A unique session file whose location is returned on task success.
+    Managed { path: PathBuf, download: String },
     /// A video rendered for an upload, which reports its own result.
     Upload(PathBuf),
 }
@@ -1318,7 +1322,7 @@ enum ExportTarget {
 impl ExportTarget {
     fn path(&self) -> &Path {
         match self {
-            Self::User(path) | Self::Upload(path) => path,
+            Self::User(path) | Self::Upload(path) | Self::Managed { path, .. } => path,
         }
     }
 }
@@ -1337,6 +1341,8 @@ struct ExportSource<'a> {
     subtitle_ass: Option<String>,
     /// Pictures of the text and sticker overlays.
     overlay_images: Vec<OverlayImage>,
+    /// When rendering a saved snapshot, only local, pre-checked danmaku.
+    prepared_danmus: Option<Vec<DanmuEntry>>,
     danmu_options: Danmu2AssOptions,
     /// The project rendered, whose segments are kept for its next render.
     project: Option<i64>,
@@ -1390,15 +1396,24 @@ struct ExportJob {
     /// Each audio library file's path, by id.
     audio_files: HashMap<i64, PathBuf>,
     subtitle_ass: Option<String>,
-    font_name: Option<String>,
+    fonts: Option<ExportFonts>,
     /// The picture of each text and sticker overlay, by id.
     overlay_images: HashMap<String, DecodedOverlayImage>,
+    prepared_danmus: Option<Vec<DanmuEntry>>,
     danmu_options: Danmu2AssOptions,
     cache: PathBuf,
     /// Where the project's rendered segments are kept, if it is a project.
     segment_cache: Option<PathBuf>,
     target: ExportTarget,
 }
+
+enum ExportFonts {
+    System(String),
+    Prepared(tempfile::TempDir),
+}
+
+mod saved_export;
+pub(crate) use saved_export::export_saved_project;
 
 /// Export the timeline to `target`, a file the user picked, or without one to
 /// the cache for the web client to download.
@@ -1441,6 +1456,7 @@ pub async fn export_project(
         audio: &audio,
         subtitle_ass,
         overlay_images: overlays.unwrap_or_default(),
+        prepared_danmus: None,
         danmu_options: danmu_options(&state).await,
         project: Some(project.id),
     };
@@ -1478,12 +1494,13 @@ async fn queue_export(
     let ExportSource {
         task_type,
         title,
-        metadata,
+        mut metadata,
         timeline,
         materials,
         audio,
         subtitle_ass,
         overlay_images,
+        prepared_danmus,
         danmu_options,
         project,
     } = source;
@@ -1507,6 +1524,13 @@ async fn queue_export(
         .map(ass_primary_font_name)
         .transpose()?;
     let cache = state.temp_storage.root().to_path_buf();
+    let fonts = match font_name {
+        Some(name) if matches!(target, ExportTarget::Managed { .. }) => Some(
+            ExportFonts::Prepared(prepare_subtitle_font_directory(cache.clone(), name).await?),
+        ),
+        Some(name) => Some(ExportFonts::System(name)),
+        None => None,
+    };
     let segment_cache = project.map(|id| cache.join(segment_cache_dir(id)));
     // The export beside its target, and its segments in the project's cache,
     // or else beside the target too. Every project is encoded.
@@ -1545,8 +1569,9 @@ async fn queue_export(
             .collect(),
         timeline,
         subtitle_ass,
-        font_name,
+        fonts,
         overlay_images,
+        prepared_danmus,
         danmu_options,
         cache,
         segment_cache,
@@ -1564,6 +1589,14 @@ async fn queue_export(
     let reporter = ProgressReporter::new(state.db.clone(), &state.events, event_id).await?;
 
     let state_clone = state.clone();
+    // Publish the output in the same terminal transition as success. A failed
+    // or cancelled task must never advertise a completed file.
+    let completed = if let ExportTarget::Managed { path, download } = &job.target {
+        metadata["result"] = json!({ "path": path, "download": download });
+        Some(metadata.to_string())
+    } else {
+        None
+    };
     let (done_tx, done) = oneshot::channel();
     let enqueue_result = state
         .task_manager
@@ -1573,7 +1606,9 @@ async fn queue_export(
             async move {
                 reporter.update("准备导出").await;
                 let result = export_project_inner(&state_clone, &reporter, job, &output).await;
-                reporter.finish_task("导出", &result).await?;
+                reporter
+                    .finish_task_with("导出", &result, |_| ("导出完成".into(), completed))
+                    .await?;
                 let _ = done_tx.send(result.clone());
                 result
             },
@@ -1609,7 +1644,7 @@ fn export_staging(target: &Path) -> std::io::Result<tempfile::TempPath> {
 async fn export_project_inner(
     state: &State,
     reporter: &ProgressReporter,
-    job: ExportJob,
+    mut job: ExportJob,
     output: &Path,
 ) -> Result<(), String> {
     // Don't pin the read lock while queued: another worker may be waiting
@@ -1617,6 +1652,11 @@ async fn export_project_inner(
     let _operation = crate::material::output_operation().await;
     if output_dir(state).await != output {
         return Err("素材目录已切换，请重新导出".to_string());
+    }
+    if matches!(job.target, ExportTarget::Managed { .. }) {
+        for path in job.files.values().chain(job.audio_files.values()) {
+            saved_export::check_file(output, path)?;
+        }
     }
     let target = job.target.path().to_path_buf();
     if let Some(parent) = target.parent() {
@@ -1632,7 +1672,7 @@ async fn export_project_inner(
     // Written beside the target and moved over it once complete, so a failed
     // export never replaces an existing file with a broken one.
     let staging = export_staging(&target).map_err(|e| format!("创建导出临时文件失败: {e}"))?;
-    render_timeline(reporter, &job, &staging).await?;
+    render_timeline(reporter, &mut job, &staging).await?;
     staging
         .persist(&target)
         .map_err(|e| format!("保存导出文件失败: {e}"))?;
@@ -1652,11 +1692,16 @@ async fn export_project_inner(
 async fn probe_material(
     probed: &mut HashMap<PathBuf, (bool, f64, f64)>,
     path: &Path,
+    local_only: bool,
 ) -> Result<(bool, f64, f64), String> {
     if let Some(found) = probed.get(path) {
         return Ok(*found);
     }
-    let metadata = ffmpeg_utils::extract_video_metadata(path).await?;
+    let metadata = if local_only {
+        ffmpeg_utils::probe_local_media(path).await?
+    } else {
+        ffmpeg_utils::extract_video_metadata(path).await?
+    };
     let found = (
         !metadata.audio_codec.is_empty(),
         metadata.fps,
@@ -1668,9 +1713,10 @@ async fn probe_material(
 
 async fn render_timeline(
     reporter: &ProgressReporter,
-    job: &ExportJob,
+    job: &mut ExportJob,
     output: &Path,
 ) -> Result<(), String> {
+    let local_only = matches!(job.target, ExportTarget::Managed { .. });
     let file = |material_id: i64| {
         job.files
             .get(&material_id)
@@ -1681,7 +1727,7 @@ async fn render_timeline(
     let mut clips = Vec::with_capacity(job.timeline.clips.len());
     for clip in &job.timeline.clips {
         let (has_audio, fps, file_duration) =
-            probe_material(&mut probed, file(clip.material_id)?).await?;
+            probe_material(&mut probed, file(clip.material_id)?, local_only).await?;
         clips.push(RenderClip {
             id: clip.id.clone(),
             path: file(clip.material_id)?.clone(),
@@ -1712,7 +1758,7 @@ async fn render_timeline(
             ),
             AudioSource::Material { material_id } => (file(material_id)?, true),
         };
-        let (has_audio, _, _) = probe_material(&mut probed, path).await?;
+        let (has_audio, _, _) = probe_material(&mut probed, path, local_only).await?;
         if has_audio {
             sounds.push(RenderSound {
                 path: path.clone(),
@@ -1732,7 +1778,7 @@ async fn render_timeline(
         let layer = match &placed.overlay.content {
             OverlayContent::Video(video) => {
                 let (has_audio, _, duration) =
-                    probe_material(&mut probed, file(video.material_id)?).await?;
+                    probe_material(&mut probed, file(video.material_id)?, local_only).await?;
                 OverlayLayer::Video(VideoLayer {
                     path: file(video.material_id)?.clone(),
                     source_start: video.source_start + placed.skip,
@@ -1765,7 +1811,9 @@ async fn render_timeline(
         });
     }
 
-    let danmus = if job.timeline.danmu {
+    let danmus = if let Some(danmus) = job.prepared_danmus.take() {
+        danmus
+    } else if job.timeline.danmu {
         // Only the main track's danmaku is burned.
         let mut by_material = HashMap::new();
         for clip in &job.timeline.clips {
@@ -1781,9 +1829,10 @@ async fn render_timeline(
         Vec::new()
     };
 
-    let fonts_directory = match &job.font_name {
-        Some(font_name) => {
-            Some(prepare_subtitle_font_directory(job.cache.clone(), font_name.clone()).await?)
+    let fonts_directory = match job.fonts.take() {
+        Some(ExportFonts::Prepared(directory)) => Some(directory),
+        Some(ExportFonts::System(name)) => {
+            Some(prepare_subtitle_font_directory(job.cache.clone(), name).await?)
         }
         None => None,
     };
@@ -2519,6 +2568,7 @@ mod tests {
             audio: &audio,
             subtitle_ass: None,
             overlay_images: images,
+            prepared_danmus: None,
             danmu_options: Danmu2AssOptions::default(),
             project: None,
         };

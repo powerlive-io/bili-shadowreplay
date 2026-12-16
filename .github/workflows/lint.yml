@@ -72,6 +72,8 @@ jobs:
               - 'rust-toolchain.toml'
               - '.cargo/config.toml'
               - 'public/icon.svg'
+              - 'public/stickers/**'
+              - 'src/lib/components/cover/stickers.json'
               - 'package.json'
               - '.pre-commit-config.yaml'
               - '.github/workflows/lint.yml'

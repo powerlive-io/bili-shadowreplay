@@ -13,6 +13,7 @@ const labels: Record<string, string> = {
   post_video_to_bilibili: "投稿到 B 站", open_clip: "打开素材预览", list_folder: "查看文件夹",
   extract_video_frames: "提取画面", get_video_metadata: "读取素材信息", merge_videos: "合并素材",
   extract_video_audio: "提取音频", get_archive_metadata: "读取录播信息",
+  export_project: "导出切片",
 };
 export function toolLabel(name: string) {
   return Object.prototype.hasOwnProperty.call(labels, name) ? labels[name] : name;

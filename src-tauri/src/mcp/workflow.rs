@@ -178,6 +178,11 @@ pub(super) fn definitions(clip_range_params: Value) -> Vec<(&'static str, String
             id_schema("Project id."),
         ),
         (
+            "export_project",
+            "Queue an MP4 export of the saved project, without editing it. Returns task_id, local path and download (relative to /cache/ on the BSR web server). Poll get_task; use metadata.result.path or .download only on success, before BSR exits. Network-dependent image danmaku require the editor.".into(),
+            id_schema("Saved project id."),
+        ),
+        (
             "get_video_typelist",
             "Get Bilibili's submission categories (分区) and their ids, using a configured Bilibili account.".into(),
             schema(json!({}), &[]),

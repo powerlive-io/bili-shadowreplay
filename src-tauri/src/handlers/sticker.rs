@@ -15,7 +15,7 @@ use tauri::State as TauriState;
 
 /// Directory of the stickers, relative to the output directory.
 pub(super) const STICKER_DIR: &str = "cover_stickers";
-const MAX_STICKER_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_STICKER_BYTES: usize = 8 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

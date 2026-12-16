@@ -50,6 +50,7 @@ enum Action {
     UpdateProjectInfo,
     UpdateProjectOutputSettings,
     DeleteProject,
+    ExportProject,
     GetVideoTypelist,
     GetUploads,
     GetUpload,
@@ -109,6 +110,7 @@ impl Action {
             "update_project_info" => Self::UpdateProjectInfo,
             "update_project_output_settings" => Self::UpdateProjectOutputSettings,
             "delete_project" => Self::DeleteProject,
+            "export_project" => Self::ExportProject,
             "get_video_typelist" => Self::GetVideoTypelist,
             "get_uploads" => Self::GetUploads,
             "get_upload" => Self::GetUpload,
@@ -830,6 +832,19 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
             handlers::project::delete_project(command_state, id).await?;
             Ok(json!({ "success": true }))
         }
+        Action::ExportProject => {
+            let id: i64 = argument(&args, "id")?;
+            if args.as_object().is_none_or(|fields| fields.len() != 1) {
+                return Err("export_project accepts only the saved project id".into());
+            }
+            let started = handlers::project::export_saved_project(state, id).await?;
+            Ok(json!({
+                "task_id": started.task.id,
+                "status": started.task.status,
+                "path": started.path,
+                "download": started.download
+            }))
+        }
         Action::GetVideoTypelist => {
             let typelist = handlers::video::get_video_typelist(command_state).await?;
             Ok(json!({ "typelist": typelist }))
@@ -925,6 +940,9 @@ pub(super) async fn call(state: &State, name: &str, args: Value) -> Result<Value
         }
     }
 }
+
+#[cfg(all(test, feature = "headless"))]
+mod export_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1331,6 +1349,7 @@ mod tests {
             "update_project_info",
             "update_project_output_settings",
             "delete_project",
+            "export_project",
             "get_video_typelist",
             "get_uploads",
             "get_upload",
@@ -1365,6 +1384,7 @@ mod tests {
             "create_upload_draft",
             "delete_upload",
             "cancel_task",
+            "export_project",
         ] {
             assert!(!readonly.contains(name), "read-only mode offers {name}");
             assert!(resolve_action(name, true).is_err());
