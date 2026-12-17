@@ -5,7 +5,7 @@ use std::{convert::Infallible, time::Duration};
 use tokio::sync::Notify;
 
 #[tokio::test]
-async fn named_tools_share_trace_state_and_do_not_bypass_confirmation() {
+async fn named_tools_validate_arguments_and_run_reads_without_approval() {
     let dir = tempfile::tempdir().unwrap();
     let state = crate::state::test_state(dir.path()).await;
     let backend = BsrTool {
@@ -23,8 +23,7 @@ async fn named_tools_share_trace_state_and_do_not_bypass_confirmation() {
         serde_json::from_str::<Value>(&read).unwrap(),
         json!({"accounts":[]})
     );
-    // Invalid nested options cannot become actionable proposals or be
-    // smuggled into a replay of a previously approved operation.
+    // Validate nested options on both live calls and old saved cards.
     let invalid = json!({"id":1,"clips":[{"material_id":2,"path":"other.mp4"}]});
     assert!(tools["set_project_clips"]
         .call(invalid.to_string())
@@ -34,24 +33,28 @@ async fn named_tools_share_trace_state_and_do_not_bypass_confirmation() {
         .await
         .unwrap_err();
     assert!(error.contains("unknown argument path"), "{error}");
-    let proposal = tools["delete_video"]
-        .call(r#"{"id":123}"#.into())
+    // Formerly gated reads must actually attempt the operation, even if a
+    // missing file means they fail. None should turn into a pending card.
+    tools["get_uploads"].call("{}".into()).await.unwrap();
+    assert!(tools["extract_video_frames"]
+        .call(r#"{"video_id":123}"#.into())
         .await
-        .unwrap();
-    let proposal: Value = serde_json::from_str(&proposal).unwrap();
-    assert_eq!(proposal["confirmation_required"], true);
-    assert_eq!(proposal["args"], json!({"id":123}));
+        .is_err());
+    assert!(tools["get_task"]
+        .call(r#"{"id":"t","wait_seconds":31}"#.into())
+        .await
+        .is_err());
     let traces = backend.lock_calls();
-    assert_eq!(traces.len(), 2);
+    assert_eq!(traces.len(), 3);
+    assert!(traces.iter().all(|trace| trace.executed));
     assert_eq!(traces[0].name, "get_accounts");
-    assert!(traces[0].executed);
-    assert_eq!(traces[1].name, "delete_video");
-    assert_eq!(proposal["tool_call_id"], traces[1].id);
-    assert!(!traces[1].executed);
+    assert_eq!(traces[1].name, "get_uploads");
+    assert_eq!(traces[2].name, "extract_video_frames");
+    assert!(traces[2].error.is_some());
 }
 
 #[tokio::test]
-async fn project_tools_propose_then_commit_and_read_the_same_timeline() {
+async fn project_tools_write_then_read_the_same_timeline_without_a_client_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let mut backend = BsrTool {
         state: crate::state::test_state(dir.path()).await,
@@ -63,21 +66,12 @@ async fn project_tools_propose_then_commit_and_read_the_same_timeline() {
         .into_iter()
         .map(|tool| (tool.name(), tool))
         .collect();
-    let proposal: Value = serde_json::from_str(
+    let created: Value = serde_json::from_str(
         &tools["create_project"]
             .call(r#"{"materialIds":[],"title":"Test"}"#.into())
             .await
             .unwrap(),
     )
-    .unwrap();
-    assert_eq!(proposal["confirmation_required"], true);
-    assert!(backend.state.db.get_projects().await.unwrap().is_empty());
-    let created = confirm_agent_tool(
-        backend.state.clone(),
-        "create_project".into(),
-        proposal["args"].clone(),
-    )
-    .await
     .unwrap();
     let id = &created["project"]["id"];
     assert!(id.is_number());
@@ -86,22 +80,197 @@ async fn project_tools_propose_then_commit_and_read_the_same_timeline() {
         serde_json::from_str(&tools["get_project"].call(query.to_string()).await.unwrap()).unwrap();
     assert_eq!(read, created);
     assert_eq!(read["project"]["timeline"]["clips"], json!([]));
+    assert!(backend.lock_calls().iter().all(|trace| trace.executed));
     assert!(tools["get_archives"]
         .call(r#"{"room_id":"1","platform":"bilibili","limit":9999,"offset":0}"#.into())
         .await
         .is_err());
 
     backend.state.readonly = true;
-    assert!(!backend
-        .named_tools()
+    let readonly = backend.named_tools();
+    assert!(!readonly.iter().any(|tool| tool.name() == "delete_project"));
+    assert!(readonly
         .iter()
-        .any(|tool| tool.name() == "delete_project"));
+        .any(|tool| tool.name() == "find_clip_candidates"));
+    let read = readonly
+        .iter()
+        .find(|tool| tool.name() == "get_uploads")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&read.call("{}".into()).await.unwrap()).unwrap(),
+        json!({"uploads":[]})
+    );
+    assert!(tools::call(&backend.state, "delete_project", query.clone())
+        .await
+        .is_err());
     assert!(
         confirm_agent_tool(backend.state.clone(), "delete_project".into(), query)
             .await
             .is_err()
     );
     assert_eq!(backend.state.db.get_projects().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn one_streamed_request_cuts_inspects_edits_and_verifies_a_real_project() {
+    use crate::task::TaskManager;
+    use recorder::platforms::PlatformType;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = crate::state::test_state(dir.path()).await;
+    let mut queue = TaskManager::new();
+    queue.start();
+    state.task_manager = Arc::new(queue);
+    let platform = PlatformType::BiliBili;
+    state
+        .db
+        .add_record(platform, "session", "100000", "123", "测试", None)
+        .await
+        .unwrap();
+    state
+        .db
+        .update_record_delta("100000", 1.1, 12048)
+        .await
+        .unwrap();
+    let storage = state
+        .recorder_manager
+        .recording_storage(platform, "123", "100000")
+        .await
+        .unwrap();
+    storage
+        .write(
+            "playlist.m3u8",
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.1,\nsegment.mp4\n#EXT-X-ENDLIST\n",
+        )
+        .await
+        .unwrap();
+    storage
+        .write(
+            "segment.mp4",
+            include_bytes!("../../tests/video/subtitle-black.mp4"),
+        )
+        .await
+        .unwrap();
+    storage
+        .write("danmu.txt", b"100400:GG\n100500:good\n")
+        .await
+        .unwrap();
+    // A summarized recording need not have a separate subtitle.srt file.
+    state
+        .db
+        .start_record_summary("bilibili", "123", "100000", "summary", false)
+        .await
+        .unwrap();
+    state.db.save_record_summary_subtitle(
+        "bilibili", "123", "100000",
+        "1\n00:00:00,000 --> 00:00:00,100\n场外\n\n2\n00:00:00,200 --> 00:00:00,700\n通关了\n\n",
+        "通关了", 1.1,
+    ).await.unwrap();
+
+    // Only the model is scripted. Use IDs, task results, frames and revisions
+    // returned through the real provider protocol, never the test database.
+    let app = Router::new().fallback(post(|Json(body): Json<Value>| async move {
+        let messages = body["messages"].as_array().unwrap();
+        let results: Vec<Value> = messages.iter().filter(|m| m["role"] == "tool")
+            .map(|m| {
+                let text = m["content"].as_str().unwrap();
+                serde_json::from_str(text).unwrap_or_else(|_| panic!("unexpected tool error: {text}"))
+            }).collect();
+        let archive = json!({"platform":"bilibili","room_id":"123","live_id":"100000"});
+        let project = &results.get(3).unwrap_or(&Value::Null)["task"]["metadata"]["result"];
+        let step = results.len();
+        let tool = match step {
+            0 => Some(("find_clip_candidates", archive)),
+            1 => {
+                assert_eq!(results[0]["candidates"][0]["comments"][0]["time"], 0.4);
+                assert_eq!(results[0]["subtitle_count"], 2);
+                let mut focus = archive;
+                focus["start"] = json!(0.3);
+                focus["end"] = json!(0.9);
+                Some(("get_archive_subtitle", focus))
+            }
+            2 => {
+                assert_eq!(results[1]["cues"].as_array().unwrap().len(), 1);
+                assert_eq!(results[1]["cues"][0]["text"], "通关了");
+                let mut params = archive;
+                params["title"] = json!("通关");
+                params["ranges"] = json!([{"start":0.3,"end":0.9}]);
+                Some(("generate_materials", json!({
+                    "clip_range_params":params,"create_project":true,"align_project":true
+                })))
+            }
+            3 => Some(("get_task", json!({"id":results[2]["task_id"],"wait_seconds":10}))),
+            4 => {
+                assert_eq!(results[3]["task"]["status"], "success", "{}", results[3]);
+                Some(("extract_video_frames", json!({"video_id":project["material_ids"][0],"timestamps":[0.3]})))
+            }
+            5 => {
+                assert_eq!(results[4]["timestamps"][0], 0.3);
+                assert!(messages.last().unwrap()["content"][1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+                Some(("get_project_composition", json!({"id":project["project_id"]})))
+            }
+            6 | 7 => {
+                let view = &results[5];
+                assert_eq!(view["items"][0]["text"], "通关了");
+                assert_eq!(view["items"][0]["from_frame"], 0);
+                assert!((view["duration_frames"].as_f64().unwrap() / view["fps"].as_f64().unwrap() - 0.6).abs() < 0.11);
+                Some(("edit_project_composition", json!({
+                    "id":project["project_id"],"revision":view["revision"],"dry_run":step == 6,
+                    "edits":[{"op":"add","from_frame":0,"duration_frames":4,
+                        "item":{"kind":"text","text":"GG","position":{"y":100}}}]
+                })))
+            }
+            8 => {
+                assert_eq!(results[6]["dry_run"], true);
+                assert_eq!(results[7]["dry_run"], false);
+                Some(("get_project_composition", json!({"id":project["project_id"]})))
+            }
+            9 => {
+                assert_eq!(results[8]["items"][0]["element"]["content"], "GG");
+                assert_eq!(results[8]["total_items"], 2);
+                None
+            }
+            _ => panic!("unexpected extra model request"),
+        };
+        let (delta, finish) = match tool {
+            Some((name, args)) => (json!({"tool_calls":[{"index":0,"id":format!("call-{step}"),"type":"function","function":{"name":name,"arguments":args.to_string()}}]}), "tool_calls"),
+            None => (json!({"content":"切片已保存"}), "stop"),
+        };
+        let chunk = |delta, finish| json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        ([("content-type", "text/event-stream")],
+            format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", chunk(delta, Value::Null), chunk(json!({}), json!(finish))))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    let request = serde_json::from_value(json!({"messages":[
+        {"role":"user","content":"把这场通关的片段剪成新工程，加上 GG 标题。"}
+    ]}))
+    .unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::channel(64);
+    let response = run_chat_with_model(
+        &state,
+        request,
+        Some(tx),
+        LlmConnection {
+            provider: LlmProvider::OpenAi,
+            endpoint: &endpoint,
+            api_key: "fixture",
+        },
+        "fixture",
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert_eq!(response.content, "切片已保存");
+    assert_eq!(response.tool_calls.len(), 9);
+    assert!(response
+        .tool_calls
+        .iter()
+        .all(|c| c.executed && c.error.is_none()));
+    assert_eq!(state.db.get_projects().await.unwrap().len(), 1);
+    assert_eq!(state.db.get_all_videos().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -165,14 +334,9 @@ async fn llm_cloud_adapters_send_chat_completions_with_images_and_bearer_auth() 
 }
 
 #[tokio::test]
-async fn thinking_presets_replay_original_tool_turns_after_confirmation() {
+async fn thinking_presets_replay_original_tool_turns_after_task_consent() {
     for provider in [LlmProvider::Glm, LlmProvider::Kimi] {
         for streaming in [true, false] {
-            let decision = if streaming {
-                r#"{"deleted":123}"#
-            } else {
-                r#"{"rejected":true}"#
-            };
             let counter = Arc::new(AtomicU64::new(0));
             let calls = counter.clone();
             let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
@@ -181,38 +345,36 @@ async fn thinking_presets_replay_original_tool_turns_after_confirmation() {
                     assert_eq!(body["stream"].as_bool().unwrap_or(false), streaming);
                     let messages = body["messages"].as_array().unwrap();
                     if (1..=3).contains(&call) {
-                        let prior = &messages[2];
+                        assert!(messages[2]["content"].to_string().contains("要新建剪辑工程吗？"));
+                        assert!(messages[3]["content"].to_string().contains("同意"));
+                    }
+                    if (2..=3).contains(&call) {
+                        let prior = &messages[4];
                         assert_eq!(prior["role"], "assistant");
                         assert_eq!(prior["reasoning_content"], "private rationale for the call");
                         assert_eq!(prior["tool_calls"][0]["id"], "provider-call");
-                        assert_eq!(messages[3]["role"], "tool");
-                        assert_eq!(messages[3]["tool_call_id"], "provider-call");
-                        let content = messages[3]["content"].as_str().unwrap();
-                        if call == 1 {
-                            assert_eq!(serde_json::from_str::<Value>(content).unwrap()["confirmation_required"], true);
-                        } else {
-                            assert_eq!(content, decision);
-                            assert!(!messages.iter().any(|m| m["reasoning_content"] == "private waiting rationale"));
-                        }
+                        assert_eq!(messages[5]["role"], "tool");
+                        assert_eq!(messages[5]["tool_call_id"], "provider-call");
+                        let result: Value = serde_json::from_str(messages[5]["content"].as_str().unwrap()).unwrap();
+                        assert_eq!(result["project"]["title"], "测试切片");
                     }
                     if call == 3 {
-                        assert_eq!(messages[4]["reasoning_content"], "private result rationale");
-                        assert_eq!(messages[5]["role"], "user");
+                        assert_eq!(messages[6]["reasoning_content"], "private result rationale");
+                        assert_eq!(messages[7]["role"], "user");
                     }
                     if call == 4 {
                         // A different credential must not receive the previous
                         // session's reasoning, even for the same model name.
                         assert!(!messages.iter().any(|m| m["reasoning_content"].is_string() || m["role"] == "tool"));
-                        let key = if streaming { "deleted" } else { "rejected" };
-                        assert!(messages.iter().any(|m| m["role"] == "user" && m["content"].to_string().contains(key)));
+                        assert!(messages.iter().any(|m| m["content"].to_string().contains("同意")));
                     }
                     let (message, finish) = match call {
-                        0 => (json!({
+                        0 => (json!({"role":"assistant","content":"要新建剪辑工程吗？","reasoning_content":"private waiting rationale"}), "stop"),
+                        1 => (json!({
                             "role":"assistant", "content":"",
                             "reasoning_content":"private rationale for the call",
-                            "tool_calls":[{"index":0,"id":"provider-call","type":"function","function":{"name":"delete_video","arguments":"{\"id\":123}"}}]
+                            "tool_calls":[{"index":0,"id":"provider-call","type":"function","function":{"name":"create_project","arguments":"{\"material_ids\":[],\"title\":\"测试切片\"}"}}]
                         }), "tool_calls"),
-                        1 => (json!({"role":"assistant","content":"等待确认","reasoning_content":"private waiting rationale"}), "stop"),
                         2 => (json!({"role":"assistant","content":"已处理","reasoning_content":"private result rationale"}), "stop"),
                         3 | 4 => (json!({"role":"assistant","content":"可以继续"}), "stop"),
                         _ => panic!("unexpected provider request {call}"),
@@ -275,21 +437,20 @@ async fn thinking_presets_replay_original_tool_turns_after_confirmation() {
                     response
                 }
             };
-            let mut history = vec![json!({"role":"user","content":"删除素材 123"})];
+            let mut history = vec![json!({"role":"user","content":"应该怎么开始剪辑？"})];
             let proposed = chat(history.clone(), "fixture-key").await;
-            assert_eq!(proposed.content, "等待确认");
-            assert_eq!(proposed.tool_calls.len(), 1);
-            let pending = &proposed.tool_calls[0];
-            assert!(!pending.executed);
-            assert_ne!(pending.id, "provider-call");
+            assert!(proposed.tool_calls.is_empty());
+            assert!(state.db.get_projects().await.unwrap().is_empty());
             history.extend([
                 json!({"role":"assistant","content":proposed.content,
-                    "continuationId":proposed.continuation_id.unwrap(),
-                    "toolCalls":[{"id":pending.id,"name":pending.name,"args":pending.args}]}),
-                json!({"role":"tool","toolCallId":pending.id,"content":decision}),
+                    "continuationId":proposed.continuation_id}),
+                json!({"role":"user","content":"同意"}),
             ]);
             let resolved = chat(history.clone(), "fixture-key").await;
             assert_eq!(resolved.content, "已处理");
+            assert_eq!(resolved.tool_calls.len(), 1);
+            assert!(resolved.tool_calls[0].executed);
+            assert_ne!(resolved.tool_calls[0].id, "provider-call");
             history.extend([
                 json!({"role":"assistant","content":resolved.content,"continuationId":resolved.continuation_id.unwrap()}),
                 json!({"role":"user","content":"下一步呢？"}),
@@ -299,6 +460,7 @@ async fn thinking_presets_replay_original_tool_turns_after_confirmation() {
                 "可以继续"
             );
             assert_eq!(chat(history, "different-key").await.content, "可以继续");
+            assert_eq!(state.db.get_projects().await.unwrap().len(), 1);
             assert_eq!(counter.load(Ordering::Relaxed), 5);
             server.abort();
         }

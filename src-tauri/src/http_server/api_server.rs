@@ -3330,8 +3330,7 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
         .route("/api/upload_file", post(handler_upload_file))
         .route("/api/agent_chat", post(handler_agent_chat))
         .route("/api/agent_chat_stream", post(handler_agent_chat_stream))
-        // Local media reads also require approval in read-only mode. The
-        // shared dispatcher rejects writes there regardless of the client.
+        // Compatibility for unresolved cards in saved conversations.
         .route("/api/confirm_agent_tool", post(handler_confirm_agent_tool))
         .route("/api/get_agent_archive", post(handler_agent_archive))
         .route("/api/image/:video_id", get(handler_image_base64))

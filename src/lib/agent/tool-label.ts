@@ -4,7 +4,7 @@ const labels: Record<string, string> = {
   get_archives: "查找录播", get_archive: "读取录播", get_recent_record: "查找最近录播",
   design_upload_cover: "预览草稿封面", design_upload_cover_ai: "AI 设计草稿封面", apply_upload_cover: "应用草稿封面",
   get_recent_record_all: "查找最近录播", get_archive_subtitle: "读取字幕",
-  get_danmu_record: "读取弹幕", analyze_danmu_highlights: "分析弹幕高光",
+  get_danmu_record: "读取弹幕", analyze_danmu_highlights: "分析弹幕高光", find_clip_candidates: "筛选切片候选",
   search_danmu_keywords: "检索弹幕关键词", get_videos: "查找素材",
   get_all_videos: "查找素材", get_video: "读取素材", get_projects: "查找切片工程", clip_range: "生成素材",
   delete_archive: "删除录播", delete_archives: "批量删除录播", generate_archive_subtitle: "生成录播字幕",

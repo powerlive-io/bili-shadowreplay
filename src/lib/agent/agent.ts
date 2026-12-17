@@ -16,8 +16,8 @@ function contentText(message: ChatMessage): string {
 
 /**
  * Sends the complete visible conversation and opaque provider continuation IDs.
- * Read-only tool traces are display-only; pending calls and their results are
- * retained as protocol messages so the model can continue after confirmation.
+ * Server-executed reads and edits are display-only. Retain protocol messages
+ * for old conversations with pending calls and their results.
  */
 export async function agentChat(
   conversation: ChatMessage[],

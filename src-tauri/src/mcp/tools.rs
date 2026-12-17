@@ -116,6 +116,7 @@ impl Action {
             | "get_background_tasks"
             | "get_archive_subtitle"
             | "get_danmu_record"
+            | "find_clip_candidates"
             | "analyze_danmu_highlights"
             | "search_danmu_keywords" => Self::Read,
             "remove_account" => Self::RemoveAccount,
@@ -280,28 +281,31 @@ fn resolve_action(name: &str, readonly: bool) -> Result<Action, String> {
     Ok(action)
 }
 
-/// Only reviewed, ordinary queries can run inside the model loop. A new
-/// read-only tool might send a screenshot or a private form to the provider:
-/// read-only server access is not permission to do so without asking.
-pub(crate) fn requires_confirmation(name: &str, readonly: bool) -> Result<bool, String> {
-    let action = resolve_action(name, readonly)?;
-    Ok(!matches!(
-        action,
-        Action::Read | Action::GetTask | Action::GetProject
-    ))
+/// Rig bypasses the RPC boundary. Check the same schema it advertised before
+/// dispatch; `call` independently enforces the current build and read-only mode.
+pub(crate) fn validate_agent_args(tool: &ToolDefinition, args: &Value) -> Result<(), String> {
+    super::protocol::validate_arguments(&tool.parameters, args, "arguments")
 }
 
-/// MCP validates the advertised JSON schema at the RPC boundary. Rig and
-/// approved IPC calls bypass that transport, so enforce the same contract
-/// both before making a proposal and when replaying it from a saved chat.
-pub(crate) fn check_agent_call(state: &State, name: &str, args: &Value) -> Result<bool, String> {
+/// Old clients stored unresolved tool cards in IndexedDB. Only these clients
+/// call this endpoint; never use its historical policy in the agent loop.
+pub(crate) async fn confirm_legacy_call(
+    state: &State,
+    name: &str,
+    args: Value,
+) -> Result<Value, String> {
     let readonly = readonly(state);
-    let confirm = requires_confirmation(name, readonly)?;
+    if matches!(
+        resolve_action(name, readonly)?,
+        Action::Read | Action::GetTask | Action::GetProject
+    ) {
+        return Err(format!("Not a confirmable BSR tool: {name}"));
+    }
     let definition = agent_definitions(readonly)
         .find(|tool| tool.name == name)
         .ok_or_else(|| format!("Unknown BSR tool: {name}"))?;
-    super::protocol::validate_arguments(&definition.parameters, args, "arguments")?;
-    Ok(confirm)
+    validate_agent_args(&definition, &args)?;
+    call(state, name, args).await
 }
 
 fn catalog(readonly: bool) -> impl Iterator<Item = (Action, ToolDefinition)> {
@@ -415,7 +419,7 @@ fn constrain_schema(name: &str, schema: &mut Value) {
             properties["clip_range_params"]["properties"]["transition"]["description"] =
                 json!("Transition between ranges joined with merge.");
         }
-        "get_danmu_record" => {
+        "get_danmu_record" | "get_archive_subtitle" => {
             properties["start"]["minimum"] = json!(0);
             properties["end"]["exclusiveMinimum"] = json!(0);
         }
@@ -616,7 +620,7 @@ fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
                     .validate()?;
             }
         }
-        "get_danmu_record" => {
+        "get_danmu_record" | "get_archive_subtitle" => {
             let start: Option<f64> = args
                 .get("start")
                 .map(|_| argument(args, "start"))
@@ -973,21 +977,20 @@ pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value
         }
         Action::GenerateMaterials => {
             let params = clip_range_params(&args)?;
-            let merge = args.get("merge").and_then(Value::as_bool).unwrap_or(false);
-            let create_project = args
-                .get("create_project")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let options = handlers::project::MaterialOptions {
+                merge: args["merge"].as_bool().unwrap_or(false),
+                create_project: args["create_project"].as_bool().unwrap_or(false),
+                align_project: args["align_project"].as_bool().unwrap_or(false),
+            };
             let task_id = jobs::new_task_id();
             let background = state.clone();
             let event_id = task_id.clone();
             jobs::start(state, task_id, "generate_materials", None, async move {
-                let generated = handlers::project::generate_materials(
-                    command_state!(background),
+                let generated = handlers::project::generate_materials_with_options(
+                    &background,
                     event_id,
                     params,
-                    create_project,
-                    merge,
+                    options,
                 )
                 .await?;
                 Ok(json!({
@@ -1024,7 +1027,10 @@ pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value
             )
             .await
         }
-        Action::GetTask => jobs::task(state, &argument::<String>(&args, "id")?).await,
+        Action::GetTask => {
+            let wait = args["wait_seconds"].as_u64().unwrap_or(0);
+            jobs::wait_for_task(state, &argument::<String>(&args, "id")?, wait).await
+        }
         Action::CancelTask => {
             let id: String = argument(&args, "id")?;
             jobs::task(state, &id).await?;
@@ -1399,7 +1405,7 @@ mod tests {
     }
 
     #[test]
-    fn both_clients_share_the_catalog_and_all_writes_require_confirmation() {
+    fn both_clients_share_the_catalog_and_readonly_filter() {
         for readonly in [false, true] {
             let mcp = definitions(readonly);
             let assistant: Vec<_> = agent_definitions(readonly).collect();
@@ -1408,14 +1414,14 @@ mod tests {
                 assert_eq!(external["name"], tool.name);
                 assert_eq!(external["description"], tool.description);
                 assert_eq!(external["inputSchema"], tool.parameters);
-                let confirmed = requires_confirmation(&tool.name, readonly).unwrap();
-                if external["annotations"]["readOnlyHint"] == false {
-                    assert!(confirmed && !readonly, "{}", tool.name);
-                }
+                assert_eq!(
+                    external["annotations"]["readOnlyHint"],
+                    resolve_action(&tool.name, true).is_ok(),
+                    "{}",
+                    tool.name
+                );
+                assert!(!readonly || external["annotations"]["readOnlyHint"] == true);
             }
-            assert!(requires_confirmation("extract_video_frames", readonly).unwrap());
-            assert!(requires_confirmation("get_upload", readonly).unwrap());
-            assert!(!requires_confirmation("get_projects", readonly).unwrap());
         }
     }
 
