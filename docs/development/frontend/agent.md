@@ -11,6 +11,8 @@ Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` �
 
 ## 架构
 
+[AI 工具调用：对话授权与 Rust 执行](https://bsr.powerlive.io/diagrams/agent-tools.html)
+
 每次请求携带完整对话记录，用户、助手和工具消息分别转换为 Rig 的对应角色。桌面使用请求专属的 Tauri IPC Channel，Web 使用 `POST /api/agent_chat_stream` 的 NDJSON 响应体，不通过公共事件广播对话。`text` 是模型正文增量，`tool` 更新同一 ID 的工具状态，`nextTurn` 清空上一轮临时正文。桌面 command 的返回值和 Web 的 `done.response` 是最终结果。旧客户端仍可使用非流式 `agent_chat`。
 
 ### 授权和自主剪辑
