@@ -51,6 +51,73 @@ async fn named_tools_validate_arguments_and_run_reads_without_approval() {
     assert_eq!(traces[1].name, "get_uploads");
     assert_eq!(traces[2].name, "extract_video_frames");
     assert!(traces[2].error.is_some());
+    assert!(traces.iter().all(|trace| trace.write_receipt.is_none()));
+}
+
+#[tokio::test]
+async fn model_failure_keeps_the_completed_write_in_both_stream_and_response() {
+    let app = Router::new().fallback(post(|Json(body): Json<Value>| async move {
+        if body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool")
+        {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                [("content-type", "application/json")],
+                json!({"error":{"message":"model failed"}}).to_string(),
+            );
+        }
+        let delta = json!({"tool_calls":[{"index":0,"id":"create","type":"function",
+            "function":{"name":"create_project","arguments":"{\"material_ids\":[]}"}}]});
+        let chunk =
+            |delta, finish| json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        (
+            axum::http::StatusCode::OK,
+            [("content-type", "text/event-stream")],
+            format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                chunk(delta, Value::Null),
+                chunk(json!({}), json!("tool_calls"))
+            ),
+        )
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let state = crate::state::test_state(dir.path()).await;
+    let request =
+        serde_json::from_value(json!({"messages":[{"role":"user","content":"新建工程"}]})).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let response = run_chat_with_model(
+        &state,
+        request,
+        Some(tx),
+        LlmConnection {
+            provider: LlmProvider::OpenAi,
+            endpoint: &endpoint,
+            api_key: "fixture",
+        },
+        "fixture",
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert!(response.error.is_some());
+    assert!(response.continuation_id.is_none());
+    let projects = state.db.get_projects().await.unwrap();
+    assert_eq!(projects.len(), 1);
+    let receipt = json!({"project_id":projects[0].id});
+    assert_eq!(json!(response)["toolCalls"][0]["writeReceipt"], receipt);
+    let mut stages = Vec::new();
+    while let Ok(frame) = rx.try_recv() {
+        if let AgentFrame::Tool { call, running } = frame {
+            stages.push((running, call.write_receipt));
+        }
+    }
+    assert_eq!(stages, [(true, None), (false, Some(receipt))]);
 }
 
 #[tokio::test]
@@ -265,6 +332,10 @@ async fn one_streamed_request_cuts_inspects_edits_and_verifies_a_real_project() 
     assert!(response.error.is_none(), "{:?}", response.error);
     assert_eq!(response.content, "切片已保存");
     assert_eq!(response.tool_calls.len(), 9);
+    let calls = &response.tool_calls;
+    assert!(calls[2].write_receipt.as_ref().unwrap()["task_id"].is_string());
+    assert!(calls[6].write_receipt.is_none(), "preview is not a write");
+    assert!(calls[7].write_receipt.as_ref().unwrap()["edited_ids"].is_array());
     assert!(response
         .tool_calls
         .iter()

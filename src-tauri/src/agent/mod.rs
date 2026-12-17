@@ -198,6 +198,8 @@ pub struct ExecutedToolCall {
     pub args: Value,
     pub executed: bool,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write_receipt: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -899,6 +901,7 @@ impl BsrTool {
             args: args.clone(),
             executed: true,
             error: None,
+            write_receipt: None,
         };
         if let Some(tx) = &self.frames {
             tx.send(AgentFrame::Tool {
@@ -911,7 +914,10 @@ impl BsrTool {
         let result = tools::call(&self.state, &definition.name, args)
             .await
             .map_err(BsrToolError);
-        call.error = result.as_ref().err().map(ToString::to_string);
+        match &result {
+            Ok(output) => call.write_receipt = tools::write_receipt(&call.name, &call.args, output),
+            Err(error) => call.error = Some(error.to_string()),
+        }
         self.lock_calls().push(call.clone());
         if let Some(tx) = &self.frames {
             let _ = tx

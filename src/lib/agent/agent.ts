@@ -6,6 +6,7 @@ import {
   normalizeToolCalls,
   type AssistantMessage,
   type ChatMessage,
+  type ToolCall,
 } from "./messages";
 
 function contentText(message: ChatMessage): string {
@@ -14,11 +15,19 @@ function contentText(message: ChatMessage): string {
     : JSON.stringify(message.content);
 }
 
-/**
- * Sends the complete visible conversation and opaque provider continuation IDs.
- * Server-executed reads and edits are display-only. Retain protocol messages
- * for old conversations with pending calls and their results.
- */
+function completedWrite(call: ToolCall) {
+  return call.executed && !call.error && call.writeReceipt != null;
+}
+
+// A failed turn has no provider continuation. Send a factual assistant note,
+// not the API error, private tool payloads or synthetic executable calls.
+function recoveryNote(message: AssistantMessage): string {
+  const writes = message.toolCalls.filter(completedWrite)
+    .map(({ name, writeReceipt }) => ({ name, result: writeReceipt }));
+  return writes.length ? `回复中断前的写入回执：${JSON.stringify(writes)}` : "";
+}
+
+/** Keep legacy tool calls paired with their explicit client-side resolutions. */
 export async function agentChat(
   conversation: ChatMessage[],
   onProgress: (frame: AgentProgress) => void,
@@ -46,7 +55,7 @@ export async function agentChat(
       return !(
         isAssistantMessage(message) &&
         message.isError === true &&
-        !message.toolCalls.some((call) => call.executed === false)
+        !message.toolCalls.some((call) => call.executed === false || completedWrite(call))
       );
     })
     .map((message) => {
@@ -65,7 +74,7 @@ export async function agentChat(
       }
       return {
         role: "assistant",
-        content: message.isError ? "" : contentText(message),
+        content: message.isError ? recoveryNote(message) : contentText(message),
         ...(message.continuationId ? { continuationId: message.continuationId } : {}),
         toolCalls: message.toolCalls
           .filter((call) => protocolToolCallIds.has(call.id))

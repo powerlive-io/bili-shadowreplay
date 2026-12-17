@@ -6,6 +6,8 @@ export interface ToolCall {
   args: Record<string, unknown>;
   executed: boolean;
   error?: string | null;
+  /** Identifiers returned by a successful write, including queued task IDs. */
+  writeReceipt?: Record<string, unknown>;
 }
 
 export interface ImageAttachment {
@@ -284,6 +286,7 @@ export function normalizeToolCalls(value: unknown): ToolCall[] {
       args: normalizeToolArguments(raw.args),
       executed: raw.executed !== false,
       error: raw.error == null ? null : String(raw.error),
+      ...(isRecord(raw.writeReceipt) ? { writeReceipt: raw.writeReceipt } : {}),
     }];
   });
 }

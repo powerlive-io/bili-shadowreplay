@@ -109,10 +109,11 @@ interface ToolCall {
   args: Record<string, unknown>;
   executed: boolean;
   error?: string;
+  writeReceipt?: Record<string, unknown>;
 }
 ```
 
-新调用的 `executed` 都是 `true`，仅用于展示，浏览器不会再次调用。即使 Agent 在后续模型轮次中失败，已产生的工具轨迹也会随错误响应返回。旧对话中 `executed: false` 的卡片仍可确认或拒绝；`confirm_agent_tool` 只用于兼容这些记录，会重新校验工具、参数和只读限制。
+新调用的 `executed` 都是 `true`，浏览器不会再次调用。成功写入的完成帧和最终轨迹还会携带 `writeReceipt`，仅记录目标、任务状态和产物 ID 等信息，不包含完整工程或媒体。旧对话中 `executed: false` 的卡片仍可确认或拒绝；`confirm_agent_tool` 只用于兼容这些记录，会重新校验工具、参数和只读限制。
 
 GLM 和 Kimi 的回复可携带 `continuationId`。前端在后续请求中原样附上这个标识，Rust 用它取回该模型的原始工具调用和结果。上下文缓存有大小上限；当缓存失效或切换模型时，仍可使用可见对话和旧版工具结果，但不会伪造原模型的工具协议消息。
 
@@ -124,7 +125,7 @@ GLM 和 Kimi 的回复可携带 `continuationId`。前端在后续请求中原�
 - `toolCalls`：失败前已经执行的工具轨迹
 - `content`：成功时的最终回答
 
-前端将带有 `error` 的响应渲染为错误消息，同时保留工具调用记录。
+模型出错、达到轮数上限或流式连接中断时，前端保留已收到的工具完成记录。续聊时把其中的写入回执作为助手文本发给模型，供其查询原任务、复用已有工程，不重放工具调用或错误正文。未收到完成帧或最终结果的操作无法由回执判断是否生效。
 
 ## 对话历史
 

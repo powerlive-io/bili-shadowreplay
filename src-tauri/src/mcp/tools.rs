@@ -287,6 +287,56 @@ pub(crate) fn validate_agent_args(tool: &ToolDefinition, args: &Value) -> Result
     super::protocol::validate_arguments(&tool.parameters, args, "arguments")
 }
 
+/// Keep enough information to resume an interrupted turn without replaying a
+/// mutation. Never copy whole tool inputs or outputs (images, profiles, etc.).
+pub(crate) fn write_receipt(name: &str, args: &Value, output: &Value) -> Option<Value> {
+    let action = Action::from_name(name)?;
+    if action.readonly() || output["dry_run"] == true {
+        return None;
+    }
+    let mut receipt = json!({});
+    let target = args.get("clip_range_params").unwrap_or(args);
+    for key in [
+        "id",
+        "platform",
+        "room_id",
+        "live_id",
+        "live_ids",
+        "video_id",
+        "source_id",
+        "parent_id",
+    ] {
+        if let Some(value) = target.get(key) {
+            receipt[key] = value.clone();
+        }
+    }
+    // Fast jobs return their products under `result`; slower jobs only give
+    // us the task ID. The next turn can query that ID for the latest status.
+    for key in [
+        "task_id",
+        "status",
+        "video_id",
+        "material_ids",
+        "project_id",
+        "edited_ids",
+    ] {
+        if let Some(value) = output.get(key).or_else(|| output["result"].get(key)) {
+            receipt[key] = value.clone();
+        }
+    }
+    for (key, pointer) in [
+        ("project_id", "/project/id"),
+        ("upload_id", "/upload/id"),
+        ("design_id", "/response/design_id"),
+        ("status", "/task/status"),
+    ] {
+        if let Some(value) = output.pointer(pointer) {
+            receipt[key] = value.clone();
+        }
+    }
+    Some(receipt)
+}
+
 /// Old clients stored unresolved tool cards in IndexedDB. Only these clients
 /// call this endpoint; never use its historical policy in the agent loop.
 pub(crate) async fn confirm_legacy_call(
@@ -1175,6 +1225,29 @@ mod export_tests;
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn write_receipts_keep_job_and_product_ids_without_replaying_payloads() {
+        let args = json!({"clip_range_params":{"live_id":"live","cover":"image bytes"}});
+        for result in [
+            json!({"task_id":"cut","status":"processing"}),
+            json!({"task_id":"cut","status":"success","result":{"material_ids":[4,5],"project_id":6}}),
+        ] {
+            let receipt = write_receipt("generate_materials", &args, &result).unwrap();
+            assert_eq!(receipt["live_id"], "live");
+            assert_eq!(receipt["task_id"], "cut");
+            assert_eq!(receipt["status"], result["status"]);
+            assert_eq!(receipt["material_ids"], result["result"]["material_ids"]);
+            assert_eq!(receipt["project_id"], result["result"]["project_id"]);
+            assert!(receipt.get("cover").is_none());
+        }
+        let draft = json!({"upload":{"id":7,"profile":{"desc":"private"}}});
+        assert_eq!(
+            write_receipt("create_upload_draft", &json!({}), &draft),
+            Some(json!({"upload_id":7}))
+        );
+        assert_eq!(write_receipt("get_upload", &json!({"id":7}), &draft), None);
+    }
 
     #[tokio::test]
     async fn video_cover_reads_output_file_and_returns_image_bytes_with_metadata() {
