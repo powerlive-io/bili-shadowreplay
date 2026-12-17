@@ -40,7 +40,7 @@
   const prompts = [
     { icon: ListVideo, title: "浏览最近录播", text: "列出最近三场录播，给我录播预览和时长。" },
     { icon: Search, title: "寻找高光片段", text: "根据最近一场录播的弹幕和字幕整理高光时间线，附上录播预览。" },
-    { icon: Clapperboard, title: "准备一段切片", text: "从最近录播中推荐一段适合剪辑的片段，先说明依据。" },
+    { icon: Clapperboard, title: "剪一条高光切片", text: "从最近一场录播里挑一个精彩片段，剪成约 45 秒的高光。新建可编辑的切片工程，精剪后给我打开入口，不用导出或投稿。" },
   ];
   async function restore() {
     if (restoring) return;
@@ -164,7 +164,10 @@
       {:else if !messages.length}
         <div class="welcome">
           <h2>从哪场录播开始？</h2>
-          <p>{configured ? "输入直播间、录播标题，或一句你记得的弹幕。" : "连接 OpenAI 兼容模型或 Ollama，再查找和回看录播。"}</p>
+          <p>{configured ? "输入直播间、录播标题，或一句你记得的弹幕。也可以直接让我剪一条高光。" : "连接 OpenAI 兼容模型或 Ollama，再查找和回看录播。"}</p>
+          {#if configured}
+            <p class="mt-2 text-xs text-fg-muted">所选模型可直接读取字幕、画面等资料，并按你的要求执行编辑，不会逐项弹窗。</p>
+          {/if}
           {#if !configured}<button class="ui-btn ui-btn-primary mt-4" onclick={onNavigateSettings}>配置模型</button>{/if}
         </div>
       {/if}

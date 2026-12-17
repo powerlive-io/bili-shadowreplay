@@ -1790,6 +1790,25 @@ impl RecorderManager {
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error).into())
     }
 
+    /// Summaries cache their own timed transcript, separate from subtitle.srt.
+    /// Use the same source for finding, inspecting and cutting a highlight.
+    pub(crate) async fn editing_subtitle(
+        &self,
+        platform: PlatformType,
+        room_id: &str,
+        live_id: &str,
+    ) -> Result<String, RecorderManagerError> {
+        match self.get_archive_subtitle(platform, room_id, live_id).await {
+            Err(missing @ RecorderManagerError::SubtitleNotFound { .. }) => self
+                .db
+                .get_record_summary(platform.as_str(), room_id, live_id)
+                .await?
+                .and_then(|row| row.subtitle_srt)
+                .ok_or(missing),
+            other => other,
+        }
+    }
+
     pub async fn generate_archive_subtitle(
         &self,
         platform: PlatformType,

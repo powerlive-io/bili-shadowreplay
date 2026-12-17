@@ -132,6 +132,31 @@ async fn finish(
     }
 }
 
+/// Keep polling local instead of spending a model round trip per status check.
+/// Queued handlers can report success just before `finish` attaches the IDs.
+pub(super) async fn wait_for_task(state: &State, id: &str, seconds: u64) -> Result<Value, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds.min(30));
+    loop {
+        let result = task(state, id).await?;
+        let row = &result["task"];
+        let running = matches!(row["status"].as_str(), Some("pending" | "processing"));
+        let awaiting_ids = id.starts_with("mcp-")
+            && row["status"] == "success"
+            && matches!(
+                row["task_type"].as_str(),
+                Some("generate_materials" | "clip_range")
+            )
+            && row["metadata"].get("result").is_none();
+        if !(running || awaiting_ids) || tokio::time::Instant::now() >= deadline {
+            return Ok(result);
+        }
+        tokio::time::sleep_until(
+            deadline.min(tokio::time::Instant::now() + Duration::from_millis(500)),
+        )
+        .await;
+    }
+}
+
 /// A task as `get_task` reports it, with its metadata parsed.
 pub(super) async fn task(state: &State, id: &str) -> Result<Value, String> {
     let task = state
@@ -248,19 +273,6 @@ mod tests {
         Ok(json!({ "video_id": 7 }))
     }
 
-    async fn settled(state: &State, id: &str) -> Value {
-        for _ in 0..100 {
-            let task = task(state, id).await.unwrap();
-            if task["task"]["metadata"].get("result").is_some()
-                || task["task"]["status"] == "failed"
-            {
-                return task;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("task {id} did not settle");
-    }
-
     #[tokio::test]
     async fn slow_jobs_return_their_task_and_record_their_result_on_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -268,17 +280,19 @@ mod tests {
         let (finish, done) = oneshot::channel();
         let started = start(
             &state,
-            "slow".into(),
+            "mcp-slow".into(),
             "clip_range",
             None,
-            handler(state.clone(), "slow".into(), done),
+            handler(state.clone(), "mcp-slow".into(), done),
         )
         .await
         .unwrap();
-        assert_eq!(started["task_id"], "slow");
+        assert_eq!(started["task_id"], "mcp-slow");
         assert_eq!(started["status"], "pending");
+        let current = wait_for_task(&state, "mcp-slow", 0).await.unwrap();
+        assert_eq!(current["task"]["status"], "pending");
         finish.send(()).unwrap();
-        let task = settled(&state, "slow").await;
+        let task = wait_for_task(&state, "mcp-slow", 3).await.unwrap();
         assert_eq!(task["task"]["status"], "success");
         assert_eq!(task["task"]["message"], "done");
         assert_eq!(task["task"]["metadata"]["result"]["video_id"], 7);
@@ -339,7 +353,7 @@ mod tests {
         .unwrap();
         assert_eq!(started["status"], "processing");
         finish.send(Err("模型不可用".into())).unwrap();
-        let task = settled(&state, "own").await;
+        let task = wait_for_task(&state, "own", 3).await.unwrap();
         assert_eq!(task["task"]["task_type"], "generate_archive_subtitle");
         assert_eq!(task["task"]["status"], "failed");
         assert_eq!(task["task"]["message"], "模型不可用");

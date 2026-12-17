@@ -387,6 +387,7 @@ struct NewProject<'a> {
     platform: String,
     materials: &'a [VideoRow],
     cover: Option<&'a str>,
+    timeline: Option<Timeline>,
 }
 
 async fn create_project_inner(state: &State, new: NewProject<'_>) -> Result<ProjectView, String> {
@@ -409,12 +410,14 @@ async fn create_project_inner(state: &State, new: NewProject<'_>) -> Result<Proj
     } else {
         new.platform
     };
-    let mut timeline = Timeline::from_materials(
-        &new.materials
-            .iter()
-            .map(|m| (m.id, material_duration(m)))
-            .collect::<Vec<_>>(),
-    );
+    let mut timeline = new.timeline.unwrap_or_else(|| {
+        Timeline::from_materials(
+            &new.materials
+                .iter()
+                .map(|m| (m.id, material_duration(m)))
+                .collect::<Vec<_>>(),
+        )
+    });
     let output = output_dir(state).await;
     let materials: HashMap<i64, VideoRow> =
         new.materials.iter().map(|m| (m.id, m.clone())).collect();
@@ -470,6 +473,7 @@ pub async fn create_project(
             platform,
             materials: &materials,
             cover: None,
+            timeline: None,
         },
     )
     .await
@@ -956,7 +960,50 @@ pub async fn generate_materials(
     create_project: bool,
     merge: bool,
 ) -> Result<GeneratedMaterials, String> {
-    check_free_space(&[(output_dir(&state).await, 0)]).await?;
+    generate_materials_with_options(
+        &state,
+        event_id,
+        params,
+        MaterialOptions {
+            create_project,
+            merge,
+            align_project: false,
+        },
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MaterialOptions {
+    pub create_project: bool,
+    pub merge: bool,
+    pub align_project: bool,
+}
+
+pub(crate) async fn generate_materials_with_options(
+    state: &State,
+    event_id: String,
+    params: ClipRangeParams,
+    options: MaterialOptions,
+) -> Result<GeneratedMaterials, String> {
+    if options.align_project
+        && (!options.create_project || options.merge || params.ranges.is_empty())
+    {
+        return Err("align_project requires ranges, create_project=true and merge=false".into());
+    }
+    if options.align_project {
+        let record = state
+            .db
+            .get_record(&params.platform, &params.room_id, &params.live_id)
+            .await?;
+        if params.ranges.iter().any(|r| r.end > record.length) {
+            return Err(format!(
+                "选区超出录播时长（{} 秒），请先调整范围",
+                record.length
+            ));
+        }
+    }
+    check_free_space(&[(output_dir(state).await, 0)]).await?;
     let reporter = ProgressReporter::new(state.db.clone(), &state.events, &event_id).await?;
     let mut params_without_cover = params.clone();
     params_without_cover.cover = String::new();
@@ -969,32 +1016,23 @@ pub async fn generate_materials(
             message: String::new(),
             metadata: json!({
                 "params": params_without_cover,
-                "create_project": create_project,
-                "merge": merge,
+                "create_project": options.create_project,
+                "merge": options.merge,
+                "align_project": options.align_project,
             })
             .to_string(),
             created_at: Utc::now().to_rfc3339(),
         })
         .await?;
 
-    #[cfg(feature = "gui")]
-    let state_clone = (*state).clone();
-    #[cfg(feature = "headless")]
     let state_clone = state.clone();
     let task_id = event_id.clone();
     run_queued(
-        &state,
+        state,
         &event_id,
         async move {
-            let result = generate_materials_inner(
-                &state_clone,
-                &reporter,
-                &task_id,
-                params,
-                create_project,
-                merge,
-            )
-            .await;
+            let result =
+                generate_materials_inner(&state_clone, &reporter, &task_id, params, options).await;
             reporter
                 .finish_task_with("生成素材", &result, |generated| {
                     (format!("已生成 {} 个素材", generated.materials.len()), None)
@@ -1013,13 +1051,12 @@ async fn generate_materials_inner(
     reporter: &ProgressReporter,
     task_id: &str,
     params: ClipRangeParams,
-    create_project: bool,
-    merge: bool,
+    options: MaterialOptions,
 ) -> Result<GeneratedMaterials, String> {
     // No ranges means the whole recording, as for `clip_range`. A merged
     // material joins every range first, so embedded danmaku is burned once
     // over the joined video and external danmaku follows its timeline.
-    let ranges = if merge || params.ranges.is_empty() {
+    let ranges = if options.merge || params.ranges.is_empty() {
         vec![params.ranges.clone()]
     } else {
         params
@@ -1048,7 +1085,17 @@ async fn generate_materials_inner(
     }
     notify_materials_created(state, &params.room_id, &materials).await?;
 
-    let project = if create_project {
+    let project = if options.create_project {
+        let timeline = if options.align_project {
+            let srt = state
+                .recorder_manager
+                .editing_subtitle(params.platform.parse()?, &params.room_id, &params.live_id)
+                .await
+                .unwrap_or_default();
+            Some(aligned_timeline(&materials, &params.ranges, &srt)?)
+        } else {
+            None
+        };
         Some(
             create_project_inner(
                 state,
@@ -1058,6 +1105,7 @@ async fn generate_materials_inner(
                     platform: params.platform.clone(),
                     materials: &materials,
                     cover: Some(&params.cover),
+                    timeline,
                 },
             )
             .await?,
@@ -1075,6 +1123,49 @@ async fn generate_materials_inner(
     }
 
     Ok(GeneratedMaterials { materials, project })
+}
+
+/// A fast stream copy can start on an earlier keyframe. Keep the material
+/// intact and trim its project clip instead. Map archive cues through the
+/// same measured offset as the picture, not through the requested start.
+fn aligned_timeline(
+    materials: &[VideoRow],
+    ranges: &[crate::ffmpeg::Range],
+    srt: &str,
+) -> Result<Timeline, String> {
+    let cues = srt_cues(srt);
+    let mut timeline = Timeline::default();
+    for (material, range) in materials.iter().zip(ranges) {
+        let source: crate::database::video::MaterialSource =
+            serde_json::from_str(&material.source).map_err(|e| e.to_string())?;
+        let [timing] = source.timing.as_slice() else {
+            return Err(format!("素材 {} 缺少单段录播时间信息", material.id));
+        };
+        let map = |time: f64| time - timing.source.start + timing.offset;
+        let start = map(range.start.max(timing.source.start));
+        let end = map(range.end.min(timing.source.end)).min(material_duration(material));
+        if end <= start {
+            return Err(format!("素材 {} 未覆盖指定的录播区间", material.id));
+        }
+        let id = crate::project::new_id();
+        let subtitles = cues
+            .iter()
+            .filter_map(|(a, b, text)| {
+                let from = map(*a).max(start);
+                let to = map(*b).min(end);
+                (from < to).then(|| (from, to, text.clone()))
+            })
+            .collect();
+        timeline.set_clip_subtitles(&id, subtitles);
+        timeline.clips.push(TimelineClip {
+            id,
+            material_id: material.id,
+            start,
+            end,
+            volume: 1.0,
+        });
+    }
+    Ok(timeline)
 }
 
 /// Give the material's clips in a project its freshly generated subtitles.

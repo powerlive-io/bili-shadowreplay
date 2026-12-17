@@ -83,3 +83,37 @@ test("agent chat sends the opaque reference back alongside the visible tool reso
     { role: "tool", toolCallId: "operation-1", content: "用户拒绝" },
   ]);
 });
+
+test("after an interrupted turn, resume from saved write receipts without replaying tools or errors", async () => {
+  const messages = await loadLibModule("agent/messages");
+  const calls = [
+    { id: "1", name: "get_upload", executed: true, args: { id: 1 } },
+    { id: "2", name: "generate_materials", executed: true, args: { cover: "image bytes" },
+      writeReceipt: { task_id: "cut", status: "processing" } },
+    { id: "3", name: "create_project", executed: true, args: { material_ids: [5] },
+      writeReceipt: { project_id: 42 } },
+    { id: "4", name: "edit_project_composition", executed: true, error: "stale revision" },
+  ];
+  const requests = [];
+  const { agentChat } = await loadLibModule("agent/agent", [], {
+    "./messages": messages,
+    "./attachments": { protocolPartsFromAttachments: () => [] },
+    "./stream": { streamAgentChat: async request => {
+      requests.push(JSON.parse(JSON.stringify(request)));
+      return { error: "turn limit", toolCalls: calls };
+    } },
+  });
+  const user = { kind: "human", content: "剪辑", attachments: [] };
+  const failure = await agentChat([user], () => {});
+  const resume = { ...user, content: "继续" };
+  for (const interrupted of [failure, { kind: "assistant", content: "断开", isError: true, toolCalls: calls }]) {
+    await agentChat(messages.deserializeMessages([user, interrupted, resume]), () => {});
+    const history = requests.at(-1).messages;
+    assert.deepEqual(history.map(m => m.role), ["user", "assistant", "user"]);
+    assert.deepEqual(history[1].toolCalls, []);
+    assert.match(history[1].content, /generate_materials.*"task_id":"cut".*processing.*create_project.*"project_id":42/);
+    assert.doesNotMatch(history[1].content, /image bytes|turn limit|断开|get_upload|edit_project_composition/);
+  }
+  await agentChat([user, { ...failure, toolCalls: [calls[0], calls[3]] }, resume], () => {});
+  assert.deepEqual(requests.at(-1).messages.map(m => m.role), ["user", "user"]);
+});

@@ -49,7 +49,7 @@ BSR 必须保持运行。客户端连接后会自动发现当前可用工具，�
 
 ## 可用操作
 
-同一运行模式下，内置助手和 MCP 使用相同的工具名、参数和处理逻辑。内置助手不需要开启 MCP 服务。修改、读取本地媒体或投稿资料前，助手会显示确认卡片；外部客户端则负责自行确认。只读 headless 模式下，两端都隐藏并拒绝执行修改工具。
+同一运行模式下，内置助手和 MCP 使用相同的工具名、参数和处理逻辑。内置助手不需要开启 MCP 服务。助手可以直接读取本地媒体和投稿资料，结果会发送给所选模型。修改由助手根据对话判断是否已获授权，范围不清时先询问，同一任务不逐项确认。这个约定由提示词引导，不是强制拦截。外部客户端负责自行确认。只读 headless 模式下，两端都隐藏并拒绝执行修改工具。
 
 `get_projects` 按最后编辑时间倒序分页，`offset` 默认 0，`limit` 默认 20、最多 100。按房间筛选时须同时传入 `platform` 和 `room_id`，不能只传房间号。列表仅返回标识、标题、备注和更新时间；详情用 `get_project` 查询。`create_project` 传 `material_ids: []` 可新建空白切片。
 
@@ -58,7 +58,7 @@ BSR 必须保持运行。客户端连接后会自动发现当前可用工具，�
 | 账号 | 查询已配置账号、移除账号 | `get_accounts`、`remove_account` |
 | 直播间 | 查询直播间和录制状态、添加或移除直播间 | `get_recorder_list`、`get_recorder_info`、`add_recorder`、`remove_recorder` |
 | 录播 | 查询列表和详情、查询近期录制、删除录播 | `get_archives`、`get_archive`、`get_recent_record`、`get_recent_record_all`、`delete_archive`、`delete_archives` |
-| 弹幕 | 读取弹幕（可按时间段）、分析弹幕高峰、搜索关键词 | `get_danmu_record`、`analyze_danmu_highlights`、`search_danmu_keywords` |
+| 选段与弹幕 | 综合字幕和弹幕筛选切片候选、读取弹幕（可按时间段）、分析弹幕高峰、搜索关键词 | `find_clip_candidates`、`get_danmu_record`、`analyze_danmu_highlights`、`search_danmu_keywords` |
 | 素材 | 查询列表、详情和封面，从录播生成素材，删除素材 | `get_videos`、`get_all_videos`、`get_video`、`get_video_cover`、`generate_materials`、`clip_range`、`delete_video` |
 | 字幕 | 读取或生成录播及素材字幕、将字幕压制到素材 | `get_archive_subtitle`、`get_video_subtitle`、`generate_archive_subtitle`、`generate_video_subtitle`、`encode_video_subtitle` |
 | 切片 | 查询、新建和删除切片，设置主轨片段，修改标题备注，设置弹幕压制和画质码率 | `get_projects`、`get_project`、`create_project`、`set_project_clips`、`update_project_info`、`update_project_output_settings`、`delete_project` |
@@ -93,11 +93,15 @@ BSR 必须保持运行。客户端连接后会自动发现当前可用工具，�
 
 ### 时间基准
 
-`get_danmu_record`、`analyze_danmu_highlights` 和 `search_danmu_keywords` 返回的时间都是**从录播开始算起的秒数**，与 `generate_materials`、`clip_range` 的 `ranges` 使用同一基准，可以直接用作切片区间。录播开始之前收到的弹幕不会返回。`get_danmu_record` 可以用 `start`、`end`（同样以秒计）只读取一段时间内的弹幕，避免一次返回整场直播的弹幕。
+`find_clip_candidates` 从已有录播字幕和弹幕中选出不重叠的候选区间 `range`，附带附近的台词和观众反应。传 `platform`、`room_id`、`live_id`，可选单段目标时长 `duration_seconds`（5–180，默认 45）、数量上限 `limit`（1–10，默认 5）和关键词 `keywords`（至少命中一个）。缺少一种数据时会利用另一种，不会自行生成字幕。
+
+选段和弹幕工具使用**从录播开始算起的秒数**，与 `generate_materials`、`clip_range` 的 `ranges` 同一基准。录播开始之前收到的弹幕不会返回。`get_danmu_record` 和 `get_archive_subtitle` 可以用 `start`、`end` 限制时间范围。指定任一边界时，字幕工具只返回和该区间相交的 `cues`，保留原始起止秒数和台词；不指定时仍返回完整 SRT。
 
 ### 生成素材
 
 `generate_materials` 与素材生成对话框一致：默认每个选区生成一个素材；`merge` 为 `true` 时按顺序合并为一个素材；`create_project` 为 `true` 时同时创建一个依次播放这些素材的切片。`clip_range` 始终把所有选区合并为一个素材。两者的 `clip_range_params` 只要求 `room_id`、`live_id`、`platform`、`title` 和 `ranges`，其余字段可省略：`note`、`cover` 默认为空（自动截取封面），`danmu`、`fix_encoding` 默认为 `false`，`local_offset` 默认为 `0`。
+
+创建工程且不合并素材时，可给 `generate_materials` 传 `align_project: true`。这会在工程里裁去快速切割多保留的关键帧前后内容，按素材实际时间导入选区内已有的录播字幕，字幕仍可编辑。不改动素材文件。默认关闭。
 
 ### 后台任务
 
@@ -105,7 +109,7 @@ BSR 必须保持运行。客户端连接后会自动发现当前可用工具，�
 
 `generate_materials`、`clip_range`、`generate_video_subtitle` 和 `generate_archive_subtitle` 会先短暂等待结果。快速完成时，调用直接返回 `status: "success"` 和 `result`；能立即发现的错误（如素材不存在）直接作为调用错误返回。
 
-如果工作仍在后台执行，用返回的 `task_id` 作为 `get_task` 的 `id` 参数。`task.status` 为 `pending` 或 `processing` 时继续查询，`failed` 或 `cancelled` 时停止，不创建草稿。素材任务成功后从 `task.metadata.result` 取 `video_id`（`clip_range`）或 `material_ids`、可选的 `project_id`（`generate_materials`）；字幕任务成功后用 `get_video_subtitle` 或 `get_archive_subtitle` 读取字幕。
+如果工作仍在后台执行，用返回的 `task_id` 作为 `get_task` 的 `id` 参数。可传 `wait_seconds` 等待完成（0–30 秒，默认立即返回），超时返回最新状态。`task.status` 为 `pending` 或 `processing` 时继续查询，`failed` 或 `cancelled` 时停止，不创建草稿。素材任务成功后从 `task.metadata.result` 取 `video_id`（`clip_range`）或 `material_ids`、可选的 `project_id`（`generate_materials`）；字幕任务成功后用 `get_video_subtitle` 或 `get_archive_subtitle` 读取字幕。
 
 队列中的任务可用 `cancel_task` 取消；字幕识别不在任务队列中，无法取消。
 
@@ -188,7 +192,7 @@ MCP 不提供发布工具。草稿出现在 BSR 的投稿页，由用户检查�
 
 具体工具、参数和说明由 MCP 的工具列表提供。媒体处理通过剪辑、合并、提取帧和提取音频等结构化操作调用；任意参数接口 `generic_ffmpeg_command` 已从 Tauri、HTTP API 和内置助手移除。MCP Server 也不提供任意 FFmpeg 命令执行、打开桌面窗口或发布投稿的工具。
 
-启用服务后，同机外部 Agent 可以访问 BSR 中的内容，并执行工具列表中的修改和删除操作。这些调用由外部 MCP 客户端负责向用户确认，不会进入 BSR 内置 AI 助手的审批流程。只读 headless 模式仅提供查询工具，并在服务端拒绝修改操作。
+启用服务后，同机外部 Agent 可以访问 BSR 中的内容，并执行工具列表中的修改和删除操作。这些调用由外部 MCP 客户端负责向用户确认，独立于内置助手的对话授权。只读 headless 模式仅提供查询工具，并在服务端拒绝修改操作。
 
 ## 本机地址与 Docker
 

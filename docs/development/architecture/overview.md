@@ -51,7 +51,7 @@ src/
 ├── lib/
 │   ├── components/      # 可复用 UI 组件
 │   ├── stores/          # Svelte 状态管理
-│   ├── agent/           # 对话消息与工具确认
+│   ├── agent/           # 对话消息与工具轨迹
 │   ├── db.ts            # 前端数据库接口
 │   ├── interface.ts     # TypeScript 类型定义
 │   └── invoker.ts       # Tauri 命令调用封装
@@ -99,7 +99,7 @@ src-tauri/
 
 - **Stores**: 使用 Svelte 的响应式存储管理全局状态
 - **Invoker**: 封装 Tauri 命令调用，提供类型安全的前后端通信
-- **Agent 前端**: 保存对话历史，发送请求，处理工具确认
+- **Agent 前端**: 保存对话历史，发送请求，展示流式回复与工具轨迹
 - **Components**: 可复用的 UI 组件库
 
 ### 后端核心模块

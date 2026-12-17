@@ -5,15 +5,21 @@ title: "AI Agent"
 
 ## 概述
 
-BiliBili ShadowReplay 使用基于 [Rig](https://github.com/0xPlaygrounds/rig) 的 Rust AI Agent，用于查询和分析 Recorder、Archive、Video、字幕与弹幕数据。
+BiliBili ShadowReplay 使用基于 [Rig](https://github.com/0xPlaygrounds/rig) 的 Rust AI Agent，用于查询和分析录播、字幕与弹幕，生成素材、编辑切片工程和准备投稿草稿。
 
-Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` 负责发送消息；普通查询由 Rust 直接执行，需要确认的工具则由前端在用户明确同意后通过 `confirm_agent_tool` 交回同一个 Rust 执行器。
+Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` 负责发送消息；查询和修改都由 Rust 在模型循环内执行。授权规则写在 `prompt.md` 中，不是服务端逐项拦截。
 
 ## 架构
 
-[AI 工具调用：Rust 只读查询与前端确认分支](https://bsr.powerlive.io/diagrams/agent-tools.html)
+[AI 工具调用：对话授权与 Rust 执行](https://bsr.powerlive.io/diagrams/agent-tools.html)
 
 每次请求携带完整对话记录，用户、助手和工具消息分别转换为 Rig 的对应角色。桌面使用请求专属的 Tauri IPC Channel，Web 使用 `POST /api/agent_chat_stream` 的 NDJSON 响应体，不通过公共事件广播对话。`text` 是模型正文增量，`tool` 更新同一 ID 的工具状态，`nextTurn` 清空上一轮临时正文。桌面 command 的返回值和 Web 的 `done.response` 是最终结果。旧客户端仍可使用非流式 `agent_chat`。
+
+### 授权和自主剪辑
+
+读取无需批准，包括截图、素材帧、工程和投稿详情。结果会进入所选模型的上下文；使用云模型时请注意数据范围。模型根据用户的明确指令判断任务是否已获授权，不明确就用普通消息说明范围和影响，等用户回复。同一任务不逐步询问，拒绝、撤回、新任务或扩大范围时重新判断。数据库仅记录业务数据，不保存全局授权开关。要从服务端禁止写入，请使用只读 headless 模式。
+
+例如「从昨晚的录播里剪一条约 45 秒的通关高光，建新工程，不投稿」。助手先用 `find_clip_candidates` 选段，按时间窗核对字幕和弹幕，再用 `generate_materials` 的 `create_project: true, merge: false, align_project: true` 创建切片。工程按实际素材时间校正关键帧偏移并带入已有录播字幕。助手可使用 `get_project_composition` 检查时间轴，通过 `edit_project_composition` 试排、保存、回读，最后用 `ProjectList` 提供打开入口。生成任务返回 `task_id` 时可用 `get_task` 的 `wait_seconds` 等待，减少模型往返。一次请求最多 24 轮。
 
 ### OpenUI 分析结果
 
@@ -21,7 +27,7 @@ Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` �
 
 例如，问小轴「按时长列出最近三场录播」或「根据字幕和弹幕，按录播时间列出高光片段和依据」。模型可以在 Markdown 段落之间插入完整的 `openui` 代码块：`Report` 展示标题和结论，`ResultTable` 展示对比表，`Timeline` 展示时间线。报告前后的说明、追问和其他代码块保留原有顺序。模型漏标语言时，以 `root = Report(` 开头的独立无语言代码块也会被识别。
 
-前端按需加载 `@openuidev/svelte-lang`，随正文增量渲染未闭合的报告，不把半成品存入历史。最终无效的程序保留为源码，不影响工具确认。
+前端按需加载 `@openuidev/svelte-lang`，随正文增量渲染未闭合的报告，不把半成品存入历史。最终无效的程序保留为源码，不会执行工具。
 
 `ArchivePreview("room_id", "live_id")` 在回复完成后向本地目录查询真实录播，展示标题、封面、时长和日期；封面缺失时保留占位图。只有用户点击才会打开项目已有的录播播放器。存储不可用或记录不存在时不能打开；模型不能指定媒体 URL、文件路径或任意命令。新旧报告都通过只读 `get_agent_archive` 精确匹配房间和录播 ID，再使用目录记录中的平台，不猜测平台，也不放宽按平台查询直播间的接口。
 
@@ -64,7 +70,7 @@ Rust 根据已保存的提供商解析 API 地址，`agent_chat` 不需要前端
 ```typescript
 const response = await agentChat(messages, onProgress);
 // response.content: 最终回答或错误信息
-// response.toolCalls: 已执行的只读调用，以及等待用户确认的调用
+// response.toolCalls: Rust 已执行的读取和编辑轨迹
 ```
 
 `agentChat` 最终调用的 Tauri command 请求结构为：
@@ -86,11 +92,11 @@ interface AgentRequest {
 
 Rust Agent 将每项能力注册为独立的具名工具。模型直接调用 `get_danmu_record` 等工具，只传该工具自己的参数，不传 `bsr` 或 `{ action, args }`。助手和 [MCP 工具列表](../../usage/features/mcp.md#可用操作) 来自 `src-tauri/src/mcp/tools.rs` 的同一个目录，使用相同的参数、平台限制、只读过滤、任务状态和结果。助手在进程内调用，不需要开启 MCP Server。
 
-新增工具时，为操作定义参数和说明，在 `Action` 中登记名称、风险和执行分支，补充 `src/lib/agent/tool-label.ts` 的中文名称。只有已审核的普通查询会在模型循环内执行；新增的独立操作默认需要确认，即使只读也不会自动把截图等信息发给模型。提出请求和确认执行时均按 MCP 的参数规则校验。不要把操作名直接作为 IPC 命令或 HTTP 路由。旧对话里已移除的文件夹浏览、打开窗口、直接投稿和任意 FFmpeg 命令均不能通过确认入口执行；预览由用户在结果卡片上点击，投稿通过草稿审核。
+新增工具时，为操作定义参数和说明，在 `Action` 中登记名称、风险和执行分支，补充 `src/lib/agent/tool-label.ts` 的中文名称。所有具名工具均会直接执行，调用前按 MCP 参数规则校验，分发时再核对当前模式。不要把操作名直接作为 IPC 命令或 HTTP 路由。不要暴露任意文件访问、直接投稿或任意 FFmpeg 命令；投稿通过草稿审核。
 
 工具在 Rust 进程内直接访问 `Database` 和 `RecorderManager`。`get_accounts` 返回前会屏蔽 Cookie，避免凭据进入模型上下文。
 
-对于删除、创建投稿草稿、修改录制配置或生成文件等操作，Rust Agent 只返回 `confirmation_required`，不自行执行。查询轨迹在正文前，待确认操作在正文后；确认区由客户端根据实际调用显示操作和目标，展开「完整参数」可核对原始工具名及参数。删除素材并非仅删除记录：还会从切片工程中移除相关片段，并尝试清理本地文件。用户确认后，前端调用一次 `confirm_agent_tool`，服务端重新核对工具和只读限制。前端将结果作为带有匹配 `toolCallId` 的 ToolMessage 加入对话，再把完整历史发给 Agent。拒绝也会生成对应的 ToolMessage。只要还有待处理的调用，就不能发送普通消息。
+`media.rs` 在发送给模型前将工具返回的封面、截图和视频帧拆成文字结果和后续图片消息。同一批工具先返回所有 `tool_call_id` 的结果，再送入图片，避免 Chat Completions 拒收带图片的工具消息。
 
 ## 工具调用轨迹
 
@@ -103,12 +109,13 @@ interface ToolCall {
   args: Record<string, unknown>;
   executed: boolean;
   error?: string;
+  writeReceipt?: Record<string, unknown>;
 }
 ```
 
-`executed: true` 表示工具已经在 Rust 端执行，仅用于展示，浏览器不会再次调用。`executed: false` 表示等待用户确认，前端只允许通过确认按钮执行。即使 Agent 在后续模型轮次中失败，已产生的工具轨迹也会随错误响应返回。
+新调用的 `executed` 都是 `true`，浏览器不会再次调用。成功写入的完成帧和最终轨迹还会携带 `writeReceipt`，仅记录目标、任务状态和产物 ID 等信息，不包含完整工程或媒体。旧对话中 `executed: false` 的卡片仍可确认或拒绝；`confirm_agent_tool` 只用于兼容这些记录，会重新校验工具、参数和只读限制。
 
-GLM 和 Kimi 的回复可携带 `continuationId`。前端在后续请求中原样附上这个标识，Rust 用它取回该模型的原始工具调用，再用用户确认或拒绝后的结果替换等待确认的占位结果。上下文缓存有大小上限；当缓存失效或切换模型时，仍可使用可见对话和工具结果，但不会伪造原模型的工具协议消息。
+GLM 和 Kimi 的回复可携带 `continuationId`。前端在后续请求中原样附上这个标识，Rust 用它取回该模型的原始工具调用和结果。上下文缓存有大小上限；当缓存失效或切换模型时，仍可使用可见对话和旧版工具结果，但不会伪造原模型的工具协议消息。
 
 ## 错误处理
 
@@ -118,7 +125,7 @@ GLM 和 Kimi 的回复可携带 `continuationId`。前端在后续请求中原�
 - `toolCalls`：失败前已经执行的工具轨迹
 - `content`：成功时的最终回答
 
-前端将带有 `error` 的响应渲染为错误消息，同时保留工具调用记录。
+模型出错、达到轮数上限或流式连接中断时，前端保留已收到的工具完成记录。续聊时把其中的写入回执作为助手文本发给模型，供其查询原任务、复用已有工程，不重放工具调用或错误正文。未收到完成帧或最终结果的操作无法由回执判断是否生效。
 
 ## 对话历史
 

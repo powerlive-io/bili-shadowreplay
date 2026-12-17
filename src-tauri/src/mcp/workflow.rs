@@ -93,7 +93,10 @@ fn editing_definitions(clip_range_params: Value) -> Vec<(&'static str, String, V
         (
             "get_task",
             "Get a background task: status is pending, processing, success, failed or cancelled. Long tools return a task_id; once it succeeds, metadata.result holds what it produced.".into(),
-            schema(json!({ "id": text("Task id.") }), &["id"]),
+            schema(json!({
+                "id": text("Task id."),
+                "wait_seconds": { "type": "integer", "minimum": 0, "maximum": 30, "default": 0, "description": "Wait up to this many seconds for completion. Use 20 when a later step needs the result; on timeout returns the latest status." }
+            }), &["id"]),
         ),
         (
             "cancel_task",
@@ -107,7 +110,8 @@ fn editing_definitions(clip_range_params: Value) -> Vec<(&'static str, String, V
                 json!({
                     "clip_range_params": clip_range_params,
                     "merge": { "type": "boolean", "description": "Join all ranges into one material (re-encodes). Default false." },
-                    "create_project": { "type": "boolean", "description": "Also create a project of the new materials. Default false." }
+                    "create_project": { "type": "boolean", "description": "Also create a project of the new materials. Default false." },
+                    "align_project": { "type": "boolean", "default": false, "description": "Trim project clips to requested ranges using actual keyframe timing, and import available archive subtitles as editable cues. Requires create_project=true and merge=false." }
                 }),
                 &["clip_range_params"],
             ),
