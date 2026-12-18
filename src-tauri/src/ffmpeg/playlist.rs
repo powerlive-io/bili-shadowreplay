@@ -1,5 +1,6 @@
 use std::{num::NonZeroU32, path::Path};
 
+use ffmpeg_utils::NegativeTs;
 use m3u8_rs::{Map, MediaPlaylist};
 use tempfile::{tempdir_in, Builder};
 use tokio::io::AsyncWriteExt;
@@ -41,6 +42,14 @@ pub async fn clip_multiple_with_settings(
     let copy = settings.is_none()
         && bitrate.is_none()
         && (transition.is_none() || transition == Some("none"));
+    // Normalize while writing each copy cut. Reopening an MP4 with a long
+    // negative preroll can hide early AAC packets behind its edit list, even
+    // though the video still starts at the preceding keyframe.
+    let negative_ts = if copy {
+        NegativeTs::MakeZero
+    } else {
+        NegativeTs::Auto
+    };
     let mut clips = Vec::with_capacity(count);
     let mut covered = Vec::with_capacity(count);
     let mut offset = 0.0;
@@ -57,29 +66,10 @@ pub async fn clip_multiple_with_settings(
             extracting.as_ref(),
             playlist_path,
             &video_path,
-            Some(range.clone()),
+            Some((range, negative_ts)),
         )
         .await?;
         let (source, duration, leading) = if copy {
-            let normalized = temporary_output_path(&video_path)?;
-            let mut plan = super::clip::single_input_plan(
-                &video_path,
-                &normalized,
-                ffmpeg_utils::StreamMode::Copy,
-                ffmpeg_utils::StreamMode::Copy,
-            );
-            plan.outputs[0].negative_ts = ffmpeg_utils::NegativeTs::MakeZero;
-            for route in &mut plan.routes {
-                route.mode = ffmpeg_utils::StreamMode::Copy;
-            }
-            super::runner::run_native_media(
-                plan,
-                super::runner::ProgressMode::None,
-                "规整复制片段时间轴",
-                extracting.as_ref(),
-            )
-            .await?;
-            replace_output(&video_path, normalized).await?;
             let probe = ffmpeg_utils::probe_media(&video_path).await?;
             let duration = probe
                 .container_duration
@@ -135,6 +125,16 @@ pub async fn clip_multiple_with_settings(
     });
     if copy {
         super::general::concat_copy_videos(merging.as_ref(), &clips, output_path).await?;
+        // Concat places each cut using the input container span, but the final
+        // mux can discard AAC padding at EOF. Don't map events past playback.
+        if let (Some(last), Ok(output)) = (
+            covered.last_mut(),
+            ffmpeg_utils::probe_media(output_path).await,
+        ) {
+            if let Some(end) = output.container_duration.filter(|end| *end > last.offset) {
+                last.source.end = last.source.end.min(last.source.start + (end - last.offset));
+            }
+        }
     } else {
         super::general::concat_videos_with_settings(
             merging.as_ref(),
@@ -155,7 +155,8 @@ pub async fn clip_from_playlist(
     output_path: &Path,
     range: Option<Range>,
 ) -> Result<(), String> {
-    materialize_playlist_clip(reporter, playlist_path, output_path, range)
+    let cut = range.as_ref().map(|range| (range, NegativeTs::Auto));
+    materialize_playlist_clip(reporter, playlist_path, output_path, cut)
         .await
         .map(|_| ())
 }
@@ -169,17 +170,37 @@ async fn materialize_playlist_clip(
     reporter: Option<&impl ProgressReporterTrait>,
     playlist_path: &Path,
     output_path: &Path,
-    range: Option<Range>,
+    cut: Option<(&Range, NegativeTs)>,
 ) -> Result<MaterialClip, String> {
-    let start =
-        extract_playlist_media(reporter, playlist_path, output_path, range.as_ref()).await?;
+    let range = cut.map(|(range, _)| range);
+    let start_offset = assemble_playlist_media(reporter, playlist_path, output_path, range).await?;
+    // Trim audio before synthesizing frames: only encode the requested span,
+    // without a video keyframe moving the start of an audio selection.
+    let start = if let Some((range, negative_ts)) = cut {
+        let tmp_output_path = temporary_output_path(output_path)?;
+        let result = super::clip::trim_video_with_timing(
+            reporter,
+            output_path,
+            &tmp_output_path,
+            start_offset,
+            range.duration(),
+            negative_ts,
+        )
+        .await?;
+        replace_output(output_path, tmp_output_path).await?;
+        result
+            .copied_video_start
+            .map(|start| range.start - start_offset + start)
+    } else {
+        Some(0.0)
+    };
     // A copy cut with a retained video packet already has a picture.
     if range.is_none() || start.is_none() {
         let metadata = ffmpeg_utils::extract_video_metadata(output_path).await?;
         if metadata.is_audio_only() {
             add_black_picture(reporter, output_path, metadata.duration).await?;
             return Ok(MaterialClip {
-                retained_start: Some(range.as_ref().map_or(0.0, |r| r.start)),
+                retained_start: Some(range.map_or(0.0, |r| r.start)),
                 generated_picture: true,
             });
         }
@@ -190,28 +211,29 @@ async fn materialize_playlist_clip(
     })
 }
 
-/// Assemble and trim source tracks without synthesizing video. Subtitle
-/// recognition can consume this output directly, including audio-only MP4s.
-pub(crate) async fn extract_playlist_media(
+/// Remux complete selected segments and return the requested start offset
+/// within them (zero for the whole archive). Subtitle recognition needs no
+/// trim or synthesized picture.
+pub(crate) async fn assemble_playlist_media(
     reporter: Option<&impl ProgressReporterTrait>,
     playlist_path: &Path,
     output_path: &Path,
     range: Option<&Range>,
-) -> Result<Option<f64>, String> {
+) -> Result<f64, String> {
     let playlist_bytes = tokio::fs::read(playlist_path)
         .await
         .map_err(|e| format!("Failed to read playlist '{}': {e}", playlist_path.display()))?;
     let playlist = parse_media_playlist(&playlist_bytes, playlist_path)?;
-    let mut start_offset = None;
+    let mut start_offset = 0.0;
     let mut segments = Vec::new();
     if let Some(range) = range {
         let mut duration = 0.0;
         for s in playlist.segments.clone() {
             if range.intersects_segment(duration, duration + s.duration as f64) {
-                segments.push(s.clone());
-                if start_offset.is_none() {
-                    start_offset = Some(range.start - duration);
+                if segments.is_empty() {
+                    start_offset = range.start - duration;
                 }
+                segments.push(s.clone());
             }
             duration += s.duration as f64;
         }
@@ -283,25 +305,7 @@ pub(crate) async fn extract_playlist_media(
         replace_output(output_path, tmp_output_path).await?;
     }
 
-    // Trim audio before synthesizing frames: only encode the requested span,
-    // without a video keyframe moving the start of an audio selection.
-    if let (Some(start_offset), Some(range)) = (start_offset, range) {
-        let tmp_output_path = temporary_output_path(output_path)?;
-        let result = super::clip::trim_video_with_timing(
-            reporter,
-            output_path,
-            &tmp_output_path,
-            start_offset,
-            range.duration(),
-        )
-        .await?;
-        replace_output(output_path, tmp_output_path).await?;
-        return Ok(result
-            .copied_video_start
-            .map(|start| range.start - start_offset + start));
-    }
-
-    Ok(Some(0.0))
+    Ok(start_offset)
 }
 
 /// Material consumers expect a conventional video. Generate a bounded picture
@@ -865,7 +869,7 @@ seg-3.mp4
             .unwrap();
         assert!(original.is_audio_only());
         let subtitle_input = dir.path().join("subtitle-input.mp4");
-        extract_playlist_media(None::<&ProgressReporter>, &playlist, &subtitle_input, None)
+        assemble_playlist_media(None::<&ProgressReporter>, &playlist, &subtitle_input, None)
             .await
             .unwrap();
         assert!(ffmpeg_utils::extract_video_metadata(&subtitle_input)
@@ -957,19 +961,20 @@ seg-3.mp4
         let mut reference_cuts = Vec::new();
         let mut expected_offset = 0.0;
         for (index, (covered, asked)) in covered.iter().zip(&ranges).enumerate() {
-            let cut = dir.path().join(format!("reference-cut-{index}.mp4"));
-            clip_from_playlist(
+            let source = dir.path().join(format!("source-{index}.mp4"));
+            let offset = assemble_playlist_media(
                 None::<&crate::progress::progress_reporter::ProgressReporter>,
                 &playlist,
-                &cut,
-                Some(asked.clone()),
+                &source,
+                Some(asked),
             )
             .await
             .unwrap();
             let normalized = dir.path().join(format!("normalized-{index}.mp4"));
             let result = ffmpeg_utils::ffmpeg_command()
-                .args(["-i"])
-                .arg(&cut)
+                .args(["-ss", &offset.to_string(), "-i"])
+                .arg(&source)
+                .args(["-t", &asked.duration().to_string()])
                 .args(["-c", "copy", "-avoid_negative_ts", "make_zero", "-y"])
                 .arg(&normalized)
                 .output()
@@ -1103,6 +1108,15 @@ seg-3.mp4
                 );
             }
             let probe = ffmpeg_utils::probe_media(&output).await.unwrap();
+            // The fixture has continuous audio, including the video keyframe
+            // preroll. Allow B-frame reorder delay and one AAC packet, not a
+            // missing stretch of audio when a cut starts deep inside a GOP.
+            let audio_start = probe.audio.as_ref().unwrap().start_time.unwrap();
+            let video_start = probe.video_start_time.unwrap();
+            assert!(
+                (audio_start - video_start).abs() < 0.1,
+                "{index}: audio starts at {audio_start}, video at {video_start}"
+            );
             let last = timing.last().unwrap();
             let actual_end = last.offset + last.source.duration();
             assert!(

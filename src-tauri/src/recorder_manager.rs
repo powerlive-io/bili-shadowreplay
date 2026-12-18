@@ -1835,7 +1835,7 @@ impl RecorderManager {
         let output = clip_file_path.clone();
         if let Err(e) =
             crate::ffmpeg::subtitle::run_native_with_resources(resources.clone(), async move {
-                crate::ffmpeg::playlist::extract_playlist_media(
+                crate::ffmpeg::playlist::assemble_playlist_media(
                     None::<&crate::progress::progress_reporter::ProgressReporter>,
                     &m3u8_index_file_path,
                     &output,

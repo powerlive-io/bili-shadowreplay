@@ -2,8 +2,8 @@ use std::{num::NonZeroU32, path::Path};
 
 use crate::progress::progress_reporter::ProgressReporterTrait;
 use ffmpeg_utils::{
-    AudioEncodeOptions, InputSeek, MediaInput, MediaOutput, MediaPlan, StreamMode, StreamRoute,
-    StreamSelector, SubtitleEncodeOptions,
+    AudioEncodeOptions, InputSeek, MediaInput, MediaOutput, MediaPlan, NegativeTs, StreamMode,
+    StreamRoute, StreamSelector, SubtitleEncodeOptions,
 };
 
 use super::{
@@ -363,9 +363,16 @@ pub async fn trim_video<R: ProgressReporterTrait>(
     start_time: f64,
     duration: f64,
 ) -> Result<(), String> {
-    trim_video_with_timing(reporter, file, output_path, start_time, duration)
-        .await
-        .map(|_| ())
+    trim_video_with_timing(
+        reporter,
+        file,
+        output_path,
+        start_time,
+        duration,
+        NegativeTs::Auto,
+    )
+    .await
+    .map(|_| ())
 }
 
 pub(super) async fn trim_video_with_timing<R: ProgressReporterTrait>(
@@ -374,6 +381,7 @@ pub(super) async fn trim_video_with_timing<R: ProgressReporterTrait>(
     output_path: &Path,
     start_time: f64,
     duration: f64,
+    negative_ts: NegativeTs,
 ) -> Result<ffmpeg_utils::MediaJobResult, String> {
     log::info!("Trim video task start: {}", file.display());
     let mut plan = single_input_plan(file, output_path, StreamMode::Copy, StreamMode::Copy);
@@ -382,6 +390,7 @@ pub(super) async fn trim_video_with_timing<R: ProgressReporterTrait>(
         accurate: true,
     });
     plan.outputs[0].duration = Some(duration);
+    plan.outputs[0].negative_ts = negative_ts;
     // Preserve automatic subtitles when the target muxer accepts their type.
     for route in &mut plan.routes {
         if matches!(
