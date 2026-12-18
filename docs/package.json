@@ -37,7 +37,7 @@
     "rehype-raw": "^7.0.0",
     "unist-util-visit": "^5.0.0",
     "@types/mdast": "^4.0.4",
-    "vite": "^7.3.7",
+    "vite": "^8.4.4",
     "@vitejs/plugin-vue": "^6.0.0",
     "@vue/server-renderer": "^3.5.0",
     "parse5": "^8.1.1"
