@@ -58,12 +58,21 @@ snapshot() {
   mkdir "$dest/.prepare" && printf '%s\n' "$pin" > "$dest/.prepare/revision"
 }
 
-export_submodule() (
+init_submodule() {
+  local sub=$1 pin=$2
+  log "initializing $sub with Git"
+  GIT_TERMINAL_PROMPT=0 git submodule update --init -- "$sub" &&
+    [ -e "$sub/.git" ] && [ "$(git -C "$sub" rev-parse HEAD 2>/dev/null)" = "$pin" ]
+}
+
+refresh_submodule() (
   set -o pipefail
-  local sub=$1 pin=$2 source="$MAIN_ROOT/$1" tmp old file
+  local sub=$1 pin=$2 source="$MAIN_ROOT/$1" tmp old="" file exported=false
   tmp=$(mktemp -d "$sub.prepare.XXXXXX") || return 1
   trap 'rm -rf -- "$tmp"' EXIT
-  snapshot "$source" "$pin" "$tmp/new" || return 1
+  if snapshot "$source" "$pin" "$tmp/new"; then
+    exported=true
+  fi
 
   if [ -f "$sub/.prepare/revision" ]; then
     # Only refresh an older export if it still matches the original exactly.
@@ -74,6 +83,7 @@ export_submodule() (
     git -c core.autocrlf=false diff --no-index --quiet -- "$tmp/old" "$sub" || return 1
   else
     # Accept a fork's loose files only if they match the pinned snapshot.
+    [ "$exported" = true ] || return 1
     shopt -s dotglob nullglob
     for file in "$sub"/*; do
       [ -f "$file" ] && [ ! -L "$file" ] &&
@@ -81,15 +91,31 @@ export_submodule() (
     done
   fi
 
+  # A verified old snapshot can also be moved aside for Git when the
+  # primary checkout lacks the new commit. Git needs an empty destination.
   mv -- "$sub" "$tmp/previous" || return 1
-  if ! mv -- "$tmp/new" "$sub"; then
-    if ! mv -- "$tmp/previous" "$sub"; then
-      trap - EXIT
-      warn "could not restore $sub; previous files saved in $tmp/previous"
+  if [ "$exported" = true ]; then
+    if mv -- "$tmp/new" "$sub"; then
+      log "exported $sub at $pin from primary checkout"
+      return 0
     fi
+  elif init_submodule "$sub" "$pin"; then
+    return 0
+  fi
+
+  # A failed checkout can leave a .git file and a partial working tree.
+  # Move it out of the way so mv cannot nest the backup inside it.
+  if { [ -e "$sub" ] && ! mv -- "$sub" "$tmp/failed"; } ||
+     ! mv -- "$tmp/previous" "$sub"; then
+    trap - EXIT
+    warn "could not restore $sub; previous files saved in $tmp/previous"
+    return 0
+  fi
+  if [ -n "$old" ]; then
+    warn "restored $sub at $old, not the required $pin; native builds will use stale sources"
+  else
     return 1
   fi
-  log "exported $sub at $pin from primary checkout"
 )
 
 prepare_submodule() {
@@ -105,7 +131,7 @@ prepare_submodule() {
     fi
     mkdir -p "$sub" || return 1
     if [ -n "$MAIN_ROOT" ] && [ -e "$MAIN_ROOT/$sub/.git" ] &&
-       export_submodule "$sub" "$pin"; then
+       refresh_submodule "$sub" "$pin"; then
       return
     fi
     if [ -n "$(ls -A "$sub")" ]; then
@@ -114,9 +140,7 @@ prepare_submodule() {
     fi
   fi
 
-  log "initializing $sub with Git"
-  if ! GIT_TERMINAL_PROMPT=0 git submodule update --init -- "$sub" ||
-     [ "$(git -C "$sub" rev-parse HEAD 2>/dev/null)" != "$pin" ]; then
+  if ! init_submodule "$sub" "$pin"; then
     # An absent gitlink directory appears as a deletion to `git add -A`.
     mkdir -p "$sub"
     warn "$sub unavailable at $pin; native builds may fail. Retry with: git submodule update --init -- \"$sub\""

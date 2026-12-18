@@ -38,11 +38,11 @@ function fixture(t) {
   git(checkout, "add", ".gitmodules");
   fs.mkdirSync(path.join(source, "src"));
   fs.writeFileSync(path.join(source, "CMakeLists.txt"), "project(whisper)");
-  function commit(text) {
-    fs.writeFileSync(path.join(source, "src/whisper.cpp"), text);
-    git(source, "add", ".");
-    git(source, "commit", "-qm", text);
-    return git(source, "rev-parse", "HEAD");
+  function commit(text, repo = source) {
+    fs.writeFileSync(path.join(repo, "src/whisper.cpp"), text);
+    git(repo, "add", ".");
+    git(repo, "commit", "-qm", text);
+    return git(repo, "rev-parse", "HEAD");
   }
   const pin = revision => git(checkout, "update-index", "--add", "--cacheinfo", `160000,${revision},${sub}`);
   pin(commit("pinned"));
@@ -54,6 +54,16 @@ function fixture(t) {
     return result.stdout + result.stderr;
   }
   return { root, source, checkout, dest, git, commit, pin, prepare, file: path.join(dest, "src/whisper.cpp") };
+}
+
+function staleSnapshot(t) {
+  const f = fixture(t);
+  f.prepare();
+  const remote = path.join(f.root, "upstream");
+  f.git(f.root, "clone", "-q", f.source, remote);
+  const next = f.commit("upstream only", remote);
+  f.pin(next);
+  return { ...f, remote, next };
 }
 
 test("prepare completes a fork from the pinned commit and refreshes only clean exports", unix, t => {
@@ -76,6 +86,36 @@ test("prepare completes a fork from the pinned commit and refreshes only clean e
   pin(commit("latest"));
   assert.match(prepare(), /preserving/);
   assert.equal(fs.readFileSync(file, "utf8"), "newer\r\n");
+});
+
+test("a clean snapshot falls back to Git when only upstream has the new pin", unix, t => {
+  const { checkout, dest, file, git, prepare, remote, next } = staleSnapshot(t);
+  git(checkout, "config", "submodule.whisper.url", remote);
+  prepare();
+  assert.equal(git(dest, "rev-parse", "HEAD"), next);
+  assert.equal(fs.readFileSync(file, "utf8"), "upstream only");
+  assert.equal(fs.existsSync(path.join(dest, ".prepare")), false);
+});
+
+test("a failed Git checkout restores the previous snapshot and warns about both revisions", unix, t => {
+  const { checkout, dest, file, git, prepare, next } = staleSnapshot(t);
+  // The configured URL still points to the primary: Git can clone but cannot check out the new pin.
+  const old = git(checkout, "rev-parse", `HEAD:${sub}`);
+  const output = prepare();
+  assert.match(output, /initializing .* with Git/);
+  assert.match(output, new RegExp(`WARN: .*${old}.*${next}`));
+  assert.equal(fs.existsSync(path.join(dest, ".git")), false);
+  assert.equal(fs.readFileSync(path.join(dest, ".prepare/revision"), "utf8").trim(), old);
+  assert.equal(fs.readFileSync(file, "utf8"), "pinned");
+  assert.match(output, /\[prepare\] done/);
+});
+
+test("Git fallback never displaces edits in a stale snapshot", unix, t => {
+  const { checkout, file, git, prepare, remote } = staleSnapshot(t);
+  git(checkout, "config", "submodule.whisper.url", remote);
+  fs.writeFileSync(file, "local edit");
+  assert.doesNotMatch(prepare(), /initializing .* with Git/);
+  assert.equal(fs.readFileSync(file, "utf8"), "local edit");
 });
 
 test("prepare never clears unrecognized files to make room for a submodule", unix, t => {
