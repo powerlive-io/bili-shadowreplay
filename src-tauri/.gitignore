@@ -7,3 +7,7 @@ tmps
 clips
 data
 config.toml
+
+# Keep .agents/prepare's local snapshot out of Delta replicas. Git still
+# tracks the submodule pointer, not the files inside it.
+/crates/whisper-cpp-rs/whisper.cpp/*

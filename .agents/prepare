@@ -21,9 +21,8 @@
 #   5. a pre-commit hook for independent checkouts without one
 #
 # Design rules:
-# - Best effort: non-critical steps warn and continue; the script exits
-#   non-zero only when the checkout is left unbuildable (a submodule is
-#   still missing after both the local and the network path).
+# - Best effort: a missing native dependency must not block frontend work
+#   or prevent the remaining setup steps from running.
 # - Machine-specific state goes into untracked files only; nothing here is
 #   meant to be committed per-machine.
 # - `[env]` entries do not override variables the user exported themselves,
@@ -48,53 +47,112 @@ if [ -z "$MAIN_ROOT" ] || [ ! -d "$MAIN_ROOT" ]; then
 fi
 
 # --- 1. Submodules -----------------------------------------------------------
-# Prefer cloning from the primary checkout's submodule (offline, instant,
-# and the pinned commit is guaranteed to be there); fall back to the network.
-SUBMODULES=$(git config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null | awk '{print $2}')
+# Restricted checkouts can write source files but not Git's config or modules/.
+# Export the recorded commit, not the primary checkout's HEAD or working files.
+snapshot() {
+  local source=$1 pin=$2 dest=$3
+  mkdir "$dest" || return 1
+  git -C "$source" archive "$pin" | tar -xf - -C "$dest" || return 1
+  # Forks can inherit only loose top-level files. Keep the marker below a
+  # directory so such a partial copy never looks like a completed export.
+  mkdir "$dest/.prepare" && printf '%s\n' "$pin" > "$dest/.prepare/revision"
+}
 
-for SUB in $SUBMODULES; do
-  PINNED=$(git ls-tree HEAD "$SUB" | awk '{print $3}')
-  if [ "$(git -C "$SUB" rev-parse HEAD 2>/dev/null)" = "$PINNED" ]; then
-    continue # already initialized at the pinned commit
+init_submodule() {
+  local sub=$1 pin=$2
+  log "initializing $sub with Git"
+  GIT_TERMINAL_PROMPT=0 git submodule update --init -- "$sub" &&
+    [ -e "$sub/.git" ] && [ "$(git -C "$sub" rev-parse HEAD 2>/dev/null)" = "$pin" ]
+}
+
+refresh_submodule() (
+  set -o pipefail
+  local sub=$1 pin=$2 source="$MAIN_ROOT/$1" tmp old="" file exported=false
+  tmp=$(mktemp -d "$sub.prepare.XXXXXX") || return 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  if snapshot "$source" "$pin" "$tmp/new"; then
+    exported=true
   fi
 
-  # A forked thread inherits Delta's replica of the parent's submodule: its
-  # loose top-level files, without .git or any subdirectory. git refuses to
-  # clone into a non-empty directory, so drop that partial copy first. A real
-  # checkout (anything with a .git entry) is never touched.
-  if [ -d "$SUB" ] && [ ! -e "$SUB/.git" ] && [ -n "$(ls -A "$SUB")" ]; then
-    log "removing partial, non-git copy of $SUB before initializing it"
-    rm -rf -- "$SUB"
+  if [ -f "$sub/.prepare/revision" ]; then
+    # Only refresh an older export if it still matches the original exactly.
+    read -r old < "$sub/.prepare/revision" || return 1
+    [[ $old =~ ^[0-9a-f]+$ ]] || return 1
+    snapshot "$source" "$old" "$tmp/old" || return 1
+    # Even a line-ending-only edit must prevent replacement.
+    git -c core.autocrlf=false diff --no-index --quiet -- "$tmp/old" "$sub" || return 1
+  else
+    # Accept a fork's loose files only if they match the pinned snapshot.
+    [ "$exported" = true ] || return 1
+    shopt -s dotglob nullglob
+    for file in "$sub"/*; do
+      [ -f "$file" ] && [ ! -L "$file" ] &&
+        cmp -s "$file" "$tmp/new/${file##*/}" || return 1
+    done
   fi
 
-  if [ -n "$MAIN_ROOT" ] && \
-     [ "$(git -C "$MAIN_ROOT/$SUB" rev-parse HEAD 2>/dev/null)" = "$PINNED" ]; then
-    log "cloning $SUB from primary checkout"
-    git -c protocol.file.allow=always \
-        -c "submodule.$SUB.url=$MAIN_ROOT/$SUB" \
-        submodule update --init "$SUB"
-    # Restore the canonical URL so future `git submodule update` uses
-    # .gitmodules, not the machine-local path used above.
-    CANONICAL=$(git config -f .gitmodules "submodule.$SUB.url" 2>/dev/null || true)
-    [ -n "$CANONICAL" ] && git config "submodule.$SUB.url" "$CANONICAL"
+  # A verified old snapshot can also be moved aside for Git when the
+  # primary checkout lacks the new commit. Git needs an empty destination.
+  mv -- "$sub" "$tmp/previous" || return 1
+  if [ "$exported" = true ]; then
+    if mv -- "$tmp/new" "$sub"; then
+      log "exported $sub at $pin from primary checkout"
+      return 0
+    fi
+  elif init_submodule "$sub" "$pin"; then
+    return 0
   fi
 
-  if [ "$(git -C "$SUB" rev-parse HEAD 2>/dev/null)" != "$PINNED" ]; then
-    log "cloning $SUB from network"
-    git submodule update --init "$SUB"
+  # A failed checkout can leave a .git file and a partial working tree.
+  # Move it out of the way so mv cannot nest the backup inside it.
+  if { [ -e "$sub" ] && ! mv -- "$sub" "$tmp/failed"; } ||
+     ! mv -- "$tmp/previous" "$sub"; then
+    trap - EXIT
+    warn "could not restore $sub; previous files saved in $tmp/previous"
+    return 0
   fi
-done
+  if [ -n "$old" ]; then
+    warn "restored $sub at $old, not the required $pin; native builds will use stale sources"
+  else
+    return 1
+  fi
+)
 
-MISSING=""
-for SUB in $SUBMODULES; do
-  PINNED=$(git ls-tree HEAD "$SUB" | awk '{print $3}')
-  [ "$(git -C "$SUB" rev-parse HEAD 2>/dev/null)" = "$PINNED" ] || MISSING="$MISSING $SUB"
-done
-if [ -n "$MISSING" ]; then
-  warn "submodule(s) still missing:$MISSING — cargo builds will fail."
-  warn "fix manually with: git submodule update --init"
-  exit 1
-fi
+prepare_submodule() {
+  local sub=$1 pin=$2
+  if [ -L "$sub" ]; then
+    warn "leaving symlink $sub untouched; verify it points to $pin"
+    return
+  elif [ -e "$sub/.git" ] || [ -L "$sub/.git" ]; then
+    [ "$(git -C "$sub" rev-parse HEAD 2>/dev/null)" = "$pin" ] && return
+  else
+    if [ -f "$sub/.prepare/revision" ] && [ "$(<"$sub/.prepare/revision")" = "$pin" ]; then
+      return
+    fi
+    mkdir -p "$sub" || return 1
+    if [ -n "$MAIN_ROOT" ] && [ -e "$MAIN_ROOT/$sub/.git" ] &&
+       refresh_submodule "$sub" "$pin"; then
+      return
+    fi
+    if [ -n "$(ls -A "$sub")" ]; then
+      warn "preserving unverified files in $sub; move them aside and rerun .agents/prepare to get $pin"
+      return
+    fi
+  fi
+
+  if ! init_submodule "$sub" "$pin"; then
+    # An absent gitlink directory appears as a deletion to `git add -A`.
+    mkdir -p "$sub"
+    warn "$sub unavailable at $pin; native builds may fail. Retry with: git submodule update --init -- \"$sub\""
+  fi
+}
+
+# Use the same gitlinks as `git submodule update`, including staged upgrades.
+while IFS=$'\t' read -r -d '' entry sub; do
+  [[ $entry == 160000\ *\ 0 ]] || continue
+  read -r mode pin stage <<< "$entry"
+  prepare_submodule "$sub" "$pin" || warn "could not prepare $sub"
+done < <(git ls-files --stage -z)
 
 # --- 2. Machine-local cargo environment --------------------------------------
 ENV_BODY=""
