@@ -7,40 +7,7 @@ use crate::platforms::PlatformType;
 use crate::RoomInfo;
 use crate::UserInfo;
 
-/// How a recording attempt can pull the live stream.
-#[derive(Clone, Debug, PartialEq)]
-pub enum PullUrl {
-    /// FLV byte stream; the recorder pipes it through ffmpeg into HLS
-    /// segments. Preferred over HLS: Huya's HLS dispatch currently serves
-    /// master playlists whose variant URLs are unusable for non-browser
-    /// clients, while the FLV URLs stream fine.
-    Flv(String),
-    /// HLS playlist URL (the decoded `liveLineUrl` fallback).
-    Hls(String),
-}
-
-impl PullUrl {
-    // Never use a signed URL as a log label or as the key across room polls.
-    pub(super) fn host(&self) -> String {
-        url::Url::parse(self.url())
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
-            .unwrap_or_else(|| "unknown".into())
-    }
-
-    pub(super) fn protocol(&self) -> &'static str {
-        match self {
-            Self::Flv(_) => "flv",
-            Self::Hls(_) => "hls",
-        }
-    }
-
-    pub fn url(&self) -> &str {
-        match self {
-            PullUrl::Flv(url) | PullUrl::Hls(url) => url,
-        }
-    }
-}
+pub use crate::platforms::fallback::PullUrl;
 
 #[derive(Clone, Debug, Default)]
 pub struct StreamInfo {
@@ -50,6 +17,13 @@ pub struct StreamInfo {
 }
 
 impl StreamInfo {
+    pub(super) fn into_candidates(self) -> Vec<crate::platforms::fallback::Candidate> {
+        self.candidates
+            .into_iter()
+            .map(|url| crate::platforms::fallback::Candidate::new(url, String::new()))
+            .collect()
+    }
+
     // https://hs.hls.huya.com/huyalive/156976698-156976698-674209784144068608-314076852-10057-A-0-1.m3u8?ratio=200
     // 156976698-156976698-674209784144068608-314076852-10057-A-0-1
     pub fn id(&self) -> String {

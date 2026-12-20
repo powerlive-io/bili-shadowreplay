@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, RwLock};
 use crate::core::playlist::HlsPlaylist;
 use crate::core::{Codec, Format};
 use crate::errors::RecorderError;
+use crate::platforms::fallback::SourceHistory;
 use crate::startup::RecordingTrace;
 use crate::timeline::{
     append_skipped_ad_range_to_storage, load_skipped_ad_ranges_from_storage, AdTimeRange,
@@ -88,12 +89,16 @@ pub enum HlsStartup {
 #[derive(Clone)]
 pub struct HlsRecorder {
     room_id: String,
+    sources: SourceHistory,
     stream: Arc<HlsStream>,
     /// The media playlist selected for the current recording segment. The
     /// `First` policy keeps this pinned; `HighestBandwidth` refreshes it until
     /// a quality change starts a new segment.
     selected_stream: Arc<RwLock<Option<HlsStream>>>,
     selected_variant_key: Arc<RwLock<Option<String>>>,
+    /// A lower rendition selected after an outage must not cause a new
+    /// archive on every reload just because the dead variant is advertised.
+    pinned_fallback: Arc<AtomicBool>,
     variant_selection: HlsVariantSelection,
     client: reqwest::Client,
     event_channel: crate::events::RecorderEventSender,
@@ -526,9 +531,11 @@ impl HlsRecorder {
 
         Ok(Self {
             room_id,
+            sources: SourceHistory::default(),
             stream,
             selected_stream: Arc::new(RwLock::new(None)),
             selected_variant_key: Arc::new(RwLock::new(None)),
+            pinned_fallback: Default::default(),
             variant_selection,
             client,
             event_channel: event_channel.into(),
@@ -568,6 +575,11 @@ impl HlsRecorder {
         self.with_audio_only(mode.audio_only)
     }
 
+    pub(crate) fn with_sources(mut self, sources: SourceHistory) -> Self {
+        self.sources = sources;
+        self
+    }
+
     pub(crate) async fn start_with_policy(
         mut self,
         startup: HlsStartup,
@@ -586,7 +598,11 @@ impl HlsRecorder {
         let fallbacks = match startup {
             HlsStartup::Direct => return self.start().await,
             HlsStartup::Probed { headers } => {
-                for name in [reqwest::header::USER_AGENT, reqwest::header::REFERER] {
+                for name in [
+                    reqwest::header::USER_AGENT,
+                    reqwest::header::REFERER,
+                    reqwest::header::ACCEPT_LANGUAGE,
+                ] {
                     if let Some(value) = headers.get(&name) {
                         self.segment_headers.insert(name, value.clone());
                     }
@@ -607,6 +623,12 @@ impl HlsRecorder {
                     self.updated_at
                         .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
                     log::info!("{} Opened HLS playlist on {}", self.trace, self.stream.host);
+                    // The first-ranked CDN may not be the one that opened.
+                    self.sources.select(
+                        self.stream.cdn_key(),
+                        &self.stream.host,
+                        Some(std::time::Instant::now()),
+                    );
                     return self.record(Some(playlist)).await;
                 }
                 Ok(Err(
@@ -790,30 +812,18 @@ impl HlsRecorder {
                 *self.selected_stream.write().await = Some((*self.stream).clone());
                 Ok(playlist)
             }
+            Playlist::MasterPlaylist(playlist)
+                if self.variant_selection == HlsVariantSelection::HighestBandwidth =>
+            {
+                self.open_highest_available(&playlist.variants).await
+            }
             Playlist::MasterPlaylist(playlist) => {
-                // YouTube may add higher-quality variants after a live starts.
-                // Its policy rechecks the master and ends this recording segment
-                // when the best available variant changes; other platforms keep
-                // their first media variant pinned.
                 let variant = select_media_variant(&playlist.variants, self.variant_selection)
                     .ok_or_else(|| RecorderError::M3u8ParseFailed {
                         content: "No variants found".to_string(),
                     })?;
                 let variant_url = resolve_variant_url(&self.stream.index(), &variant.uri)?;
                 let selected_key = variant_identity(&variant_url);
-                if self.variant_selection == HlsVariantSelection::HighestBandwidth
-                    && self
-                        .selected_variant_key
-                        .read()
-                        .await
-                        .as_ref()
-                        .is_some_and(|previous| previous != &selected_key)
-                {
-                    return Err(RecorderError::ResolutionChanged {
-                        err: "Highest-bandwidth HLS variant changed; starting a new recording segment"
-                            .to_string(),
-                    });
-                }
                 let selected_stream = construct_stream_from_variant(
                     &self.stream.id,
                     &variant_url,
@@ -827,6 +837,59 @@ impl HlsRecorder {
                 Ok(media_playlist)
             }
         }
+    }
+
+    async fn open_highest_available(
+        &self,
+        variants: &[VariantStream],
+    ) -> Result<MediaPlaylist, RecorderError> {
+        let mut routes: Vec<_> = ranked_video_variants(variants)
+            .into_iter()
+            .filter_map(|variant| resolve_variant_url(&self.stream.index(), &variant.uri).ok())
+            .map(|url| (variant_identity(&url), url))
+            .collect();
+        let best = routes.first().map(|(key, _)| key.clone());
+        self.sources.prioritize(
+            &mut routes,
+            |(key, _)| key.clone(),
+            std::time::Instant::now(),
+        );
+        let mut last_error = RecorderError::NoStreamAvailable;
+        for (key, url) in routes {
+            let stream = construct_stream_from_variant(
+                &self.stream.id,
+                &url,
+                self.stream.format.clone(),
+                self.stream.codec.clone(),
+            )
+            .await?;
+            match tokio::time::timeout(CDN_OPEN_TIMEOUT, self.read_media_playlist(&stream)).await {
+                Ok(Ok(playlist)) if !playlist.segments.is_empty() => {
+                    self.pinned_fallback
+                        .store(best.as_ref() != Some(&key), Ordering::Relaxed);
+                    self.sources
+                        .select(key.clone(), &url, Some(std::time::Instant::now()));
+                    *self.selected_variant_key.write().await = Some(key);
+                    *self.selected_stream.write().await = Some(stream);
+                    self.updated_at
+                        .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+                    return Ok(playlist);
+                }
+                Ok(Ok(_)) => last_error = RecorderError::NoStreamAvailable,
+                Ok(Err(
+                    error @ (RecorderError::InvalidResponseStatus { .. }
+                    | RecorderError::ClientError(_)
+                    | RecorderError::M3u8ParseFailed { .. }),
+                )) => last_error = error,
+                Ok(Err(error)) => return Err(error),
+                Err(_) => last_error = RecorderError::UpdateTimeout,
+            }
+            log::warn!(
+                "{} HLS rendition unavailable; trying next variant",
+                self.trace
+            );
+        }
+        Err(last_error)
     }
 
     async fn query_highest_bandwidth_media_playlist(
@@ -849,14 +912,20 @@ impl HlsRecorder {
                 return self.read_media_playlist(selected_stream).await;
             }
         };
-        let variant =
-            best_media_variant(&master.variants).ok_or_else(|| RecorderError::M3u8ParseFailed {
-                content: "No variants found".to_string(),
-            })?;
         let master_url = self.stream.index();
-        let variant_url = resolve_variant_url(&master_url, &variant.uri)?;
-        let selected_key = variant_identity(&variant_url);
         let previous_key = self.selected_variant_key.read().await.clone();
+        let mut variants = ranked_video_variants(&master.variants)
+            .into_iter()
+            .filter_map(|variant| resolve_variant_url(&master_url, &variant.uri).ok());
+        let variant_url = if self.pinned_fallback.load(Ordering::Relaxed) {
+            variants.find(|url| previous_key.as_ref() == Some(&variant_identity(url)))
+        } else {
+            variants.next()
+        };
+        let Some(variant_url) = variant_url else {
+            return self.read_media_playlist(selected_stream).await;
+        };
+        let selected_key = variant_identity(&variant_url);
         if previous_key
             .as_ref()
             .is_some_and(|previous| previous != &selected_key)
@@ -1425,15 +1494,27 @@ fn select_media_variant(
 ) -> Option<&VariantStream> {
     match selection {
         HlsVariantSelection::First => variants.iter().find(|variant| !variant.is_i_frame),
-        HlsVariantSelection::HighestBandwidth => best_media_variant(variants),
+        HlsVariantSelection::HighestBandwidth => ranked_video_variants(variants).into_iter().next(),
     }
 }
 
-fn best_media_variant(variants: &[VariantStream]) -> Option<&VariantStream> {
-    variants
-        .iter()
-        .filter(|variant| !variant.is_i_frame)
-        .max_by_key(|variant| variant.average_bandwidth.unwrap_or(variant.bandwidth))
+pub(crate) fn is_video_variant(variant: &VariantStream) -> bool {
+    let audio_only = variant.video.as_deref() == Some("audio_only")
+        || (variant.resolution.is_none()
+            && variant.codecs.as_deref().is_some_and(|codecs| {
+                codecs
+                    .split(',')
+                    .all(|codec| codec.trim().starts_with("mp4a") || codec.trim() == "opus")
+            }));
+    !variant.is_i_frame && !variant.uri.is_empty() && !audio_only
+}
+
+pub(crate) fn ranked_video_variants(variants: &[VariantStream]) -> Vec<&VariantStream> {
+    let mut ranked: Vec<_> = variants.iter().filter(|v| is_video_variant(v)).collect();
+    ranked.sort_by_key(|variant| {
+        std::cmp::Reverse(variant.average_bandwidth.unwrap_or(variant.bandwidth))
+    });
+    ranked
 }
 
 /// Use stable YouTube itags when available; otherwise use the resolved variant
@@ -1452,6 +1533,9 @@ fn variant_identity(variant_url: &str) -> String {
         .find(|pair| pair[0] == "itag")
         .map(|pair| pair[1])
     {
+        return format!("itag:{itag}");
+    }
+    if let Some((_, itag)) = url.query_pairs().find(|(key, _)| key == "itag") {
         return format!("itag:{itag}");
     }
     url.path().to_string()
@@ -2953,6 +3037,47 @@ low-10.ts
         assert_eq!(master_requests.load(Ordering::Relaxed), 1);
         server.verify().await;
         let _ = tokio::fs::remove_dir_all(work_dir).await;
+    }
+
+    #[tokio::test]
+    async fn highest_bandwidth_fallback_stays_pinned_across_master_refreshes() {
+        let server = MockServer::start().await;
+        Mock::given(path("/master.m3u8"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=50\nmedia.m3u8?itag=91&sig=abc\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=100\nmedia.m3u8?itag=95&sig=abc\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=80,VIDEO=\"audio_only\"\naudio.m3u8\n",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(path("/media.m3u8"))
+            .and(wiremock::matchers::query_param("itag", "95"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/audio.m3u8"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(path("/media.m3u8"))
+            .and(wiremock::matchers::query_param("itag", "91"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nlow.ts\n"),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (mut recorder, _dir, _) = native_probe_recorder(&server).await;
+        recorder.variant_selection = HlsVariantSelection::HighestBandwidth;
+        for _ in 0..2 {
+            assert_eq!(
+                recorder.query_media_playlist().await.unwrap().segments[0].uri,
+                "low.ts"
+            );
+        }
     }
 
     #[tokio::test]

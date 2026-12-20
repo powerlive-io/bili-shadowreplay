@@ -91,7 +91,7 @@ pub struct Cover {
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct StreamUrl {
     #[serde(rename = "flv_pull_url")]
     pub flv_pull_url: FlvPullUrl,
@@ -137,14 +137,14 @@ pub struct HlsPullUrlMap {
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct LiveCoreSdkData {
     #[serde(rename = "pull_data")]
     pub pull_data: PullData,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct PullData {
     pub options: Options,
     #[serde(rename = "stream_data")]
@@ -772,7 +772,7 @@ pub struct H5Cover {
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct H5StreamUrl {
     pub provider: i64,
     pub id: u64,

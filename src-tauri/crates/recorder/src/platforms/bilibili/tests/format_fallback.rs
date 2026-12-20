@@ -151,6 +151,68 @@ async fn fmp4_discovery_failure_does_not_reopen_ts_in_the_same_poll() {
 }
 
 #[tokio::test]
+async fn early_segment_failure_rotates_the_opened_cdn_without_switching_format() {
+    let directory = tempfile::tempdir().unwrap();
+    let (recorder, _rx) = cdn_recorder(&directory).await;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let a = cdn("A", &requests, |_| ResponseTemplate::new(403)).await;
+    let b = cdn("B", &requests, |req| match req.url.path() {
+        "/live.m3u8" => ResponseTemplate::new(200).set_body_string(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nbroken.ts\n",
+        ),
+        _ => ResponseTemplate::new(403),
+    })
+    .await;
+    let c = MockServer::start().await;
+    let fetch = |format: Format| {
+        assert_eq!(format, Format::TS);
+        ready(Ok(cdn_stream(format, &[(&a, "a"), (&b, "b"), (&c, "c")])))
+    };
+    assert!(recorder.poll_stream_with(fetch).await);
+    let (_, media, immediate) = pull(&recorder).await;
+    assert!(!media && !immediate);
+    assert!(requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.starts_with("B /broken.ts")));
+    // A failed to open; B opened but failed in the actual media stage.
+    // Only B should move to the back, even with a fresh signature.
+    let ranked = || async {
+        assert!(
+            recorder
+                .poll_stream_with(|format| {
+                    assert_eq!(format, Format::TS);
+                    ready(Ok(cdn_stream(format, &[(&b, "new"), (&a, "a"), (&c, "c")])))
+                })
+                .await
+        );
+        let StreamPull::Hls {
+            stream,
+            startup: HlsStartup::RankedCdns { fallbacks },
+            ..
+        } = recorder.open_pull("next").await.unwrap()
+        else {
+            panic!("expected ranked HLS")
+        };
+        std::iter::once(stream)
+            .chain(fallbacks)
+            .map(|s| s.index())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ranked().await,
+        [
+            format!("{}/live.m3u8?a", a.uri()),
+            format!("{}/live.m3u8?c", c.uri()),
+            format!("{}/live.m3u8?new", b.uri()),
+        ]
+    );
+    *recorder.platform_live_id.write().await = "broadcast-2".into();
+    assert!(ranked().await[0].starts_with(&b.uri()));
+}
+
+#[tokio::test]
 async fn reload_failure_before_first_segment_is_not_a_format_failure() {
     let directory = tempfile::tempdir().unwrap();
     let (recorder, _rx) = cdn_recorder(&directory).await;

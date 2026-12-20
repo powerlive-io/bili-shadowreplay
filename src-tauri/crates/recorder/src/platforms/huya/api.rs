@@ -6,7 +6,7 @@ use crate::UserInfo;
 
 use super::errors::HuyaClientError;
 
-use m3u8_rs::Playlist;
+use crate::platforms::fallback::probe_with_timeout;
 use reqwest::Client;
 use scraper::Html;
 use scraper::Selector;
@@ -129,21 +129,6 @@ pub async fn get_room_info(
 /// must not stall opening a recording.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn probe_response(
-    client: &Client,
-    url: &str,
-    user_agent: &str,
-    timeout: Duration,
-) -> Result<reqwest::Response, reqwest::Error> {
-    client
-        .get(url)
-        .headers(pull_headers(user_agent))
-        .timeout(timeout)
-        .send()
-        .await?
-        .error_for_status()
-}
-
 /// Pick the first pull candidate that actually serves stream data.
 ///
 /// All candidates point at the same stream on different CDN nodes. Nodes
@@ -168,95 +153,17 @@ pub async fn pick_pull_url_with_timeout(
     room_id: &str,
     timeout: Duration,
 ) -> Result<PullUrl, HuyaClientError> {
-    for (index, candidate) in stream.candidates.iter().enumerate() {
-        let probe = async {
-            match candidate {
-                PullUrl::Flv(url) => probe_flv_stream(client, url, user_agent, timeout)
-                    .await
-                    .map(|valid| valid.then(|| candidate.clone())),
-                PullUrl::Hls(url) => probe_hls_stream(client, url, user_agent, timeout).await,
-            }
-        };
-        let protocol = candidate.protocol();
-        // Bound the whole HLS dispatch as well as each GET: a master can
-        // list many dead variants ahead of a deprioritized but usable FLV.
-        let reason = match tokio::time::timeout(timeout * 2, probe).await {
-            Ok(Ok(Some(picked))) => {
-                log::info!(
-                    "[huya][{room_id}] Selected candidate={index} protocol={protocol} host={}",
-                    picked.host()
-                );
-                return Ok(picked);
-            }
-            Ok(Ok(None)) => "invalid stream".to_owned(),
-            Ok(Err(error)) if !error.is_timeout() => error
-                .status()
-                .map_or_else(|| "request failed".into(), |s| s.to_string()),
-            _ => "timeout".to_owned(),
-        };
-        log::warn!(
-            "[huya][{room_id}] Candidate failed: stage=probe candidate={index} protocol={protocol} host={} reason={reason}",
-            candidate.host()
-        );
-    }
-
-    Err(HuyaClientError::InvalidStream)
-}
-
-/// Verify an FLV URL serves actual FLV data (`FLV` magic bytes).
-async fn probe_flv_stream(
-    client: &Client,
-    url: &str,
-    user_agent: &str,
-    timeout: Duration,
-) -> Result<bool, reqwest::Error> {
-    let mut response = probe_response(client, url, user_agent, timeout).await?;
-    let mut head: Vec<u8> = Vec::new();
-    while head.len() < 9 {
-        let Some(chunk) = response.chunk().await? else {
-            return Ok(false);
-        };
-        head.extend_from_slice(&chunk);
-    }
-    Ok(head.starts_with(b"FLV"))
-}
-
-/// Return the verified media URL, not a master whose first variant may be dead.
-async fn probe_hls_stream(
-    client: &Client,
-    url: &str,
-    user_agent: &str,
-    timeout: Duration,
-) -> Result<Option<PullUrl>, reqwest::Error> {
-    let response = probe_response(client, url, user_agent, timeout).await?;
-    let base = response.url().clone();
-    let bytes = response.bytes().await?;
-    let master = match m3u8_rs::parse_playlist(&bytes) {
-        Ok((_, Playlist::MediaPlaylist(media))) if !media.segments.is_empty() => {
-            return Ok(Some(PullUrl::Hls(base.into())));
-        }
-        Ok((_, Playlist::MasterPlaylist(master))) => master,
-        _ => return Ok(None),
-    };
-
-    for variant in &master.variants {
-        let Ok(url) = base.join(&variant.uri) else {
-            continue;
-        };
-        let Ok(response) = probe_response(client, url.as_str(), user_agent, timeout).await else {
-            continue;
-        };
-        let media_url = response.url().clone();
-        let Ok(bytes) = response.bytes().await else {
-            continue;
-        };
-        if matches!(m3u8_rs::parse_playlist(&bytes), Ok((_, Playlist::MediaPlaylist(media))) if !media.segments.is_empty())
-        {
-            return Ok(Some(PullUrl::Hls(media_url.into())));
-        }
-    }
-
-    Ok(None)
+    probe_with_timeout(
+        client,
+        stream.clone().into_candidates(),
+        &pull_headers(user_agent),
+        crate::platforms::PlatformType::Huya,
+        room_id,
+        timeout,
+    )
+    .await
+    .map(|candidate| candidate.url)
+    .map_err(|_| HuyaClientError::InvalidStream)
 }
 
 #[cfg(test)]

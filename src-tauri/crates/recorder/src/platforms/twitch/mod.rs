@@ -21,6 +21,7 @@ use crate::{Recorder, UserInfo};
 pub struct TwitchExtra {
     stream_info: Arc<RwLock<Option<api::StreamInfo>>>,
     recording_platform_live_id: Arc<RwLock<String>>,
+    recording_quality: Arc<RwLock<Option<String>>>,
 }
 
 pub type TwitchRecorder = Recorder<TwitchExtra>;
@@ -46,6 +47,7 @@ impl TwitchRecorder {
             TwitchExtra {
                 stream_info: Arc::new(RwLock::new(None)),
                 recording_platform_live_id: Arc::new(RwLock::new(String::new())),
+                recording_quality: Default::default(),
             },
         );
 
@@ -82,8 +84,14 @@ impl PlatformApi for TwitchRecorder {
     }
 
     async fn poll_stream(&self) -> bool {
-        match api::get_stream_url_with_clients(&self.client, self.stream_client(), &self.room_id)
-            .await
+        self.sources.begin(&self.platform_live_id.read().await);
+        match api::get_stream_url_with_clients(
+            &self.client,
+            self.stream_client(),
+            &self.room_id,
+            &self.sources,
+        )
+        .await
         {
             Ok(stream_info) => {
                 self.last_update
@@ -93,9 +101,7 @@ impl PlatformApi for TwitchRecorder {
             }
             Err(error) => {
                 self.log_error(&format!("Fetch stream failed: {error}"));
-                // Keep the cached stream until it expires. A transient GraphQL
-                // failure should not turn an active room into an offline one.
-                true
+                false
             }
         }
     }
@@ -112,7 +118,14 @@ impl PlatformApi for TwitchRecorder {
         let platform_live_id = self.platform_live_id().read().await.clone();
         *self.extra.recording_platform_live_id.write().await = platform_live_id;
 
-        StreamPull::hls_with_expire(live_id, &stream_info.hls_url, None, stream_info.expires).await
+        *self.extra.recording_quality.write().await = Some(stream_info.quality);
+        StreamPull::probed_hls(
+            live_id,
+            &stream_info.hls_url,
+            api::pull_headers(),
+            stream_info.expires,
+        )
+        .await
     }
 
     async fn clear_stream(&self) {
@@ -133,7 +146,13 @@ impl PlatformApi for TwitchRecorder {
     async fn should_resume_same_recording(&self) -> bool {
         let recording_live_id = self.extra.recording_platform_live_id.read().await.clone();
         let platform_live_id = self.platform_live_id().read().await.clone();
-        !recording_live_id.is_empty() && recording_live_id == platform_live_id
+        // A token refresh may choose a different rendition. Keep it out
+        // of the previous quality's archive even within the same broadcast.
+        let quality = self.extra.recording_quality.read().await.clone();
+        let stream = self.extra.stream_info.read().await;
+        !recording_live_id.is_empty()
+            && recording_live_id == platform_live_id
+            && quality.as_ref() == stream.as_ref().map(|s| &s.quality)
     }
 }
 
@@ -170,6 +189,19 @@ mod tests {
             .should_continue()
             .store(true, atomic::Ordering::Relaxed);
         assert_eq!(recorder.next_live_id().await, "recording-1");
+
+        *recorder.extra.recording_quality.write().await = Some("source".into());
+        *recorder.extra.stream_info.write().await = Some(api::StreamInfo {
+            hls_url: "https://media.test/low.m3u8".into(),
+            expires: 0,
+            quality: "low".into(),
+        });
+        recorder
+            .should_continue()
+            .store(true, atomic::Ordering::Relaxed);
+        assert_ne!(recorder.next_live_id().await, "recording-1");
+        *recorder.extra.recording_quality.write().await = Some("low".into());
+        assert!(recorder.should_resume_same_recording().await);
 
         *recorder.platform_live_id().write().await = "broadcast-2".into();
         *recorder.pre_live_id().write().await = Some("recording-1".into());

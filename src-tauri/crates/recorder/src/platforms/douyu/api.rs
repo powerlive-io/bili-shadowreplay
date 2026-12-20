@@ -11,6 +11,7 @@ use tokio::time::{sleep, timeout_at, Instant};
 
 use crate::account::Account;
 use crate::errors::RecorderError;
+use crate::platforms::fallback::SourceHistory;
 
 use super::response::{self, DouyuEncryptionData, DouyuRoomInfo};
 
@@ -447,20 +448,20 @@ pub async fn get_stream_url(
     cache: &EncryptionCache,
 ) -> Result<String, DouyuApiError> {
     Ok(
-        get_stream_url_avoiding(client, account, room_id, cache, None)
+        select_stream(client, account, room_id, cache, &SourceHistory::default())
             .await?
             .url,
     )
 }
 
-/// Select an alternate CDN after a previous recording attempt failed. The
+/// Prefer CDNs that have not recently failed in this live session. The
 /// signed URL itself is never pre-fetched or logged.
-pub(crate) async fn get_stream_url_avoiding(
+pub(super) async fn select_stream(
     client: &Client,
     account: &Account,
     room_id: u64,
     cache: &EncryptionCache,
-    excluded_cdn: Option<&str>,
+    sources: &SourceHistory,
 ) -> Result<DouyuSelectedStream, DouyuApiError> {
     get_stream_url_at(
         client,
@@ -474,7 +475,7 @@ pub(crate) async fn get_stream_url_avoiding(
         unix_timestamp,
         DouyuSelectionOptions {
             budget: STREAM_SELECTION_TIMEOUT,
-            excluded_cdn,
+            sources,
         },
     )
     .await
@@ -508,7 +509,7 @@ struct DouyuPlaySelection<'a> {
 #[derive(Clone, Copy)]
 struct DouyuSelectionOptions<'a> {
     budget: Duration,
-    excluded_cdn: Option<&'a str>,
+    sources: &'a SourceHistory,
 }
 
 /// Request Douyu's automatic CDN selection and prefer a supported live quality
@@ -520,23 +521,65 @@ async fn get_stream_url_at<F>(
     room_id: u64,
     cache: &EncryptionCache,
     endpoints: DouyuPlayEndpoints<'_>,
-    timestamp: F,
+    mut timestamp: F,
     options: DouyuSelectionOptions<'_>,
 ) -> Result<DouyuSelectedStream, DouyuApiError>
 where
     F: FnMut() -> u64 + Send,
 {
     let deadline = Instant::now() + options.budget;
-    let mut pending_cdns = VecDeque::from([DEFAULT_CDN.to_string()]);
-    let mut tried_cdns = HashSet::new();
+    // Automatic selection at source rate is also the discovery request. Even
+    // when auto is cooling down, it supplies the advertised routes and rates.
+    let initial = timeout_at(
+        deadline,
+        get_stream_candidate_at(
+            client,
+            account,
+            room_id,
+            cache,
+            DouyuPlaySelection {
+                cdn: DEFAULT_CDN,
+                rate: DEFAULT_RATE,
+            },
+            endpoints,
+            &mut timestamp,
+        ),
+    )
+    .await
+    .map_err(|_| stream_selection_timeout())??;
+    let rate = initial.preferred_rate.unwrap_or(DEFAULT_RATE);
+    let auto_cooldown = options.sources.cooldown(DEFAULT_CDN);
+    let source_fallback = valid_flv_url(&initial).map(|url| DouyuSelectedStream {
+        url,
+        cdn: DEFAULT_CDN.to_owned(),
+    });
+    let mut pending = VecDeque::new();
+    if rate != DEFAULT_RATE {
+        pending.push_back((auto_cooldown, DEFAULT_CDN.to_owned()));
+    }
+    let mut seen = HashSet::new();
+    let mut advertised = initial.cdns;
     let mut last_error = None;
-    let mut timestamp = timestamp;
-    let mut selected_rate = DEFAULT_RATE;
-    let mut source_fallback = None;
+    loop {
+        // Keep earlier advertisements when a rate-specific response omits
+        // them. Stable ordering preserves Douyu's preference among healthy
+        // routes, then retries cooling routes in order of earliest expiry.
+        for cdn in advertised.drain(..) {
+            if !cdn.is_empty() && !cdn.starts_with("scdn") && seen.insert(cdn.clone()) {
+                pending.push_back((options.sources.cooldown(&cdn), cdn));
+            }
+        }
+        pending.make_contiguous().sort_by_key(|(until, _)| *until);
+        let Some((cooldown, cdn)) = pending.pop_front() else {
+            break;
+        };
 
-    while let Some(cdn) = pending_cdns.pop_front() {
-        if !tried_cdns.insert(cdn.clone()) || cdn.starts_with("scdn") {
-            continue;
+        // At equal health, try every preferred-rate route before using the
+        // already signed source. Never trade a healthy source for a failed CDN.
+        if source_fallback.is_some()
+            && (cooldown > auto_cooldown || (cooldown == auto_cooldown && rate == DEFAULT_RATE))
+        {
+            break;
         }
 
         let candidate = match timeout_at(
@@ -546,10 +589,7 @@ where
                 account,
                 room_id,
                 cache,
-                DouyuPlaySelection {
-                    cdn: &cdn,
-                    rate: selected_rate,
-                },
+                DouyuPlaySelection { cdn: &cdn, rate },
                 endpoints,
                 &mut timestamp,
             ),
@@ -557,7 +597,6 @@ where
         .await
         {
             Ok(Ok(candidate)) => candidate,
-            Ok(Err(error)) if tried_cdns.len() == 1 => return Err(error),
             Ok(Err(error)) => {
                 last_error = Some(error);
                 continue;
@@ -565,90 +604,14 @@ where
             Err(_) => return source_fallback.ok_or_else(stream_selection_timeout),
         };
 
-        // A rate-specific response may omit the advertised CDN list. Keep
-        // routes from the initial request even if the preferred rate fails.
-        for alternate in &candidate.cdns {
-            if !alternate.is_empty() && !tried_cdns.contains(alternate) {
-                pending_cdns.push_back(alternate.clone());
-            }
-        }
-
-        if cdn == DEFAULT_CDN && selected_rate == DEFAULT_RATE {
-            if options.excluded_cdn != Some(cdn.as_str()) {
-                source_fallback = valid_flv_url(&candidate).map(|url| DouyuSelectedStream {
-                    url,
-                    cdn: cdn.clone(),
-                });
-            }
-            if let Some(rate) = candidate
-                .preferred_rate
-                .filter(|rate| *rate != DEFAULT_RATE)
-            {
-                selected_rate = rate;
-                if options.excluded_cdn == Some(cdn.as_str()) {
-                    // The initial request only discovered qualities and CDN
-                    // routes. Do not spend the remaining budget signing the
-                    // CDN that just failed; try its advertised alternatives.
-                    continue;
-                }
-                // Use a new signature for the advertised quality, but retain
-                // the source URL in case that quality/CDN is unavailable.
-                match timeout_at(
-                    deadline,
-                    get_stream_candidate_at(
-                        client,
-                        account,
-                        room_id,
-                        cache,
-                        DouyuPlaySelection { cdn: &cdn, rate },
-                        endpoints,
-                        &mut timestamp,
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(preferred)) => {
-                        for alternate in &preferred.cdns {
-                            if !alternate.is_empty() && !tried_cdns.contains(alternate) {
-                                pending_cdns.push_back(alternate.clone());
-                            }
-                        }
-                        if options.excluded_cdn != Some(cdn.as_str()) {
-                            if let Some(url) = valid_flv_url(&preferred) {
-                                log::info!(
-                                    "[Douyu][{room_id}] Selected FLV rate {rate}, CDN {cdn:?}"
-                                );
-                                return Ok(DouyuSelectedStream { url, cdn });
-                            }
-                        }
-                        last_error = Some(DouyuApiError::InvalidResponse {
-                            endpoint: "getH5PlayV1",
-                            detail: format!(
-                                "CDN {cdn} did not return an AVC FLV URL at rate {rate}"
-                            ),
-                        });
-                        continue;
-                    }
-                    Ok(Err(error)) => {
-                        log::warn!("[Douyu][{room_id}] Preferred rate {rate} failed: {error}");
-                        selected_rate = DEFAULT_RATE;
-                        last_error = Some(error);
-                    }
-                    Err(_) => return source_fallback.ok_or_else(stream_selection_timeout),
-                }
-            }
-        }
-
-        if options.excluded_cdn == Some(cdn.as_str()) {
-            continue;
-        }
         if let Some(url) = valid_flv_url(&candidate) {
-            log::info!("[Douyu][{room_id}] Selected FLV rate {selected_rate}, CDN {cdn:?}");
+            log::info!("[Douyu][{room_id}] Selected FLV rate {rate}, CDN {cdn:?}");
             return Ok(DouyuSelectedStream { url, cdn });
         }
+        advertised = candidate.cdns;
         last_error = Some(DouyuApiError::InvalidResponse {
             endpoint: "getH5PlayV1",
-            detail: format!("CDN {cdn} did not return an AVC FLV URL"),
+            detail: format!("CDN {cdn} did not return an AVC FLV URL at rate {rate}"),
         });
     }
 
@@ -877,13 +840,6 @@ mod tests {
     use wiremock::matchers::{method, path as url_path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    fn selection_options(budget: Duration) -> DouyuSelectionOptions<'static> {
-        DouyuSelectionOptions {
-            budget,
-            excluded_cdn: None,
-        }
-    }
-
     fn test_key() -> DouyuEncryptionData {
         DouyuEncryptionData {
             rand_str: "rand".to_string(),
@@ -1055,7 +1011,10 @@ mod tests {
                 play: &play_api_base,
             },
             move || clock_for_request.fetch_add(1, Ordering::SeqCst),
-            selection_options(Duration::from_secs(30)),
+            DouyuSelectionOptions {
+                budget: STREAM_SELECTION_TIMEOUT,
+                sources: &SourceHistory::default(),
+            },
         )
         .await
         .unwrap();
@@ -1139,7 +1098,10 @@ mod tests {
                 play: &format!("{base}/play"),
             },
             unix_timestamp,
-            selection_options(Duration::from_secs(30)),
+            DouyuSelectionOptions {
+                budget: STREAM_SELECTION_TIMEOUT,
+                sources: &SourceHistory::default(),
+            },
         )
         .await
         .unwrap();
@@ -1209,7 +1171,10 @@ mod tests {
                 play: &format!("{base}/play"),
             },
             unix_timestamp,
-            selection_options(Duration::from_secs(30)),
+            DouyuSelectionOptions {
+                budget: STREAM_SELECTION_TIMEOUT,
+                sources: &SourceHistory::default(),
+            },
         )
         .await
         .unwrap();
@@ -1231,7 +1196,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn skips_a_failed_automatic_cdn_without_probing_its_signed_url() {
+    async fn skips_multiple_failed_cdns_at_the_advertised_rate_without_probing() {
         let server = MockServer::start().await;
         let base = server.uri();
         Mock::given(method("GET"))
@@ -1243,43 +1208,51 @@ mod tests {
         Mock::given(method("POST"))
             .and(url_path("/play/123"))
             .respond_with(move |request: &Request| {
-                let live = if form_value(request, "cdn").is_empty() {
-                    "dead.flv"
-                } else {
-                    "working.flv"
-                };
+                let live = format!("live-{}.flv", form_value(request, "cdn"));
                 ResponseTemplate::new(200).set_body_string(
                     serde_json::json!({"error": 0, "data": {
                         "rtmp_url": base_for_play.clone(), "rtmp_live": live,
-                        "multirates": [{"rate": 4, "bit": 4000}],
-                        "cdnsWithName": [{"cdn": "hw-h5"}]
+                        "multirates": [{"rate": 7, "bit": 3500}, {"rate": 4, "bit": 5000}],
+                        "cdnsWithName": [{"cdn": "scdnctshh"}, {"cdn": "hw-h5"}, {"cdn": "ws-h5"}]
                     }})
                     .to_string(),
                 )
             })
-            .expect(2)
+            .expect(8)
             .mount(&server)
             .await;
-        let mut options = selection_options(Duration::from_secs(30));
-        options.excluded_cdn = Some(DEFAULT_CDN);
-        let chosen = get_stream_url_at(
-            &Client::new(),
-            &Account::default(),
-            123,
-            &Arc::new(RwLock::new(None)),
-            DouyuPlayEndpoints {
-                encryption: &format!("{base}/encrypt"),
-                play: &format!("{base}/play"),
-            },
-            unix_timestamp,
-            options,
-        )
-        .await
-        .unwrap();
-        assert_eq!(chosen.cdn, "hw-h5");
-        assert_eq!(chosen.url, format!("{base}/working.flv"));
+        let sources = SourceHistory::default();
+        let cache = Arc::new(RwLock::new(None));
+        for (session, expected) in [
+            ("live", DEFAULT_CDN),
+            ("live", "hw-h5"),
+            ("live", "ws-h5"),
+            ("new-live", DEFAULT_CDN),
+        ] {
+            sources.begin(session);
+            let chosen = get_stream_url_at(
+                &Client::new(),
+                &Account::default(),
+                123,
+                &cache,
+                DouyuPlayEndpoints {
+                    encryption: &format!("{base}/encrypt"),
+                    play: &format!("{base}/play"),
+                },
+                unix_timestamp,
+                DouyuSelectionOptions {
+                    budget: STREAM_SELECTION_TIMEOUT,
+                    sources: &sources,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(chosen.cdn, expected);
+            assert_eq!(chosen.url, format!("{base}/live-{expected}.flv"));
+            sources.defer(chosen.cdn, std::time::Instant::now());
+        }
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 3); // GET key + 2 POST plays; no FLV GET
+        assert_eq!(requests.len(), 9); // GET key + 8 POST plays; no FLV GET
         let plays: Vec<_> = requests
             .iter()
             .filter(|request| request.url.path() == "/play/123")
@@ -1287,8 +1260,65 @@ mod tests {
             .collect();
         assert_eq!(
             plays,
-            [("".into(), "0".into()), ("hw-h5".into(), "4".into())]
+            [
+                ("".into(), "0".into()),
+                ("".into(), "7".into()),
+                ("".into(), "0".into()),
+                ("hw-h5".into(), "7".into()),
+                ("".into(), "0".into()),
+                ("ws-h5".into(), "7".into()),
+                ("".into(), "0".into()),
+                ("".into(), "7".into()),
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn retries_the_earliest_expiring_cdn_when_all_are_cooling() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(url_path("/encrypt"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(encryption_body()))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(url_path("/play/123"))
+            .respond_with(|request: &Request| {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": {
+                    "rtmp_url": "https://cdn.example",
+                    "rtmp_live": format!("live-{}.flv", form_value(request, "cdn")),
+                    "cdnsWithName": [{"cdn": "hw-h5"}, {"cdn": "ws-h5"}]
+                }}))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let sources = SourceHistory::default();
+        sources.begin("live");
+        let now = std::time::Instant::now();
+        sources.defer("ws-h5".into(), now - Duration::from_secs(1));
+        sources.defer("hw-h5".into(), now);
+        sources.defer(DEFAULT_CDN.into(), now);
+        let chosen = get_stream_url_at(
+            &Client::new(),
+            &Account::default(),
+            123,
+            &Arc::new(RwLock::new(None)),
+            DouyuPlayEndpoints {
+                encryption: &format!("{}/encrypt", server.uri()),
+                play: &format!("{}/play", server.uri()),
+            },
+            unix_timestamp,
+            DouyuSelectionOptions {
+                budget: STREAM_SELECTION_TIMEOUT,
+                sources: &sources,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(chosen.cdn, "ws-h5");
+        assert_eq!(chosen.url, "https://cdn.example/live-ws-h5.flv");
     }
 
     #[tokio::test]
@@ -1328,7 +1358,10 @@ mod tests {
                 play: &format!("{base}/play"),
             },
             unix_timestamp,
-            selection_options(Duration::from_secs(30)),
+            DouyuSelectionOptions {
+                budget: STREAM_SELECTION_TIMEOUT,
+                sources: &SourceHistory::default(),
+            },
         )
         .await
         .unwrap();
@@ -1377,7 +1410,10 @@ mod tests {
                 play: &format!("{base}/play"),
             },
             unix_timestamp,
-            selection_options(Duration::from_millis(500)),
+            DouyuSelectionOptions {
+                budget: Duration::from_millis(500),
+                sources: &SourceHistory::default(),
+            },
         )
         .await
         .unwrap();
@@ -1409,7 +1445,10 @@ mod tests {
                 play: &play_api_base,
             },
             unix_timestamp,
-            selection_options(Duration::from_millis(30)),
+            DouyuSelectionOptions {
+                budget: Duration::from_millis(30),
+                sources: &SourceHistory::default(),
+            },
         )
         .await
         .unwrap_err();

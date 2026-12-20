@@ -357,6 +357,20 @@ impl Platform {
 }
 ```
 
+## 录制线路与故障切换
+
+`recorder/src/platforms/fallback/` 把候选顺序、探测和失败记录分开。新增平台时按地址的使用方式选择接口：
+
+- **可重复请求的 HLS / HTTP-FLV**：`poll_stream` 只收集 `Candidate`，按平台偏好排序。`open_pull` 调用 `open_candidates`，由它去重、降权、探测并构造 `StreamPull`。不要在探测后重新选择协议或子播放列表。
+- **需要在分配录制 ID 前确认画质**：像 Twitch 一样在 `poll_stream` 调用 `select_candidate`。画质变化时不能把新流追加到旧录制。
+- **一次性签名或原生选线**：只使用 `SourceHistory`，不额外探测。斗鱼在申请签名时按 `cooldown` 排序，B 站在实际打开播放列表后才调用 `select`，避免把备用节点的错误记在首选节点上。
+
+每个录制器单独保存线路记录。有稳定场次 ID 时调用 `sources.begin`；每次轮询生成时间戳的平台依靠 `reset_live` 清空记录。线路标识应包含协议、主机和稳定的画质或线路名，不含签名、临时参数或候选序号。
+
+实际拉流前 10 秒内出现源站读取错误、异常 FLV EOF 或 HLS 分片下载失败，下一次选线时将该线路降权 60 秒。所有线路都在冷却时仍可重试。用户停止、模式切换、存储错误不触发降权。选线不改变录制分档或重试退避策略。
+
+媒体请求头与页面请求头分开构造。仅对明确可信的 HLS 地址使用 `Candidate::with_cookie`，不要向其他源或媒体分片转发页面 Cookie。诊断日志只记录主机、协议和失败阶段，不打印完整地址。
+
 ## 平台特定注意事项
 
 ### Bilibili
@@ -368,33 +382,36 @@ impl Platform {
 
 ### Douyin
 
-- 需要解析动态生成的流地址
+- 优先原画主备 HLS、原画 FLV，再试独立 `hls_pull_url` 和其他画质
 - 使用 WebSocket 接收弹幕
 - 流地址有时效性，需要定期刷新
 
 ### Huya
 
-- 使用 M3U8 格式的流
+- 优先 HTTP-FLV，保留 HLS 备用线路
 - 需要解析复杂的流地址格式
 - 弹幕协议为自定义二进制格式
 
 ### Kuaishou
 
-- API 需要特定的请求头
+- 合并页面 `hlsPlayUrl` 与 H.264、H.265 候选，优先真实 HLS，其次 FLV
 - 流地址加密，需要解密
 - 弹幕格式为 JSON
 
 ### TikTok
 
 - 需要处理地区限制
-- 使用 HLS 流
-- 弹幕通过 WebSocket 推送
+- 同画质优先 HLS 再选 FLV；HLS 探测还会验证媒体分片
 
 ### Twitch
 
-- 通过 Twitch Web GraphQL 获取公开播放令牌，再从 usher HLS 端点选择最高码率变体
+- 通过 Twitch Web GraphQL 获取公开播放令牌，再从 usher HLS 端点选择最高可用码率的变体
 - 不需要账号 Cookie；直播元数据和封面来自公开 GraphQL 查询
 - 通过匿名 `irc-ws.chat.twitch.tv` WebSocket 连接接收 IRC `PRIVMSG` 弹幕，断线后自动重连
+
+### YouTube
+
+- 启动时按码率从高到低打开 HLS 变体。若发生降级，本次录制保持该画质并刷新对应的签名地址，避免反复切回失效变体。
 
 ## 测试
 

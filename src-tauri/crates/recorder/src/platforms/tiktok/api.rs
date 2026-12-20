@@ -4,10 +4,11 @@ use crate::core::stream_info::{
     CdnNode, Codec, Format, PlatformStreamInfo, Quality, StreamVariant,
 };
 use crate::errors::RecorderError;
+use crate::platforms::fallback::{probe_candidates, Candidate, PullUrl};
 use crate::platforms::PlatformType;
 use crate::utils::user_agent_generator;
 use regex::Regex;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_LANGUAGE, COOKIE, REFERER, USER_AGENT};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -29,16 +30,34 @@ pub struct StreamInfo {
     pub rtmp_url: Option<String>,
 }
 
-fn generate_user_agent_header() -> reqwest::header::HeaderMap {
+pub(super) struct StreamSources {
+    pub candidates: Vec<Candidate>,
+    pub headers: HeaderMap,
+}
+
+fn media_headers() -> HeaderMap {
     let user_agent = user_agent_generator::UserAgentGenerator::new().generate(false);
-    let mut headers = reqwest::header::HeaderMap::new();
+    let mut headers = HeaderMap::new();
     headers.insert(
-        "user-agent",
+        USER_AGENT,
         user_agent
             .parse()
             .expect("generated user agent is a valid header value"),
     );
+    headers.insert(REFERER, HeaderValue::from_static("https://www.tiktok.com/"));
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     headers
+}
+
+// Only the TikTok page gets account credentials. Candidate hosts come from page data.
+fn page_headers(mut headers: HeaderMap, account: &Account) -> Result<HeaderMap, RecorderError> {
+    if !account.cookies.is_empty() {
+        headers.insert(
+            COOKIE,
+            crate::utils::header_value("Cookie", &account.cookies)?,
+        );
+    }
+    Ok(headers)
 }
 
 fn extract_script_json(html_str: &str, script_id: &str) -> Option<String> {
@@ -104,7 +123,7 @@ fn decode_json_string(raw: &str) -> Option<String> {
 }
 
 fn extract_m3u8_from_html(html_str: &str) -> Option<String> {
-    let regex = Regex::new(r#"(https?:\\?/\\?/[^"'\\s]+\\.m3u8[^"'\\s]*)"#).ok()?;
+    let regex = Regex::new(r#"(https?:\\?/\\?/[^"'\s<>]+\.m3u8[^"'\s<>]*)"#).ok()?;
     let raw = regex.captures(html_str)?.get(1)?.as_str();
     let decoded = decode_json_string(raw).unwrap_or_else(|| raw.to_string());
     if decoded.contains(".m3u8") {
@@ -171,242 +190,105 @@ fn append_codec(url: &str, codec: &str) -> String {
     format!("{url}{separator}codec={codec}")
 }
 
-#[derive(Clone, Debug)]
-struct StreamCandidate {
-    level: String,
-    hls_url: Option<String>,
-    flv_url: Option<String>,
-    bitrate: i64,
-    width: i64,
-    height: i64,
-}
-
-fn extract_stream_candidates(live_room_info: &Value) -> Vec<StreamCandidate> {
-    let stream_data_raw = match live_room_info
-        .get("liveRoom")
-        .and_then(|value| value.get("streamData"))
-        .and_then(|value| value.get("pull_data"))
-        .and_then(|value| value.get("stream_data"))
-        .and_then(|value| value.as_str())
-    {
-        Some(value) => value,
-        None => return Vec::new(),
-    };
-
-    let stream_data_value = match parse_stream_data_value(stream_data_raw) {
-        Some(value) => value,
-        None => return Vec::new(),
-    };
-    let data = match stream_data_value
-        .get("data")
-        .and_then(|value| value.as_object())
-    {
-        Some(value) => value,
-        None => return Vec::new(),
-    };
-
-    let mut candidates = Vec::new();
-
-    for (level, entry) in data.iter() {
-        let main = entry.get("main").and_then(|value| value.as_object());
-        let Some(main) = main else { continue };
-        let sdk_params_raw = main
-            .get("sdk_params")
-            .and_then(|value| value.as_str())
-            .unwrap_or("{}");
-        let sdk_params = serde_json::from_str::<Value>(sdk_params_raw).unwrap_or(Value::Null);
-        let bitrate = sdk_params
-            .get("vbitrate")
-            .and_then(|value| value.as_i64())
-            .or_else(|| {
-                sdk_params
-                    .get("vbitrate")
-                    .and_then(|value| value.as_str())
-                    .and_then(|value| value.parse::<i64>().ok())
-            })
-            .unwrap_or(0);
-        let resolution = sdk_params
-            .get("resolution")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        let (width, height) = resolution
-            .split_once('x')
-            .and_then(|(w, h)| Some((w.parse::<i64>().ok()?, h.parse::<i64>().ok()?)))
-            .unwrap_or((0, 0));
-        let vcodec = sdk_params
-            .get("VCodec")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-
-        let hls_url = main
-            .get("hls")
-            .and_then(|value| value.as_str())
-            .map(|url| append_codec(url, vcodec));
-        let flv_url = main
-            .get("flv")
-            .and_then(|value| value.as_str())
-            .map(|url| append_codec(url, vcodec));
-
-        if hls_url.is_none() && flv_url.is_none() {
-            continue;
-        }
-
-        candidates.push(StreamCandidate {
-            level: level.clone(),
-            hls_url,
-            flv_url,
-            bitrate,
-            width,
-            height,
-        });
-    }
-
-    candidates.sort_by(|a, b| {
-        b.bitrate
-            .cmp(&a.bitrate)
-            .then_with(|| b.width.cmp(&a.width))
-            .then_with(|| b.height.cmp(&a.height))
-    });
-
-    candidates
-}
-
-async fn check_url_accessible(client: &Client, headers: &HeaderMap, url: &str) -> bool {
-    if url.contains(".m3u8") {
-        return check_hls_stream_accessible(client, headers, url).await;
-    }
-    let mut request = client.get(url).headers(headers.clone());
-    request = request.header("Range", "bytes=0-1");
-    match request.send().await {
-        Ok(response) => response.status().is_success(),
-        Err(_) => false,
-    }
-}
-
-fn extract_first_media_uri(m3u8_text: &str) -> Option<String> {
-    for line in m3u8_text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        return Some(trimmed.to_string());
-    }
-    None
-}
-
-fn resolve_uri(base: &str, uri: &str) -> Option<String> {
-    if uri.starts_with("http://") || uri.starts_with("https://") {
-        return Some(uri.to_string());
-    }
-    let base_url = Url::parse(base).ok()?;
-    base_url.join(uri).ok().map(|url| url.to_string())
-}
-
-async fn check_hls_stream_accessible(client: &Client, headers: &HeaderMap, m3u8_url: &str) -> bool {
-    let response = match client.get(m3u8_url).headers(headers.clone()).send().await {
-        Ok(resp) => resp,
-        Err(_) => return false,
-    };
-    if !response.status().is_success() {
-        return false;
-    }
-    let text = match response.text().await {
-        Ok(text) => text,
-        Err(_) => return false,
-    };
-
-    let first_uri = match extract_first_media_uri(&text) {
-        Some(uri) => uri,
-        None => return false,
-    };
-
-    let resolved = match resolve_uri(m3u8_url, &first_uri) {
-        Some(url) => url,
-        None => return false,
-    };
-
-    if resolved.contains(".m3u8") {
-        let response = match client.get(&resolved).headers(headers.clone()).send().await {
-            Ok(resp) => resp,
-            Err(_) => return false,
-        };
-        if !response.status().is_success() {
-            return false;
-        }
-        let text = match response.text().await {
-            Ok(text) => text,
-            Err(_) => return false,
-        };
-        let first_segment = match extract_first_media_uri(&text) {
-            Some(uri) => uri,
-            None => return false,
-        };
-        let segment_url = match resolve_uri(&resolved, &first_segment) {
-            Some(url) => url,
-            None => return false,
-        };
-        let response = match client
-            .get(&segment_url)
-            .headers(headers.clone())
-            .header("Range", "bytes=0-1")
-            .send()
-            .await
-        {
-            Ok(resp) => resp,
-            Err(_) => return false,
-        };
-        return response.status().is_success();
-    }
-
-    let response = match client
-        .get(&resolved)
-        .headers(headers.clone())
-        .header("Range", "bytes=0-1")
-        .send()
-        .await
-    {
-        Ok(resp) => resp,
-        Err(_) => return false,
-    };
-    response.status().is_success()
-}
-
-async fn select_accessible_stream(
-    client: &Client,
-    headers: &HeaderMap,
-    candidates: &[StreamCandidate],
-) -> Option<StreamInfo> {
-    // prefer higher level
-    // levels: origin, uhd, uhd60, ld, hd60, ao, hd, sd
-    let levels = vec![
-        "origin", "uhd", "uhd60", "ld", "hd60", "ao", "hd", "sd", "original",
+fn video_qualities(data: &Map<String, Value>) -> Vec<(&str, &Value)> {
+    const ORDER: &[&str] = &[
+        "origin", "original", "uhd60", "uhd", "hd60", "hd", "sd", "ld", "md",
     ];
+    let mut qualities = Vec::new();
+    for (level, entry) in data {
+        // Only quality identifiers go into history/log labels, never arbitrary page strings.
+        if level.is_empty()
+            || !level
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || matches!(
+                level.to_ascii_lowercase().as_str(),
+                "ao" | "audio" | "audio_only" | "audio-only" | "audioonly"
+            )
+        {
+            continue;
+        }
+        qualities.push((level.as_str(), entry));
+    }
+    qualities.sort_by_key(|(level, _)| {
+        ORDER
+            .iter()
+            .position(|key| level.eq_ignore_ascii_case(key))
+            .unwrap_or(ORDER.len())
+    });
+    qualities
+}
 
-    for level in levels {
-        for candidate in candidates {
-            if candidate.level == level {
-                if let Some(hls_url) = candidate.hls_url.as_deref() {
-                    if check_url_accessible(client, headers, hls_url).await {
-                        return Some(StreamInfo {
-                            level: candidate.level.clone(),
-                            hls_url: candidate.hls_url.clone(),
-                            rtmp_url: candidate.flv_url.clone(),
-                        });
-                    }
-                }
-                if let Some(flv_url) = candidate.flv_url.as_deref() {
-                    if check_url_accessible(client, headers, flv_url).await {
-                        return Some(StreamInfo {
-                            level: candidate.level.clone(),
-                            hls_url: None,
-                            rtmp_url: Some(flv_url.to_string()),
-                        });
-                    }
+fn video_url(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    let url = Url::parse(raw).ok()?;
+    if url.query_pairs().any(|(key, value)| {
+        matches!(key.as_ref(), "only_audio" | "audio_only")
+            && matches!(value.as_ref(), "1" | "true")
+    }) {
+        return None;
+    }
+    Some(raw)
+}
+
+fn add_stream_data(candidates: &mut Vec<Candidate>, data: &Map<String, Value>) {
+    for (level, entry) in video_qualities(data) {
+        // Both HLS variants precede FLV at this quality, before stepping down.
+        let mut flv = Vec::new();
+        for variant in ["main", "backup"] {
+            let Some(stream) = entry.get(variant) else {
+                continue;
+            };
+            let sdk = stream
+                .get("sdk_params")
+                .and_then(Value::as_str)
+                .and_then(parse_stream_data_value);
+            let codec = sdk
+                .as_ref()
+                .and_then(|value| value.get("VCodec"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let url = |key: &str| {
+                stream
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .and_then(video_url)
+                    .map(|url| append_codec(url, codec))
+            };
+            if let Some(hls) = url("hls") {
+                candidates
+                    .push(Candidate::hls(hls, format!("{level}/{variant}")).with_segment_probe());
+            }
+            if let Some(url) = url("flv") {
+                flv.push(Candidate::flv(url, format!("{level}/{variant}")));
+            }
+        }
+        candidates.extend(flv);
+    }
+}
+
+fn add_legacy_streams(candidates: &mut Vec<Candidate>, stream: SigiStreamUrl) {
+    if let Some(url) = stream.hls_pull_url.as_deref().and_then(video_url) {
+        candidates.push(Candidate::hls(url.to_owned(), "legacy/hls".into()).with_segment_probe());
+    }
+    match stream.flv_pull_url {
+        Some(Value::Object(data)) => {
+            for (level, value) in video_qualities(&data) {
+                if let Some(url) = value.as_str().and_then(video_url) {
+                    candidates.push(Candidate::flv(url.to_owned(), format!("{level}/legacy")));
                 }
             }
         }
+        Some(Value::String(raw)) => {
+            if let Some(url) = video_url(&raw) {
+                candidates.push(Candidate::flv(url.to_owned(), "legacy/flv".into()));
+            }
+        }
+        _ => {}
     }
-    None
+    if let Some(url) = stream.rtmp_pull_url.as_deref().and_then(video_url) {
+        candidates.push(Candidate::flv(url.to_owned(), "legacy/rtmp".into()));
+    }
 }
 
 fn extract_live_room_user_info(value: &Value) -> Option<Value> {
@@ -638,6 +520,7 @@ fn looks_like_stream_url(map: &Map<String, Value>) -> bool {
         || map.contains_key("rtmp_pull_url")
         || map.contains_key("rtmpPlayUrl")
         || map.contains_key("flvPullUrl")
+        || map.contains_key("flv_pull_url")
 }
 
 fn find_stream_url(value: &Value) -> Option<SigiStreamUrl> {
@@ -680,21 +563,7 @@ pub async fn get_room_info(
     account: &Account,
     room_id: &str,
 ) -> Result<RoomInfo, RecorderError> {
-    let mut headers = generate_user_agent_header();
-    headers.insert(
-        "Referer",
-        reqwest::header::HeaderValue::from_static("https://www.tiktok.com/"),
-    );
-    headers.insert(
-        "accept-language",
-        reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
-    );
-    if !account.cookies.is_empty() {
-        headers.insert(
-            "Cookie",
-            crate::utils::header_value("Cookie", &account.cookies)?,
-        );
-    }
+    let headers = page_headers(media_headers(), account)?;
 
     // TikTok URLs are typically like: https://www.tiktok.com/@username/live
     let url = format!("https://www.tiktok.com/{room_id}/live");
@@ -739,7 +608,7 @@ pub async fn get_room_info(
                     continue;
                 }
                 return Err(RecorderError::ApiError {
-                    error: "Please check if your network can access TikTok normally. Failed to extract page state JSON.\n\nHTML: ".to_string() + &html_str,
+                    error: "Please check if your network can access TikTok normally. Failed to extract page state JSON.".to_string(),
                 });
             }
         };
@@ -759,8 +628,6 @@ pub async fn get_room_info(
                 user_avatar: "".to_string(),
             });
         }
-
-        log::debug!("Room info: {:?}", extracted_room_info);
 
         if let Some(room_info) = extracted_room_info {
             let user_id = room_info.live_room_user_info.user.id.clone();
@@ -796,43 +663,76 @@ pub async fn get_room_info(
     })
 }
 
-/// Get stream URL from TikTok page
+fn extract_stream_candidates(state: &Value, html: &str) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    let stream_data = extract_live_room_user_info(state).and_then(|info| {
+        match info.pointer("/liveRoom/streamData/pull_data/stream_data")? {
+            Value::String(raw) => parse_stream_data_value(raw),
+            value => Some(value.clone()),
+        }
+    });
+    let qualities = stream_data
+        .as_ref()
+        .and_then(|data| data.get("data"))
+        .and_then(Value::as_object);
+    if let Some(data) = qualities {
+        add_stream_data(&mut candidates, data);
+    }
+
+    let legacy = state
+        .get("RoomStore")
+        .and_then(find_room_info)
+        .and_then(|room| room.stream_url)
+        .or_else(|| find_room_info(state).and_then(|room| room.stream_url))
+        .or_else(|| find_stream_url(state));
+    if let Some(stream) = legacy {
+        add_legacy_streams(&mut candidates, stream);
+    } else if qualities.is_none() {
+        // Only scrape unstructured pages: a broad search could reintroduce an
+        // excluded audio-only playlist from the structured data.
+        if let Some(raw) = find_m3u8_in_value(state).or_else(|| extract_m3u8_from_html(html)) {
+            if let Some(url) = video_url(&raw) {
+                candidates.push(
+                    Candidate::hls(url.to_owned(), "legacy/page".into()).with_segment_probe(),
+                );
+            }
+        }
+    }
+    candidates
+}
+
+/// Return only the verified URL, never an untested sibling of the chosen variant.
 pub async fn get_stream_url(
     client: &Client,
     account: &Account,
     room_id: &str,
 ) -> Result<StreamInfo, RecorderError> {
-    get_stream_url_with_clients(client, client, account, room_id).await
+    let sources = get_stream_sources(client, account, room_id).await?;
+    let candidate = probe_candidates(
+        client,
+        sources.candidates,
+        &sources.headers,
+        PlatformType::TikTok,
+        room_id,
+    )
+    .await?;
+    Ok(StreamInfo::from(candidate))
 }
 
-pub(super) async fn get_stream_url_with_clients(
+pub(super) async fn get_stream_sources(
     client: &Client,
-    stream_client: &Client,
     account: &Account,
     room_id: &str,
-) -> Result<StreamInfo, RecorderError> {
-    let mut headers = generate_user_agent_header();
-    headers.insert(
-        "Referer",
-        reqwest::header::HeaderValue::from_static("https://www.tiktok.com/"),
-    );
-    headers.insert(
-        "accept-language",
-        reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
-    );
-    if !account.cookies.is_empty() {
-        headers.insert(
-            "Cookie",
-            crate::utils::header_value("Cookie", &account.cookies)?,
-        );
-    }
+) -> Result<StreamSources, RecorderError> {
+    let headers = media_headers();
+    let page = page_headers(headers.clone(), account)?;
 
     // TikTok URLs are typically like: https://www.tiktok.com/@username/live
     let url = format!("https://www.tiktok.com/{room_id}/live");
 
     // Retry up to 3 times
     for attempt in 0..3 {
-        let response = client.get(&url).headers(headers.clone()).send().await?;
+        let response = client.get(&url).headers(page.clone()).send().await?;
         let status = response.status();
         let html_str = response.text().await?;
         if !status.is_success() {
@@ -866,60 +766,13 @@ pub(super) async fn get_stream_url_with_clients(
             }
         };
 
-        if let Some(live_room_info) = extract_live_room_user_info(&sigi_value) {
-            let candidates = extract_stream_candidates(&live_room_info);
-            if let Some(stream_info) =
-                select_accessible_stream(stream_client, &headers, &candidates).await
-            {
-                return Ok(stream_info);
-            }
+        let candidates = extract_stream_candidates(&sigi_value, &html_str);
+        if candidates.is_empty() {
+            return Err(RecorderError::NoStreamAvailable);
         }
-
-        let mut stream_url = serde_json::from_value::<SigiStateResponse>(sigi_value.clone())
-            .ok()
-            .and_then(|state| state.room_store)
-            .and_then(|store| store.room_info)
-            .and_then(|room_info| room_info.stream_url);
-
-        if stream_url.is_none() {
-            stream_url = find_room_info(&sigi_value).and_then(|room_info| room_info.stream_url);
-        }
-
-        if stream_url.is_none() {
-            stream_url = find_stream_url(&sigi_value);
-        }
-
-        if let Some(stream_url) = stream_url {
-            let mut info = StreamInfo {
-                level: "".to_string(),
-                hls_url: stream_url.hls_pull_url,
-                rtmp_url: stream_url.rtmp_pull_url,
-            };
-            if let Some(hls_url) = info.hls_url.as_deref() {
-                if !check_hls_stream_accessible(stream_client, &headers, hls_url).await {
-                    info.hls_url = None;
-                }
-            }
-            if info.hls_url.is_none() && info.rtmp_url.is_none() {
-                return Err(RecorderError::ApiError {
-                    error: "No available stream provided".to_string(),
-                });
-            }
-            return Ok(info);
-        }
-
-        if let Some(m3u8_url) =
-            find_m3u8_in_value(&sigi_value).or_else(|| extract_m3u8_from_html(&html_str))
-        {
-            return Ok(StreamInfo {
-                level: "".to_string(),
-                hls_url: Some(m3u8_url),
-                rtmp_url: None,
-            });
-        }
-
-        return Err(RecorderError::ApiError {
-            error: "Failed to extract stream URL from page data".to_string(),
+        return Ok(StreamSources {
+            candidates,
+            headers,
         });
     }
 
@@ -933,26 +786,12 @@ pub async fn get_user_info(
     client: &Client,
     account: &Account,
 ) -> Result<crate::UserInfo, RecorderError> {
-    let mut headers = generate_user_agent_header();
-    headers.insert(
-        "Referer",
-        reqwest::header::HeaderValue::from_static("https://www.tiktok.com/"),
-    );
-    headers.insert(
-        "accept-language",
-        reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
-    );
-    if !account.cookies.is_empty() {
-        headers.insert(
-            "Cookie",
-            crate::utils::header_value("Cookie", &account.cookies)?,
-        );
-    }
+    let headers = page_headers(media_headers(), account)?;
 
     // Access TikTok homepage to get user info from state
     let response = client
         .get("https://www.tiktok.com/")
-        .headers(headers.clone())
+        .headers(headers)
         .send()
         .await?;
 
@@ -975,8 +814,6 @@ pub async fn get_user_info(
     let state = extract_state_value("__UNIVERSAL_DATA_FOR_REHYDRATION__", &html_str).ok_or(RecorderError::ApiError {
         error: "Failed to extract TikTok state - please check if your network can access TikTok normally (proxy might be needed).".to_string(),
     })?;
-
-    log::debug!("TikTok user state: {:?}", state);
 
     // Try to find current user in SigiState
     if let Some(user_info) = find_current_user_info(&state) {
@@ -1071,11 +908,7 @@ fn find_current_user_info(value: &Value) -> Option<crate::UserInfo> {
     //                 ],
     log::debug!("Find current user info in __UNIVERSAL_DATA_FOR_REHYDRATION__");
     if let Some(obj) = value.as_object() {
-        for (key, val) in obj.iter() {
-            log::debug!(
-                "Find current user info in __UNIVERSAL_DATA_FOR_REHYDRATION__: {:?}",
-                key
-            );
+        for val in obj.values() {
             // NOTE:
             // In practice `user` is usually NOT directly under `__DEFAULT_SCOPE__`,
             // but under something like `webapp.app-context.user` / `webapp.user-info.user`.
@@ -1089,11 +922,6 @@ fn find_current_user_info(value: &Value) -> Option<crate::UserInfo> {
 
             for candidate in candidates {
                 if let Some(user) = candidate.get("user") {
-                    log::debug!(
-                        "Find current user info in __UNIVERSAL_DATA_FOR_REHYDRDRATION__: {:?}",
-                        user
-                    );
-
                     let user_id =
                         get_string_field(user.as_object().unwrap_or(&Map::new()), &["secUid"])
                             .unwrap_or_default();
@@ -1121,50 +949,57 @@ fn find_current_user_info(value: &Value) -> Option<crate::UserInfo> {
     None
 }
 
-// 实现 PlatformStreamInfo trait
+impl From<Candidate> for StreamInfo {
+    fn from(candidate: Candidate) -> Self {
+        let level = candidate
+            .label
+            .split_once('/')
+            .map_or("", |(level, _)| level);
+        let (hls_url, rtmp_url) = match candidate.url {
+            PullUrl::Hls(url) => (Some(url), None),
+            PullUrl::Flv(url) => (None, Some(url)),
+        };
+        Self {
+            level: if level == "legacy" {
+                String::new()
+            } else {
+                level.to_owned()
+            },
+            hls_url,
+            rtmp_url,
+        }
+    }
+}
+
 impl PlatformStreamInfo for StreamInfo {
     fn primary_variant(&self) -> Result<StreamVariant, RecorderError> {
-        // TikTok 优先使用 RTMP (FLV)，其次 HLS
-        if let Some(rtmp_url) = &self.rtmp_url {
-            return Ok(StreamVariant {
-                url: rtmp_url.clone(),
-                format: Format::RTMP,
-                codec: Codec::AVC,
-                quality: Quality::Origin,
-                bitrate: None,
-            });
-        }
-
-        if let Some(hls_url) = &self.hls_url {
-            return Ok(StreamVariant {
-                url: hls_url.clone(),
-                format: Format::HLS,
-                codec: Codec::AVC,
-                quality: Quality::Origin,
-                bitrate: None,
-            });
-        }
-
-        Err(RecorderError::NoStreamAvailable)
+        self.all_variants()
+            .into_iter()
+            .next()
+            .ok_or(RecorderError::NoStreamAvailable)
     }
 
     fn all_variants(&self) -> Vec<StreamVariant> {
         let mut variants = Vec::new();
 
-        if let Some(rtmp_url) = &self.rtmp_url {
+        if let Some(url) = &self.hls_url {
             variants.push(StreamVariant {
-                url: rtmp_url.clone(),
-                format: Format::RTMP,
+                url: url.clone(),
+                format: Format::HLS,
                 codec: Codec::AVC,
                 quality: Quality::Origin,
                 bitrate: None,
             });
         }
 
-        if let Some(hls_url) = &self.hls_url {
+        if let Some(url) = &self.rtmp_url {
             variants.push(StreamVariant {
-                url: hls_url.clone(),
-                format: Format::HLS,
+                url: url.clone(),
+                format: if url.starts_with("rtmp://") || url.starts_with("rtmps://") {
+                    Format::RTMP
+                } else {
+                    Format::FLV
+                },
                 codec: Codec::AVC,
                 quality: Quality::Origin,
                 bitrate: None,
@@ -1184,5 +1019,148 @@ impl PlatformStreamInfo for StreamInfo {
 
     fn platform(&self) -> PlatformType {
         PlatformType::TikTok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn state_with_streams(data: Value) -> Value {
+        let stream_data = json!({ "data": data }).to_string();
+        json!({ "LiveRoom": { "liveRoomUserInfo": { "liveRoom": {
+            "streamData": { "pull_data": { "stream_data": stream_data } }
+        } } } })
+    }
+
+    fn describe(candidates: &[Candidate]) -> Vec<(&str, &str, &str)> {
+        candidates
+            .iter()
+            .map(|c| match &c.url {
+                PullUrl::Hls(url) => (c.label.as_str(), "hls", url.as_str()),
+                PullUrl::Flv(url) => (c.label.as_str(), "flv", url.as_str()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn groups_main_and_backup_by_quality_then_protocol() {
+        let state = state_with_streams(json!({
+            "ld": { "main": { "flv": "https://cdn/low" } },
+            "hd": { "backup": { "hls": "https://cdn/hd" } },
+            "origin": {
+                "main": {
+                    "sdk_params": r#"{"VCodec":"h264"}"#,
+                    "hls": "https://cdn/main?sig=first",
+                    "flv": "https://cdn/main.flv?codec=avc"
+                },
+                "backup": {
+                    "sdk_params": r#"{"VCodec":"h265"}"#,
+                    "hls": "https://cdn/backup",
+                    "flv": "https://cdn/backup.flv"
+                }
+            },
+            "sd": { "main": { "hls": " ", "flv": "" } },
+            "ao": { "main": { "flv": "https://cdn/audio" } },
+            "audio_only": { "backup": { "hls": "https://cdn/audio.m3u8" } },
+            "other": { "main": { "flv": "https://cdn/other?only_audio=1" } }
+        }));
+        let candidates = extract_stream_candidates(&state, "");
+        assert_eq!(
+            describe(&candidates),
+            [
+                (
+                    "origin/main",
+                    "hls",
+                    "https://cdn/main?sig=first&codec=h264"
+                ),
+                ("origin/backup", "hls", "https://cdn/backup?codec=h265"),
+                ("origin/main", "flv", "https://cdn/main.flv?codec=avc"),
+                ("origin/backup", "flv", "https://cdn/backup.flv?codec=h265"),
+                ("hd/backup", "hls", "https://cdn/hd"),
+                ("ld/main", "flv", "https://cdn/low"),
+            ]
+        );
+    }
+
+    #[test]
+    fn legacy_sources_follow_structured_data_and_keep_rtmp_last() {
+        let mut state = state_with_streams(json!({
+            "original": { "main": { "flv": "https://cdn/first" } }
+        }));
+        state["RoomStore"] = json!({ "roomInfo": { "streamUrl": {
+            "hlsPullUrl": "https://legacy/index.m3u8",
+            "flv_pull_url": {
+                "SD": "https://legacy/sd",
+                "HD": "https://legacy/hd",
+                "AO": "https://legacy/audio"
+            },
+            "rtmpPullUrl": "rtmp://legacy/live"
+        } } });
+        let candidates = extract_stream_candidates(&state, "");
+        assert_eq!(
+            describe(&candidates),
+            [
+                ("original/main", "flv", "https://cdn/first"),
+                ("legacy/hls", "hls", "https://legacy/index.m3u8"),
+                ("HD/legacy", "flv", "https://legacy/hd"),
+                ("SD/legacy", "flv", "https://legacy/sd"),
+                ("legacy/rtmp", "flv", "rtmp://legacy/live"),
+            ]
+        );
+    }
+
+    #[test]
+    fn page_fallback_does_not_resurrect_excluded_audio() {
+        let html = r#""https:\/\/cdn\/audio.m3u8?sig=a\u0026b=2""#;
+        let audio = state_with_streams(json!({
+            "ao": { "main": { "hls": "https://cdn/audio.m3u8?sig=a&b=2" } }
+        }));
+        assert!(extract_stream_candidates(&audio, html).is_empty());
+        let candidates = extract_stream_candidates(&json!({}), html);
+        assert_eq!(
+            describe(&candidates),
+            [("legacy/page", "hls", "https://cdn/audio.m3u8?sig=a&b=2")]
+        );
+    }
+
+    #[test]
+    fn public_stream_info_reports_only_the_selected_protocol() {
+        for (candidate, format) in [
+            (
+                Candidate::hls("https://cdn/list".into(), "hd/backup".into()),
+                Format::HLS,
+            ),
+            (
+                Candidate::flv("https://cdn/stream".into(), "hd/main".into()),
+                Format::FLV,
+            ),
+            (
+                Candidate::flv("rtmp://cdn/live".into(), "legacy/rtmp".into()),
+                Format::RTMP,
+            ),
+        ] {
+            let info = StreamInfo::from(candidate);
+            assert_eq!(info.all_variants().len(), 1);
+            assert_eq!(info.primary_variant().unwrap().format, format);
+            assert_eq!(info.hls_url.is_some(), format == Format::HLS);
+            assert_eq!(info.rtmp_url.is_some(), format != Format::HLS);
+        }
+    }
+
+    #[test]
+    fn page_and_media_share_identity_but_not_account_cookies() {
+        let account = Account {
+            cookies: "session=private".into(),
+            ..Account::default()
+        };
+        let media = media_headers();
+        let mut page = page_headers(media.clone(), &account).unwrap();
+        assert_eq!(page.remove(COOKIE).unwrap(), "session=private");
+        assert!(!media.contains_key(COOKIE));
+        assert!(media.contains_key(USER_AGENT));
+        assert_eq!(media[REFERER], "https://www.tiktok.com/");
+        assert_eq!(media, page);
     }
 }

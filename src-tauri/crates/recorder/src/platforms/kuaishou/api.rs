@@ -9,8 +9,12 @@ use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+use std::sync::LazyLock;
 
-fn generate_user_agent_header() -> reqwest::header::HeaderMap {
+const RATE_LIMITED: &str = "Rate limited by Kuaishou web page";
+
+pub(super) fn generate_user_agent_header() -> reqwest::header::HeaderMap {
     let user_agent = user_agent_generator::UserAgentGenerator::new().generate(false);
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
@@ -33,7 +37,7 @@ fn is_rate_limit_message(message: &str) -> bool {
 
 pub fn is_rate_limited_error(error: &RecorderError) -> bool {
     match error {
-        RecorderError::ApiError { error } => is_rate_limit_message(error),
+        RecorderError::ApiError { error } => error == RATE_LIMITED || is_rate_limit_message(error),
         _ => false,
     }
 }
@@ -54,15 +58,13 @@ fn decode_json_string(raw: &str) -> Option<String> {
         })
 }
 
-fn extract_hls_play_url(html_str: &str) -> Option<String> {
-    let regex = Regex::new(r#""hlsPlayUrl"\s*:\s*"([^"]+)""#).ok()?;
-    let raw = regex.captures(html_str)?.get(1)?.as_str();
-    let decoded = decode_json_string(raw)?;
-    if decoded.contains(".m3u8") {
-        Some(decoded)
-    } else {
-        None
-    }
+fn hls_play_urls(html: &str) -> impl Iterator<Item = String> + '_ {
+    static HLS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""hlsPlayUrl"\s*:\s*"([^"]+)""#).expect("valid hlsPlayUrl regex")
+    });
+    HLS.captures_iter(html)
+        .filter_map(|cap| decode_json_string(&cap[1]))
+        .filter(|url| stream_format(url, Some(Format::HLS)) == Some(Format::HLS))
 }
 
 fn extract_initial_state(html_str: &str) -> Option<String> {
@@ -94,12 +96,6 @@ fn extract_initial_state(html_str: &str) -> Option<String> {
         "[Kuaishou] Failed to extract __INITIAL_STATE__ with any pattern, HTML size: {} bytes",
         html_str.len()
     );
-    // Log a snippet of the HTML for debugging (first 500 chars)
-    let snippet_len = html_str.len().min(500);
-    if snippet_len > 0 {
-        log::debug!("[Kuaishou] HTML snippet: {}...", &html_str[..snippet_len]);
-    }
-
     None
 }
 
@@ -183,10 +179,9 @@ fn find_live_stream_response(value: &Value) -> Option<LiveStreamResponse> {
                 if let Ok(response) =
                     serde_json::from_value::<LiveStreamResponse>(Value::Object(cloned))
                 {
-                    // Check if this looks like a valid response with metadata
-                    // Prioritize ones that have author info
-                    if (response.live_stream.is_some() && response.author.is_some())
-                        || response.error_type.is_some()
+                    if response.live_stream.as_ref().is_some_and(|stream| {
+                        response.author.is_some() || stream.play_urls.is_some()
+                    }) || response.error_type.is_some()
                     {
                         return Some(response);
                     }
@@ -213,30 +208,24 @@ fn find_live_stream_response(value: &Value) -> Option<LiveStreamResponse> {
     }
 }
 
-fn parse_live_stream_response(json_str: &str) -> Result<LiveStreamResponse, RecorderError> {
-    let livestream_regex = Regex::new(r#"(?s)(\{"liveStream".*?),"gameInfo"#).map_err(|e| {
-        RecorderError::ApiError {
-            error: format!("Failed to create regex: {}", e),
-        }
-    })?;
+// Only use the abbreviated script fragment on malformed pages: it can omit
+// errorType after gameInfo.
+fn extract_live_stream_fragment(json: &str) -> Option<LiveStreamResponse> {
+    static LIVE_STREAM: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?s)(\{"liveStream".*?),"gameInfo"#).expect("valid liveStream regex")
+    });
+    let cap = LIVE_STREAM.captures(json)?;
+    serde_json::from_str(&format!("{}}}", &cap[1])).ok()
+}
 
-    if let Some(cap) = livestream_regex
-        .captures(json_str)
-        .and_then(|cap| cap.get(1))
-    {
-        let full_json = format!("{}}}", cap.as_str());
-        if let Ok(response) = serde_json::from_str::<LiveStreamResponse>(&full_json) {
-            return Ok(response);
-        }
+fn active_playlist_entry(state: &Value) -> Option<&Value> {
+    let room = state.get("liveroom")?;
+    let playlist = room.get("playList")?.as_array()?;
+    if playlist.len() <= 1 {
+        return None;
     }
-
-    let state: Value = serde_json::from_str(json_str).map_err(|e| RecorderError::ApiError {
-        error: format!("Failed to parse JSON: {}", e),
-    })?;
-
-    find_live_stream_response(&state).ok_or(RecorderError::ApiError {
-        error: "Failed to extract liveStream data".to_string(),
-    })
+    let index = room.get("activeIndex").and_then(Value::as_u64).unwrap_or(0);
+    playlist.get(index as usize).or_else(|| playlist.first())
 }
 
 fn normalize_cookie_header(cookies: &str) -> String {
@@ -246,6 +235,24 @@ fn normalize_cookie_header(cookies: &str) -> String {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+pub(super) fn cookie_for_url(
+    url: &str,
+    cookies: &str,
+) -> Result<Option<reqwest::header::HeaderValue>, RecorderError> {
+    let trusted = reqwest::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|host| host == "kuaishou.com" || host.ends_with(".kuaishou.com"))
+    });
+    if !trusted || cookies.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut cookie = crate::utils::header_value("Cookie", &normalize_cookie_header(cookies))?;
+    cookie.set_sensitive(true);
+    Ok(Some(cookie))
 }
 
 fn extract_user_id_from_url(url: &str) -> String {
@@ -308,7 +315,7 @@ async fn fetch_web_html(
     client: &Client,
     account: &Account,
     url: &str,
-) -> Result<(String, reqwest::Url), RecorderError> {
+) -> Result<String, RecorderError> {
     let mut headers = generate_user_agent_header();
     headers.insert(
         "Accept",
@@ -323,15 +330,8 @@ async fn fetch_web_html(
         ),
     );
 
-    if !account.cookies.is_empty() {
-        let cookie = normalize_cookie_header(&account.cookies);
-        if !cookie.is_empty() {
-            headers.insert("Cookie", crate::utils::header_value("Cookie", &cookie)?);
-        }
-    }
-
     let mut last_error: Option<RecorderError> = None;
-    let mut last_small: Option<(String, reqwest::Url)> = None;
+    let mut last_small = None;
 
     for candidate in build_web_candidate_urls(url) {
         let referer = if candidate.contains("www.kuaishou.com") {
@@ -340,57 +340,50 @@ async fn fetch_web_html(
             "https://live.kuaishou.com/"
         };
         let mut req_headers = headers.clone();
+        if let Some(cookie) = cookie_for_url(&candidate, &account.cookies)? {
+            req_headers.insert("Cookie", cookie);
+        }
         req_headers.insert(
             "Referer",
             reqwest::header::HeaderValue::from_static(referer),
         );
 
-        let response = client.get(&candidate).headers(req_headers).send().await?;
+        let response = client
+            .get(&candidate)
+            .headers(req_headers)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let status = response.status();
-        let final_url = response.url().clone();
-        let html_str = response.text().await?;
+        let html_str = response.text().await.map_err(reqwest::Error::without_url)?;
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS || is_rate_limit_message(&html_str) {
+            return Err(RecorderError::ApiError {
+                error: RATE_LIMITED.to_string(),
+            });
+        }
 
         if !status.is_success() {
-            log::warn!(
-                "[Kuaishou] Web response status: {}, url: {}",
-                status,
-                final_url
-            );
-            let snippet_len = html_str.len().min(200);
-            if snippet_len > 0 {
-                log::debug!(
-                    "[Kuaishou] Web error snippet: {}...",
-                    &html_str[..snippet_len]
-                );
-            }
+            log::warn!("[Kuaishou] Web response status: {status}");
             last_error = Some(RecorderError::ApiError {
                 error: format!("Kuaishou web status: {}", status),
             });
             continue;
         }
 
-        if html_str.len() <= 256 {
-            log::warn!(
-                "[Kuaishou] Web response small ({} bytes), url: {}",
-                html_str.len(),
-                final_url
-            );
-            let snippet_len = html_str.len().min(200);
-            if snippet_len > 0 {
-                log::debug!(
-                    "[Kuaishou] Web small snippet: {}...",
-                    &html_str[..snippet_len]
-                );
-            }
-            last_small = Some((html_str, final_url));
+        if html_str.len() <= 256
+            && !html_str.contains("\"playUrls\"")
+            && hls_play_urls(&html_str).next().is_none()
+        {
+            log::warn!("[Kuaishou] Web response small ({} bytes)", html_str.len());
+            last_small = Some(html_str);
             continue;
         }
 
-        return Ok((html_str, final_url));
+        return Ok(html_str);
     }
 
-    if let Some((html, final_url)) = last_small {
-        return Ok((html, final_url));
+    if let Some(html) = last_small {
+        return Ok(html);
     }
 
     Err(last_error.unwrap_or_else(|| RecorderError::ApiError {
@@ -528,6 +521,112 @@ pub struct StreamInfo {
     pub url: String,
     pub quality: String,
     pub bitrate: Option<i64>,
+    pub format: Format,
+    pub codec: Codec,
+}
+
+fn stream_format(url: &str, declared: Option<Format>) -> Option<Format> {
+    let url = reqwest::Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let filename = url.path().rsplit('/').next()?;
+    let Some((_, extension)) = filename.rsplit_once('.') else {
+        return declared;
+    };
+    if extension.eq_ignore_ascii_case("m3u8") {
+        Some(Format::HLS)
+    } else if extension.eq_ignore_ascii_case("flv") {
+        Some(Format::FLV)
+    } else {
+        None
+    }
+}
+
+struct LivePage {
+    json_str: String,
+    live_data: LiveStreamResponse,
+    streams: Vec<StreamInfo>,
+}
+
+// Room status and stream discovery must agree, including on pages with only
+// hlsPlayUrl or H.265 representations.
+fn parse_live_page(html: &str) -> Result<LivePage, RecorderError> {
+    let json_str = extract_initial_state(html).unwrap_or_default();
+    let state = serde_json::from_str::<Value>(&json_str).ok();
+    // A playlist may also include other rooms. Never use their hlsPlayUrl
+    // as a fallback for the current broadcaster.
+    let active = state.as_ref().and_then(active_playlist_entry);
+    let scoped = active.map(Value::to_string);
+    let mut hls = hls_play_urls(scoped.as_deref().unwrap_or(html)).peekable();
+    let mut live_data = match active
+        .or(state.as_ref())
+        .and_then(find_live_stream_response)
+        .or_else(|| extract_live_stream_fragment(scoped.as_deref().unwrap_or(&json_str)))
+    {
+        Some(data) => data,
+        None if hls.peek().is_some() => LiveStreamResponse::default(),
+        None => {
+            return Err(RecorderError::ApiError {
+                error: "Failed to extract liveStream data".into(),
+            })
+        }
+    };
+    if let Some(error) = live_data.error_type.as_ref() {
+        return Err(RecorderError::ApiError {
+            error: format!("{}: {}", error.title, error.content),
+        });
+    }
+
+    let mut streams = Vec::new();
+    if let Some(play_urls) = live_data
+        .live_stream
+        .as_mut()
+        .and_then(|s| s.play_urls.take())
+    {
+        for (codec, track) in [(Codec::AVC, play_urls.h264), (Codec::HEVC, play_urls.h265)] {
+            let Some(set) = track.and_then(|t| t.adaptation_set) else {
+                continue;
+            };
+            for rep in set.representation {
+                let Some(format) = stream_format(&rep.url, None) else {
+                    continue;
+                };
+                streams.push(StreamInfo {
+                    url: rep.url,
+                    quality: rep.name.or(rep.quality_type).unwrap_or_default(),
+                    bitrate: rep.bitrate,
+                    format,
+                    codec,
+                });
+            }
+        }
+    }
+
+    streams.extend(hls.map(|url| StreamInfo {
+        url,
+        quality: "hls".into(),
+        bitrate: None,
+        format: Format::HLS,
+        codec: Codec::AVC,
+    }));
+
+    // Keep real sources only. Changing a signed FLV path to .m3u8 is not a
+    // reliable playlist and would displace the working FLV in HLS preference.
+    streams.sort_by_key(|stream| {
+        (
+            stream.format != Format::HLS,
+            std::cmp::Reverse(stream.bitrate.unwrap_or(0)),
+            std::cmp::Reverse(quality_rank(&stream.quality)),
+        )
+    });
+    let mut seen = HashSet::new();
+    streams.retain(|stream| seen.insert(stream.url.clone()));
+    Ok(LivePage {
+        json_str,
+        live_data,
+        streams,
+    })
 }
 
 /// QR code status for polling
@@ -544,92 +643,31 @@ pub async fn get_room_info(
     account: &Account,
     url: &str,
 ) -> Result<RoomInfo, RecorderError> {
-    let (html_str, _final_url) = match fetch_web_html(client, account, url).await {
-        Ok(result) => result,
-        Err(e) => {
-            return Err(e);
-        }
-    };
-    if is_rate_limit_message(&html_str) {
-        return Err(RecorderError::ApiError {
-            error: "Rate limited by Kuaishou web page".to_string(),
-        });
-    }
-    let has_fallback_stream = extract_hls_play_url(&html_str).is_some();
-    let fallback_user_id = if account.id.is_empty() {
-        extract_user_id_from_url(url)
-    } else {
-        account.id.clone()
-    };
+    let html_str = fetch_web_html(client, account, url).await?;
+    let LivePage {
+        json_str,
+        live_data,
+        streams,
+    } = parse_live_page(&html_str)?;
     let (html_title, html_cover, html_avatar) = extract_metadata_from_html(&html_str);
 
-    let fallback_user_name = if account.name.is_empty() {
-        html_title
-            .clone()
-            .unwrap_or_else(|| "Kuaishou Live".to_string())
-    } else {
-        account.name.clone()
-    };
-
-    let fallback_room_info = RoomInfo {
-        live_status: has_fallback_stream,
-        room_title: html_title
-            .clone()
-            .unwrap_or_else(|| format!("{}'s live", fallback_user_name)),
-        room_cover_url: html_cover.clone().unwrap_or_default(),
-        user_id: fallback_user_id,
-        user_name: fallback_user_name,
-        user_avatar: html_avatar.clone().unwrap_or_default(),
-    };
-
-    // Parse JSON from script tag
-    let json_str = match extract_initial_state(&html_str) {
-        Some(json_str) => json_str,
-        None => {
-            if has_fallback_stream {
-                return Ok(fallback_room_info.clone());
-            }
-            return Err(RecorderError::ApiError {
-                error: "Failed to extract JSON data from page".to_string(),
-            });
-        }
-    };
-
-    let live_data = match parse_live_stream_response(&json_str) {
-        Ok(live_data) => live_data,
-        Err(e) => {
-            if has_fallback_stream {
-                return Ok(fallback_room_info.clone());
-            }
-            return Err(e);
-        }
-    };
-
-    // Check for errors
-    if let Some(error) = live_data.error_type {
-        return Err(RecorderError::ApiError {
-            error: format!("{}: {}", error.title, error.content),
-        });
-    }
-
-    let live_stream = live_data.live_stream.ok_or(RecorderError::ApiError {
-        error: "No liveStream found in response".to_string(),
-    })?;
-
+    let live_stream = live_data.live_stream.unwrap_or_default();
     let author = live_data.author.unwrap_or_default();
     let author_name = if author.name.is_empty() {
         if account.name.is_empty() {
-            "Kuaishou Live".to_string()
+            html_title.clone().unwrap_or_else(|| "Kuaishou Live".into())
         } else {
             account.name.clone()
         }
     } else {
         author.name.clone()
     };
-    let author_id = if author.id.is_empty() {
-        account.id.clone()
+    let author_id = if !author.id.is_empty() {
+        author.id
+    } else if account.id.is_empty() {
+        extract_user_id_from_url(url)
     } else {
-        author.id.clone()
+        account.id.clone()
     };
     let author_avatar = author
         .head_url
@@ -655,15 +693,6 @@ pub async fn get_room_info(
             }
         })
         .unwrap_or_default();
-
-    let is_live = live_stream.play_urls.is_some()
-        && live_stream
-            .play_urls
-            .as_ref()
-            .and_then(|p| p.h264.as_ref())
-            .and_then(|h| h.adaptation_set.as_ref())
-            .map(|a| !a.representation.is_empty())
-            .unwrap_or(false);
 
     let cover_url = live_stream
         .cover_url
@@ -722,7 +751,7 @@ pub async fn get_room_info(
     };
 
     Ok(RoomInfo {
-        live_status: is_live,
+        live_status: !streams.is_empty(),
         room_title: final_title,
         room_cover_url: final_cover,
         user_id: author_id,
@@ -737,163 +766,12 @@ pub async fn get_stream_urls(
     account: &Account,
     url: &str,
 ) -> Result<Vec<StreamInfo>, RecorderError> {
-    // Prefer web first to reduce mobile rate limits; only try mobile if no m3u8 is found.
-    let (html_str, _final_url) = match fetch_web_html(client, account, url).await {
-        Ok(result) => result,
-        Err(e) => {
-            if is_rate_limited_error(&e) {
-                log::info!("[Kuaishou] Web page rate limited, skipping web page for now");
-            }
-            return Err(e);
-        }
-    };
-    let fallback_hls = extract_hls_play_url(&html_str).map(|hls_url| StreamInfo {
-        url: hls_url,
-        quality: "hls".to_string(),
-        bitrate: None,
-    });
-    let mut urls = Vec::new();
-
-    let json_str = match extract_initial_state(&html_str) {
-        Some(json_str) => json_str,
-        None => {
-            if let Some(fallback) = fallback_hls.clone() {
-                urls.push(fallback);
-            }
-            if !urls.is_empty() {
-                return Ok(urls);
-            }
-            return Err(RecorderError::ApiError {
-                error: "Failed to extract JSON data from page".to_string(),
-            });
-        }
-    };
-
-    let live_data = match parse_live_stream_response(&json_str) {
-        Ok(live_data) => live_data,
-        Err(e) => {
-            if let Some(fallback) = fallback_hls.clone() {
-                urls.push(fallback);
-            }
-            if is_rate_limited_error(&e) {
-                log::info!("[Kuaishou] Web page rate limited, skipping web page for now");
-            }
-            return Err(e);
-        }
-    };
-    let play_urls = live_data
-        .live_stream
-        .as_ref()
-        .and_then(|ls| ls.play_urls.as_ref())
-        .ok_or_else(|| RecorderError::ApiError {
-            error: "No play URLs available in live stream data".to_string(),
-        })?;
-
-    let mut all_representations = Vec::new();
-
-    if let Some(h264) = play_urls.h264.as_ref() {
-        if let Some(set) = h264.adaptation_set.as_ref() {
-            all_representations.extend(set.representation.clone());
-        }
+    let html = fetch_web_html(client, account, url).await?;
+    let streams = parse_live_page(&html)?.streams;
+    if streams.is_empty() {
+        return Err(RecorderError::NoStreamAvailable);
     }
-
-    if let Some(h265) = play_urls.h265.as_ref() {
-        if let Some(set) = h265.adaptation_set.as_ref() {
-            all_representations.extend(set.representation.clone());
-        }
-    }
-
-    if all_representations.is_empty() {
-        if !urls.is_empty() {
-            return Ok(urls);
-        }
-        return Err(RecorderError::ApiError {
-            error: "No usable stream representations found".to_string(),
-        });
-    }
-
-    all_representations.sort_by_key(|item| std::cmp::Reverse(item.bitrate.unwrap_or(0)));
-
-    // Remove duplicates based on URL
-    let mut seen_urls = std::collections::HashSet::new();
-
-    urls.extend(all_representations.into_iter().filter_map(|rep| {
-        if seen_urls.contains(&rep.url) {
-            return None;
-        }
-        seen_urls.insert(rep.url.clone());
-        Some(StreamInfo {
-            url: rep.url,
-            quality: rep.name.or(rep.quality_type).unwrap_or_default(),
-            bitrate: rep.bitrate,
-        })
-    }));
-
-    if !urls.iter().any(|stream| stream.url.contains(".m3u8")) {
-        if let Some(fallback) = fallback_hls.clone() {
-            urls.insert(0, fallback);
-        }
-    }
-
-    urls.sort_by(|a, b| {
-        let a_m3u8 = a.url.contains(".m3u8");
-        let b_m3u8 = b.url.contains(".m3u8");
-        b_m3u8
-            .cmp(&a_m3u8)
-            .then_with(|| b.bitrate.unwrap_or(0).cmp(&a.bitrate.unwrap_or(0)))
-            .then_with(|| quality_rank(&b.quality).cmp(&quality_rank(&a.quality)))
-    });
-
-    if !urls.iter().any(|stream| stream.url.contains(".m3u8")) {
-        if let Some(flv_url) = urls
-            .iter()
-            .find(|stream| stream.url.contains(".flv"))
-            .map(|stream| stream.url.clone())
-        {
-            let guessed_hls = flv_url.replacen(".flv", ".m3u8", 1);
-            if guessed_hls != flv_url {
-                log::info!("[Kuaishou] No m3u8 found, guessing HLS from FLV URL");
-                urls.insert(
-                    0,
-                    StreamInfo {
-                        url: guessed_hls,
-                        quality: "hls".to_string(),
-                        bitrate: None,
-                    },
-                );
-            }
-        }
-    }
-
-    // Log available stream qualities for debugging
-    if !urls.is_empty() {
-        log::info!("[Kuaishou] Found {} stream(s):", urls.len());
-        for (i, stream) in urls.iter().enumerate() {
-            log::info!(
-                "  [{}] Quality: {}, Bitrate: {}, Format: {}",
-                i,
-                if stream.quality.is_empty() {
-                    "unknown"
-                } else {
-                    &stream.quality
-                },
-                stream
-                    .bitrate
-                    .map_or("unknown".to_string(), |b| format!("{} kbps", b)),
-                if stream.url.contains(".m3u8") {
-                    "HLS"
-                } else if stream.url.contains(".flv") {
-                    "FLV"
-                } else {
-                    "other"
-                }
-            );
-        }
-    } else {
-        log::warn!("[Kuaishou] No streams found");
-    }
-
-    Ok(urls)
+    Ok(streams)
 }
 
 /// Get QR code for login
@@ -1228,8 +1106,8 @@ impl PlatformStreamInfo for StreamInfo {
 
         Ok(StreamVariant {
             url: self.url.clone(),
-            format: Format::HLS,
-            codec: Codec::AVC,
+            format: self.format,
+            codec: self.codec,
             quality,
             bitrate: self.bitrate.map(|b| b as u64),
         })
@@ -1255,5 +1133,126 @@ impl PlatformStreamInfo for StreamInfo {
 
     fn platform(&self) -> PlatformType {
         PlatformType::Kuaishou
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn hls_survives_missing_broken_or_incomplete_initial_state() {
+        let hls = r#""hlsPlayUrl":"https:\u002F\u002Fcdn.test\u002Flive.m3u8?a=1\u0026b=2""#;
+        for state in [
+            "",
+            "{broken}",
+            r#"{"liveStream":{},"author":{}}"#,
+            r#"{"liveStream":{"playUrls":{"h264":{"adaptationSet":{}}}}}"#,
+            r#"{"liveStream":{"playUrls":{"h264":{"adaptationSet":{"representation":[]}}}}}"#,
+        ] {
+            let html = format!("<script>window.__INITIAL_STATE__={state};</script>{hls}");
+            let page = parse_live_page(&html).unwrap();
+            assert_eq!(page.streams.len(), 1);
+            assert_eq!(page.streams[0].url, "https://cdn.test/live.m3u8?a=1&b=2");
+        }
+        assert!(parse_live_page("<script>window.__INITIAL_STATE__={broken};</script>").is_err());
+    }
+
+    #[test]
+    fn only_collects_hls_from_the_active_room_and_deduplicates_representations() {
+        let html = r#"<script>window.__INITIAL_STATE__={"liveroom":{"activeIndex":1,"playList":[
+            {"liveStream":{"hlsPlayUrl":"https://other.test/live.m3u8"}},
+            {"liveStream":{"hlsPlayUrl":"https://active.test/live.m3u8","playUrls":{
+                "h265":{"adaptationSet":{"representation":[{"url":"https://active.test/live.m3u8"}]}}
+            }}}
+        ]}};</script>"#;
+        let streams = parse_live_page(html).unwrap().streams;
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].url, "https://active.test/live.m3u8");
+        assert_eq!(streams[0].codec, Codec::HEVC);
+    }
+
+    #[test]
+    fn merges_both_codecs_and_explicit_hls_by_protocol_then_bitrate() {
+        let html = r#"<script>window.__INITIAL_STATE__={"liveStream":{
+            "hlsPlayUrl":"https://a.test/live.m3u8",
+            "playUrls":{
+                "h264":{"adaptationSet":{"representation":[
+                    {"url":"https://b.test/live.flv?redirect=.m3u8","bitrate":9000},
+                    {"url":"https://c.test/live.m3u8","bitrate":1000},
+                    {"url":"https://d.test/cover.png?file=.flv"},
+                    {}
+                ]}},
+                "h265":{"adaptationSet":{"representation":[
+                    {"url":"https://c.test/live.m3u8","bitrate":2000},
+                    {"url":"https://d.test/live.M3U8","bitrate":3000},
+                    {"url":"https://e.test/live.flv","bitrate":5000}
+                ]}}
+            }
+        }};</script>"#;
+        let streams = parse_live_page(html).unwrap().streams;
+        assert_eq!(
+            streams
+                .iter()
+                .map(|stream| stream.url.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "https://d.test/live.M3U8",
+                "https://c.test/live.m3u8",
+                "https://a.test/live.m3u8",
+                "https://b.test/live.flv?redirect=.m3u8",
+                "https://e.test/live.flv",
+            ]
+        );
+        assert_eq!(streams[1].primary_variant().unwrap().codec, Codec::HEVC);
+        assert_eq!(streams[3].primary_variant().unwrap().format, Format::FLV);
+    }
+
+    #[tokio::test]
+    async fn h265_flv_only_is_live_and_not_rewritten_to_guessed_hls() {
+        let server = MockServer::start().await;
+        let html = r#"<script>window.__INITIAL_STATE__={"liveStream":{"playUrls":{
+            "h265":{"adaptationSet":{"representation":[{"url":"https://cdn.test/live.flv?sig=x"}]}}
+        }}};</script>"#;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(html))
+            .mount(&server)
+            .await;
+        let client = Client::new();
+        let account = Account::default();
+        let room = get_room_info(&client, &account, &server.uri())
+            .await
+            .unwrap();
+        assert!(room.live_status);
+        let streams = get_stream_urls(&client, &account, &server.uri())
+            .await
+            .unwrap();
+        assert_eq!(streams.len(), 1);
+        assert_eq!(streams[0].url, "https://cdn.test/live.flv?sig=x");
+        assert_eq!(streams[0].format, Format::FLV);
+    }
+
+    #[tokio::test]
+    async fn throttling_takes_precedence_over_embedded_hls() {
+        for (status, body) in [
+            (429, ""),
+            (200, "操作太快"),
+            (
+                200,
+                r#"<script>window.__INITIAL_STATE__={"liveStream":{},"author":{},"gameInfo":{},"errorType":{"title":"error","content":"\u64cd\u4f5c\u592a\u5feb"}};</script>"#,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let html = format!(r#"{body}"hlsPlayUrl":"https://cdn.test/live.m3u8""#);
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(html))
+                .mount(&server)
+                .await;
+            let error = get_stream_urls(&Client::new(), &Account::default(), &server.uri())
+                .await
+                .unwrap_err();
+            assert!(is_rate_limited_error(&error));
+        }
     }
 }

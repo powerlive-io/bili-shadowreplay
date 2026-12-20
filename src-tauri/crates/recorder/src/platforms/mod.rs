@@ -2,6 +2,7 @@ pub mod bilibili;
 pub mod common;
 pub mod douyin;
 pub mod douyu;
+pub mod fallback;
 pub mod huya;
 pub mod kuaishou;
 pub mod rtmp;

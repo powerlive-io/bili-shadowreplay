@@ -249,18 +249,26 @@ impl PlatformApi for BiliRecorder {
         let Some(current_stream) = self.extra.live_stream.read().await.clone() else {
             return Err(RecorderError::NoStreamAvailable);
         };
-        let mut nodes = current_stream.url_info.into_iter().map(|info| {
-            let expire = info.get_expire();
-            Arc::new(HlsStream::new(
-                live_id.to_string(),
-                info.host,
-                current_stream.base_url.clone(),
-                info.extra,
-                current_stream.format.clone(),
-                current_stream.codec.clone(),
-                expire,
-            ))
-        });
+        self.sources.begin(&self.platform_live_id.read().await);
+        let mut nodes: Vec<_> = current_stream
+            .url_info
+            .into_iter()
+            .map(|info| {
+                let expire = info.get_expire();
+                Arc::new(HlsStream::new(
+                    live_id.to_string(),
+                    info.host,
+                    current_stream.base_url.clone(),
+                    info.extra,
+                    current_stream.format.clone(),
+                    current_stream.codec.clone(),
+                    expire,
+                ))
+            })
+            .collect();
+        self.sources
+            .prioritize(&mut nodes, |node| node.cdn_key(), std::time::Instant::now());
+        let mut nodes = nodes.into_iter();
         let stream = nodes.next().ok_or(RecorderError::NoStreamAvailable)?;
         let fallbacks = nodes.collect();
 

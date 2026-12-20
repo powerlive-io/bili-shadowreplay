@@ -1,6 +1,8 @@
 use std::time::Duration;
 
 use crate::errors::RecorderError;
+use crate::platforms::fallback::{select_candidate, Candidate, SourceHistory};
+use crate::platforms::PlatformType;
 use reqwest::Client;
 use serde_json::{json, Value};
 use url::Url;
@@ -52,6 +54,7 @@ pub struct RoomInfo {
 pub struct StreamInfo {
     pub hls_url: String,
     pub expires: i64,
+    pub quality: String,
 }
 
 /// Normalize a Twitch channel name or Twitch URL using the shared chat-provider
@@ -172,13 +175,14 @@ async fn get_room_info_at(
 }
 
 pub async fn get_stream_url(client: &Client, channel: &str) -> Result<StreamInfo, RecorderError> {
-    get_stream_url_with_clients(client, client, channel).await
+    get_stream_url_with_clients(client, client, channel, &SourceHistory::default()).await
 }
 
 pub(super) async fn get_stream_url_with_clients(
     client: &Client,
     stream_client: &Client,
     channel: &str,
+    sources: &SourceHistory,
 ) -> Result<StreamInfo, RecorderError> {
     get_stream_url_at(
         client,
@@ -186,6 +190,7 @@ pub(super) async fn get_stream_url_with_clients(
         channel,
         TWITCH_GQL_ENDPOINT,
         TWITCH_USHER_ENDPOINT,
+        sources,
     )
     .await
 }
@@ -196,6 +201,7 @@ async fn get_stream_url_at(
     channel: &str,
     graphql_endpoint: &str,
     usher_endpoint: &str,
+    sources: &SourceHistory,
 ) -> Result<StreamInfo, RecorderError> {
     let channel = normalize_channel(channel)?;
     let data = graphql_at(
@@ -248,26 +254,49 @@ async fn get_stream_url_at(
         .append_pair("player_type", "site")
         .append_pair("p", &fastrand::u32(..1_000_000).to_string());
 
-    let master_url = url.to_string();
+    let candidates = media_candidates(stream_client, url.as_str()).await?;
+    let selected = select_candidate(
+        stream_client,
+        candidates,
+        &pull_headers(),
+        PlatformType::Twitch,
+        &channel,
+        sources,
+    )
+    .await?;
     Ok(StreamInfo {
-        hls_url: select_best_variant(stream_client, &master_url).await?,
+        hls_url: selected.url.url().to_owned(),
         expires,
+        quality: selected.label,
     })
 }
 
-/// Twitch returns a master playlist even when the source stream is available.
-/// Pick the highest-bandwidth variant here because the shared HLS recorder
-/// expects a media playlist and otherwise defaults to Twitch's first (usually
-/// 160p) rendition.
-async fn select_best_variant(client: &Client, master_url: &str) -> Result<String, RecorderError> {
+pub(super) fn pull_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "User-Agent",
+        reqwest::header::HeaderValue::from_static("BiliBili-ShadowReplay"),
+    );
+    headers
+}
+
+async fn media_candidates(
+    client: &Client,
+    master_url: &str,
+) -> Result<Vec<Candidate>, RecorderError> {
     let response = client
         .get(master_url)
-        .header("User-Agent", "BiliBili-ShadowReplay")
+        .headers(pull_headers())
         .timeout(REQUEST_TIMEOUT)
         .send()
-        .await?;
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    let base = response.url().clone();
     let status = response.status();
-    let bytes = response.bytes().await?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)?;
     if !status.is_success() {
         return Err(RecorderError::ApiError {
             error: format!("Twitch HLS returned {status}"),
@@ -282,19 +311,23 @@ async fn select_best_variant(client: &Client, master_url: &str) -> Result<String
         }
     })?;
     match playlist {
-        m3u8_rs::Playlist::MediaPlaylist(_) => Ok(master_url.to_string()),
+        m3u8_rs::Playlist::MediaPlaylist(_) => {
+            Ok(vec![Candidate::hls(base.into(), "direct".into())])
+        }
         m3u8_rs::Playlist::MasterPlaylist(playlist) => {
-            let variant = playlist
-                .variants
-                .iter()
-                .max_by_key(|variant| variant.bandwidth)
-                .ok_or_else(|| RecorderError::M3u8ParseFailed {
-                    content: "Twitch HLS master playlist has no variants".to_string(),
-                })?;
-            let base = Url::parse(master_url).map_err(|_| RecorderError::InvalidResponse)?;
-            base.join(&variant.uri)
-                .map(|url| url.to_string())
-                .map_err(|_| RecorderError::InvalidResponse)
+            Ok(
+                crate::core::hls_recorder::ranked_video_variants(&playlist.variants)
+                    .into_iter()
+                    .filter_map(|variant| {
+                        let url = base.join(&variant.uri).ok()?;
+                        // Twitch rotates opaque path tokens; use the rendition, not the URL.
+                        let quality = variant.video.clone().unwrap_or_else(|| {
+                            format!("{:?}:{}", variant.resolution, variant.bandwidth)
+                        });
+                        Some(Candidate::hls(url.into(), quality))
+                    })
+                    .collect(),
+            )
         }
     }
 }
@@ -356,11 +389,35 @@ mod tests {
             .mount(&server)
             .await;
 
-        let selected =
-            select_best_variant(&Client::new(), &format!("{}/master.m3u8", server.uri()))
-                .await
-                .unwrap();
-        assert_eq!(selected, format!("{}/high.m3u8", server.uri()));
+        let selected = media_candidates(&Client::new(), &format!("{}/master.m3u8", server.uri()))
+            .await
+            .unwrap();
+        assert_eq!(selected[0].url.url(), format!("{}/high.m3u8", server.uri()));
+        assert_eq!(selected[1].url.url(), format!("{}/low.m3u8", server.uri()));
+        Mock::given(path("/high.m3u8"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/low.m3u8"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nlow.ts\n"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let winner = select_candidate(
+            &Client::new(),
+            selected,
+            &pull_headers(),
+            PlatformType::Twitch,
+            "channel",
+            &SourceHistory::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner.url.url(), format!("{}/low.m3u8", server.uri()));
     }
 
     #[tokio::test]
@@ -376,13 +433,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let selected = select_best_variant(
+        let selected = media_candidates(
             &Client::new(),
             &format!("{}/master-absolute.m3u8", server.uri()),
         )
         .await
         .unwrap();
-        assert_eq!(selected, high_variant);
+        assert_eq!(selected[0].url.url(), high_variant);
     }
 
     #[tokio::test]
@@ -469,6 +526,7 @@ mod tests {
             "ninja",
             &format!("{}/gql", server.uri()),
             &format!("{}/hls", server.uri()),
+            &SourceHistory::default(),
         )
         .await
         .unwrap();
@@ -495,6 +553,7 @@ mod tests {
             "ninja",
             &format!("{}/gql", server.uri()),
             &format!("{}/hls", server.uri()),
+            &SourceHistory::default(),
         )
         .await;
         assert!(matches!(result, Err(RecorderError::NoStreamAvailable)));
@@ -512,10 +571,8 @@ mod tests {
             .await;
 
         let media_url = format!("{}/media.m3u8?token=one", server.uri());
-        let selected = select_best_variant(&Client::new(), &media_url)
-            .await
-            .unwrap();
-        assert_eq!(selected, media_url);
+        let selected = media_candidates(&Client::new(), &media_url).await.unwrap();
+        assert_eq!(selected[0].url.url(), media_url);
     }
 
     #[test]

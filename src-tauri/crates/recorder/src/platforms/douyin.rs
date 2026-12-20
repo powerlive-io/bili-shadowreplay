@@ -14,9 +14,8 @@ use tokio::sync::RwLock;
 use crate::account::Account;
 use crate::errors::RecorderError;
 use crate::platforms::common::{DanmuConfig, DanmuSpawn, PlatformApi, RoomPoll, StreamPull};
-use crate::platforms::douyin::stream_info::{
-    collect_available_streams, AvailableStream, DouyinStream,
-};
+use crate::platforms::douyin::stream_info::collect_available_streams;
+use crate::platforms::fallback::{open_candidates, Candidate};
 use crate::platforms::PlatformType;
 use crate::traits::RecorderTrait;
 use crate::{Recorder, UserInfo};
@@ -26,7 +25,7 @@ pub type DouyinRecorder = Recorder<DouyinExtra>;
 #[derive(Clone)]
 pub struct DouyinExtra {
     sec_user_id: String,
-    live_stream: Arc<RwLock<Option<DouyinStream>>>,
+    live_stream: Arc<RwLock<Vec<Candidate>>>,
     /// Room info of the latest poll, bridging `poll_room` to `poll_stream`.
     ///
     /// Per-poll state, not session state: every successful `poll_room`
@@ -36,42 +35,31 @@ pub struct DouyinExtra {
     pending: Arc<RwLock<Option<api::DouyinBasicRoomInfo>>>,
 }
 
-fn get_best_stream_url(stream: &DouyinStream) -> Option<String> {
-    // find the best stream url
-    if stream.data.origin.main.hls.is_empty() {
-        log::error!("No stream url found in stream_data: {stream:#?}");
-        return None;
+fn stream_candidates(stream_data: &str, hls_pull_url: String) -> Vec<Candidate> {
+    let mut streams = collect_available_streams(stream_data);
+    streams.retain(|stream| stream.quality != "ao");
+    // Preserve the SDK's quality order, but exhaust original HLS routes
+    // before changing protocol, then try the independent page URL.
+    streams.sort_by_key(|stream| match (stream.quality.as_str(), stream.format) {
+        ("origin", "hls") => 0,
+        ("origin", _) => 1,
+        _ => 2,
+    });
+    let origin_count = streams.partition_point(|stream| stream.quality == "origin");
+    let mut candidates: Vec<_> = streams
+        .into_iter()
+        .map(|stream| {
+            let label = stream.label();
+            match stream.format {
+                "hls" => Candidate::hls(stream.url, label),
+                _ => Candidate::flv(stream.url, label),
+            }
+        })
+        .collect();
+    if !hls_pull_url.is_empty() {
+        candidates.insert(origin_count, Candidate::hls(hls_pull_url, "default".into()));
     }
-
-    Some(stream.data.origin.main.hls.clone())
-}
-
-fn log_douyin_stream_choice(room_id: &str, stream_data: &str, hls_pull_url: &str, selected: &str) {
-    let mut available = collect_available_streams(stream_data);
-    if !hls_pull_url.is_empty() && !available.iter().any(|stream| stream.url == hls_pull_url) {
-        available.push(AvailableStream {
-            quality: "hls_pull_url".to_string(),
-            variant: "default".to_string(),
-            format: "hls",
-            url: hls_pull_url.to_string(),
-        });
-    }
-
-    if available.is_empty() {
-        log::info!("[{room_id}] Douyin available streams: (none)");
-    } else {
-        log::info!("[{room_id}] Douyin available streams:");
-        for stream in &available {
-            log::info!("[{room_id}]   {}: {}", stream.label(), stream.url);
-        }
-    }
-
-    let selected_label = available
-        .iter()
-        .find(|stream| stream.url == selected)
-        .map(AvailableStream::label)
-        .unwrap_or_else(|| "origin/main hls".to_string());
-    log::info!("[{room_id}] Douyin selected stream: {selected_label} {selected}");
+    candidates
 }
 
 impl DouyinRecorder {
@@ -94,7 +82,7 @@ impl DouyinRecorder {
             enabled,
             DouyinExtra {
                 sec_user_id: sec_user_id.to_string(),
-                live_stream: Arc::new(RwLock::new(None)),
+                live_stream: Default::default(),
                 pending: Arc::new(RwLock::new(None)),
             },
         ))
@@ -133,46 +121,33 @@ impl PlatformApi for DouyinRecorder {
             return true;
         };
 
-        // An empty hls url keeps the stream of the previous poll.
-        if info.hls_url.is_empty() {
-            return true;
-        }
-
-        let Ok(stream) = serde_json::from_str::<DouyinStream>(&info.stream_data) else {
-            log::error!("Failed to parse stream data: {info:#?}");
-            return false;
-        };
-        let Some(new_stream_url) = get_best_stream_url(&stream) else {
-            return false;
-        };
-
-        log_douyin_stream_choice(
-            &self.room_id,
-            &info.stream_data,
-            &info.hls_url,
-            &new_stream_url,
-        );
-        *self.extra.live_stream.write().await = Some(stream);
+        let candidates = stream_candidates(&info.stream_data, info.hls_url);
+        let available = !candidates.is_empty();
+        self.sources.begin(&info.room_id_str);
+        *self.extra.live_stream.write().await = candidates;
         *self.platform_live_id.write().await = info.room_id_str;
-
-        true
+        available
     }
 
     async fn open_pull(&self, live_id: &str) -> Result<StreamPull, RecorderError> {
-        let Some(stream) = self.extra.live_stream.read().await.clone() else {
-            return Err(RecorderError::NoStreamAvailable);
-        };
-        let Some(stream_url) = get_best_stream_url(&stream) else {
-            return Err(RecorderError::NoStreamAvailable);
-        };
-
-        StreamPull::hls(live_id, &stream_url, None).await
+        let candidates = self.extra.live_stream.read().await.clone();
+        let mut headers = reqwest::header::HeaderMap::new();
+        let agent = crate::utils::user_agent_generator::UserAgentGenerator::new().generate(false);
+        headers.insert(
+            "user-agent",
+            crate::utils::header_value("user-agent", &agent)?,
+        );
+        headers.insert(
+            "referer",
+            reqwest::header::HeaderValue::from_static("https://live.douyin.com/"),
+        );
+        open_candidates(self, live_id, candidates, headers).await
     }
 
     async fn clear_stream(&self) {
         // `pending` carries the fresh poll into `poll_stream` and must survive
         // the live-transition reset.
-        *self.extra.live_stream.write().await = None;
+        self.extra.live_stream.write().await.clear();
     }
 
     fn danmu_config(&self) -> Option<DanmuConfig> {
@@ -238,6 +213,26 @@ mod tests {
         recorder.clear_stream().await;
 
         assert!(recorder.extra.pending.read().await.is_some());
-        assert!(recorder.extra.live_stream.read().await.is_none());
+        assert!(recorder.extra.live_stream.read().await.is_empty());
+        assert!(recorder.poll_stream().await);
+        assert_eq!(recorder.extra.live_stream.read().await.len(), 1);
+    }
+
+    #[test]
+    fn independent_hls_and_sdk_routes_survive_each_others_absence() {
+        let data = r#"{"data":{
+            "origin":{"main":{"flv":"flv","hls":"main"},"backup":{"hls":"backup"}},
+            "hd":{"main":{"hls":"hd"}},"ao":{"main":{"flv":"audio"}}
+        }}"#;
+        let candidates = stream_candidates(data, "default".into());
+        assert_eq!(
+            candidates.iter().map(|c| c.url.url()).collect::<Vec<_>>(),
+            ["main", "backup", "flv", "default", "hd"]
+        );
+        assert_eq!(stream_candidates(data, String::new()).len(), 4);
+        assert_eq!(
+            stream_candidates("{", "default".into())[0].url.url(),
+            "default"
+        );
     }
 }
