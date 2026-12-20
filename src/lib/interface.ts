@@ -399,7 +399,23 @@ export interface MaterialPeaks {
   peaks: number[];
 }
 
+export interface UploadArchive {
+  aid: number;
+  bvid: string;
+  title: string;
+}
+
+export interface NamedId {
+  id: number;
+  title: string;
+}
+
+export type UploadTarget =
+  | { kind: "append"; archive?: UploadArchive }
+  | { kind: "season"; season?: NamedId; section?: NamedId };
+
 export interface Profile {
+  target?: UploadTarget;
   videos: Video[];
   cover: string;
   cover43: string | null;

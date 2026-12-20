@@ -101,15 +101,16 @@ title: "素材、切片工程与投稿"
 | `room_id` | 来源所属直播间，用于沿用同一直播间上次的投稿信息 |
 | `uid` | 投稿账号 |
 | `cover` | 自定义封面，相对输出目录（`uploads/<id>/` 下，每次保存写入新文件），为空时使用来源的封面；视频文件在新建时截取一帧作为封面 |
-| `profile` | 投稿信息 JSON（B 站 `Profile`），编辑时自动保存 |
+| `profile` | 投稿信息 JSON（`Profile`）。可选的 `target` 保存追加分 P 的稿件（`append`）或合集及分组（`season`），不传给 B 站，也不进入直播间模板 |
 | `danmu` | 素材投稿是否压制弹幕（迁移 21）；切片的弹幕设置保存在切片自己的时间轴中，投稿页修改的就是它 |
-| `status` | `draft` / `exporting` / `posting` / `posted` / `failed`；应用重启时进行中的记录标记为失败 |
-| `message` / `bvid` | 失败原因 / 投稿成功的 BV 号 |
+| `status` | `draft` / `exporting` / `posting` / `submitting` / `posted` / `failed` / `unconfirmed`；重启时，已进入 `submitting` 的记录需核实，其他中断的投稿标记为失败 |
+| `message` / `bvid` | 失败原因或加入合集的警告 / 投稿成功的 BV 号 |
 
 `post_upload` 校验后立即返回，投稿在后台进行（不占用任务队列，以免阻塞导出），任务类型为 `upload`：
 
 1. 按来源确定视频文件：素材使用素材文件，开启弹幕且素材保存了弹幕时，按只含整个素材的时间轴生成压制弹幕的视频（任务类型 `render_material_danmu`，同样缓存在 `uploads/<id>/`）；视频文件使用 `file`；切片按当前时间轴以 `<event_id>-export` 为任务 id 加入导出队列，生成到 `uploads/<id>/render_<hash>.mp4`（字幕 ASS 由前端按切片时间轴生成后传入），等待完成后使用。哈希包含时间轴、字幕与弹幕设置，失败重试时时间轴未变就直接复用，投稿成功后删除
-2. 上传视频与封面并提交稿件，成功后回写记录的 `bvid`，并在素材或切片上记录 BV 号
+2. 新稿件上传封面和视频；追加分 P 只上传视频，在提交前从创作中心读取并核对原稿件，用原稿件信息和追加后的完整分 P 列表提交编辑
+3. 提交成功后，如指定了合集，使用返回的稿件 ID 和上传视频的 CID 加入指定分组。即使加入合集失败，也按投稿成功保存 BV 号并提示用户核实，不重投视频
 
 投稿记录的文件统一放在 `<output>/uploads/<id>/`，删除记录时一并删除。AI 助手的 `upload_procedure` 投稿成功后也会写入一条素材投稿记录。
 
@@ -124,6 +125,7 @@ title: "素材、切片工程与投稿"
 | `update_project_output_settings` | 更新工程导出和投稿共用的输出设置；可只传 `danmu` 或 `renderSettings`，未传的字段保留原值 |
 | `export_project` | 把工程导出到指定文件（Web 端导出到缓存供下载），返回导出任务 |
 | `get_uploads` / `get_upload` / `create_upload` / `delete_upload` | 投稿记录增删查，列表附带来源名称、是否需要生成视频与封面 |
+| `get_upload_archives` / `get_upload_seasons` | 分页搜索指定账号的 B 站稿件 / 获取该账号的合集及分组 |
 | `update_upload` / `update_upload_cover` | 保存草稿的账号与投稿信息 / 封面 |
 | `update_upload_danmu` | 切换压制弹幕：素材写入投稿记录，切片直接修改切片的时间轴 |
 | `post_upload` | 在后台投稿，切片先生成视频 |

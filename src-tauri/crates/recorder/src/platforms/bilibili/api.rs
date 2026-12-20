@@ -1,5 +1,4 @@
 use super::profile;
-use super::profile::Profile;
 use super::response;
 use super::response::GeneralResponse;
 use super::response::PostVideoMetaResponse;
@@ -30,6 +29,8 @@ use std::time::SystemTime;
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
+
+pub mod creator;
 
 const QR_LOGIN_MAX_REDIRECTS: usize = 5;
 
@@ -1323,35 +1324,6 @@ pub async fn prepare_video(
     })
 }
 
-/// Build the entire request before recording the durable submission intent.
-pub fn prepare_submission(
-    client: &Client,
-    account: &Account,
-    profile_template: &Profile,
-    video: &profile::Video,
-) -> Result<reqwest::Request, RecorderError> {
-    let mut headers = generate_user_agent_header();
-    if let Ok(cookies) = account.cookies.parse() {
-        headers.insert("cookie", cookies);
-    } else {
-        return Err(RecorderError::InvalidCookies);
-    }
-    let url = format!(
-        "https://member.bilibili.com/x/vu/web/add/v3?ts={}&csrf={}",
-        chrono::Local::now().timestamp(),
-        account.csrf
-    );
-    let mut preprofile = profile_template.clone();
-    preprofile.videos.push(video.clone());
-    client
-        .post(&url)
-        .headers(headers)
-        .timeout(Duration::from_secs(30))
-        .json(&preprofile)
-        .build()
-        .map_err(|_| RecorderError::InvalidValue)
-}
-
 #[derive(Debug, PartialEq)]
 pub enum SubmitError {
     NotSent,
@@ -1363,6 +1335,7 @@ pub enum SubmitError {
 pub async fn submit_video(
     client: &Client,
     request: reqwest::Request,
+    editing: Option<&profile::Archive>,
 ) -> Result<VideoSubmitData, SubmitError> {
     let response = client.execute(request).await.map_err(|e| {
         if e.is_connect() || e.is_builder() {
@@ -1382,12 +1355,23 @@ pub async fn submit_video(
     if code != 0 {
         return Err(SubmitError::Rejected(code));
     }
+    // A successful edit need not return a new video identity.
+    if let Some(archive) = editing {
+        let data = &body["data"];
+        if (!data.is_null() && !data.is_object())
+            || data.get("aid").is_some_and(|id| id != archive.aid)
+            || data.get("bvid").is_some_and(|id| id != &archive.bvid)
+        {
+            return Err(SubmitError::Indeterminate);
+        }
+        return Ok(VideoSubmitData {
+            aid: archive.aid,
+            bvid: archive.bvid.clone(),
+        });
+    }
     let data: VideoSubmitData =
         serde_json::from_value(body["data"].clone()).map_err(|_| SubmitError::Indeterminate)?;
-    if !data.bvid.starts_with("BV")
-        || data.bvid.len() <= 2
-        || !data.bvid.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
+    if !profile::valid_bvid(&data.bvid) {
         return Err(SubmitError::Indeterminate);
     }
     Ok(data)
@@ -1579,7 +1563,7 @@ mod upload_tests {
             .build()
             .unwrap();
         assert_eq!(
-            submit_video(&client, request).await.unwrap_err(),
+            submit_video(&client, request, None).await.unwrap_err(),
             SubmitError::Indeterminate
         );
     }
@@ -1611,7 +1595,9 @@ mod upload_tests {
                 .await;
             let request = client.post(server.uri()).build().unwrap();
             assert_eq!(
-                submit_video(&client, request).await.map(|data| data.bvid),
+                submit_video(&client, request, None)
+                    .await
+                    .map(|data| data.bvid),
                 expected
             );
         }

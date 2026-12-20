@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{Local, Utc};
+use recorder::platforms::bilibili::api::creator::{ArchivePage, Creator, Season};
 use recorder::platforms::bilibili::profile::Profile;
 use serde::Serialize;
 use serde_json::json;
@@ -276,6 +277,27 @@ pub(crate) async fn frame_video_path(state: &State, upload: &UploadRow) -> Optio
         }
         _ => None,
     }
+}
+
+#[cfg_attr(feature = "gui", tauri::command)]
+pub async fn get_upload_archives(
+    state: state_type!(),
+    uid: String,
+    page: u32,
+    keyword: String,
+) -> Result<ArchivePage, String> {
+    let account = state.db.get_account("bilibili", &uid).await?.to_account();
+    Creator::new(&super::video::upload_client()?, &account)
+        .archives(page, &keyword)
+        .await
+}
+
+#[cfg_attr(feature = "gui", tauri::command)]
+pub async fn get_upload_seasons(state: state_type!(), uid: String) -> Result<Vec<Season>, String> {
+    let account = state.db.get_account("bilibili", &uid).await?.to_account();
+    Creator::new(&super::video::upload_client()?, &account)
+        .seasons()
+        .await
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
@@ -685,6 +707,7 @@ fn ready_to_post(upload: &UploadRow) -> Result<Profile, String> {
     if profile.title.trim().is_empty() {
         return Err("请填写投稿标题".to_string());
     }
+    profile.validate_target()?;
     Ok(profile)
 }
 
@@ -759,7 +782,7 @@ async fn post_upload_inner(
             )
             .await?;
             let file = wait_for_render(state, reporter, upload, rendering).await?;
-            let cover = if upload.cover.is_empty() {
+            let cover = if !profile.is_append() && upload.cover.is_empty() {
                 Some(project_cover_file(state, &project).await?)
             } else {
                 None
@@ -771,13 +794,15 @@ async fn post_upload_inner(
     if !file.is_file() {
         return Err(format!("视频文件不存在: {}", file.display()).into());
     }
-    ensure_cover_exports(&output, upload).await?;
+    if !profile.is_append() {
+        ensure_cover_exports(&output, upload).await?;
+    }
     let cover = if upload.cover.is_empty() {
         source_cover.unwrap_or_default()
     } else {
         output.join(&upload.cover)
     };
-    if !cover.is_file() {
+    if !profile.is_append() && !cover.is_file() {
         return Err("没有可用的封面，请先设置封面".to_string().into());
     }
     let cover43 = Some(output.join(&upload.cover43))
@@ -840,9 +865,12 @@ pub(crate) async fn finish_upload(
                 serde_json::to_string(&posted.profile).unwrap_or_else(|_| upload.profile.clone());
             let message = match state
                 .db
-                .mark_upload_posted(upload.id, &posted.bvid, &profile, &now)
+                .mark_upload_posted(upload.id, &posted.bvid, &profile, &posted.warning, &now)
                 .await
             {
+                Ok(()) if !posted.warning.is_empty() => {
+                    format!("投稿成功：{}，{}", posted.bvid, posted.warning)
+                }
                 Ok(()) => format!("投稿成功：{}", posted.bvid),
                 Err(e) => {
                     // The submitting marker still blocks retries. Retain the
@@ -982,6 +1010,7 @@ mod tests {
         let result = Ok(PostedVideo {
             bvid: "BV123".into(),
             profile: Profile::default(),
+            warning: String::new(),
         });
         assert_eq!(
             finish_upload(&state, &reporter, &upload, result, true)

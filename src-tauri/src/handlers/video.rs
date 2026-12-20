@@ -16,7 +16,7 @@ use base64::Engine;
 use chrono::{Local, Utc};
 use recorder::danmu::DanmuEntry;
 use recorder::platforms::bilibili;
-use recorder::platforms::bilibili::profile::Profile;
+use recorder::platforms::bilibili::profile::{Profile, UploadTarget};
 use serde_json::json;
 use std::future::Future;
 use std::io::Write;
@@ -821,6 +821,7 @@ pub async fn upload_procedure(
     video_id: i64,
     profile: Profile,
 ) -> Result<String, String> {
+    profile.validate_target()?;
     // Serialize this legacy entry point with the output migration snapshot
     // too. Once the claim is visible, migration rejects active uploads.
     let operation = crate::material::output_operation().await;
@@ -897,6 +898,7 @@ pub async fn upload_procedure(
 pub(crate) struct PostedVideo {
     pub bvid: String,
     pub profile: Profile,
+    pub warning: String,
 }
 
 pub(crate) enum UploadError {
@@ -923,8 +925,16 @@ async fn cover_data_url(path: &Path) -> Result<String, String> {
     ))
 }
 
-/// Upload `file` with `cover_path`, and `cover43_path` for the homepage
-/// feed if given, to Bilibili as a new submission.
+pub(super) fn upload_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(std::time::Duration::from_secs(90))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Upload `file` as a new submission or a new part of an existing submission.
 pub(crate) async fn upload_video_file(
     state: &State,
     reporter: &ProgressReporter,
@@ -942,26 +952,23 @@ pub(crate) async fn upload_video_file(
         .await
         .map_err(String::from)?
         .to_account();
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(std::time::Duration::from_secs(90))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let cover_base64 = cover_data_url(cover_path).await?;
-    profile.cover = bilibili::api::upload_cover(&client, &account, &cover_base64)
-        .await
-        .map_err(|e| format!("封面上传失败: {e}"))?;
-    // Without it Bilibili crops the 16:9 cover, so a failure is not fatal.
-    if let Some(path) = cover43_path {
-        profile.cover43 = match cover_data_url(path).await {
-            Ok(data) => bilibili::api::upload_cover(&client, &account, &data)
-                .await
-                .inspect_err(|e| log::warn!("Failed to upload the 4:3 cover: {e}"))
-                .ok(),
-            Err(_) => None,
-        };
+    let client = upload_client()?;
+    let creator = bilibili::api::creator::Creator::new(&client, &account);
+    if !profile.is_append() {
+        let cover_base64 = cover_data_url(cover_path).await?;
+        profile.cover = bilibili::api::upload_cover(&client, &account, &cover_base64)
+            .await
+            .map_err(|e| format!("封面上传失败: {e}"))?;
+        // Without it Bilibili crops the 16:9 cover, so a failure is not fatal.
+        if let Some(path) = cover43_path {
+            profile.cover43 = match cover_data_url(path).await {
+                Ok(data) => bilibili::api::upload_cover(&client, &account, &data)
+                    .await
+                    .inspect_err(|e| log::warn!("Failed to upload the 4:3 cover: {e}"))
+                    .ok(),
+                Err(_) => None,
+            };
+        }
     }
 
     reporter.update("投稿预处理中").await;
@@ -969,8 +976,11 @@ pub(crate) async fn upload_video_file(
     let video = bilibili::api::prepare_video(&client, &account, file)
         .await
         .map_err(|e| format!("视频上传失败: {e}"))?;
-    let request = bilibili::api::prepare_submission(&client, &account, &profile, &video)
-        .map_err(|e| e.to_string())?;
+    let request = creator.prepare_submission(&profile, &video).await?;
+    let editing = match &profile.target {
+        Some(UploadTarget::Append { archive }) => archive.as_ref(),
+        _ => None,
+    };
     if !state
         .db
         .begin_submission(upload.id, &Local::now().to_rfc3339())
@@ -979,15 +989,46 @@ pub(crate) async fn upload_video_file(
     {
         return Err("投稿状态已改变，未提交".to_string().into());
     }
-    match bilibili::api::submit_video(&client, request).await {
-        Ok(ret) => Ok(PostedVideo {
-            bvid: ret.bvid,
-            profile,
-        }),
+    match bilibili::api::submit_video(&client, request, editing).await {
+        Ok(ret) => {
+            // The video is already posted. A placement failure must never
+            // allow another submission of the same file.
+            let mut warning = String::new();
+            if let Some(UploadTarget::Season {
+                section: Some(section),
+                ..
+            }) = &profile.target
+            {
+                reporter.update("正在加入合集").await;
+                if let Err(e) = creator
+                    .add_to_section(section.id, ret.aid, video.cid, &profile.title)
+                    .await
+                {
+                    warning = format!("未能确认加入合集，请到 B 站创作中心核实（{e}）");
+                }
+            }
+            Ok(PostedVideo {
+                bvid: ret.bvid,
+                profile,
+                warning,
+            })
+        }
         Err(SubmitError::NotSent) => Err(UploadError::Rejected("无法连接 B 站，未提交".into())),
-        Err(SubmitError::Rejected(code)) => Err(UploadError::Rejected(format!(
-            "B 站拒绝投稿，错误码 {code}"
-        ))),
+        Err(SubmitError::Rejected(code)) => {
+            let action = if editing.is_some() {
+                "追加分 P"
+            } else {
+                "投稿"
+            };
+            log::warn!(
+                "Upload {}: Bilibili rejected {action} (code {code})",
+                upload.id
+            );
+            let reason = if code == 21001 { "参数错误，" } else { "" };
+            Err(UploadError::Rejected(format!(
+                "B 站拒绝{action}，{reason}错误码 {code}"
+            )))
+        }
         Err(SubmitError::Indeterminate) => Err(UploadError::Unconfirmed),
     }
 }
