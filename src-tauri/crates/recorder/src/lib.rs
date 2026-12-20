@@ -205,6 +205,7 @@ where
     stream_ipv4_preference: Arc<atomic::AtomicBool>,
     /// Pinned on the recording loop's clone for the entire pull, including probes.
     ipv4_stream_client: Option<reqwest::Client>,
+    sources: platforms::fallback::SourceHistory,
     /// The event channel for the recorder
     event_channel: crate::events::RecorderEventSender,
     preview_sink: Arc<std::sync::RwLock<Option<events::PreviewEventSink>>>,
@@ -272,6 +273,7 @@ impl<T: Send + Sync> Recorder<T> {
             client: reqwest::Client::new(),
             stream_ipv4_preference: Default::default(),
             ipv4_stream_client: None,
+            sources: Default::default(),
             event_channel: event_channel.into(),
             preview_sink: Arc::new(std::sync::RwLock::new(None)),
             storage: storage.into(),
@@ -298,6 +300,10 @@ impl<T: Send + Sync> Recorder<T> {
 }
 
 impl<T: Send + Sync> traits::RecorderBasicTrait for Recorder<T> {
+    fn source_history(&self) -> &platforms::fallback::SourceHistory {
+        &self.sources
+    }
+
     fn recording_mode(&self) -> &RecordingMode {
         &self.recording_mode
     }

@@ -281,6 +281,7 @@ impl PlatformApi for YoutubeRecorder {
         let Some(stream) = self.extra.pending.write().await.take() else {
             return false;
         };
+        self.sources.begin(&stream.video_id);
         *self.platform_live_id.write().await = stream.video_id.clone();
 
         if stream.hls_url.is_none() {

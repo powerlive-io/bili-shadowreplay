@@ -16,6 +16,7 @@ use tokio::{
 
 #[allow(dead_code)]
 pub trait RecorderBasicTrait {
+    fn source_history(&self) -> &crate::platforms::fallback::SourceHistory;
     fn recording_mode(&self) -> &crate::RecordingMode;
     fn platform(&self) -> PlatformType;
     fn room_id(&self) -> String;

@@ -5,59 +5,27 @@ pub mod errors;
 mod extractor;
 pub mod url_builder;
 
-use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use danmu_stream::provider::ProviderType;
 use tokio::sync::RwLock;
 
 use crate::account::Account;
-use crate::core::hls_recorder::HlsStartup;
 use crate::errors::RecorderError;
-use crate::platforms::common::{
-    DanmuConfig, DanmuSpawn, PlatformApi, RecordingTrace, RoomPoll, StreamPull,
-};
-use crate::platforms::huya::extractor::{PullUrl, StreamInfo};
+use crate::platforms::common::{DanmuConfig, DanmuSpawn, PlatformApi, RoomPoll, StreamPull};
+use crate::platforms::fallback::open_candidates;
+use crate::platforms::huya::extractor::StreamInfo;
 use crate::platforms::PlatformType;
-use crate::traits::{RecorderBasicTrait, RecorderTrait};
+use crate::traits::RecorderTrait;
 use crate::Recorder;
 
 pub type HuyaRecorder = Recorder<HuyaExtra>;
 
-const EARLY_DISCONNECT: Duration = Duration::from_secs(10);
-const CDN_COOLDOWN: Duration = Duration::from_secs(60);
-
-/// Per broadcast, not per signed URL or position in Huya's changing CDN list.
-/// There is one HLS dispatch even when it redirects to different media hosts.
-#[derive(Default)]
-struct CdnHistory {
-    flv: HashMap<String, Instant>,
-    hls: Option<Instant>,
-    selected: Option<(&'static str, String)>,
-}
-
-impl CdnHistory {
-    fn prioritize(&mut self, stream: &mut StreamInfo, now: Instant) {
-        self.flv.retain(|_, until| *until > now);
-        self.hls = self.hls.filter(|until| *until > now);
-        // Stable sort: preferred FLV lines, HLS, then recently failed lines
-        // (oldest failure first). Never exclude the only usable source.
-        stream
-            .candidates
-            .sort_by_cached_key(|candidate| match candidate {
-                PullUrl::Flv(_) => self.flv.get(&candidate.host()).copied(),
-                PullUrl::Hls(_) => self.hls,
-            });
-    }
-}
-
 #[derive(Clone)]
 pub struct HuyaExtra {
     live_stream: Arc<RwLock<Option<StreamInfo>>>,
-    history: Arc<RwLock<CdnHistory>>,
     /// Stream info of the latest poll, bridging `poll_room` to `poll_stream`.
     ///
     /// Per-poll state, not session state: every successful `poll_room`
@@ -86,7 +54,6 @@ impl HuyaRecorder {
             enabled,
             HuyaExtra {
                 live_stream: Arc::new(RwLock::new(None)),
-                history: Arc::default(),
                 pending: Arc::new(RwLock::new(None)),
             },
         ))
@@ -117,10 +84,8 @@ impl PlatformApi for HuyaRecorder {
     async fn poll_stream(&self) -> bool {
         if let Some(stream) = self.extra.pending.write().await.take() {
             let id = stream.id();
-            if *self.platform_live_id.read().await != id {
-                *self.extra.history.write().await = CdnHistory::default();
-                *self.platform_live_id.write().await = id;
-            }
+            self.sources.begin(&id);
+            *self.platform_live_id.write().await = id;
             *self.extra.live_stream.write().await = Some(stream);
         }
 
@@ -128,97 +93,23 @@ impl PlatformApi for HuyaRecorder {
     }
 
     async fn open_pull(&self, live_id: &str) -> Result<StreamPull, RecorderError> {
-        let Some(mut stream) = self.extra.live_stream.read().await.clone() else {
+        let Some(stream) = self.extra.live_stream.read().await.clone() else {
             return Err(RecorderError::NoStreamAvailable);
         };
-        self.extra
-            .history
-            .write()
-            .await
-            .prioritize(&mut stream, Instant::now());
-
-        // Probe and record with the same HTTP identity, so a validated URL
-        // cannot start failing only because ffmpeg presents differently.
-        let (user_agent, http_headers) = api::pull_http_identity();
-        let pull_url =
-            api::pick_pull_url(self.stream_client(), &stream, &user_agent, &self.room_id)
-                .await
-                .map_err(|error| RecorderError::ApiError {
-                    error: error.to_string(),
-                })?;
-        self.extra.history.write().await.selected = Some((pull_url.protocol(), pull_url.host()));
-        match pull_url {
-            PullUrl::Flv(url) => Ok(StreamPull::Flv {
-                url,
-                user_agent: Some(user_agent),
-                http_headers,
-                read_timeout: None,
-            }),
-            PullUrl::Hls(url) => {
-                // The probe used no account cookies; the selected variant may
-                // be hosted by a third party rather than the dispatch host.
-                let mut pull = StreamPull::hls(live_id, &url, None).await?;
-                if let StreamPull::Hls { startup, .. } = &mut pull {
-                    *startup = HlsStartup::Probed {
-                        headers: api::pull_headers(&user_agent),
-                    };
-                }
-                Ok(pull)
-            }
-        }
-    }
-
-    async fn on_media_end(
-        &self,
-        trace: &RecordingTrace,
-        elapsed: Duration,
-        result: &Result<(), RecorderError>,
-    ) {
-        if !self.should_record().await || self.recording_mode().needs_restart() {
-            return;
-        }
-        let mut history = self.extra.history.write().await;
-        let Some((protocol, host)) = history.selected.take() else {
-            return;
-        };
-        let stage = match result {
-            Err(RecorderError::FfmpegError(message)) if protocol == "flv" => {
-                ffmpeg_utils::recording_input_failure_stage(message)
-            }
-            Err(RecorderError::HlsSegmentDownloadFailed) if protocol == "hls" => Some("segment"),
-            Err(
-                RecorderError::ClientError(_)
-                | RecorderError::InvalidResponseStatus { .. }
-                | RecorderError::M3u8ParseFailed { .. }
-                | RecorderError::UpdateTimeout,
-            ) if protocol == "hls" => Some("playlist"),
-            // FFmpeg treats a cleanly closed live input as successful EOF.
-            Ok(()) if protocol == "flv" && elapsed < EARLY_DISCONNECT => Some("early_eof"),
-            _ => None,
-        };
-        let Some(stage) = stage else {
-            return;
-        };
-        let defer = elapsed < EARLY_DISCONNECT;
-        log::warn!(
-            "{trace} Source ended: stage={stage} protocol={protocol} host={host} duration_ms={} deprioritized={defer}",
-            elapsed.as_millis()
-        );
-        if defer {
-            let until = Instant::now() + CDN_COOLDOWN;
-            if protocol == "flv" {
-                history.flv.insert(host, until);
-            } else {
-                history.hls = Some(until);
-            }
-        }
+        let (user_agent, _) = api::pull_http_identity();
+        open_candidates(
+            self,
+            live_id,
+            stream.into_candidates(),
+            api::pull_headers(&user_agent),
+        )
+        .await
     }
 
     async fn clear_stream(&self) {
         // `pending` carries the fresh poll into `poll_stream` and must survive
         // the live-transition reset.
         *self.extra.live_stream.write().await = None;
-        self.extra.history.write().await.selected = None;
     }
 
     fn danmu_config(&self) -> Option<DanmuConfig> {
@@ -239,7 +130,14 @@ impl RecorderTrait for HuyaRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::hls_recorder::HlsStartup;
+    use crate::platforms::common::RecordingTrace;
+    use crate::platforms::fallback::{
+        Candidate, PullUrl, SourceHistory, CDN_COOLDOWN, EARLY_DISCONNECT,
+    };
+    use crate::traits::RecorderBasicTrait;
     use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -308,6 +206,7 @@ mod tests {
         recorder
             .on_media_end(
                 &trace,
+                "flv",
                 Duration::from_millis(839),
                 &Err(RecorderError::FfmpegError(
                     "读取录制数据失败: Input/output error".into(),
@@ -342,8 +241,7 @@ mod tests {
     #[test]
     fn cooldown_preserves_healthy_priority_and_retries_failed_hosts_last() {
         let now = Instant::now();
-        let mut history = CdnHistory::default();
-        history.flv.insert("a.test".into(), now + CDN_COOLDOWN);
+        let history = SourceHistory::default();
         let stream = StreamInfo {
             candidates: vec![
                 PullUrl::Flv("https://user:password@a.test/live.flv?secret=1".into()),
@@ -352,20 +250,18 @@ mod tests {
                 PullUrl::Hls("https://a.test/live.m3u8".into()),
             ],
         };
-        let mut ranked = stream.clone();
-        history.prioritize(&mut ranked, now);
+        let candidates = stream.into_candidates();
+        history.defer(candidates[0].key(), now);
+        let mut ranked = candidates.clone();
+        history.prioritize(&mut ranked, Candidate::key, now);
         assert_eq!(
-            ranked
-                .candidates
-                .iter()
-                .map(PullUrl::host)
-                .collect::<Vec<_>>(),
+            ranked.iter().map(|c| c.url.host()).collect::<Vec<_>>(),
             ["b.test", "c.test", "a.test", "a.test"]
         );
-        assert!(matches!(ranked.candidates[2], PullUrl::Hls(_)));
-        let mut recovered = stream.clone();
-        history.prioritize(&mut recovered, now + CDN_COOLDOWN);
-        assert_eq!(recovered.candidates, stream.candidates);
+        assert!(matches!(ranked[2].url, PullUrl::Hls(_)));
+        let mut recovered = candidates.clone();
+        history.prioritize(&mut recovered, Candidate::key, now + CDN_COOLDOWN);
+        assert_eq!(recovered, candidates);
     }
 
     #[tokio::test]
@@ -380,12 +276,8 @@ mod tests {
         };
         let now = Instant::now();
         recorder
-            .extra
-            .history
-            .write()
-            .await
-            .flv
-            .insert("a.test".into(), now + Duration::from_secs(30));
+            .sources
+            .defer("a.test".into(), now - Duration::from_secs(30));
         for (error, expected_first) in [
             (
                 RecorderError::IoError(std::io::Error::other("write failed")),
@@ -393,17 +285,16 @@ mod tests {
             ),
             (RecorderError::HlsSegmentDownloadFailed, "flv"),
         ] {
-            recorder.extra.history.write().await.selected = Some(("hls", "b.test".into()));
             recorder
-                .on_media_end(&trace, Duration::from_secs(2), &Err(error))
+                .sources
+                .select("b.test".into(), "https://b.test/live.m3u8", None);
+            recorder
+                .on_media_end(&trace, "hls", Duration::from_secs(2), &Err(error))
                 .await;
             let mut next_poll = stream.clone();
             recorder
-                .extra
-                .history
-                .write()
-                .await
-                .prioritize(&mut next_poll, Instant::now());
+                .sources
+                .prioritize(&mut next_poll.candidates, PullUrl::host, Instant::now());
             assert_eq!(next_poll.candidates[0].protocol(), expected_first);
         }
     }
@@ -430,13 +321,19 @@ mod tests {
                 )),
             ),
         ] {
-            recorder.extra.history.write().await.selected = Some(("flv", "a.test".into()));
-            recorder.on_media_end(&trace, elapsed, &result).await;
-            assert!(recorder.extra.history.read().await.flv.is_empty());
+            recorder
+                .sources
+                .select("a.test".into(), "https://a.test/live.flv", None);
+            recorder.on_media_end(&trace, "flv", elapsed, &result).await;
+            assert!(recorder.sources.cooldown("a.test").is_none());
         }
-        recorder.extra.history.write().await.selected = Some(("flv", "a.test".into()));
+        recorder
+            .sources
+            .select("a.test".into(), "https://a.test/live.flv", None);
         recorder.recording_mode().set_preference(true);
-        recorder.on_media_end(&trace, Duration::ZERO, &Ok(())).await;
-        assert!(recorder.extra.history.read().await.flv.is_empty());
+        recorder
+            .on_media_end(&trace, "flv", Duration::ZERO, &Ok(()))
+            .await;
+        assert!(recorder.sources.cooldown("a.test").is_none());
     }
 }

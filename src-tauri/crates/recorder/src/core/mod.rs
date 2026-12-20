@@ -139,6 +139,10 @@ impl HlsStream {
         }
     }
 
+    pub(crate) fn cdn_key(&self) -> String {
+        format!("{}:{}", self.format, self.host)
+    }
+
     pub fn ts_url(&self, seg_name: &str) -> String {
         let Ok(base) = url::Url::parse(&self.index()) else {
             return seg_name.to_owned();

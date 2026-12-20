@@ -3,7 +3,7 @@ use tokio::sync::broadcast;
 pub mod api;
 pub mod response;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,7 +14,7 @@ use crate::account::Account;
 use crate::errors::RecorderError;
 use crate::platforms::common::{DanmuConfig, DanmuSpawn, PlatformApi, RoomPoll, StreamPull};
 use crate::platforms::PlatformType;
-use crate::traits::{RecorderBasicTrait, RecorderTrait};
+use crate::traits::RecorderTrait;
 use crate::{Recorder, UserInfo};
 
 pub type DouyuRecorder = Recorder<DouyuExtra>;
@@ -22,8 +22,6 @@ pub type DouyuRecorder = Recorder<DouyuExtra>;
 #[derive(Clone)]
 pub struct DouyuExtra {
     stream_url: Arc<RwLock<Option<String>>>,
-    selected_cdn: Arc<RwLock<Option<String>>>,
-    avoid_cdn: Arc<RwLock<Option<String>>>,
     encryption_key: api::EncryptionCache,
     resolved_room_id: Arc<RwLock<Option<api::RoomIdResolution>>>,
 }
@@ -75,8 +73,6 @@ impl DouyuRecorder {
             enabled,
             DouyuExtra {
                 stream_url: Arc::new(RwLock::new(None)),
-                selected_cdn: Arc::new(RwLock::new(None)),
-                avoid_cdn: Arc::new(RwLock::new(None)),
                 encryption_key: Arc::new(RwLock::new(None)),
                 resolved_room_id: Arc::new(RwLock::new(None)),
             },
@@ -125,6 +121,7 @@ impl PlatformApi for DouyuRecorder {
     }
 
     async fn poll_stream(&self) -> bool {
+        self.sources.begin(&self.platform_live_id.read().await);
         let room_id = match self.room_numeric_id().await {
             Ok(room_id) => room_id,
             Err(error) => {
@@ -134,26 +131,21 @@ impl PlatformApi for DouyuRecorder {
             }
         };
 
-        // Each signed URL is handed to FFmpeg only once. If that attempt
-        // stopped while the room is still live, pick a different advertised
-        // CDN on the next poll rather than probing the consumed URL again.
-        let avoid_cdn = self.extra.avoid_cdn.write().await.take();
-        match api::get_stream_url_avoiding(
+        match api::select_stream(
             &self.client,
             &self.account,
             room_id,
             &self.extra.encryption_key,
-            avoid_cdn.as_deref(),
+            &self.sources,
         )
         .await
         {
             Ok(selected) => {
-                *self.extra.selected_cdn.write().await = Some(selected.cdn);
+                self.sources.select(selected.cdn, &selected.url, None);
                 *self.extra.stream_url.write().await = Some(selected.url);
                 true
             }
             Err(error) => {
-                *self.extra.selected_cdn.write().await = None;
                 *self.extra.stream_url.write().await = None;
                 match &error {
                     api::DouyuApiError::Offline { detail } => {
@@ -175,12 +167,13 @@ impl PlatformApi for DouyuRecorder {
     }
 
     async fn open_pull(&self, _live_id: &str) -> Result<StreamPull, RecorderError> {
+        // A signed URL may only be handed to FFmpeg once.
         let url = self
             .extra
             .stream_url
-            .read()
+            .write()
             .await
-            .clone()
+            .take()
             .ok_or(RecorderError::NoStreamAvailable)?;
         let room_id = self.room_numeric_id().await?;
         let (user_agent, http_headers) = api::pull_http_identity(&self.account, room_id);
@@ -194,17 +187,6 @@ impl PlatformApi for DouyuRecorder {
     }
 
     async fn clear_stream(&self) {
-        // A recording attempt ended while the room was still live: avoid its
-        // CDN on the next attempt. Do not rotate for an idle room, failed
-        // setup, or a user-initiated stop.
-        let should_rotate = self.enabled().load(Ordering::Relaxed)
-            && self.room_info().read().await.status
-            && !self.live_id().read().await.is_empty();
-        let selected = self.extra.selected_cdn.write().await.take();
-        // `reset_live` also calls this method. Clear any old exclusion when
-        // the room goes offline so the next live starts with automatic CDN.
-        *self.extra.avoid_cdn.write().await = if should_rotate { selected } else { None };
-        // Keep the encryption key across attempts while it remains valid.
         *self.extra.stream_url.write().await = None;
     }
 
@@ -342,10 +324,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cdn_rotation_is_cleared_when_a_live_ends_or_the_user_stops() {
+    async fn signed_urls_are_single_use_and_clearing_them_does_not_change_cdn_history() {
         let (events, _) = broadcast::channel(4);
         let recorder = DouyuRecorder::new(
-            "123",
+            "topic?rid=123",
             &Account::default(),
             std::env::temp_dir(),
             events,
@@ -353,29 +335,26 @@ mod tests {
             true,
         )
         .unwrap();
-        recorder.room_info().write().await.status = true;
-        *recorder.live_id().write().await = "archive".into();
-        *recorder.extra.selected_cdn.write().await = Some(api::DEFAULT_CDN.to_string());
-        recorder.clear_stream().await;
-        assert_eq!(recorder.extra.avoid_cdn.read().await.as_deref(), Some(""));
+        recorder.sources.begin("session");
+        recorder
+            .sources
+            .defer(api::DEFAULT_CDN.into(), std::time::Instant::now());
+        let signed = "https://cdn.example/live.flv".to_string();
+        recorder.sources.select("hw-h5".into(), &signed, None);
+        *recorder.extra.stream_url.write().await = Some(signed.clone());
+        assert!(matches!(
+            recorder.open_pull("archive").await,
+            Ok(StreamPull::Flv { url, .. }) if url == signed
+        ));
+        assert!(matches!(
+            recorder.open_pull("archive").await,
+            Err(RecorderError::NoStreamAvailable)
+        ));
 
-        // `reset_live` runs after `live_id` has been cleared. A new live
-        // must not inherit the previous room session's excluded CDN.
-        recorder.live_id().write().await.clear();
-        recorder.room_info().write().await.status = false;
+        *recorder.extra.stream_url.write().await = Some(signed);
         recorder.clear_stream().await;
-        assert!(recorder.extra.avoid_cdn.read().await.is_none());
-
-        recorder.room_info().write().await.status = true;
-        *recorder.live_id().write().await = "new-archive".into();
-        *recorder.extra.selected_cdn.write().await = Some("hw-h5".into());
-        recorder.clear_stream().await;
-        assert_eq!(
-            recorder.extra.avoid_cdn.read().await.as_deref(),
-            Some("hw-h5")
-        );
-        recorder.disable().await;
-        recorder.clear_stream().await;
-        assert!(recorder.extra.avoid_cdn.read().await.is_none());
+        assert!(recorder.extra.stream_url.read().await.is_none());
+        assert!(recorder.sources.cooldown(api::DEFAULT_CDN).is_some());
+        assert!(recorder.sources.cooldown("hw-h5").is_none());
     }
 }

@@ -108,16 +108,6 @@ pub enum StreamPull {
 }
 
 impl StreamPull {
-    /// Build an HLS pull from a plain m3u8 URL.
-    pub(crate) async fn hls(
-        live_id: &str,
-        url: &str,
-        cookies: Option<String>,
-    ) -> Result<Self, RecorderError> {
-        Self::hls_with_selection_and_expire(live_id, url, cookies, HlsVariantSelection::First, 0)
-            .await
-    }
-
     pub(crate) async fn hls_highest_bandwidth(
         live_id: &str,
         url: &str,
@@ -128,24 +118,25 @@ impl StreamPull {
             url,
             cookies,
             HlsVariantSelection::HighestBandwidth,
+            HlsStartup::Direct,
             0,
         )
         .await
     }
 
-    /// Build an HLS pull with an explicit token expiry when a platform does
-    /// not encode expiry in the playlist URL.
-    pub(crate) async fn hls_with_expire(
+    /// Keep the verified playlist, viewer identity and optional token expiry.
+    pub(crate) async fn probed_hls(
         live_id: &str,
         url: &str,
-        cookies: Option<String>,
+        headers: reqwest::header::HeaderMap,
         expire: i64,
     ) -> Result<Self, RecorderError> {
         Self::hls_with_selection_and_expire(
             live_id,
             url,
-            cookies,
+            None,
             HlsVariantSelection::First,
+            HlsStartup::Probed { headers },
             expire,
         )
         .await
@@ -156,6 +147,7 @@ impl StreamPull {
         url: &str,
         cookies: Option<String>,
         variant_selection: HlsVariantSelection,
+        startup: HlsStartup,
         expire: i64,
     ) -> Result<Self, RecorderError> {
         let stream = construct_stream_from_variant(live_id, url, Format::TS, Codec::Avc)
@@ -164,7 +156,7 @@ impl StreamPull {
             .with_expire(expire);
         Ok(Self::Hls {
             stream: Arc::new(stream),
-            startup: HlsStartup::Direct,
+            startup,
             cookies,
             variant_selection,
         })
@@ -259,10 +251,15 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
     /// This does not change the archive or reconnect policy.
     async fn on_media_end(
         &self,
-        _trace: &RecordingTrace,
-        _elapsed: Duration,
-        _result: &Result<(), RecorderError>,
+        trace: &RecordingTrace,
+        protocol: &str,
+        elapsed: Duration,
+        result: &Result<(), RecorderError>,
     ) {
+        if self.should_record().await && !self.recording_mode().needs_restart() {
+            self.source_history()
+                .finish(trace, protocol, elapsed, result);
+        }
     }
 
     // ----- shared lifecycle -------------------------------------------------
@@ -374,6 +371,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
             log::info!("[{platform}][{room}][{live}] Recording cleanup started");
         }
         self.clear_stream().await;
+        self.source_history().clear_selected();
         self.last_update()
             .store(Utc::now().timestamp(), Ordering::Relaxed);
         self.last_sequence().store(0, Ordering::Relaxed);
@@ -404,6 +402,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
     /// Clear all state of the current live session.
     async fn reset_live(&self) {
         self.reset_recording().await;
+        self.source_history().reset();
         self.platform_live_id().write().await.clear();
         *self.pre_live_id().write().await = None;
         self.should_continue().store(false, Ordering::Relaxed);
@@ -519,6 +518,10 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
             .await;
 
         let started = std::time::Instant::now();
+        let protocol = match &pull {
+            StreamPull::Hls { .. } => "hls",
+            StreamPull::Flv { .. } => "flv",
+        };
         let result = match pull {
             StreamPull::Hls {
                 stream,
@@ -542,6 +545,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                         ),
                     )
                     .await?
+                    .with_sources(self.source_history().clone())
                     .with_mode(mode);
 
                 trace
@@ -573,7 +577,8 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                 trace.stage("media_pull", flv_recorder.start()).await
             }
         };
-        self.on_media_end(trace, started.elapsed(), &result).await;
+        self.on_media_end(trace, protocol, started.elapsed(), &result)
+            .await;
         result
     }
 
@@ -1035,7 +1040,15 @@ mod tests {
             true
         }
         async fn open_pull(&self, live_id: &str) -> Result<StreamPull, RecorderError> {
-            StreamPull::hls(live_id, &self.extra.0.index(), None).await
+            StreamPull::hls_with_selection_and_expire(
+                live_id,
+                &self.extra.0.index(),
+                None,
+                HlsVariantSelection::First,
+                HlsStartup::Direct,
+                0,
+            )
+            .await
         }
         async fn clear_stream(&self) {}
     }

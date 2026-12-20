@@ -45,12 +45,14 @@ pub struct H264 {
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdaptationSet {
+    #[serde(default)]
     pub representation: Vec<Representation>,
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Representation {
+    #[serde(default)]
     pub url: String,
     pub name: Option<String>,
     #[serde(default)]

@@ -86,6 +86,7 @@ pub struct StreamUrl {
         alias = "hlsPlayUrl"
     )]
     pub hls_pull_url: Option<String>,
+    #[serde(default, alias = "flv_pull_url")]
     pub flv_pull_url: Option<Value>,
 }
 
