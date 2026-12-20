@@ -1530,12 +1530,18 @@ async fn retry_download<T, F: Future<Output = Result<T, RecorderError>>>(
                 | RecorderError::RecordingDisabled
                 | RecorderError::UpdateTimeout),
             ) => return Err(error),
+            // Only network and HTTP failures implicate the source. Drop the
+            // underlying request error because it can contain a signed URL.
+            Err(RecorderError::ClientError(_) | RecorderError::InvalidResponseStatus { .. })
+                if i == attempts =>
+            {
+                return Err(RecorderError::HlsSegmentDownloadFailed);
+            }
             Err(_) if i == attempts => break,
             Err(_) => log::warn!("Segment download failed, retry {i}"),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    // Request errors may include signed source URLs; do not expose them.
     Err(RecorderError::IoError(std::io::Error::other(
         "Download failed",
     )))
@@ -1983,6 +1989,37 @@ mod tests {
         assert_eq!(archive.playlist.segments.len(), 1);
         assert_eq!(archive.playlist.segments[0].uri, "segment-0.ts");
         server.verify().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_storage_retries_are_not_source_failures() {
+        let result = retry_download(DOWNLOAD_RETRY, || async {
+            Err::<(), _>(RecorderError::IoError(std::io::Error::other(
+                "write failed",
+            )))
+        })
+        .await;
+        assert!(matches!(result, Err(RecorderError::IoError(_))));
+    }
+
+    #[tokio::test]
+    async fn forbidden_segments_report_source_failure_without_the_signed_url() {
+        let server = MockServer::start().await;
+        Mock::given(path("/master.m3u8"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nsegment.ts?signature=private\n",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(path("/segment.ts"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(u64::from(DOWNLOAD_RETRY))
+            .mount(&server)
+            .await;
+        let (recorder, _directory, _) = native_probe_recorder(&server).await;
+        let error = recorder.update_entries().await.unwrap_err();
+        assert!(matches!(error, RecorderError::HlsSegmentDownloadFailed));
+        assert!(!error.to_string().contains("private"));
     }
 
     #[tokio::test(start_paused = true)]

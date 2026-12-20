@@ -185,6 +185,7 @@ impl PlatformApi for HuyaRecorder {
             Err(RecorderError::FfmpegError(message)) if protocol == "flv" => {
                 ffmpeg_utils::recording_input_failure_stage(message)
             }
+            Err(RecorderError::HlsSegmentDownloadFailed) if protocol == "hls" => Some("segment"),
             Err(
                 RecorderError::ClientError(_)
                 | RecorderError::InvalidResponseStatus { .. }
@@ -365,6 +366,46 @@ mod tests {
         let mut recovered = stream.clone();
         history.prioritize(&mut recovered, now + CDN_COOLDOWN);
         assert_eq!(recovered.candidates, stream.candidates);
+    }
+
+    #[tokio::test]
+    async fn early_hls_segment_failure_puts_hls_behind_a_cooling_flv_host() {
+        let recorder = recorder();
+        let trace = RecordingTrace::new("huya", "room", "live");
+        let stream = StreamInfo {
+            candidates: vec![
+                PullUrl::Flv("https://a.test/live.flv".into()),
+                PullUrl::Hls("https://b.test/live.m3u8".into()),
+            ],
+        };
+        let now = Instant::now();
+        recorder
+            .extra
+            .history
+            .write()
+            .await
+            .flv
+            .insert("a.test".into(), now + Duration::from_secs(30));
+        for (error, expected_first) in [
+            (
+                RecorderError::IoError(std::io::Error::other("write failed")),
+                "hls",
+            ),
+            (RecorderError::HlsSegmentDownloadFailed, "flv"),
+        ] {
+            recorder.extra.history.write().await.selected = Some(("hls", "b.test".into()));
+            recorder
+                .on_media_end(&trace, Duration::from_secs(2), &Err(error))
+                .await;
+            let mut next_poll = stream.clone();
+            recorder
+                .extra
+                .history
+                .write()
+                .await
+                .prioritize(&mut next_poll, Instant::now());
+            assert_eq!(next_poll.candidates[0].protocol(), expected_first);
+        }
     }
 
     #[tokio::test]

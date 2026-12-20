@@ -73,6 +73,8 @@ pub enum RecorderError {
     InvalidResponseJson { resp: serde_json::Value },
     #[error("Invalid response status: {status}")]
     InvalidResponseStatus { status: reqwest::StatusCode },
+    #[error("HLS segment download failed after retries")]
+    HlsSegmentDownloadFailed,
     #[error("Upload cancelled")]
     UploadCancelled,
     #[error("Upload error: {err}")]
