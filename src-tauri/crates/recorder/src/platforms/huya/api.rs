@@ -35,7 +35,7 @@ pub fn pull_http_identity() -> (String, Vec<(String, String)>) {
     (user_agent, headers)
 }
 
-fn pull_headers(user_agent: &str) -> reqwest::header::HeaderMap {
+pub(super) fn pull_headers(user_agent: &str) -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         "user-agent",
@@ -129,25 +129,19 @@ pub async fn get_room_info(
 /// must not stall opening a recording.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn fetch_index_content(
+async fn probe_response(
     client: &Client,
     url: &str,
-    headers: reqwest::header::HeaderMap,
+    user_agent: &str,
     timeout: Duration,
-) -> Result<String, HuyaClientError> {
-    let response = client
+) -> Result<reqwest::Response, reqwest::Error> {
+    client
         .get(url)
-        .headers(headers)
+        .headers(pull_headers(user_agent))
         .timeout(timeout)
         .send()
-        .await?;
-
-    if response.status().is_success() {
-        Ok(response.text().await?)
-    } else {
-        log::error!("get_index_content failed: {}", response.status());
-        Err(HuyaClientError::InvalidStream)
-    }
+        .await?
+        .error_for_status()
 }
 
 /// Pick the first pull candidate that actually serves stream data.
@@ -161,102 +155,108 @@ pub async fn pick_pull_url(
     client: &Client,
     stream: &StreamInfo,
     user_agent: &str,
+    room_id: &str,
 ) -> Result<PullUrl, HuyaClientError> {
-    pick_pull_url_with_timeout(client, stream, user_agent, PROBE_TIMEOUT).await
+    pick_pull_url_with_timeout(client, stream, user_agent, room_id, PROBE_TIMEOUT).await
 }
 
-/// [`Self::pick_pull_url`] with an injectable probe timeout, for tests.
+/// [`pick_pull_url`] with an injectable probe timeout, for tests.
 pub async fn pick_pull_url_with_timeout(
     client: &Client,
     stream: &StreamInfo,
     user_agent: &str,
+    room_id: &str,
     timeout: Duration,
 ) -> Result<PullUrl, HuyaClientError> {
     for (index, candidate) in stream.candidates.iter().enumerate() {
-        let usable = match candidate {
-            PullUrl::Flv(url) => probe_flv_stream(client, url, user_agent, timeout).await,
-            PullUrl::Hls(url) => probe_hls_stream(client, url, user_agent, timeout).await,
-        };
-        if usable {
-            if index > 0 {
-                log::info!("Huya stream candidate {index} is usable");
+        let probe = async {
+            match candidate {
+                PullUrl::Flv(url) => probe_flv_stream(client, url, user_agent, timeout)
+                    .await
+                    .map(|valid| valid.then(|| candidate.clone())),
+                PullUrl::Hls(url) => probe_hls_stream(client, url, user_agent, timeout).await,
             }
-            return Ok(candidate.clone());
-        }
-        log::warn!("Huya stream candidate {index} failed");
+        };
+        let protocol = candidate.protocol();
+        // Bound the whole HLS dispatch as well as each GET: a master can
+        // list many dead variants ahead of a deprioritized but usable FLV.
+        let reason = match tokio::time::timeout(timeout * 2, probe).await {
+            Ok(Ok(Some(picked))) => {
+                log::info!(
+                    "[huya][{room_id}] Selected candidate={index} protocol={protocol} host={}",
+                    picked.host()
+                );
+                return Ok(picked);
+            }
+            Ok(Ok(None)) => "invalid stream".to_owned(),
+            Ok(Err(error)) if !error.is_timeout() => error
+                .status()
+                .map_or_else(|| "request failed".into(), |s| s.to_string()),
+            _ => "timeout".to_owned(),
+        };
+        log::warn!(
+            "[huya][{room_id}] Candidate failed: stage=probe candidate={index} protocol={protocol} host={} reason={reason}",
+            candidate.host()
+        );
     }
 
     Err(HuyaClientError::InvalidStream)
 }
 
 /// Verify an FLV URL serves actual FLV data (`FLV` magic bytes).
-async fn probe_flv_stream(client: &Client, url: &str, user_agent: &str, timeout: Duration) -> bool {
-    let headers = pull_headers(user_agent);
-    let Ok(mut response) = client
-        .get(url)
-        .headers(headers)
-        .timeout(timeout)
-        .send()
-        .await
-    else {
-        return false;
-    };
-    if !response.status().is_success() {
-        log::warn!("Huya flv probe failed: {}", response.status());
-        return false;
-    }
-
+async fn probe_flv_stream(
+    client: &Client,
+    url: &str,
+    user_agent: &str,
+    timeout: Duration,
+) -> Result<bool, reqwest::Error> {
+    let mut response = probe_response(client, url, user_agent, timeout).await?;
     let mut head: Vec<u8> = Vec::new();
     while head.len() < 9 {
-        match response.chunk().await {
-            Ok(Some(chunk)) => head.extend_from_slice(&chunk),
-            _ => break,
-        }
+        let Some(chunk) = response.chunk().await? else {
+            return Ok(false);
+        };
+        head.extend_from_slice(&chunk);
     }
-    head.starts_with(b"FLV")
+    Ok(head.starts_with(b"FLV"))
 }
 
-/// Verify an HLS URL leads to a media playlist. The Huya dispatch may serve a
-/// master playlist, so its variants are followed one level deep (the recorder
-/// resolves master playlists the same way).
-async fn probe_hls_stream(client: &Client, url: &str, user_agent: &str, timeout: Duration) -> bool {
-    let headers = pull_headers(user_agent);
-    let Ok(content) = fetch_index_content(client, url, headers.clone(), timeout).await else {
-        return false;
-    };
-    if content.contains("#EXTINF") {
-        return true;
-    }
-
-    let Ok((_, Playlist::MasterPlaylist(master))) = m3u8_rs::parse_playlist(content.as_bytes())
-    else {
-        return false;
+/// Return the verified media URL, not a master whose first variant may be dead.
+async fn probe_hls_stream(
+    client: &Client,
+    url: &str,
+    user_agent: &str,
+    timeout: Duration,
+) -> Result<Option<PullUrl>, reqwest::Error> {
+    let response = probe_response(client, url, user_agent, timeout).await?;
+    let base = response.url().clone();
+    let bytes = response.bytes().await?;
+    let master = match m3u8_rs::parse_playlist(&bytes) {
+        Ok((_, Playlist::MediaPlaylist(media))) if !media.segments.is_empty() => {
+            return Ok(Some(PullUrl::Hls(base.into())));
+        }
+        Ok((_, Playlist::MasterPlaylist(master))) => master,
+        _ => return Ok(None),
     };
 
     for variant in &master.variants {
-        let variant_url = resolve_hls_url(url, &variant.uri);
-        let Ok(variant_content) =
-            fetch_index_content(client, &variant_url, headers.clone(), timeout).await
-        else {
+        let Ok(url) = base.join(&variant.uri) else {
             continue;
         };
-        if variant_content.contains("#EXTINF") {
-            return true;
+        let Ok(response) = probe_response(client, url.as_str(), user_agent, timeout).await else {
+            continue;
+        };
+        let media_url = response.url().clone();
+        let Ok(bytes) = response.bytes().await else {
+            continue;
+        };
+        if matches!(m3u8_rs::parse_playlist(&bytes), Ok((_, Playlist::MediaPlaylist(media))) if !media.segments.is_empty())
+        {
+            return Ok(Some(PullUrl::Hls(media_url.into())));
         }
     }
 
-    false
-}
-
-fn resolve_hls_url(base_url: &str, uri: &str) -> String {
-    if uri.starts_with("http://") || uri.starts_with("https://") {
-        return uri.to_string();
-    }
-    url::Url::parse(base_url)
-        .ok()
-        .and_then(|base| base.join(uri).ok())
-        .map(|joined| joined.to_string())
-        .unwrap_or_else(|| uri.to_string())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -314,10 +314,15 @@ mod tests {
             ],
         };
 
-        let picked =
-            pick_pull_url_with_timeout(&reqwest::Client::new(), &stream, TEST_UA, short_timeout())
-                .await
-                .unwrap();
+        let picked = pick_pull_url_with_timeout(
+            &reqwest::Client::new(),
+            &stream,
+            TEST_UA,
+            "room",
+            short_timeout(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(picked, PullUrl::Flv(format!("{}/good.flv", server.uri())));
     }
@@ -343,10 +348,15 @@ mod tests {
             ],
         };
 
-        let picked =
-            pick_pull_url_with_timeout(&reqwest::Client::new(), &stream, TEST_UA, short_timeout())
-                .await
-                .unwrap();
+        let picked = pick_pull_url_with_timeout(
+            &reqwest::Client::new(),
+            &stream,
+            TEST_UA,
+            "room",
+            short_timeout(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(picked, PullUrl::Flv(format!("{}/good.flv", server.uri())));
     }
@@ -365,9 +375,14 @@ mod tests {
             ],
         };
 
-        let result =
-            pick_pull_url_with_timeout(&reqwest::Client::new(), &stream, TEST_UA, short_timeout())
-                .await;
+        let result = pick_pull_url_with_timeout(
+            &reqwest::Client::new(),
+            &stream,
+            TEST_UA,
+            "room",
+            short_timeout(),
+        )
+        .await;
 
         assert!(matches!(result, Err(HuyaClientError::InvalidStream)));
     }
@@ -397,6 +412,7 @@ mod tests {
             &reqwest::Client::new(),
             &stream,
             TEST_UA,
+            "room",
             Duration::from_millis(100),
         )
         .await
@@ -414,8 +430,7 @@ mod tests {
             &server,
             "/dead.m3u8",
             200,
-            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://unreachable.example/v.m3u8\n"
-                .to_vec(),
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n/bad.m3u8\n".to_vec(),
             Duration::ZERO,
         )
         .await;
@@ -423,7 +438,7 @@ mod tests {
             &server,
             "/live.m3u8",
             200,
-            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n/media.m3u8\n".to_vec(),
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2\n/bad.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1\n/media.m3u8\n".to_vec(),
             Duration::ZERO,
         )
         .await;
@@ -436,23 +451,18 @@ mod tests {
         )
         .await;
 
-        let usable = probe_hls_stream(
-            &reqwest::Client::new(),
-            &format!("{}/live.m3u8", server.uri()),
-            TEST_UA,
-            short_timeout(),
-        )
-        .await;
-        assert!(usable, "master with a working media variant must pass");
-
-        let unusable = probe_hls_stream(
-            &reqwest::Client::new(),
-            &format!("{}/dead.m3u8", server.uri()),
-            TEST_UA,
-            short_timeout(),
-        )
-        .await;
-        assert!(!unusable, "master with a dead variant must fail");
+        serve(&server, "/bad.flv", 403, Vec::new(), Duration::ZERO).await;
+        let stream = StreamInfo {
+            candidates: vec![
+                PullUrl::Flv(format!("{}/bad.flv", server.uri())),
+                PullUrl::Hls(format!("{}/dead.m3u8", server.uri())),
+                PullUrl::Hls(format!("{}/live.m3u8", server.uri())),
+            ],
+        };
+        let picked = pick_pull_url(&Client::new(), &stream, TEST_UA, "room")
+            .await
+            .unwrap();
+        assert_eq!(picked, PullUrl::Hls(format!("{}/media.m3u8", server.uri())));
     }
 
     #[tokio::test]
@@ -509,10 +519,10 @@ mod tests {
         println!("candidates: {:?}", stream_info.candidates.len());
 
         let (user_agent, _) = pull_http_identity();
-        let picked = pick_pull_url(&client, &stream_info, &user_agent)
+        let picked = pick_pull_url(&client, &stream_info, &user_agent, "691406")
             .await
             .unwrap();
-        println!("picked: {picked:?}");
+        println!("picked: {} {}", picked.protocol(), picked.host());
     }
 
     /// Optional live-network smoke test. Ignored in CI because room availability varies.
@@ -526,6 +536,6 @@ mod tests {
             get_room_info(&client, &account, "599934").await.unwrap();
         println!("{:?}", user_info);
         println!("{:?}", room_info);
-        println!("{:?}", stream_info);
+        println!("candidates: {}", stream_info.candidates.len());
     }
 }

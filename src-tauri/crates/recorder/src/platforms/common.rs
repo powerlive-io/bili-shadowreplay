@@ -255,6 +255,16 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
         false
     }
 
+    /// Observe the actual media pull, excluding discovery and archive setup.
+    /// This does not change the archive or reconnect policy.
+    async fn on_media_end(
+        &self,
+        _trace: &RecordingTrace,
+        _elapsed: Duration,
+        _result: &Result<(), RecorderError>,
+    ) {
+    }
+
     // ----- shared lifecycle -------------------------------------------------
 
     /// One poll of the room status: store metadata, emit live start/end
@@ -508,7 +518,8 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
             )
             .await;
 
-        match pull {
+        let started = std::time::Instant::now();
+        let result = match pull {
             StreamPull::Hls {
                 stream,
                 startup,
@@ -561,7 +572,9 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
 
                 trace.stage("media_pull", flv_recorder.start()).await
             }
-        }
+        };
+        self.on_media_end(trace, started.elapsed(), &result).await;
+        result
     }
 
     /// Spawn the danmu task for the danmu configuration of this platform.
