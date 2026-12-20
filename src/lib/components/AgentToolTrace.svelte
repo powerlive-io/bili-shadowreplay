@@ -8,7 +8,7 @@
     runningIds?: string[];
     resolution?: (id: string) => "none" | "confirmed" | "rejected";
   } = $props();
-  let running = $derived(calls.find(c => runningIds.includes(c.id)));
+  let running = $derived(calls.find(c => c.progress && runningIds.includes(c.id)) ?? calls.find(c => runningIds.includes(c.id)));
   let failed = $derived(calls.filter(c => c.error).length);
 </script>
 
@@ -16,7 +16,7 @@
   <details class="trace">
     <summary>
       {#if running}<LoaderCircle size={14} class="motion-safe:animate-spin" />{:else}<ListTree size={14} />{/if}
-      <span>{running ? toolLabel(running.name) + "中…" : "工具记录"}</span>
+      <span>{running ? toolLabel(running.name) + (running.progress ? ` · ${running.progress}` : "中…") : "工具记录"}</span>
       <span class="count">{calls.length}</span>
       {#if failed}<span class="text-danger-fg">{failed} 项失败</span>{/if}
       <ChevronRight size={13} class="chevron" />
@@ -30,9 +30,30 @@
               {:else if runningIds.includes(call.id)}<LoaderCircle size={13} class="motion-safe:animate-spin" />
               {:else}<Check size={13} />{/if}
               <span>{toolLabel(call.name)}</span>
-              <small>{call.error ? "失败" : runningIds.includes(call.id) ? "运行中" : call.executed ? "完成" : resolution(call.id) === "rejected" ? "已拒绝" : "已确认"}</small>
+              <small>{call.error ? "失败" : runningIds.includes(call.id) ? call.progress || "运行中" :
+                call.writeReceipt?.status === "unknown" ? "结果待核实" :
+                call.writeReceipt?.status === "pending" || call.writeReceipt?.status === "processing" ? "已提交后台" :
+                call.executed ? "完成" : resolution(call.id) === "rejected" ? "已拒绝" : "已确认"}</small>
             </summary>
             <code>{call.name} · {call.id}</code>
+            {#if typeof call.writeReceipt?.task_id === "string"}
+              <p class="break-all text-fg-muted">任务：{call.writeReceipt.task_id}</p>
+            {/if}
+            {#if call.name === "prepare_rough_subtitles" && typeof call.writeReceipt?.visible_cues === "number"}
+              <p class="text-fg-secondary">切片字幕：{call.writeReceipt.visible_cues} 条可见
+                {#if typeof call.writeReceipt.local_cues === "number" && call.writeReceipt.local_cues > 0}
+                  · 本地识别 {call.writeReceipt.local_cues} 条，需校对
+                {/if}
+              </p>
+              {#if Array.isArray(call.writeReceipt.missing_material_ids) && call.writeReceipt.missing_material_ids.length}
+                <p class="text-warning-fg">有片段缺少字幕的素材：{call.writeReceipt.missing_material_ids.join("、")}</p>
+              {/if}
+            {/if}
+            {#if call.inspection}
+              <p class="text-fg-secondary">
+                {call.inspection.page != null ? `自动抽查 ${call.inspection.page + 1}/${call.inspection.totalPages} 页` : "指定画面"} · {call.inspection.frames.length} 帧，不含声音
+              </p>
+            {/if}
             <pre>{JSON.stringify(call.args, null, 2)}</pre>
             {#if call.error}<p class="text-danger-fg">{call.error}</p>{/if}
           </details>

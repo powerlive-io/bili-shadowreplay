@@ -28,10 +28,10 @@ compile_error!("The vulkan-video backend requires a 64-bit target");
 pub mod vulkan_video;
 
 pub use audio::{
-    decode_audio, decode_audio_range, decode_audio_timeline, encode_flac_preview, encode_mp3,
-    encode_opus_sample, encode_opus_sample_timeline, encode_opus_upload,
-    encode_opus_upload_timeline, import_audio, AudioDecodeOptions, AudioDecodeResult, AudioRange,
-    AudioSink, AudioTiming, ImportAudioMode,
+    decode_audio, decode_audio_range, decode_audio_timeline, decode_local_audio_timeline,
+    decode_local_stereo_timeline, encode_flac_preview, encode_mp3, encode_opus_sample,
+    encode_opus_sample_timeline, encode_opus_upload, encode_opus_upload_timeline, import_audio,
+    AudioDecodeOptions, AudioDecodeResult, AudioRange, AudioSink, AudioTiming, ImportAudioMode,
 };
 pub use capabilities::{
     available_video_encoders, linked_ffmpeg_version, video_is_sdr_bt709, video_supports_gpu_sdr,
@@ -56,7 +56,10 @@ pub use media::{
 };
 pub use metadata::{
     extract_video_metadata, extract_video_metadata_from_bytes, extract_video_metadata_from_parts,
-    extract_video_metadata_with_init, probe_local_media, probe_media, AudioStreamMetadata,
-    MediaProbe, VideoMetadata,
+    extract_video_metadata_with_init, probe_local_media, probe_local_media_details, probe_media,
+    AudioStreamMetadata, MediaProbe, VideoMetadata,
 };
-pub use video_frame::{extract_jpeg, extract_jpeg_from_bytes, extract_jpeg_scaled, write_jpeg};
+pub use video_frame::{
+    extract_jpeg, extract_jpeg_from_bytes, extract_jpeg_previews, extract_jpeg_scaled,
+    extract_local_jpeg_previews, write_jpeg,
+};

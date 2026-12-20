@@ -81,7 +81,16 @@ pub struct WebhookPoster {
 impl WebhookPoster {
     /// Create a new webhook poster with the given configuration
     pub fn new(config: WebhookConfig) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let client = Client::builder().timeout(config.timeout).build()?;
+        let builder = Client::builder().timeout(config.timeout);
+        // Offline project fixtures have no webhook URL. In particular, do not
+        // depend on the OS proxy service just to build an in-memory test State.
+        #[cfg(test)]
+        let builder = if config.url.is_empty() {
+            builder.no_proxy()
+        } else {
+            builder
+        };
+        let client = builder.build()?;
 
         Ok(Self {
             client: Arc::new(RwLock::new(client)),

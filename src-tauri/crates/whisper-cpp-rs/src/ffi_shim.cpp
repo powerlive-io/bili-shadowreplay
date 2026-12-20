@@ -3,9 +3,9 @@
 extern "C" {
 
 // Keep whisper.cpp's by-value parameter ABI on the side that includes whisper.h.
-struct whisper_context * whisper_rs_init_from_file(const char * path_model) {
+struct whisper_context * whisper_rs_init_from_file(const char * path_model, bool use_gpu) {
     auto params = whisper_context_default_params();
-    params.use_gpu = true;
+    params.use_gpu = use_gpu;
     return whisper_init_from_file_with_params(path_model, params);
 }
 

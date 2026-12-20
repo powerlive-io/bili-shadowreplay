@@ -30,12 +30,24 @@ pub(super) struct Edit {
     pub(super) item: Option<Item>,
 }
 
-#[derive(Deserialize)]
+impl Edit {
+    pub(super) fn add(from_frame: u32, duration_frames: u32, item: Item) -> Self {
+        Self {
+            op: Op::Add,
+            id: None,
+            from_frame: Some(from_frame),
+            duration_frames: Some(duration_frames),
+            item: Some(item),
+        }
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Position {
-    x: Option<f64>,
-    y: Option<f64>,
-    rotation: Option<f64>,
+    pub(super) x: Option<f64>,
+    pub(super) y: Option<f64>,
+    pub(super) rotation: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +74,11 @@ pub(super) enum Item {
         size: Option<u32>,
         flip: Option<bool>,
     },
+    Zoom {
+        scale: f64,
+        focus_x: Option<f64>,
+        focus_y: Option<f64>,
+    },
     Video {
         material_id: Option<i64>,
         source_start_frame: Option<u32>,
@@ -80,7 +97,7 @@ pub(super) enum Item {
     },
 }
 
-fn check_ids(timeline: &Timeline) -> Result<(), String> {
+pub(super) fn check_ids(timeline: &Timeline) -> Result<(), String> {
     let mut ids = HashSet::new();
     let mut insert = |id: &str| {
         if id.trim().is_empty() || !ids.insert(id.to_owned()) {
@@ -109,7 +126,7 @@ fn check_ids(timeline: &Timeline) -> Result<(), String> {
     Ok(())
 }
 
-fn check_tracks(timeline: &Timeline) -> Result<(), String> {
+pub(super) fn check_tracks(timeline: &Timeline) -> Result<(), String> {
     let spans = visible_spans(timeline);
     let check = |mut times: Vec<(f64, f64, f64)>| {
         times.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -190,7 +207,7 @@ impl Span {
     }
 }
 
-fn next_element_id(timeline: &Timeline) -> Result<u32, String> {
+pub(super) fn next_element_id(timeline: &Timeline) -> Result<u32, String> {
     let last = timeline
         .tracks
         .iter()
@@ -337,9 +354,72 @@ impl Position {
     }
 }
 
+// A punch-in is a muted duplicate of the playing picture, not a second
+// soundtrack or a new timeline format. Keep exact fractional source times.
+fn punch_in(
+    timeline: &Timeline,
+    span: &Span,
+    sources: &Sources,
+    scale: f64,
+    focus_x: Option<f64>,
+    focus_y: Option<f64>,
+) -> Result<VideoOverlay, String> {
+    let scale = bounded(scale, 1.05, 2., "scale")?;
+    let x = bounded(focus_x.unwrap_or(0.5), 0., 1., "focus_x")?;
+    let y = bounded(focus_y.unwrap_or(0.5), 0., 1., "focus_y")?;
+    let clip = timeline
+        .clips
+        .iter()
+        .find(|clip| clip.id == span.clip_id)
+        .ok_or("Missing zoom anchor")?;
+    if span.start + span.duration > clip.end + EPSILON {
+        return Err("Keep the zoom within a single main-track clip".into());
+    }
+    if timeline
+        .placed_overlays()
+        .iter()
+        .any(|p| p.overlay.video().is_some() && span.overlaps(p.start, p.end))
+    {
+        return Err("A zoom would obscure an existing video overlay".into());
+    }
+    let (w, h) = sources.materials[&timeline.clips[0].material_id].dimensions;
+    let (w, h) = timeline.render_settings.resolution.dimensions(w, h);
+    let (w, h) = (f64::from(w), f64::from(h));
+    let (sw, sh) = sources.materials[&clip.material_id].dimensions;
+    let aspect = f64::from(sw) / f64::from(sh);
+    // Match OverlayVideo: independent center axes, a uniform size unit.
+    let width = w.min(h * aspect) * scale;
+    if width < w - EPSILON || width / aspect < h - EPSILON {
+        return Err("Zoom too small to cover the canvas for this source aspect ratio".into());
+    }
+    let unit = (w / 1920.).min(h / 1080.);
+    let center = |focus: f64, ratio: f64| {
+        let margin = ((ratio - 1.) / 2.).clamp(0., 0.5);
+        0.5 + ((0.5 - focus) * ratio).clamp(-margin, margin)
+    };
+    Ok(VideoOverlay {
+        material_id: clip.material_id,
+        source_start: span.start,
+        volume: 0.,
+        opacity: 1.,
+        element: VideoPlacement {
+            x: 1920. * center(x, width / w),
+            y: 1080. * center(y, width / aspect / h),
+            width: bounded(width / unit, 16., 7680., "width")?,
+            rotation: 0.,
+        },
+    })
+}
+
 /// New items start with editor defaults. Updates patch just the requested
 /// fields, including inside editor-owned elements (leave fonts, styles, etc.).
-fn add(timeline: &mut Timeline, id: &str, span: &Span, item: &Item) -> Result<(), String> {
+fn add(
+    timeline: &mut Timeline,
+    id: &str,
+    span: &Span,
+    item: &Item,
+    sources: &Sources,
+) -> Result<(), String> {
     let content = match item {
         Item::Clip { .. } => return Err("Use set_project_clips to add clips".into()),
         Item::Subtitle { text } => {
@@ -349,6 +429,7 @@ fn add(timeline: &mut Timeline, id: &str, span: &Span, item: &Item) -> Result<()
                 start: span.start,
                 end: span.start + span.duration,
                 text: text.clone().ok_or("A subtitle needs text")?,
+                local_asr: None,
             });
             return Ok(());
         }
@@ -376,6 +457,13 @@ fn add(timeline: &mut Timeline, id: &str, span: &Span, item: &Item) -> Result<()
             );
             return Ok(());
         }
+        Item::Zoom {
+            scale,
+            focus_x,
+            focus_y,
+        } => OverlayContent::Video(punch_in(
+            timeline, span, sources, *scale, *focus_x, *focus_y,
+        )?),
         Item::Video { material_id, .. } => OverlayContent::Video(VideoOverlay {
             material_id: material_id.ok_or("Picture-in-picture needs material_id")?,
             source_start: 0.0,
@@ -627,7 +715,14 @@ fn apply_one(
         }
     };
     if new {
-        add(timeline, &id, span.as_ref().unwrap(), &item)?;
+        add(timeline, &id, span.as_ref().unwrap(), &item, sources)?;
+    }
+    if matches!(item, Item::Zoom { .. }) {
+        return if new {
+            Ok(id)
+        } else {
+            Err("Zoom is add-only. Update the resulting video item by id.".into())
+        };
     }
     // Moving a trimmed item in the editor moves the part currently playing,
     // not the source frames hidden by the clip's head trim. An explicit

@@ -110,15 +110,14 @@ async fn open_log_file(log_dir: &Path) -> Result<File, Box<dyn std::error::Error
         .open(&log_filename)?)
 }
 
-async fn setup_logging(log_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    // mkdir if not exists
-    if !log_dir.exists() {
-        std::fs::create_dir_all(log_dir)?;
-    }
-
-    let file = open_log_file(log_dir).await?;
-
-    let config = ConfigBuilder::new()
+fn log_configs() -> (simplelog::Config, simplelog::Config) {
+    let mut builder = ConfigBuilder::new();
+    // tracing forwards Rig's events and populated spans to log with either
+    // rig_core::... or explicit rig / rig::... targets. simplelog matches
+    // prefixes before formatting, including for INFO tool results and errors.
+    builder.add_filter_ignore_str("rig");
+    let file = builder.build();
+    let terminal = builder
         .set_target_level(simplelog::LevelFilter::Debug)
         .set_location_level(simplelog::LevelFilter::Debug)
         .add_filter_ignore_str("tokio")
@@ -128,19 +127,25 @@ async fn setup_logging(log_dir: &Path) -> Result<(), Box<dyn std::error::Error>>
         .add_filter_ignore_str("h2")
         .add_filter_ignore_str("danmu_stream")
         .build();
+    (terminal, file)
+}
 
+async fn setup_logging(log_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // mkdir if not exists
+    if !log_dir.exists() {
+        std::fs::create_dir_all(log_dir)?;
+    }
+
+    let file = open_log_file(log_dir).await?;
+    let (terminal_config, file_config) = log_configs();
     simplelog::CombinedLogger::init(vec![
         simplelog::TermLogger::new(
             simplelog::LevelFilter::Debug,
-            config,
+            terminal_config,
             simplelog::TerminalMode::Mixed,
             simplelog::ColorChoice::Auto,
         ),
-        simplelog::WriteLogger::new(
-            simplelog::LevelFilter::Info,
-            simplelog::Config::default(),
-            file,
-        ),
+        simplelog::WriteLogger::new(simplelog::LevelFilter::Info, file_config, file),
     ])?;
 
     // logging current package version
@@ -1023,7 +1028,7 @@ async fn setup_server_state(args: &Args) -> Result<State, Box<dyn std::error::Er
 
     let state = State {
         mcp_server: Arc::new(mcp::McpServer::default()),
-        agent_replay: Default::default(),
+        agent: Default::default(),
         temp_storage: temp_storage::TempStorage::new()?,
         db,
         config,
@@ -1176,7 +1181,7 @@ async fn setup_app_state(app: &tauri::App) -> Result<Option<State>, Box<dyn std:
 
     let state = State {
         mcp_server: Arc::new(mcp::McpServer::default()),
-        agent_replay: Default::default(),
+        agent: Default::default(),
         temp_storage,
         events,
         db,
@@ -1462,6 +1467,7 @@ fn setup_invoke_handlers(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         crate::handlers::video_editing::extract_video_audio,
         crate::agent::agent_chat,
         crate::agent::agent_chat_stream,
+        crate::agent::interrupt_agent,
         crate::agent::confirm_agent_tool,
         crate::agent::get_agent_archive,
     ])
@@ -1672,4 +1678,39 @@ async fn run_headless() -> Result<(), Box<dyn std::error::Error>> {
     recorder_manager.stop_all().await;
     log::info!("All recorders stopped successfully.");
     Ok(())
+}
+
+#[test]
+fn both_log_configs_drop_rig_but_keep_app_diagnostics() {
+    use log::{Level, Log, Record};
+
+    // Exercise simplelog's actual target filtering without installing a global logger.
+    let (terminal, file) = log_configs();
+    for config in [terminal, file] {
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let logger = simplelog::WriteLogger::new(
+            simplelog::LevelFilter::Debug,
+            config,
+            output.reopen().unwrap(),
+        );
+        for (target, level) in [
+            ("rig", Level::Debug),
+            ("rig::agent_chat", Level::Info),
+            ("rig::completions", Level::Info),
+            ("rig_core::agent::runner", Level::Info),
+            ("rig_core::providers::openai", Level::Error),
+            ("bili_shadowreplay::agent", Level::Info),
+        ] {
+            logger.log(
+                &Record::builder()
+                    .target(target)
+                    .level(level)
+                    .args(format_args!("{target}"))
+                    .build(),
+            );
+        }
+        let text = std::fs::read_to_string(output.path()).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("bili_shadowreplay::agent"));
+    }
 }

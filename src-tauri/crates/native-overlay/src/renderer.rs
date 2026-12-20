@@ -500,12 +500,15 @@ impl Renderer {
 
     /// PNG from exactly the same compositor used by `frame`.
     pub fn png(&mut self, time: f64) -> Result<Vec<u8>, String> {
-        self.compose(time, false)?;
-        self.surface
-            .image_snapshot()
+        self.snapshot(time)?
             .encode(None, EncodedImageFormat::PNG, None)
             .map(|data| data.as_bytes().to_vec())
             .ok_or_else(|| "PNG encoding failed".into())
+    }
+
+    pub(crate) fn snapshot(&mut self, time: f64) -> Result<Image, String> {
+        self.compose(time, false)?;
+        Ok(self.surface.image_snapshot())
     }
 
     fn text_sprite(

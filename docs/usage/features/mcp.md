@@ -49,7 +49,7 @@ BSR 必须保持运行。客户端连接后会自动发现当前可用工具，�
 
 ## 可用操作
 
-同一运行模式下，内置助手和 MCP 使用相同的工具名、参数和处理逻辑。内置助手不需要开启 MCP 服务。助手可以直接读取本地媒体和投稿资料，结果会发送给所选模型。修改由助手根据对话判断是否已获授权，范围不清时先询问，同一任务不逐项确认。这个约定由提示词引导，不是强制拦截。外部客户端负责自行确认。只读 headless 模式下，两端都隐藏并拒绝执行修改工具。
+同一运行模式下，内置助手和 MCP 使用相同的业务工具目录。内置助手不需要开启 MCP 服务，按需向模型提供工具，自动等待后台任务。助手可以直接读取本地媒体和投稿资料，结果会发送给所选模型。一般修改按对话判断授权，范围不清时先询问。整场转写、录播总结及云端音频转写还需要在助手中确认。外部 MCP 客户端负责自行确认和查询后台任务。只读 headless 模式下，两端都隐藏并拒绝执行修改工具。
 
 `get_projects` 按最后编辑时间倒序分页，`offset` 默认 0，`limit` 默认 20、最多 100。按房间筛选时须同时传入 `platform` 和 `room_id`，不能只传房间号。列表仅返回标识、标题、备注和更新时间；详情用 `get_project` 查询。`create_project` 传 `material_ids: []` 可新建空白切片。
 
@@ -62,7 +62,8 @@ BSR 必须保持运行。客户端连接后会自动发现当前可用工具，�
 | 素材 | 查询列表、详情和封面，从录播生成素材，删除素材 | `get_videos`、`get_all_videos`、`get_video`、`get_video_cover`、`generate_materials`、`clip_range`、`delete_video` |
 | 字幕 | 读取或生成录播及素材字幕、将字幕压制到素材 | `get_archive_subtitle`、`get_video_subtitle`、`generate_archive_subtitle`、`generate_video_subtitle`、`encode_video_subtitle` |
 | 切片 | 查询、新建和删除切片，设置主轨片段，修改标题备注，设置弹幕压制和画质码率 | `get_projects`、`get_project`、`create_project`、`set_project_clips`、`update_project_info`、`update_project_output_settings`、`delete_project` |
-| 切片时间轴 | 查看合成帧率、片段和各轨内容，按帧试排或保存局部修改 | `get_project_composition`、`edit_project_composition` |
+| 切片时间轴 | 查看合成帧率、片段和各轨内容，准备粗剪字幕，按帧试排或保存局部修改 | `get_project_composition`、`prepare_rough_subtitles`、`import_project_subtitles`、`edit_project_composition` |
+| 精剪和审片 | 查看音频节奏与弹幕、剪主轨、突出真实弹幕、抽查合成帧 | `analyze_material_rhythm`、`cut_project_ranges`、`highlight_danmu`、`preview_project_frames` |
 | 投稿草稿 | 查询分区，查询投稿记录，创建和修改草稿，设置是否压制弹幕，删除记录 | `get_video_typelist`、`get_uploads`、`get_upload`、`create_upload_draft`、`update_upload_draft`、`update_upload_danmu`、`delete_upload` |
 | 后台任务 | 查询任务列表或单个任务、取消任务、删除任务记录 | `get_background_tasks`、`get_task`、`cancel_task`、`delete_background_task` |
 
@@ -127,13 +128,53 @@ BSR 必须保持运行。客户端连接后会自动发现当前可用工具，�
 
 `create_project` 为每个素材创建一个完整长度的片段，片段会自动带上素材已识别的字幕。`get_project` 返回解析后的时间轴：`clips` 依次首尾相接播放，`start`、`end` 是片段在素材内的入点和出点（秒）。
 
+素材加入切片后才生成字幕时，等 `generate_video_subtitle` 成功，再调用 `import_project_subtitles`，例如 `{"id":12,"clip_id":"abc"}`。`id` 是已保存的切片 ID，`clip_id` 取自 `get_project_composition` 的 `clips[].id`，省略时处理全部主轨片段。工具只读取本地素材 SRT，按片段裁剪范围和播放位置自动对齐，不用手动换算帧号，不联网或重新转写。
+
+结果中的 `imported_clips` 和 `imported_cues` 是本次新增字幕的片段数和字幕条数。默认跳过已有任何字幕（包括被裁剪隐藏的字幕）的片段，计入 `skipped_existing`。粗剪已有部分字幕、后续取得更完整的 SRT 时，可显式指定 `clip_id` 和 `fill_gaps: true`，只补与已有字幕不重叠的整句，不改已有文字或时间。没有可导入字幕的片段计入 `skipped_no_cues`，没有新增时不写入；遇到并发保存冲突时重新读取切片确认。
+
 `set_project_clips` 按给定顺序替换整条主轨。传入已有片段的 `clip_id`（且素材相同）时保留该片段，锚定在它上面的字幕、文字、贴纸、画中画和音频随之保留；未传入的片段及锚定在其上的内容会被移除。新片段会自动带上素材已识别的字幕。切片正在编辑窗口中打开时不要调用，编辑窗口保存时会覆盖这次修改。
 
 #### 按帧编辑时间轴
 
 先用 `get_project_composition` 传入切片 `id`，读取已保存时间轴的版本 `revision`、导出帧率 `fps`、输出尺寸、主轨长度 `main_duration_frames` 和合成总长度 `duration_frames`。`clips` 按播放顺序列出片段，`items` 依次列出叠加轨（从下到上）、音频轨和字幕。用 `offset` 和 `limit` 翻页查看 `items`（每页默认 100 条，最多 200 条），总数见 `total_items`。被裁剪完全隐藏的内容标记为 `hidden: true`，仍可按 ID 编辑。
 
-`edit_project_composition` 每次接受 1–100 项 `edits`，默认只试排（`dry_run: true`）。例如切片为 30 fps 时，以下请求在第 1 秒加上持续 2 秒的标题，并从片头播放 3 秒配乐，首尾各淡入、淡出半秒：
+**补充切片字幕。** `prepare_rough_subtitles` 传入 `{"id":12}`，对已保存的短选区先复用工程字幕和素材 SRT，再尝试已安装的本地模型。此工具会写入工程，保留已有字幕，不改素材文件，不联网。核对 `visible_cues`、`missing_material_ids`、`limitations`，再用 `get_project_composition` 读取更新后的版本和工程帧号。识别结果是待校对的草稿，不是精确听写。内置助手和外部 MCP 客户端均按需调用；不要求先生成字幕才能调整时间轴。
+
+**精剪主轨。** `analyze_material_rhythm` 传入 `{"id":12}`，按工程绝对帧返回原声强弱区间、持续低音量区间和带 `comment_id` 的真实弹幕。一次分析最多 32 段、20 分钟音频，可用 `clip_id` 限定，查看 `waveform` 和 `waveform_duration_frames` 确认覆盖范围。左右声道分别按当前片段的本底和较响部分判断，`audio_evidence` 提供两声道的 P10/P90 电平。字幕两端各留 200ms 保护区。`quiet_intervals[].review` 只列出值得复核的内侧区间；`audio_only` 没有双侧字幕依据，低音量不等于没人说话。
+
+`cut_project_ranges`、`highlight_danmu` 和 `edit_project_composition` 使用最新的 `revision`，默认 `dry_run: true` 只试排，核对后将同样的请求改为 `dry_run: false` 才保存。以下示例在 30 fps 工程中删除原时间轴的第 10–12 秒和第 20–21 秒，后续内容自动衔接：
+
+```json
+{
+  "id": 12, "revision": "换成读取到的版本", "mode": "remove",
+  "ranges": [
+    {"from_frame": 300, "duration_frames": 60},
+    {"from_frame": 600, "duration_frames": 30}
+  ]
+}
+```
+
+所有区间基于同一份**修改前**的主轨，左闭右开。`keep` 按传入顺序拼接，重复同一区间即可回放；`split` 只在边界切开。关联字幕和叠加项随保留内容移动。一次最多 100 个区间，结果不超过 500 段，每段至少 0.1 秒。无法安全保留隐藏元素或音频淡入淡出时会拒绝修改。保存后重读工程，尤其注意移除高帧率片段后 `fps` 可能变化。
+
+**弹幕时机。** 精剪后重新分析，用 `highlight_danmu` 传入 `id`、`revision` 和 `comment_ids`（1–20 条）。发送时间、原画聊天栏出现时间和主播回应时间不同。按素材和片段分别观察并传入 `sync`，例如：
+
+```json
+{
+  "id": 12, "revision": "当前版本", "comment_ids": ["分析返回的消息编号"],
+  "sync": [{
+    "clip_id": "分析返回的片段编号", "reference_comment_id": "分析返回的消息编号",
+    "evidence": "visible_chat", "observed_material_seconds": 12.5
+  }]
+}
+```
+
+可用 `observed_project_frame` 替代素材秒数，二者不能同传。`visible_chat` 指在录播画面看到对应消息；`response` 指有真实字幕支持的相关回应，不能用回应时间平移其他消息。观察结果由调用方提供，程序负责校验和换算，并非自动 OCR。内置助手保存高亮前须提供校准，画面引用须有实际抽帧记录。重复、过长、太靠近切点或冲突的文字应删减或放弃，不能挤进字幕区。弹幕强调是可编辑的文字图层，不写入语音字幕。
+
+`edit_project_composition` 的 `add` 也支持 `{"kind":"zoom","scale":1.3,"focus_x":0.7,"focus_y":0.4}`，在同一主轨片段内创建静音同步放大的视频层；焦点按画面宽高比例指定，默认居中，后续用 `video` 编辑。
+
+**审片。** 保存后检查 `quality_checks.editorial` 的切点数、连续镜头长度、文字可读性和 `review_pacing` 提示。`preview_project_frames` 只传 `{"id":12}` 自动抽取切点前后、画面叠加和同屏时刻，按 `sheets` 的行优先顺序核对。检查 `coverage`，用 `page` 请求 `next_page` 直到为 null；版本变化要从头检查。需要细看时改传 `{"id":12,"frames":[0,60,120]}`，按顺序返回 1–5 张长边至多 960 像素的 JPEG。两种模式只看已保存的工程，含字幕、花字、贴纸和画中画，不含滚动弹幕和音频；抽样不等于连续播放或听音，详见 `warnings`。
+
+`edit_project_composition` 每次接受 1–100 项 `edits`。例如切片为 30 fps 时，以下请求在第 1 秒加上持续 2 秒的标题，并从片头播放 3 秒配乐，首尾各淡入、淡出半秒：
 
 ```json
 {

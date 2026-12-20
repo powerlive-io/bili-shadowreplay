@@ -39,6 +39,30 @@ fn id_schema(description: &str) -> Value {
     )
 }
 
+pub(super) fn preview_project_frames_schema() -> Value {
+    schema(
+        json!({
+            "id": {"type":"integer","minimum":1,"description":"Saved project ID."},
+            "page":{"type":"integer","minimum":0,"default":0,"description":"Automatic contact sheets, zero-based page. Omit frames. Follow next_page until null."},
+            "frames": {"type":"array","minItems":1,"maxItems":5,
+                "items":{"type":"integer","minimum":0},
+                "description":"Optional detail view instead of automatic sampling. 1–5 zero-based project frames, NOT material timestamps. Omit page."}
+        }),
+        &["id"],
+    )
+}
+
+pub(super) fn import_project_subtitles_schema() -> Value {
+    schema(
+        json!({
+            "id": { "type": "integer", "minimum": 1, "description": "Saved project id, not material id." },
+            "clip_id": { "type": "string", "minLength": 1, "description": "One main-track clips[].id from get_project_composition. Omit for all main-track clips." },
+            "fill_gaps":{"type":"boolean","default":false,"description":"For one explicit clip_id only, append new SRT lines in gaps. Never overwrite or overlap existing cues."}
+        }),
+        &["id"],
+    )
+}
+
 fn render_settings_schema() -> Value {
     schema(
         json!({
@@ -159,6 +183,21 @@ fn editing_definitions(clip_range_params: Value) -> Vec<(&'static str, String, V
                 }),
                 &["id", "clips"],
             ),
+        ),
+        (
+            "preview_project_frames",
+            "Review the saved composition (not a dry run). Pass only id for contact sheets around cuts and visible layers, in sheet order; check coverage and next_page. Use frames for optional detail. Images have no audio.".into(),
+            preview_project_frames_schema(),
+        ),
+        (
+            "prepare_rough_subtitles",
+            "Fill missing dialogue on a saved project from local SRT or offline speech models, without overwriting existing clip subtitles or contacting a service. Returns bounded material-time cues, coverage, missing material IDs and limitations. Does not replace material files.".into(),
+            schema(json!({"id":{"type":"integer","minimum":1}}), &["id"]),
+        ),
+        (
+            "import_project_subtitles",
+            "Import existing material SRT into a saved project as editable subtitles, e.g. after generate_video_subtitle succeeds. Uses material timestamps and clip trims automatically. Skips clips with subtitles unless fill_gaps is true for one clip. No transcription, network or other edits.".into(),
+            import_project_subtitles_schema(),
         ),
         (
             "update_project_info",
@@ -315,6 +354,16 @@ pub(super) async fn set_project_clips(state: &State, args: &Value) -> Result<Val
     let clips: Vec<ClipRequest> = argument(args, "clips")?;
     let view = handlers::project::set_project_clips(state, argument(args, "id")?, clips).await?;
     project_result(view)
+}
+
+pub(super) async fn import_project_subtitles(state: &State, args: &Value) -> Result<Value, String> {
+    let id = argument(args, "id")?;
+    let clip_id: Option<String> = optional(args, "clip_id")?;
+    let fill_gaps = optional(args, "fill_gaps")?.unwrap_or(false);
+    to_value(
+        handlers::project::import_project_subtitles(state, id, clip_id.as_deref(), fill_gaps)
+            .await?,
+    )
 }
 
 pub(super) async fn update_project_info(state: &State, args: &Value) -> Result<Value, String> {

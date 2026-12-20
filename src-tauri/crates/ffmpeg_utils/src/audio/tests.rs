@@ -127,6 +127,32 @@ async fn stereo_downmix_uses_both_channels_without_clipping() {
 }
 
 #[tokio::test]
+async fn local_stereo_timeline_keeps_pairs_and_counts_frames_after_seeking() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("stereo.wav");
+    let samples: Vec<i16> = (0..8_000).flat_map(|i| [i, -i]).collect();
+    write_pcm_wav(&source, 16_000, 2, &samples);
+    let range = AudioRange {
+        start: 0.125,
+        duration: 0.25,
+    };
+    let options = AudioDecodeOptions {
+        sample_rate: 16_000,
+    };
+    let stereo = decode_local_stereo_timeline(&source, options, range, Collector::default())
+        .await
+        .unwrap();
+    assert!(stereo.sink.finished);
+    assert_eq!(stereo.samples, 4_000);
+    assert_eq!(stereo.sink.samples, samples[4_000..12_000]);
+    let mono = decode_local_audio_timeline(&source, options, range, Collector::default())
+        .await
+        .unwrap();
+    assert_eq!(mono.samples, stereo.samples);
+    assert_eq!(mono.sink.samples, vec![0; 4_000]);
+}
+
+#[tokio::test]
 async fn missing_audio_is_distinct_from_invalid_media() {
     let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/video/test.mp4");
     let decoded = native(&video, 8_000).await;

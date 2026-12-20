@@ -66,7 +66,15 @@
       {/each}
     </dl>
   {/if}
-  {#if call.name === "design_upload_cover_ai"}
+  {#if call.name === "generate_archive_subtitle"}
+    <p>将转写整场录播并替换已有字幕。使用云服务时会发送整场音频，可能产生费用。只剪高光时，建议拒绝并改为转写短素材。</p>
+  {:else if call.name === "generate_video_subtitle"}
+    <p>将整段素材的音频发送给当前配置的转写服务，可能产生费用，并替换该素材的已有字幕。</p>
+  {:else if call.name === "generate_archive_summary"}
+    <p>将生成整场录播总结。音频和字幕可能发送给转写服务及模型，可能产生费用。</p>
+  {:else if ["generate_materials", "clip_range", "generate_whole_clip"].includes(call.name)}
+    <p>如果开启了自动字幕，生成素材时还会调用当前转写服务。云端转写会发送素材音频，可能产生费用。</p>
+  {:else if call.name === "design_upload_cover_ai"}
     <p>将从整段素材抽取候选帧，和封面标题一起发送给已配置的视觉模型，可能包括切片未保留的画面。请确认允许发送。</p>
   {:else if call.name === "apply_upload_cover"}
     <p>将替换草稿的两张封面和可编辑的封面工程，不会发布。</p>

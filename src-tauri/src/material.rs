@@ -204,6 +204,21 @@ mod tests {
         }
         writer.finalize().unwrap();
 
+        let range = ffmpeg_utils::decode_local_audio_timeline(
+            &source,
+            AudioDecodeOptions {
+                sample_rate: PEAKS_SAMPLE_RATE,
+            },
+            ffmpeg_utils::AudioRange {
+                start: 0.02,
+                duration: 0.02,
+            },
+            PeakSink::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(range.sink.peaks, [127]);
+        assert!(!peaks_path(&source).exists());
         let computed = peaks(&source).await.unwrap();
         assert_eq!(computed.rate, 50);
         assert_eq!(computed.peaks, [255, 127, 63]);

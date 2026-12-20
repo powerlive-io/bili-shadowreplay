@@ -7,7 +7,7 @@ title: "AI Agent"
 
 BiliBili ShadowReplay 使用基于 [Rig](https://github.com/0xPlaygrounds/rig) 的 Rust AI Agent，用于查询和分析录播、字幕与弹幕，生成素材、编辑切片工程和准备投稿草稿。
 
-Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` 负责发送消息；查询和修改都由 Rust 在模型循环内执行。授权规则写在 `prompt.md` 中，不是服务端逐项拦截。
+Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` 负责发送消息；查询和修改由 Rust 执行。`prompt.md` 定义对话授权规则，`tool_plan.rs` 另外拦截需要用户确认的转写和总结。
 
 ## 架构
 
@@ -15,11 +15,51 @@ Agent 主体位于 `src-tauri/src/agent/`。前端的 `src/lib/agent/agent.ts` �
 
 每次请求携带完整对话记录，用户、助手和工具消息分别转换为 Rig 的对应角色。桌面使用请求专属的 Tauri IPC Channel，Web 使用 `POST /api/agent_chat_stream` 的 NDJSON 响应体，不通过公共事件广播对话。`text` 是模型正文增量，`tool` 更新同一 ID 的工具状态，`nextTurn` 清空上一轮临时正文。桌面 command 的返回值和 Web 的 `done.response` 是最终结果。旧客户端仍可使用非流式 `agent_chat`。
 
+### 停止与调整方向
+
+新客户端在流式请求中设置 `controllable: true`。Rust 注册当前请求，先发 `ready` 帧和随机 `token`。桌面调用 `interrupt_agent`，Web 使用 `POST /api/interrupt_agent`，参数为 `{token, action: "stop" | "steer"}`。只有首个有效请求返回 `true`，结束即注销。令牌不写入对话，不是模型工具，也不能用来取消任意后台任务。
+
+`agent/control.rs` 关闭新工具入口，停止生成、普通读取和等待；已经分发的写入先取得回执。停止跟随长任务不等于取消任务。结束帧的 `interrupted` 指明原因，只保留已执行的记录，不发出未完成的审批卡片。调整方向不是并行发起第二次写入：前端收到 `interrupted: "steer"` 后，才带着回执把补充输入作为新用户消息发送。自然结束、失联、控制失败或仍待批准时保留未发输入。切换应用内标签不会自动停止。
+
 ### 授权和自主剪辑
 
 读取无需批准，包括截图、素材帧、工程和投稿详情。结果会进入所选模型的上下文；使用云模型时请注意数据范围。模型根据用户的明确指令判断任务是否已获授权，不明确就用普通消息说明范围和影响，等用户回复。同一任务不逐步询问，拒绝、撤回、新任务或扩大范围时重新判断。数据库仅记录业务数据，不保存全局授权开关。要从服务端禁止写入，请使用只读 headless 模式。
 
-例如「从昨晚的录播里剪一条约 45 秒的通关高光，建新工程，不投稿」。助手先用 `find_clip_candidates` 选段，按时间窗核对字幕和弹幕，再用 `generate_materials` 的 `create_project: true, merge: false, align_project: true` 创建切片。工程按实际素材时间校正关键帧偏移并带入已有录播字幕。助手可使用 `get_project_composition` 检查时间轴，通过 `edit_project_composition` 试排、保存、回读，最后用 `ProjectList` 提供打开入口。生成任务返回 `task_id` 时可用 `get_task` 的 `wait_seconds` 等待，减少模型往返。一次请求最多 24 轮。
+助手直接使用编辑器工具，没有固定剪辑阶段。`prompt.md` 为完整高光推荐选段、粗剪字幕、精简、包装、抽查和调整，具体步骤、顺序和次数由模型按当前需求决定。例如「只把标题换成通关瞬间」可以只改工程标题；「把这个镜头提前两秒」可以直接调整主轨，不要求先建方案、转写或抽帧。
+
+只要方案时用普通消息说明选区和思路。用户回复 `ok` 或调整方向时，沿用对话、录播标识和写入回执；后端不匹配确认词、不锁定原选区、不重放历史操作。已产出工程时以回执为准，已提交的任务按原 ID 查询。
+
+`recorder_manager/danmu_cache.rs` 让候选查询和后台切片共享同场弹幕，最多保留 32 MiB 的解析结果。`agent/archive.rs` 的 `draftId` 仅用于下一条消息复用缓存，限同一模型和连接，最多保留最近一次快照 20 分钟；与模型历史的 `continuationId` 分开，不影响可用工具或授权。续办和剪辑前核对存储、日志版本、录播起点和广告跳过区间，无法验证就重新读取。缓存不持有存储租约，外部 MCP 不共享。
+
+助手设置里的「剪辑风格」默认是高光精剪，也可选择原味切片、整活剪辑、叙事混剪或自定义。偏好保存在当前浏览器或 WebView 的本地存储；`clipStyle` 只接受枚举值。启用自定义时，偏好随每次请求放在最近的用户消息末尾，不写入系统提示或原始消息。本次明确的剪辑要求优先。
+
+例如「从昨晚的录播里剪一条约 45 秒的通关高光，建新工程，不投稿」。可用 `find_clip_candidates` 找候选，用 `generate_materials` 的 `create_project: true, merge: false, align_project: true` 创建切片，按实际素材时间校正关键帧偏移并带入已有录播字幕。已有素材也可直接 `create_project`。对白高光建议在粗剪时调用 `prepare_rough_subtitles`，返回片段覆盖、有限条目和缺口。创建工程、调整主轨本身不会触发额外的助手工具调用。
+
+助手新建工程时不启动素材级自动转写，不修改全局设置。调用补字幕工具时先复用工程字幕和本地素材 SRT，缺失时尝试本机已有的离线模型。没有可靠对白时应说明局限，不把弹幕或猜测当作台词。`generate_video_subtitle` 如需云端，仍要用户核对素材后批准，随后可用 `import_project_subtitles` 导入，不覆盖片段中已有的字幕。手动生成素材和外部 MCP 的自动字幕设置不变。
+
+离线识别优先使用配置目录 `models/whisper-small/sherpa-onnx-whisper-small` 中校验匹配的标准或 int8 模型，否则尝试配置的 whisper.cpp 文件（CPU 模式），不自动下载。最多 32 个片段，每段识别不超过 180 秒，含入出点两侧余量共不超过 300 秒。局部增益和左右声道检测只作用于识别副本。`covered_clips` 表示有至少一条可见字幕，不代表整段识别成功；用 `segments[].captioned_seconds`、`clip_seconds` 和审片的最长无字幕时长核实。后续 SRT 可指定单个 `clip_id` 和 `fill_gaps: true` 补全空缺的整句。
+
+新增的本地字幕带 `local_asr` 标记，切分和重放保留，手动改写文字时移除。旧工程不反推来源。模型通过字幕和画面判断内容；有字幕不等于已试听。没有字幕也可操作时间轴。助手裁剪仍保护已有字幕的语句边界。
+
+精剪时，`analyze_material_rhythm` 分析原声强弱、停顿和弹幕，`cut_project_ranges` 按原工程帧保留、删除、重排或重复区间。包装时重新分析保存后的工程，`highlight_danmu` 引用真实弹幕，`edit_project_composition` 可加贴纸、花字和短暂局部放大。`extract_video_frames` 是素材秒数取样；`preview_project_frames` 是已保存工程的合成帧，不是试排效果，无法核对声音或滚动弹幕。
+
+`quality_checks` 分开给出对白覆盖、最长无字幕时长、被裁断字幕、缺少原声的片段和主轨外尾帧。`editorial` 的节奏复核看连续镜头（单镜头 15 秒起，或任何连续段达到 20 秒），不因叠加文字、贴纸或连续分割而缩短。文字可读性另行提示。这些是复核线索，不是听感或质量评分。
+
+`agent/editing.rs` 从已有的工程读取、保存和抽帧结果提取检查数据给侧栏。字幕边界不足一帧的对齐误差不算截断。后端不额外发起审片、修正或第二轮模型请求，不用固定报告替换模型正文。
+
+`agent/media/context.rs` 仅在发送模型请求前压缩历史工具数据：看过的工具图片保留元数据，过期的大型工程快照和弹幕结果保留摘要与重读入口。最新批次、用户附件、粗剪字幕和授权回执不按旧图片处理。不改对话原文或模型续办缓存。
+
+### 等待与工具范围
+
+`agent/background.rs` 在 Rust 侧跟踪已提交的后台任务，约每 3 秒在同一 `tool` 帧 ID 上更新 `progress`，成功后直接返回产物。确认后续办只查询原任务，不重新提交。`get_task` 未指定等待时仍为即时查询；助手传正数时会在 Rust 中等待，每个任务最多 15 分钟。超时不取消任务，交付任务 ID 以便续查。外部 MCP 的单次等待上限仍为 30 秒。
+
+模型最初看到常用查询、`load_tool_group`，以及可写模式的 `generate_materials` 和 `create_project`。检查候选、素材或工程后自动提供剪辑工具，查询投稿后提供投稿工具；也可直接加载 `editing`、`publishing`、`library`。按组加载只控制发送的工具定义，不代替权限校验。一次请求最多 24 轮，最后一轮不提供工具，留给模型交付结果。
+
+### 跟随剪辑
+
+助手实际创建或修改切片时，页面右侧自动打开编辑器。侧栏跟随当前工具显示录播选区、改动、试排或保存状态和检查提示，不推断所属阶段。可以播放、拖动时间轴、点击操作定位到对应片段，或在试排和已保存版本间对比。侧栏只预览，不会自动保存；手动修改请点「完整编辑器」。关闭后本轮不再自动弹出，可以从助手顶栏重新打开。普通查询、文字方案和恢复历史对话不会触发打开。
+
+`edit_project_composition`、`cut_project_ranges`、`highlight_danmu` 试排成功时，`tool` 完成帧的 `preview` 携带临时时间轴和 `editedIds`（主轨剪辑按结果片段顺序，其余按操作顺序）。它不属于 `call`，不会写入对话历史、发送给模型或返回给 MCP 客户端。正式写入后，侧栏按回执重新读取 `get_project`，并监听 `projects-changed`。后台生成切片时只跟踪本次 `task_id` 对应的 `metadata.result.project_id`。
 
 ### OpenUI 分析结果
 
@@ -92,7 +132,7 @@ interface AgentRequest {
 
 Rust Agent 将每项能力注册为独立的具名工具。模型直接调用 `get_danmu_record` 等工具，只传该工具自己的参数，不传 `bsr` 或 `{ action, args }`。助手和 [MCP 工具列表](../../usage/features/mcp.md#可用操作) 来自 `src-tauri/src/mcp/tools.rs` 的同一个目录，使用相同的参数、平台限制、只读过滤、任务状态和结果。助手在进程内调用，不需要开启 MCP Server。
 
-新增工具时，为操作定义参数和说明，在 `Action` 中登记名称、风险和执行分支，补充 `src/lib/agent/tool-label.ts` 的中文名称。所有具名工具均会直接执行，调用前按 MCP 参数规则校验，分发时再核对当前模式。不要把操作名直接作为 IPC 命令或 HTTP 路由。不要暴露任意文件访问、直接投稿或任意 FFmpeg 命令；投稿通过草稿审核。
+新增工具时，为操作定义参数和说明，在 `Action` 中登记名称、风险和执行分支，在 `tool_plan.rs` 选择工具组（默认 `library`），补充 `src/lib/agent/tool-label.ts` 的中文名称。调用前按 MCP 参数规则校验，分发时再核对当前模式。不要把操作名直接作为 IPC 命令或 HTTP 路由。不要暴露任意文件访问、直接投稿或任意 FFmpeg 命令；投稿通过草稿审核。
 
 工具在 Rust 进程内直接访问 `Database` 和 `RecorderManager`。`get_accounts` 返回前会屏蔽 Cookie，避免凭据进入模型上下文。
 
@@ -113,7 +153,9 @@ interface ToolCall {
 }
 ```
 
-新调用的 `executed` 都是 `true`，浏览器不会再次调用。成功写入的完成帧和最终轨迹还会携带 `writeReceipt`，仅记录目标、任务状态和产物 ID 等信息，不包含完整工程或媒体。旧对话中 `executed: false` 的卡片仍可确认或拒绝；`confirm_agent_tool` 只用于兼容这些记录，会重新校验工具、参数和只读限制。
+`executed: true` 的工具不会由浏览器再次调用。后台任务已提交时，进度帧也携带 `writeReceipt`，仅记录目标、任务状态和产物 ID 等信息，不包含完整工程或媒体。`executed: false` 的转写、总结和旧版操作卡片可以确认或拒绝；`confirm_agent_tool` 会重新校验工具、参数和只读限制。
+
+默认日志抑制 Rig 的原始对话、工具参数与返回内容。`agent_tool` 记录操作名、结果和耗时，`agent_run` 记录成功请求的轮次与 token 汇总。反馈附件收集时还会过滤旧版日志中可识别的 Rig 记录；本机已有的日志不会被改写。
 
 GLM 和 Kimi 的回复可携带 `continuationId`。前端在后续请求中原样附上这个标识，Rust 用它取回该模型的原始工具调用和结果。上下文缓存有大小上限；当缓存失效或切换模型时，仍可使用可见对话和旧版工具结果，但不会伪造原模型的工具协议消息。
 

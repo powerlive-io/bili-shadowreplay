@@ -1,6 +1,9 @@
 const labels: Record<string, string> = {
+  load_tool_group: "加载相关工具",
   get_recorder_list: "查看录制房间", get_recorder_info: "读取房间信息",
   get_project_composition: "查看切片时间轴", edit_project_composition: "按帧编辑切片",
+  cut_project_ranges: "裁剪主轨", analyze_material_rhythm: "分析音频节奏和弹幕",
+  highlight_danmu: "突出观众弹幕", preview_project_frames: "抽查合成画面",
   get_archives: "查找录播", get_archive: "读取录播", get_recent_record: "查找最近录播",
   design_upload_cover: "预览草稿封面", design_upload_cover_ai: "AI 设计草稿封面", apply_upload_cover: "应用草稿封面",
   get_recent_record_all: "查找最近录播", get_archive_subtitle: "读取字幕",
@@ -29,6 +32,8 @@ const labels: Record<string, string> = {
   get_video_subtitle: "读取素材字幕", generate_video_subtitle: "生成素材字幕", encode_video_subtitle: "压制素材字幕",
   get_task: "查看任务进度", cancel_task: "取消任务", generate_materials: "按选区生成素材",
   get_project: "读取切片时间轴", create_project: "新建切片", set_project_clips: "替换切片主轨",
+  import_project_subtitles: "导入素材字幕到切片",
+  prepare_rough_subtitles: "补充切片字幕",
   update_project_info: "修改切片信息", update_project_output_settings: "修改切片导出设置",
   delete_project: "删除切片及导出文件", get_uploads: "查看投稿列表", get_upload: "查看投稿信息",
   create_upload_draft: "新建投稿草稿", update_upload_draft: "修改投稿草稿",

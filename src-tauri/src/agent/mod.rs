@@ -7,7 +7,7 @@
 use std::{
     fmt,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -40,13 +40,25 @@ use crate::{
     state::State,
     state_type,
 };
-use recorder::danmu::DanmuEntry;
+use recorder::{danmu::DanmuEntry, platforms::PlatformType};
 
+mod archive;
+mod background;
 mod candidates;
+mod control;
+mod editing;
 mod media;
 mod replay;
-pub(crate) use replay::ReplayCache;
+mod tool_plan;
+pub use control::Interrupt;
 use replay::ReplayScope;
+
+#[derive(Clone, Default)]
+pub(crate) struct Sessions {
+    replay: replay::ReplayCache,
+    active: control::Active,
+    archive: archive::Handoff,
+}
 
 const PROMPT: &str = include_str!("prompt.md");
 
@@ -110,6 +122,10 @@ pub struct AgentRequest {
     pub messages: Vec<AgentMessage>,
     #[serde(default, rename = "supportsOpenUI")]
     pub supports_open_ui: bool,
+    #[serde(default)]
+    clip_style: editing::Style,
+    #[serde(default)]
+    controllable: bool,
 }
 
 impl AgentRequest {
@@ -119,7 +135,10 @@ impl AgentRequest {
         } else {
             "结果优先以 Markdown 表格展示。"
         };
-        format!("{PROMPT}\n{presentation}")
+        format!(
+            "{PROMPT}\n默认剪辑风格（用户本次明确要求优先）：{}\n{presentation}",
+            self.clip_style.guidance()
+        )
     }
 }
 
@@ -134,6 +153,7 @@ pub struct AgentMessage {
     pub tool_calls: Vec<AgentToolCall>,
     pub tool_call_id: Option<String>,
     pub continuation_id: Option<String>,
+    pub draft_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -168,19 +188,30 @@ pub struct AgentResponse {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continuation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<Interrupt>,
 }
 
 /// Request-local frames. Only the terminal response is authoritative history.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum AgentFrame {
+    Ready {
+        token: String,
+    },
     Text {
         delta: String,
     },
     NextTurn,
     Tool {
-        call: ExecutedToolCall,
+        call: Box<ExecutedToolCall>,
         running: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        progress: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview: Option<tools::ProjectPreview>,
     },
     Done {
         response: AgentResponse,
@@ -200,13 +231,50 @@ pub struct ExecutedToolCall {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub write_receipt: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<editing::Review>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<editing::Inspection>,
 }
 
 #[derive(Clone)]
 struct BsrTool {
     state: State,
-    calls: Arc<Mutex<Vec<ExecutedToolCall>>>,
+    run: Arc<Run>,
     frames: Option<FrameSender>,
+}
+
+#[derive(Default)]
+struct Run {
+    calls: Mutex<Vec<ExecutedToolCall>>,
+    control: control::Control,
+    turns: AtomicUsize,
+    wait_timed_out: AtomicBool,
+    danmu: DanmuCache,
+}
+
+pub(crate) use crate::recorder_manager::DanmuCache;
+
+impl DanmuCache {
+    async fn load(
+        &self,
+        state: &State,
+        platform: PlatformType,
+        room: &str,
+        live: &str,
+    ) -> Result<Arc<Vec<DanmuEntry>>, BsrToolError> {
+        self.archive(&state.recorder_manager, platform, room, live)
+            .await
+            .map_err(|e| BsrToolError(e.to_string()))
+    }
+}
+
+impl Run {
+    fn lock_calls(&self) -> std::sync::MutexGuard<'_, Vec<ExecutedToolCall>> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 fn normalize_arguments(mut args: Value) -> Result<Value, BsrToolError> {
@@ -280,16 +348,6 @@ impl BsrTool {
         format!("bsr-{timestamp}-{sequence}")
     }
 
-    /// Lock the tool-call log, recovering from a poisoned mutex.
-    ///
-    /// The log is append-only diagnostic data, so a panic in another thread must
-    /// not turn every later tool call into a panic.
-    fn lock_calls(&self) -> std::sync::MutexGuard<'_, Vec<ExecutedToolCall>> {
-        self.calls
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     fn action_schema(
         action: &str,
         description: &str,
@@ -344,23 +402,30 @@ impl BsrTool {
 
     /// The archive named by `args`, with danmaku times in milliseconds from
     /// the start of the recording like the ranges `clip_range` takes.
-    async fn archive_danmus(state: &State, args: &Value) -> Result<Vec<DanmuEntry>, BsrToolError> {
-        use recorder::platforms::PlatformType;
+    async fn archive_danmus(
+        state: &State,
+        args: &Value,
+        cache: &DanmuCache,
+    ) -> Result<Arc<Vec<DanmuEntry>>, BsrToolError> {
         use std::str::FromStr;
         let platform = PlatformType::from_str(&Self::string_arg(args, "platform")?)
             .map_err(|e| BsrToolError(e.to_string()))?;
-        state
-            .recorder_manager
-            .archive_danmus(
+        cache
+            .load(
+                state,
                 platform,
                 &Self::string_arg(args, "room_id")?,
                 &Self::string_arg(args, "live_id")?,
             )
             .await
-            .map_err(|e| BsrToolError(e.to_string()))
     }
 
-    async fn query(state: &State, action: &str, args: &Value) -> Result<Value, BsrToolError> {
+    async fn query(
+        state: &State,
+        action: &str,
+        args: &Value,
+        cache: &DanmuCache,
+    ) -> Result<Value, BsrToolError> {
         match action {
             "get_accounts" => {
                 let accounts = state
@@ -482,7 +547,7 @@ impl BsrTool {
             "get_background_tasks" => Ok(
                 json!({ "tasks": state.db.get_tasks().await.map_err(|e| BsrToolError(e.to_string()))? }),
             ),
-            "find_clip_candidates" => candidates::find(state, args).await,
+            "find_clip_candidates" => candidates::find(state, args, cache).await,
             "get_archive_subtitle" => {
                 use recorder::platforms::PlatformType;
                 use std::str::FromStr;
@@ -513,9 +578,9 @@ impl BsrTool {
             "get_danmu_record" => {
                 let start = args.get("start").and_then(Value::as_f64).unwrap_or(0.0);
                 let end = args.get("end").and_then(Value::as_f64);
-                let rows = Self::archive_danmus(state, args).await?;
+                let rows = Self::archive_danmus(state, args, cache).await?;
                 let records = rows
-                    .into_iter()
+                    .iter()
                     .filter(|row| {
                         let seconds = row.ts as f64 / 1000.0;
                         seconds >= start && end.is_none_or(|end| seconds < end)
@@ -543,7 +608,7 @@ impl BsrTool {
                 let minimum = usize::try_from(minimum).map_err(|_| {
                     BsrToolError("min_density must be a non-negative integer".into())
                 })?;
-                let rows = Self::archive_danmus(state, args).await?;
+                let rows = Self::archive_danmus(state, args, cache).await?;
                 Ok(json!({ "highlights": danmu_highlights(&rows, window, minimum) }))
             }
             "search_danmu_keywords" => {
@@ -555,7 +620,7 @@ impl BsrTool {
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>();
                 let context = Self::f64_arg(args, "context_seconds")?;
-                let rows = Self::archive_danmus(state, args).await?;
+                let rows = Self::archive_danmus(state, args, cache).await?;
                 let matches = rows.iter().flat_map(|row| keywords.iter().filter(move |keyword| row.content.contains(**keyword)).take(1).map(move |keyword| {
                     let timestamp = row.ts as f64 / 1000.0;
                     json!({ "timestamp": timestamp, "content": row.content, "keyword": keyword, "context_start": (timestamp - context).max(0.0), "context_end": timestamp + context })
@@ -760,7 +825,7 @@ impl BsrTool {
             ),
             Self::action_schema(
                 "find_clip_candidates",
-                "Rank non-overlapping highlights from timed subtitles and audience reactions. Returns suggested ranges in recording seconds, with supporting quotes and comments, not the full transcript. Optional keywords require a match in either source. Does not generate missing subtitles or create files.",
+                "Shortlist non-overlapping candidates by dialogue and distinct reactions, not repeated spam. Returns evidence, ranges in recording seconds and time remaining in the archive. Comments alone are not proof of dialogue. Optional keywords require a match. No file writes.",
                 json!({
                     "platform": platform(), "room_id": string(), "live_id": string(),
                     "keywords": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 100 }, "minItems": 1, "maxItems": 20 },
@@ -869,15 +934,27 @@ pub(crate) async fn execute_bsr_read_tool(
     action: &str,
     args: Value,
 ) -> Result<Value, String> {
-    BsrTool::query(state, action, &args)
+    execute_cached_read(state, action, args, &DanmuCache::uncached()).await
+}
+
+pub(crate) async fn execute_cached_read(
+    state: &State,
+    action: &str,
+    args: Value,
+    cache: &DanmuCache,
+) -> Result<Value, String> {
+    BsrTool::query(state, action, &args, cache)
         .await
         .map_err(|error| error.to_string())
 }
 
 impl BsrTool {
     fn named_tools(&self) -> Vec<Box<dyn ToolDyn>> {
-        tools::agent_definitions(tools::readonly(&self.state))
-            .map(|definition| {
+        let readonly = tools::readonly(&self.state);
+        tools::agent_definitions(readonly)
+            .chain([tool_plan::loader()])
+            .map(|mut definition| {
+                tool_plan::describe(&mut definition);
                 Box::new(NamedBsrTool {
                     definition,
                     backend: self.clone(),
@@ -893,8 +970,22 @@ impl BsrTool {
     ) -> Result<Value, BsrToolError> {
         // Rig owns the agent loop, so this is the one reliable boundary where
         // every provider-triggered tool call can be captured for the UI.
-        let args = normalize_arguments(args)?;
+        let mut args = normalize_arguments(args)?;
         tools::validate_agent_args(definition, &args).map_err(BsrToolError)?;
+        // Keep stream-copy keyframe preroll in the material, not in a new
+        // project. Record the effective option on the approval card, too.
+        if tools::creates_rough_cut(&definition.name, &args)
+            && args["merge"] != true
+            && args.get("align_project").is_none()
+        {
+            args["align_project"] = json!(true);
+        }
+        if definition.name == "highlight_danmu" && args["dry_run"] == false {
+            if let Err(reason) = self.check_highlight_evidence(&args).await {
+                return Ok(json!({"started":false,"sync_required":true,"next":reason}));
+            }
+        }
+        let started = std::time::Instant::now();
         let mut call = ExecutedToolCall {
             id: Self::tool_call_id(),
             name: definition.name.clone(),
@@ -902,28 +993,85 @@ impl BsrTool {
             executed: true,
             error: None,
             write_receipt: None,
+            review: None,
+            inspection: None,
         };
+        // Explicitly gate work on the whole recording and cloud recognition.
+        // Never trust a model-provided "consent" flag or infer consent from text.
+        if tool_plan::requires_approval(&self.state, &call.name, &call.args).await {
+            call.executed = false;
+            self.run.lock_calls().push(call);
+            return Ok(json!({"awaiting_user_approval":true, "started":false}));
+        }
         if let Some(tx) = &self.frames {
             tx.send(AgentFrame::Tool {
-                call: call.clone(),
+                call: Box::new(call.clone()),
                 running: true,
+                progress: None,
+                preview: None,
             })
             .await
             .map_err(|_| BsrToolError("对话已断开".into()))?;
         }
-        let result = tools::call(&self.state, &definition.name, args)
-            .await
-            .map_err(BsrToolError);
-        match &result {
-            Ok(output) => call.write_receipt = tools::write_receipt(&call.name, &call.args, output),
-            Err(error) => call.error = Some(error.to_string()),
-        }
-        self.lock_calls().push(call.clone());
+        let write = self.run.control.begin(tools::mutates(&call.name))?;
+        let dispatch = if call.name == tool_plan::LOAD {
+            Ok((json!({"loaded":args["group"]}), None))
+        } else {
+            // The agent owns waits, including progress frames for a resumed task.
+            let mut args = args;
+            if call.name == "get_task" {
+                args["wait_seconds"] = json!(0);
+            }
+            // Box before wrapping in progress tracking. Otherwise the largest
+            // MCP handler inflates every enclosing tool and chat future, enough
+            // to overflow a Tokio worker in debug builds even on simple reads.
+            let work = Box::pin(tools::call_with_preview(
+                &self.state,
+                &definition.name,
+                args,
+                tools::Caller::Assistant(&self.run.danmu),
+            ));
+            self.with_local_progress(&call, work).await
+        };
+        let (result, preview) = match dispatch {
+            Ok((mut output, preview)) => {
+                self.follow_job(&mut call, &mut output).await;
+                call.write_receipt = tools::write_receipt(&call.name, &call.args, &output);
+                // A saved edit already contains the same facts as a read.
+                // Don't issue another tool call or confuse a preview with a save.
+                if call.name == "get_project_composition" || output["dry_run"] == false {
+                    call.review = editing::Review::from_view(&output);
+                } else if call.name == "preview_project_frames" {
+                    call.inspection = editing::Inspection::from_output(&output);
+                }
+                (Ok(output), preview)
+            }
+            Err(error) => {
+                call.error = Some(error.clone());
+                (Err(BsrToolError(error)), None)
+            }
+        };
+        log::info!(
+            "agent_tool name={} outcome={} duration_ms={}",
+            call.name,
+            if call.error.is_some() {
+                "failed"
+            } else if result.as_ref().is_ok_and(|v| v["wait_timed_out"] == true) {
+                "timeout"
+            } else {
+                "success"
+            },
+            started.elapsed().as_millis()
+        );
+        self.run.lock_calls().push(call.clone());
+        drop(write);
         if let Some(tx) = &self.frames {
             let _ = tx
                 .send(AgentFrame::Tool {
-                    call,
+                    call: Box::new(call),
                     running: false,
+                    progress: None,
+                    preview,
                 })
                 .await;
         }
@@ -1117,20 +1265,22 @@ fn prepare_chat(messages: &[AgentMessage]) -> Result<(Message, Vec<Message>), St
 }
 
 async fn run_model<M: CompletionModel + 'static>(
-    agent: Agent<M>,
+    agent: &Agent<M>,
     prompt: Message,
     history: Vec<Message>,
     frames: Option<FrameSender>,
+    turns: usize,
 ) -> Result<PromptResponse, String> {
     let Some(tx) = frames else {
         return agent
             .prompt(prompt)
             .history(history)
+            .max_turns(turns)
             .extended_details()
             .await
             .map_err(|e| e.to_string());
     };
-    let mut stream = agent.stream_chat(prompt, history).await;
+    let mut stream = agent.stream_chat(prompt, history).max_turns(turns).await;
     while let Some(item) = stream.next().await {
         let frame = match item.map_err(|e| e.to_string())? {
             MultiTurnStreamItem::StreamAssistantItem(StreamedAssistantContent::Text(text)) => {
@@ -1158,6 +1308,7 @@ async fn complete(
         endpoint,
         api_key,
     } = connection;
+    let run = tool.as_ref().map(|backend| backend.run.clone());
     match provider {
         LlmProvider::Ollama => {
             let client = ollama::Client::builder()
@@ -1165,7 +1316,7 @@ async fn complete(
                 .base_url(endpoint)
                 .build()
                 .map_err(|e| e.to_string())?;
-            let builder = AgentBuilder::new(media::ChatModel(client.completion_model(model)));
+            let builder = AgentBuilder::new(media::ChatModel(client.completion_model(model), run));
             complete_with(builder, preamble, prompt, history, tool).await
         }
         LlmProvider::OpenRouter => {
@@ -1175,7 +1326,7 @@ async fn complete(
                 .base_url(endpoint)
                 .build()
                 .map_err(|e| e.to_string())?;
-            let builder = AgentBuilder::new(media::ChatModel(client.completion_model(model)));
+            let builder = AgentBuilder::new(media::ChatModel(client.completion_model(model), run));
             complete_with(builder, preamble, prompt, history, tool).await
         }
         _ => {
@@ -1184,7 +1335,8 @@ async fn complete(
                 .base_url(endpoint)
                 .build()
                 .map_err(|e| e.to_string())?;
-            let mut agent = AgentBuilder::new(media::ChatModel(client.completion_model(model)));
+            let mut agent =
+                AgentBuilder::new(media::ChatModel(client.completion_model(model), run));
             if provider == LlmProvider::DeepSeek && tool.is_some() {
                 // DeepSeek requires private reasoning history for tool chats
                 // in thinking mode. BSR replays only the visible transcript.
@@ -1208,11 +1360,11 @@ async fn complete_with<M: CompletionModel + 'static>(
         let agent = builder
             .tools(tool.named_tools())
             // Leave room for discovery, cutting, task waits, preview, save and verification.
-            .default_max_turns(24)
+            .default_max_turns(tool_plan::MAX_TURNS)
             .build();
-        run_model(agent, prompt, history, frames).await
+        run_model(&agent, prompt, history, frames, tool_plan::MAX_TURNS).await
     } else {
-        run_model(builder.build(), prompt, history, None).await
+        run_model(&builder.build(), prompt, history, None, 1).await
     }
 }
 
@@ -1224,14 +1376,19 @@ pub async fn agent_chat(
     run_chat(&state, request, None).await
 }
 
-/// Resolve a pending card from a saved pre-task-consent chat. Never a model tool.
+#[cfg_attr(feature = "gui", tauri::command)]
+pub fn interrupt_agent(state: state_type!(), token: String, action: Interrupt) -> bool {
+    state.agent.active.interrupt(&token, action)
+}
+
+/// Resolve a pending transcription or legacy action. Never a model tool.
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn confirm_agent_tool(
     state: state_type!(),
     name: String,
     args: Value,
 ) -> Result<Value, String> {
-    tools::confirm_legacy_call(&state, &name, args).await
+    tools::confirm_call(&state, &name, args).await
 }
 
 /// Read-only lookup for a rendered report, not an agent tool. The existing
@@ -1251,15 +1408,17 @@ pub fn agent_frames(
 ) -> tokio::sync::mpsc::Receiver<AgentFrame> {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
-        tokio::select! {
-            _ = tx.closed() => (),
-            result = run_chat(&state, request, Some(tx.clone())) => {
-                let response = result.unwrap_or_else(|e| AgentResponse {
-                    content: String::new(), tool_calls: Vec::new(), error: Some(e), continuation_id: None,
-                });
-                let _ = tx.send(AgentFrame::Done { response }).await;
-            }
-        }
+        let response = run_chat(&state, request, Some(tx.clone()))
+            .await
+            .unwrap_or_else(|e| AgentResponse {
+                content: String::new(),
+                tool_calls: Vec::new(),
+                error: Some(e),
+                continuation_id: None,
+                interrupted: None,
+                draft_id: None,
+            });
+        let _ = tx.send(AgentFrame::Done { response }).await;
     });
     rx
 }
@@ -1293,45 +1452,120 @@ async fn run_chat(
 
 async fn run_chat_with_model(
     state: &State,
-    request: AgentRequest,
+    mut request: AgentRequest,
     frames: Option<FrameSender>,
     connection: LlmConnection<'_>,
     model: &str,
 ) -> Result<AgentResponse, String> {
+    let archive_scope = ReplayScope::new(&connection, model);
+    let run = Arc::new(Run {
+        danmu: state
+            .agent
+            .archive
+            .resume(&request.messages, &archive_scope)
+            .unwrap_or_default(),
+        ..Run::default()
+    });
+    let registration = if let Some(tx) = frames.as_ref().filter(|_| request.controllable) {
+        let registration = state.agent.active.register(&run.control);
+        tx.send(AgentFrame::Ready {
+            token: registration.token.clone(),
+        })
+        .await
+        .map_err(|_| "对话已断开")?;
+        Some(registration)
+    } else {
+        None
+    };
     let tool = BsrTool {
         state: state.clone(),
-        calls: Arc::new(Mutex::new(Vec::new())),
-        frames,
+        run: run.clone(),
+        frames: frames.clone(),
     };
-    let calls = tool.calls.clone();
     let scope = ReplayScope::for_model(&connection, model);
-    let (prompt, history) = match &scope {
-        Some(scope) => state.agent_replay.prepare_chat(&request.messages, scope)?,
-        None => prepare_chat(&request.messages)?,
+    let work = async {
+        tool.resume_approved(&mut request.messages).await;
+        let (prompt, history) = match &scope {
+            Some(scope) => state.agent.replay.prepare_chat(&request.messages, scope)?,
+            None => prepare_chat(&request.messages)?,
+        };
+        let preamble = request.preamble();
+        complete(connection, model, &preamble, prompt, history, Some(tool)).await
     };
-    let preamble = request.preamble();
-    let result = complete(connection, model, &preamble, prompt, history, Some(tool)).await;
-    let tool_calls = calls
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+    let result = tokio::select! {
+        biased;
+        _ = run.control.safe_to_drop(frames.as_ref()) => Err("对话已中断".to_string()),
+        result = Box::pin(work) => result,
+    };
+    // Close the token before checking for a stop that raced a final delta.
+    drop(registration);
+    let interrupted = run.control.action();
+    let draft_id = run
+        .danmu
+        .has_snapshot()
+        .then(|| state.agent.archive.save(run.danmu.clone(), archive_scope));
+    let tool_calls = run.lock_calls().clone();
+    if let Some(action) = interrupted {
+        log::info!(
+            "agent_run interrupted={action:?} turns={} tool_calls={}",
+            run.turns.load(Ordering::Relaxed),
+            tool_calls.len()
+        );
+        let content = match action {
+            Interrupt::Stop => "已停止。已保存的改动不会撤销，已提交的后台任务可在任务列表查看。",
+            Interrupt::Steer => "已暂停原指令，保留已完成的操作和后台任务。",
+        };
+        return Ok(AgentResponse {
+            content: content.into(),
+            tool_calls: tool_calls.into_iter().filter(|c| c.executed).collect(),
+            interrupted,
+            draft_id,
+            continuation_id: None,
+            error: None,
+        });
+    }
     match result {
         Ok(response) => {
-            let continuation_id =
-                scope.and_then(|scope| state.agent_replay.remember(scope, response.messages()?));
+            log::info!(
+                "agent_run turns={} input_tokens={} cached_input_tokens={} output_tokens={}",
+                response.completion_calls.len(),
+                response.usage.input_tokens,
+                response.usage.cached_input_tokens,
+                response.usage.output_tokens,
+            );
+            // The UI will pair pending calls with real results after approval.
+            // Never replay the provisional provider-side reply in their place.
+            let continuation_id = scope
+                .filter(|_| tool_calls.iter().all(|c| c.executed))
+                .and_then(|scope| state.agent.replay.remember(scope, response.messages()?));
             Ok(AgentResponse {
                 content: response.output,
                 tool_calls,
                 error: None,
                 continuation_id,
+                interrupted,
+                draft_id,
             })
         }
-        Err(error) => Ok(AgentResponse {
-            content: String::new(),
-            tool_calls,
-            error: Some(error),
-            continuation_id: None,
-        }),
+        Err(error) => {
+            log::info!(
+                "agent_run outcome=failed turns={} tool_calls={}",
+                run.turns.load(Ordering::Relaxed),
+                tool_calls.len()
+            );
+            Ok(AgentResponse {
+                content: String::new(),
+                // Don't present an unreviewed proposal from an interrupted run.
+                tool_calls: tool_calls
+                    .into_iter()
+                    .filter(|call| call.executed)
+                    .collect(),
+                error: Some(error),
+                continuation_id: None,
+                interrupted,
+                draft_id,
+            })
+        }
     }
 }
 
@@ -1415,6 +1649,20 @@ mod tests {
     }
 
     #[test]
+    fn candidates_prefer_dialogue_and_distinct_reactions_over_a_chat_flood() {
+        let mut rows: Vec<_> = (0..100).map(|i| danmu(5000 + i, "刷屏")).collect();
+        rows.extend([danmu(65000, "原来如此"), danmu(66000, "反转")]);
+        let cues = vec![(61., 64., "解释".into())];
+        let clips = candidates::rank(&cues, &rows, 120., 30., 3, &[]);
+        assert_eq!(clips[0]["anchor"], 65.);
+        assert_eq!(clips[0]["evidence"], "dialogue_and_reactions");
+        assert_eq!(clips[0]["distinct_peak_comments"], 2);
+        assert_eq!(clips[0]["seconds_to_archive_end"], 43.);
+        assert_eq!(clips[1]["distinct_peak_comments"], 1);
+        assert_eq!(clips[1]["evidence"], "reactions_only_verify_rough_cut");
+    }
+
+    #[test]
     fn candidates_can_use_either_source_but_never_make_up_an_interval() {
         let cues = vec![(0.1, 2.5, "开场".into())];
         let clips = candidates::rank(&cues, &[], 3.0, 45.0, 5, &["开场"]);
@@ -1477,6 +1725,7 @@ mod tests {
             tool_calls: Vec::new(),
             tool_call_id: Some("tool-call-1".into()),
             continuation_id: None,
+            draft_id: None,
         }
     }
 
@@ -1581,6 +1830,7 @@ mod tests {
             }],
             tool_call_id: None,
             continuation_id: None,
+            draft_id: None,
         };
         let result = tool_message(json!({
             "response": { "frames": [{ "index": 0, "timestamp": 1.0 }] },

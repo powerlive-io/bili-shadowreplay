@@ -83,6 +83,7 @@ rig-core = { version = "0.40.0", default-features = false, features = ["derive",
 [dev-dependencies]
 # Dependency crates do not inherit cfg(test); opt in only for application tests.
 ffmpeg_utils = { path = "crates/ffmpeg_utils", features = ["cli-test-oracles"] }
+rig-core = { version = "0.40.0", default-features = false, features = ["test-utils"] }
 tokio = { version = "1.27.0", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 

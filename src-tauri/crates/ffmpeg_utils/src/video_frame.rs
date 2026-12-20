@@ -1,4 +1,4 @@
-//! One-frame JPEG extraction with FFmpeg's automatic video selection, accurate
+//! JPEG extraction with FFmpeg's automatic video selection, accurate
 //! input seek, autorotation and MJPEG format negotiation.
 
 use std::{
@@ -14,7 +14,7 @@ use std::{
 
 use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, Packet};
 
-use crate::metadata::{open_bytes, open_input, run_media};
+use crate::metadata::{open_bytes, open_input, open_local_input, run_media};
 
 /// Extract the first frame at or after an input-relative timestamp. `None`
 /// retains MJPEG's default rate control; `Some(2)` is the former `-q:v 2`.
@@ -38,6 +38,99 @@ pub async fn extract_jpeg_scaled(
     validate_quality(quality)?;
     let input = input.to_path_buf();
     run_media(move |cancelled| extract_sync(&input, timestamp, quality, max_width, cancelled)).await
+}
+
+/// Extract up to ten input-relative samples in caller order, including duplicates.
+/// The longer edge is capped even for portrait or autorotated footage. All
+/// samples share one interruptible worker, input and decoder.
+pub async fn extract_jpeg_previews(
+    input: &Path,
+    timestamps: &[f64],
+    quality: Option<u32>,
+    max_edge: u32,
+) -> Result<Vec<Vec<u8>>, String> {
+    previews(input, timestamps, quality, max_edge, false).await
+}
+
+/// Sample the first video stream as displayed at project source times, without
+/// enabling manifests or network protocols. A lower-rate source may supply
+/// several consecutive project frames from the same decoded picture.
+pub async fn extract_local_jpeg_previews(
+    input: &Path,
+    timestamps: &[f64],
+    quality: Option<u32>,
+    max_edge: u32,
+) -> Result<Vec<Vec<u8>>, String> {
+    previews(input, timestamps, quality, max_edge, true).await
+}
+
+async fn previews(
+    input: &Path,
+    timestamps: &[f64],
+    quality: Option<u32>,
+    max_edge: u32,
+    project: bool,
+) -> Result<Vec<Vec<u8>>, String> {
+    if timestamps.len() > 10 {
+        return Err("一次最多提取 10 张预览图".into());
+    }
+    if !(2..=2048).contains(&max_edge) {
+        return Err("预览图长边必须在 2 到 2048 之间".into());
+    }
+    validate_quality(quality)?;
+    let starts = timestamps
+        .iter()
+        .copied()
+        .map(parse_timestamp)
+        .collect::<Result<Vec<_>, _>>()?;
+    if starts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let input = input.to_path_buf();
+    run_media(move |cancelled| {
+        let open = if project {
+            open_local_input
+        } else {
+            open_input
+        };
+        let input = open(&input, cancelled.clone())?;
+        extract_targets(
+            input,
+            &starts,
+            quality,
+            JpegMode::Preview { max_edge, project },
+            &cancelled,
+        )
+    })
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum JpegMode {
+    Single { max_width: Option<u32> },
+    Preview { max_edge: u32, project: bool },
+}
+
+impl JpegMode {
+    /// Scale before rotation. Bounding the longer edge also covers a later
+    /// transpose, while the single-image API keeps its original width rule.
+    fn scaled_size(self, width: u32, height: u32) -> Option<(u32, u32)> {
+        match self {
+            Self::Single { max_width } => {
+                let limit = max_width.filter(|limit| width > *limit)?;
+                let scale = f64::from(limit) / f64::from(width);
+                let height = ((f64::from(height) * scale) / 2.0).round() * 2.0;
+                Some((limit, height.max(2.0) as u32))
+            }
+            Self::Preview { max_edge, .. } if width.max(height) > max_edge => {
+                let scale = f64::from(max_edge) / f64::from(width.max(height));
+                let shrink =
+                    |side| ((f64::from(side) * scale / 2.0).round() as u32 * 2).clamp(2, max_edge);
+                Some((shrink(width), shrink(height)))
+            }
+            Self::Preview { .. } => None,
+        }
+    }
 }
 
 /// Extract a JPEG from owned recording bytes, without opening local files.
@@ -201,46 +294,159 @@ fn extract_sync(
 }
 
 fn extract_input(
-    mut input: format::context::Input,
+    input: format::context::Input,
     start: i64,
     quality: Option<u32>,
     max_width: Option<u32>,
     cancelled: Arc<AtomicBool>,
 ) -> Result<Vec<u8>, String> {
-    let index = video_stream(&input).ok_or("媒体没有可提取的视频流")?;
+    let mut images = extract_targets(
+        input,
+        &[start],
+        quality,
+        JpegMode::Single { max_width },
+        &cancelled,
+    )?;
+    images
+        .pop()
+        .ok_or_else(|| "指定时间没有可提取的视频帧".into())
+}
+
+struct FrameTarget {
+    slot: usize,
+    start: i64,
+    seek: i64,
+    offset: i64,
+    keyframe: Option<i64>,
+}
+
+impl FrameTarget {
+    fn shares_decode(&self, next: &Self) -> bool {
+        // Nearby requests don't warrant a seek/flush. On indexed media, avoid
+        // decoding the same long GOP again even when the requests are sparse.
+        next.start - self.start <= i64::from(ffi::AV_TIME_BASE) / 2
+            || (self.keyframe.is_some() && self.keyframe == next.keyframe)
+    }
+}
+
+fn indexed_keyframe(stream: &format::stream::Stream<'_>, seek: i64) -> Option<i64> {
+    // SAFETY: the stream is borrowed from the live input. Copy the timestamp
+    // before any further demuxer call can invalidate the index entry.
+    unsafe {
+        let timestamp = ffi::av_rescale_q(seek, MICROS, stream.time_base().into());
+        let stream = stream.as_ptr() as *mut _;
+        // A partially built index may contain only the initial keyframe. Don't
+        // infer a single enormous GOP beyond the known end of that index.
+        if ffi::avformat_index_get_entry_from_timestamp(stream, timestamp, ffi::AVSEEK_FLAG_ANY)
+            .is_null()
+        {
+            return None;
+        }
+        let entry = ffi::avformat_index_get_entry_from_timestamp(
+            stream,
+            timestamp,
+            ffi::AVSEEK_FLAG_BACKWARD,
+        );
+        entry.as_ref().map(|entry| entry.timestamp)
+    }
+}
+
+fn plan_targets(
+    input: &format::context::Input,
+    index: usize,
+    starts: &[i64],
+) -> Result<Vec<FrameTarget>, String> {
     let origin = unsafe { (*input.as_ptr()).start_time };
-    let target = start
-        .checked_add(if origin == ffi::AV_NOPTS_VALUE {
-            0
-        } else {
-            origin
-        })
-        .ok_or("视频定位时间溢出")?;
+    let origin = if origin == ffi::AV_NOPTS_VALUE {
+        0
+    } else {
+        origin
+    };
     let needs_preroll = unsafe { (*input.format().as_ptr()).flags & ffi::AVFMT_SEEK_TO_PTS == 0 }
         && input
             .streams()
             .any(|stream| unsafe { (*stream.parameters().as_ptr()).video_delay != 0 });
-    let seek = if needs_preroll {
-        target
-            .checked_sub(3 * i64::from(ffi::AV_TIME_BASE) / 23)
-            .ok_or("视频定位时间溢出")?
+    let preroll = if needs_preroll {
+        3 * i64::from(ffi::AV_TIME_BASE) / 23
     } else {
-        target
+        0
     };
-    // CLI seeking can fail on image and non-seekable demuxers. Accurate frame
-    // trimming still runs; failures while actually reading are reported below.
-    // FFmpeg 6's image2 seek(0) drops its only buffered image, unlike FFmpeg
-    // 9. The structured API consistently supports extracting a still image at
-    // zero; image2 already starts at its first image without a seek.
-    if start != 0 || input.format().name() != "image2" {
-        let _seek_result = input.seek(seek, ..seek);
-    }
-    check_cancelled(&cancelled)?;
     let stream = input.stream(index).ok_or("找不到视频流")?;
     let base: ffi::AVRational = stream.time_base().into();
     if base.num <= 0 || base.den <= 0 {
         return Err("视频流时基无效".into());
     }
+    let mut targets = Vec::with_capacity(starts.len());
+    for (slot, &start) in starts.iter().enumerate() {
+        let target = start.checked_add(origin).ok_or("视频定位时间溢出")?;
+        let seek = target.checked_sub(preroll).ok_or("视频定位时间溢出")?;
+        // Rescale each absolute target independently, exactly as in a single
+        // extraction. Rounding a delta instead can be off by one stream tick.
+        let offset = unsafe {
+            ffi::av_rescale_q(
+                target.checked_neg().ok_or("视频定位时间溢出")?,
+                MICROS,
+                base,
+            )
+        };
+        let keyframe = if starts.len() > 1 {
+            indexed_keyframe(&stream, seek)
+        } else {
+            None
+        };
+        targets.push(FrameTarget {
+            slot,
+            start,
+            seek,
+            offset,
+            keyframe,
+        });
+    }
+    targets.sort_unstable_by_key(|target| target.start);
+    Ok(targets)
+}
+
+fn extract_targets(
+    mut input: format::context::Input,
+    starts: &[i64],
+    quality: Option<u32>,
+    mode: JpegMode,
+    cancelled: &AtomicBool,
+) -> Result<Vec<Vec<u8>>, String> {
+    let project = matches!(mode, JpegMode::Preview { project: true, .. });
+    let index = if project {
+        // Match the stream used by the project probe and export's [i:v].
+        input
+            .streams()
+            .find(|stream| stream.parameters().medium() == ffmpeg::media::Type::Video)
+            .map(|stream| stream.index())
+    } else {
+        video_stream(&input)
+    }
+    .ok_or("媒体没有可提取的视频流")?;
+    let targets = plan_targets(&input, index, starts)?;
+    let Some(first) = targets.first() else {
+        return Ok(Vec::new());
+    };
+    // FFmpeg 6's image2 seek(0) drops its only buffered image. As for a single
+    // frame, a failed initial seek still allows trimming from the beginning.
+    if first.start != 0 || input.format().name() != "image2" {
+        let result = input.seek(first.seek, ..first.seek);
+        if project && first.start > i64::from(ffi::AV_TIME_BASE) {
+            // Don't fall back to decoding an entire long recording on a bad seek.
+            result.map_err(|error| native_error("定位视频失败", error))?;
+        }
+    }
+    check_cancelled(cancelled)?;
+    // A preroll before the first keyframe can fail even on seekable inputs.
+    // Only force a single forward pass if the underlying I/O isn't seekable.
+    // SAFETY: the input owns its AVIOContext for the duration of this read.
+    let seekable = unsafe {
+        let io = (*input.as_ptr()).pb;
+        !io.is_null() && (*io).seekable & ffi::AVIO_SEEKABLE_NORMAL != 0
+    };
+    let stream = input.stream(index).ok_or("找不到视频流")?;
+    let base: ffi::AVRational = stream.time_base().into();
     let rotation = stream
         .side_data()
         .find(|side| side.kind() == ffmpeg::packet::side_data::Type::DisplayMatrix)
@@ -256,30 +462,109 @@ fn extract_input(
         .map_err(|error| native_error("初始化视频解码器失败", error))?;
     let mut decoder = context.decoder();
     decoder.set_packet_time_base(stream.time_base());
+    if matches!(mode, JpegMode::Preview { .. }) {
+        // Keep libavcodec's choice of frame/slice parallelism, but bound the
+        // number of in-flight full-size frames instead of using all CPUs.
+        unsafe {
+            (*decoder.as_mut_ptr()).thread_count = 4;
+            if project {
+                (*decoder.as_mut_ptr()).max_pixels = 16_777_216;
+            }
+        }
+    }
     let mut decoder = decoder
         .video()
         .map_err(|error| native_error("打开视频解码器失败", error))?;
-    let offset = unsafe {
-        ffi::av_rescale_q(
-            target.checked_neg().ok_or("视频定位时间溢出")?,
-            MICROS,
+
+    let mut images = vec![Vec::new(); starts.len()];
+    let groups = targets.chunk_by(|a, b| !seekable || a.shares_decode(b));
+    for (group_index, group) in groups.enumerate() {
+        check_cancelled(cancelled)?;
+        let first = &group[0];
+        if group_index != 0 {
+            // Never silently continue from a stale cursor if a later seek fails.
+            input
+                .seek(first.seek, ..first.seek)
+                .map_err(|error| native_error("定位视频失败", error))?;
+            decoder.flush();
+        }
+        let mut clock = VideoClock {
+            last: None,
+            duration: 1,
             base,
-        )
-    };
-    let mut clock = VideoClock {
-        last: None,
-        duration: 1,
-        base,
-        rate,
-    };
+            rate,
+            project,
+        };
+        let mut previous: Option<(i64, usize)> = None;
+        for target in group {
+            let threshold = first
+                .offset
+                .checked_sub(target.offset)
+                .ok_or("视频定位时间溢出")?;
+            if let Some((_, slot)) = previous.filter(|(through, _)| *through >= threshold) {
+                images[target.slot] = images[slot].clone();
+                continue;
+            }
+            let (through, decoded) = decode_at_or_after(
+                &mut input,
+                index,
+                &mut decoder,
+                &mut clock,
+                first.offset,
+                threshold,
+                cancelled,
+            )?;
+            images[target.slot] =
+                encode_frame(decoded, base, rate, rotation, quality, mode, cancelled)?;
+            previous = Some((through, target.slot));
+        }
+    }
+    Ok(images)
+}
+
+fn decode_at_or_after(
+    input: &mut format::context::Input,
+    index: usize,
+    decoder: &mut codec::decoder::Video,
+    clock: &mut VideoClock,
+    offset: i64,
+    threshold: i64,
+    cancelled: &AtomicBool,
+) -> Result<(i64, frame::Video), String> {
     let mut decoded = frame::Video::empty();
     loop {
-        check_cancelled(&cancelled)?;
+        check_cancelled(cancelled)?;
+        // Drain pending frames first, including delayed B-frames after EOF.
+        // libavcodec guarantees send can make progress after receive EAGAIN.
+        match decoder.receive_frame(&mut decoded) {
+            Ok(()) => {
+                let pts = clock.update(&mut decoded);
+                // The source inspection API seeks at-or-after; the project
+                // instead holds each picture for its presentation interval.
+                let through = if clock.project {
+                    pts.saturating_add(clock.duration - 1)
+                } else {
+                    pts
+                };
+                if through >= threshold {
+                    return Ok((through, decoded));
+                }
+                continue;
+            }
+            Err(ffmpeg::Error::Eof) => return Err("指定时间没有可提取的视频帧".into()),
+            Err(error) if again(error) => {}
+            Err(error) => return Err(native_error("解码视频帧失败", error)),
+        }
         let mut packet = Packet::empty();
-        match packet.read(&mut input) {
+        match packet.read(input) {
             Ok(()) if packet.stream() != index => continue,
             Ok(()) => {}
-            Err(ffmpeg::Error::Eof) => break,
+            Err(ffmpeg::Error::Eof) => {
+                decoder
+                    .send_eof()
+                    .map_err(|error| native_error("结束视频解码失败", error))?;
+                continue;
+            }
             Err(error) => return Err(native_error("读取视频数据失败", error)),
         }
         for (timestamp, pts) in [(packet.pts(), true), (packet.dts(), false)] {
@@ -292,36 +577,10 @@ fn extract_input(
                 }
             }
         }
-        loop {
-            match decoder.send_packet(&packet) {
-                Ok(()) => break,
-                Err(error) if again(error) => {
-                    if receive_frame(&mut decoder, &mut decoded, &mut clock, &cancelled)? {
-                        return encode_frame(decoded, base, rate, rotation, quality, max_width, &cancelled);
-                    }
-                }
-                Err(error) => return Err(native_error("发送视频数据失败", error)),
-            }
-        }
-        if receive_frame(&mut decoder, &mut decoded, &mut clock, &cancelled)? {
-            return encode_frame(decoded, base, rate, rotation, quality, max_width, &cancelled);
-        }
+        decoder
+            .send_packet(&packet)
+            .map_err(|error| native_error("发送视频数据失败", error))?;
     }
-    loop {
-        match decoder.send_eof() {
-            Ok(()) | Err(ffmpeg::Error::Eof) => break,
-            Err(error) if again(error) => {
-                if receive_frame(&mut decoder, &mut decoded, &mut clock, &cancelled)? {
-                    return encode_frame(decoded, base, rate, rotation, quality, max_width, &cancelled);
-                }
-            }
-            Err(error) => return Err(native_error("结束视频解码失败", error)),
-        }
-    }
-    if receive_frame(&mut decoder, &mut decoded, &mut clock, &cancelled)? {
-        return encode_frame(decoded, base, rate, rotation, quality, max_width, &cancelled);
-    }
-    Err("指定时间没有可提取的视频帧".into())
 }
 
 struct VideoClock {
@@ -329,47 +588,32 @@ struct VideoClock {
     duration: i64,
     base: ffi::AVRational,
     rate: ffi::AVRational,
+    project: bool,
 }
 
-fn receive_frame(
-    decoder: &mut codec::decoder::Video,
-    decoded: &mut frame::Video,
-    clock: &mut VideoClock,
-    cancelled: &AtomicBool,
-) -> Result<bool, String> {
-    loop {
-        check_cancelled(cancelled)?;
-        match decoder.receive_frame(decoded) {
-            Ok(()) => {
-                let pts = decoded.timestamp().unwrap_or_else(|| {
-                    clock
-                        .last
-                        .unwrap_or(-clock.duration)
-                        .saturating_add(clock.duration)
-                });
-                let duration = unsafe { (*decoded.as_ptr()).duration };
-                clock.duration = if duration > 0 {
-                    duration
-                } else if let Some(previous) = clock.last.filter(|previous| pts > *previous) {
-                    pts.saturating_sub(previous)
-                } else if clock.rate.num > 0 && clock.rate.den > 0 {
-                    unsafe { ffi::av_rescale_q(1, ffi::av_inv_q(clock.rate), clock.base) }.max(1)
-                } else {
-                    clock.duration
-                };
-                clock.last = Some(pts);
-                decoded.set_pts(Some(pts));
-                unsafe {
-                    (*decoded.as_mut_ptr()).time_base = clock.base;
-                }
-                if pts >= 0 {
-                    return Ok(true);
-                }
-            }
-            Err(ffmpeg::Error::Eof) => return Ok(false),
-            Err(error) if again(error) => return Ok(false),
-            Err(error) => return Err(native_error("解码视频帧失败", error)),
+impl VideoClock {
+    fn update(&mut self, decoded: &mut frame::Video) -> i64 {
+        let pts = decoded.timestamp().unwrap_or_else(|| {
+            self.last
+                .unwrap_or(-self.duration)
+                .saturating_add(self.duration)
+        });
+        let duration = unsafe { (*decoded.as_ptr()).duration };
+        self.duration = if duration > 0 {
+            duration
+        } else if let Some(previous) = self.last.filter(|previous| pts > *previous) {
+            pts.saturating_sub(previous)
+        } else if self.rate.num > 0 && self.rate.den > 0 {
+            unsafe { ffi::av_rescale_q(1, ffi::av_inv_q(self.rate), self.base) }.max(1)
+        } else {
+            self.duration
+        };
+        self.last = Some(pts);
+        decoded.set_pts(Some(pts));
+        unsafe {
+            (*decoded.as_mut_ptr()).time_base = self.base;
         }
+        pts
     }
 }
 
@@ -463,7 +707,7 @@ fn encode_frame(
     rate: ffi::AVRational,
     stream_rotation: Option<[i32; 9]>,
     quality: Option<u32>,
-    max_width: Option<u32>,
+    mode: JpegMode,
     cancelled: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
     check_cancelled(cancelled)?;
@@ -503,16 +747,8 @@ fn encode_frame(
         .and_then(|side| display_matrix(side.data()))
         .or(stream_rotation);
     let mut filters = rotation_filters(rotation);
-    // Shrink oversized frames. The scale runs before the rotation filters, so
-    // it is sized from `decoded`'s pre-rotation dimensions; MJPEG keeps its
-    // chroma subsampling either way.
-    if let Some(max_width) = max_width.filter(|limit| decoded.width() > *limit) {
-        let scale = f64::from(max_width) / f64::from(decoded.width());
-        let height = ((f64::from(decoded.height()) * scale) / 2.0).round() * 2.0;
-        filters.insert(
-            0,
-            format!("scale={max_width}:{}:flags=lanczos", height.max(2.0) as u32),
-        );
+    if let Some((width, height)) = mode.scaled_size(decoded.width(), decoded.height()) {
+        filters.insert(0, format!("scale={width}:{height}:flags=lanczos"));
     }
     let pixel_formats = codec
         .video()
@@ -600,7 +836,12 @@ fn encode_frame(
         ffmpeg::Rational(1, 25)
     });
     unsafe {
-        (*encoder.as_mut_ptr()).thread_count = 0;
+        // A fresh thread pool for every small preview would cost more than
+        // encoding it. Leave the original full-size encoder policy unchanged.
+        (*encoder.as_mut_ptr()).thread_count = match mode {
+            JpegMode::Single { .. } => 0,
+            JpegMode::Preview { .. } => 1,
+        };
         if let Some(quality) = quality {
             (*encoder.as_mut_ptr()).flags |= ffi::AV_CODEC_FLAG_QSCALE as i32;
             (*encoder.as_mut_ptr()).global_quality = quality as i32 * ffi::FF_QP2LAMBDA;

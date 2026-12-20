@@ -47,6 +47,9 @@ use tauri_plugin_notification::NotificationExt;
 use thiserror::Error;
 use tokio::sync::RwLock;
 
+mod danmu_cache;
+pub(crate) use danmu_cache::DanmuCache;
+
 #[path = "recorder_manager/empty_recording.rs"]
 mod empty_recording;
 
@@ -1249,17 +1252,15 @@ impl RecorderManager {
             .await?)
     }
 
-    async fn load_playlist_bytes(
-        &self,
-        platform: PlatformType,
-        room_id: &str,
-        live_id: &str,
-    ) -> Result<Vec<u8>, RecorderManagerError> {
-        Ok(self
-            .recording_storage(platform, room_id, live_id)
-            .await?
-            .read("playlist.m3u8")
-            .await?)
+    async fn read_playlist(
+        storage: &RecordingStorage,
+    ) -> Result<MediaPlaylist, RecorderManagerError> {
+        let bytes = storage.read("playlist.m3u8").await?;
+        m3u8_rs::parse_media_playlist(&bytes)
+            .map(|(_, playlist)| playlist)
+            .map_err(|_| RecorderManagerError::M3u8ParseFailed {
+                content: String::from_utf8_lossy(&bytes).into_owned(),
+            })
     }
 
     /// Check if the playlist is outdated
@@ -1293,19 +1294,15 @@ impl RecorderManager {
         room_id: &str,
         live_id: &str,
     ) -> Result<MediaPlaylist, RecorderManagerError> {
-        let bytes = self.load_playlist_bytes(platform, room_id, live_id).await?;
-        if let Result::Ok((_, mut pl)) = m3u8_rs::parse_media_playlist(&bytes) {
-            if self.is_outdated_playlist(platform, room_id, live_id).await {
-                pl.end_list = true;
-            }
-            // Old on-disk archives may lack EVENT and a usable TARGETDURATION.
-            // Repair the response too, without rewriting an actively recorded file.
-            normalize_archive_playlist(&mut pl);
-            return Ok(pl);
+        let storage = self.recording_storage(platform, room_id, live_id).await?;
+        let mut pl = Self::read_playlist(&storage).await?;
+        if self.is_outdated_playlist(platform, room_id, live_id).await {
+            pl.end_list = true;
         }
-        Err(RecorderManagerError::M3u8ParseFailed {
-            content: String::from_utf8_lossy(&bytes).into_owned(),
-        })
+        // Old on-disk archives may lack EVENT and a usable TARGETDURATION.
+        // Repair the response too, without rewriting an actively recorded file.
+        normalize_archive_playlist(&mut pl);
+        Ok(pl)
     }
 
     async fn playlist_range(
@@ -1337,8 +1334,15 @@ impl RecorderManager {
         room_id: &str,
         live_id: &str,
     ) -> Result<i64, RecorderManagerError> {
-        let playlist = self.load_playlist(platform, room_id, live_id).await?;
+        let storage = self.recording_storage(platform, room_id, live_id).await?;
+        Self::recording_start(&storage, live_id).await
+    }
 
+    async fn recording_start(
+        storage: &RecordingStorage,
+        live_id: &str,
+    ) -> Result<i64, RecorderManagerError> {
+        let playlist = Self::read_playlist(storage).await?;
         let first_segment = playlist
             .segments
             .first()
@@ -1382,14 +1386,10 @@ impl RecorderManager {
         live_id: &str,
     ) -> Result<Vec<DanmuEntry>, RecorderManagerError> {
         let storage = self.recording_storage(platform, room_id, live_id).await?;
-        let key = if storage.log_exists("events.jsonl").await? {
-            "events.jsonl"
-        } else if storage.log_exists("danmu.txt").await? {
-            "danmu.txt"
-        } else {
+        let Some(log) = danmu_cache::event_log(&storage, false).await? else {
             return Ok(Vec::new());
         };
-        let danmus = DanmuStorage::read_entries(&storage, key).await?;
+        let danmus = DanmuStorage::read_entries(&storage, log.key).await?;
         if platform != PlatformType::Twitch {
             return Ok(danmus);
         }
@@ -1398,34 +1398,12 @@ impl RecorderManager {
         if skipped_ad_ranges.is_empty() {
             return Ok(danmus);
         }
-        let timeline_start_ms = self
-            .first_segment_timestamp(platform, room_id, live_id)
-            .await?;
+        let timeline_start_ms = Self::recording_start(&storage, live_id).await?;
         Ok(align_danmus_to_recording(
             danmus,
             timeline_start_ms,
             &skipped_ad_ranges,
         ))
-    }
-
-    /// The archive's danmaku with `ts` in milliseconds from the start of the
-    /// recording, the time base of clip ranges. Recorded danmaku carry wall
-    /// clock times; those sent before the recording started are dropped.
-    pub async fn archive_danmus(
-        &self,
-        platform: PlatformType,
-        room_id: &str,
-        live_id: &str,
-    ) -> Result<Vec<DanmuEntry>, RecorderManagerError> {
-        let start = self
-            .first_segment_timestamp(platform, room_id, live_id)
-            .await?;
-        let mut danmus = self.load_danmus(platform, room_id, live_id).await?;
-        for danmu in &mut danmus {
-            danmu.ts -= start;
-        }
-        danmus.retain(|danmu| danmu.ts >= 0);
-        Ok(danmus)
     }
 
     /// Get related playlists by parent id
@@ -1572,43 +1550,39 @@ impl RecorderManager {
         &self,
         params: &ClipRangeParams,
         timing: &[ClipTiming],
+        cache: Option<&DanmuCache>,
     ) -> Result<Vec<DanmuEntry>, RecorderManagerError> {
         let Ok(platform) = PlatformType::from_str(&params.platform) else {
             return Err(RecorderManagerError::InvalidPlatformType {
                 platform: params.platform.clone(),
             });
         };
-        let stream_start_timestamp_milis = self
+        let offset = params.local_offset.saturating_mul(1000);
+        if let Some(cache) = cache {
+            let rows = cache
+                .for_clip(self, platform, params, offset, timing)
+                .await?;
+            return Ok(danmu_cache::material_rows(&rows, timing, offset));
+        }
+        let start = self
             .first_segment_timestamp(platform, &params.room_id, &params.live_id)
             .await?;
         let mut danmus = self
             .load_danmus(platform, &params.room_id, &params.live_id)
             .await?;
-        log::debug!("Stream start timestamp: {}", stream_start_timestamp_milis);
-        log::debug!("Local offset: {}", params.local_offset);
-        log::debug!("Range: {:?}", params.ranges);
-
-        // update danmu entry ts to relative offset
-        for d in &mut danmus {
-            d.ts -= stream_start_timestamp_milis + params.local_offset * 1000;
-        }
-
+        // An uncached whole recording can reuse its owned vector in place.
         if timing.is_empty() {
+            for d in &mut danmus {
+                d.ts = d.ts.saturating_sub(start).saturating_sub(offset);
+            }
             danmus.retain(|d| d.ts >= 0);
             return Ok(danmus);
         }
-
-        let mut filtered = Vec::new();
-        for segment in timing {
-            filtered.extend(danmus.iter().filter_map(|entry| {
-                segment.map_millis(entry.ts).map(|ts| {
-                    let mut entry = entry.clone();
-                    entry.ts = ts;
-                    entry
-                })
-            }));
-        }
-        Ok(filtered)
+        Ok(danmu_cache::material_rows(
+            &danmus,
+            timing,
+            start.saturating_add(offset),
+        ))
     }
 
     async fn load_archive_danmus(
@@ -1815,6 +1789,20 @@ impl RecorderManager {
         room_id: &str,
         live_id: &str,
     ) -> Result<String, RecorderManagerError> {
+        self.generate_archive_subtitle_with_progress(platform, room_id, live_id, None)
+            .await
+    }
+
+    pub(crate) async fn generate_archive_subtitle_with_progress(
+        &self,
+        platform: PlatformType,
+        room_id: &str,
+        live_id: &str,
+        reporter: Option<ProgressReporter>,
+    ) -> Result<String, RecorderManagerError> {
+        if let Some(reporter) = &reporter {
+            reporter.update("准备录播文件").await;
+        }
         self.archive_storage.initialize().await?;
         let _mutation =
             self.archive_storage
@@ -1833,10 +1821,11 @@ impl RecorderManager {
         // Generate a tmp mp4 clip file first
         let clip_file_path = temporary.path("tmp.mp4")?;
         let output = clip_file_path.clone();
+        let extraction = reporter.clone();
         if let Err(e) =
             crate::ffmpeg::subtitle::run_native_with_resources(resources.clone(), async move {
                 crate::ffmpeg::playlist::assemble_playlist_media(
-                    None::<&crate::progress::progress_reporter::ProgressReporter>,
+                    extraction.as_ref(),
                     &m3u8_index_file_path,
                     &output,
                     None,
@@ -1890,8 +1879,11 @@ impl RecorderManager {
 
         // generate subtitle file
         let resource_dir = self.resource_dir.clone();
+        if let Some(reporter) = &reporter {
+            reporter.update("准备音频转写").await;
+        }
         let result = crate::ffmpeg::subtitle::generate_video_subtitle_with_resources(
-            None,
+            reporter.as_ref(),
             &media_file_path,
             generator_type,
             &resource_dir,
@@ -2890,7 +2882,7 @@ mod archive_storage_tests {
     use super::*;
     use recording_storage::RecordingStore;
 
-    async fn manager(dir: &Path) -> RecorderManager {
+    pub(super) async fn manager(dir: &Path) -> RecorderManager {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")

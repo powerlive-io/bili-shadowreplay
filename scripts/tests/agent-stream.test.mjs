@@ -4,10 +4,220 @@ import { loadLibModule } from "./ts-module-fixture.mjs";
 
 const load = (tauri, ipc = {}) => loadLibModule("agent/stream", [], {
   "../web-endpoint": { ENDPOINT: "https://example.org/bsr", TAURI_ENV: tauri },
+  "../invoker": { invoke: ipc.command },
   "@tauri-apps/api/core": { invoke: null, Channel: null, ...ipc },
 });
 const encode = value => new TextEncoder().encode(JSON.stringify(value) + "\n");
 const final = { content: "高光", toolCalls: [] };
+
+test("desktop and HTTP expose stop/steer only for the live stream and keep its final receipt", async t => {
+  for (const desktop of [true, false]) {
+    const calls = [];
+    const ready = { type: "ready", token: "this-stream-only" };
+    const response = { content: "已暂停", interrupted: "steer", draftId: "draft", toolCalls: [
+      { id: "x", name: "generate_materials", executed: true, args: {}, writeReceipt: { task_id: "pending" } },
+    ] };
+    const { streamAgentChat } = await load(desktop, {
+      Channel: class { constructor(cb) { this.onmessage = cb; } },
+      async invoke(name, { request, onFrame }) {
+        assert.equal(request.controllable, true);
+        onFrame.onmessage(ready);
+        return response;
+      },
+      async command(name, args) { calls.push({ name, ...args }); return true; },
+    });
+    if (!desktop) t.mock.method(globalThis, "fetch", async (_, init) => {
+      assert.equal(JSON.parse(init.body).controllable, true);
+      return new Response(new ReadableStream({ start(c) {
+        c.enqueue(encode(ready));
+        c.enqueue(encode({ type: "done", response }));
+      } }));
+    });
+    let result;
+    const answer = await streamAgentChat({}, () => assert.fail("token sent to UI"), control => {
+      result = control("steer");
+    });
+    assert.equal(await result, true);
+    assert.deepEqual(calls, [{ name: "interrupt_agent", token: ready.token, action: "steer" }]);
+    assert.deepEqual(answer, response);
+  }
+});
+
+test("normal replies and steered turns retain archive references and receipts without executable tools", async () => {
+  const messages = await loadLibModule("agent/messages");
+  let sent;
+  const { agentChat } = await loadLibModule("agent/agent", [], {
+    "./messages": messages,
+    "./attachments": { protocolPartsFromAttachments: () => [] },
+    "./stream": { streamAgentChat: async request => { sent = request.messages; return final; } },
+  });
+  for (const interrupted of [undefined, "steer", "stop"]) {
+    const restored = messages.deserializeMessages([
+      { kind: "assistant", content: "已提交", draftId: "server-ref", interrupted, toolCalls: [
+        { id: "w", name: "generate_materials", executed: true, args: { cover: "private" }, writeReceipt: { task_id: "job" } },
+      ] },
+      { kind: "human", content: "ok" },
+    ]);
+    await agentChat(restored, () => {});
+    assert.equal(sent[0].draftId, "server-ref");
+    assert.deepEqual(sent[0].toolCalls, []);
+    assert.match(sent[0].content, /已提交.*\n.*job/);
+    assert.doesNotMatch(JSON.stringify(sent), /private/);
+  }
+  await agentChat([
+    { kind: "assistant", content: "建议保留 5:40 到 6:40", toolCalls: [
+      { id: "source", name: "find_clip_candidates", executed: true, args: {
+        platform: "bilibili", room_id: "123", live_id: "456", keywords: ["private"],
+      } },
+    ] },
+    { kind: "human", content: "改到 6:30" },
+  ], () => {});
+  assert.match(sent[0].content, /5:40 到 6:40.*\n.*"live_id":"456"/);
+  assert.doesNotMatch(sent[0].content, /private/);
+  assert.equal(sent[1].content, "改到 6:30");
+});
+const loadActivity = async () => loadLibModule("agent/project-activity", [], {
+  "./tool-label": await loadLibModule("agent/tool-label"),
+  "../time-format": await loadLibModule("time-format"),
+});
+
+test("the editor displays the actual selection, not an earlier suggestion", async () => {
+  const { projectActivity } = await loadActivity();
+  assert.equal(projectActivity({ name: "plan_clip_edit", args: {}, executed: true }, false), null);
+  const args = { create_project: true, clip_range_params: { ranges: [{ start: 340, end: 400 }] } };
+  const cut = projectActivity({ name: "generate_materials", args, executed: true }, true);
+  assert.equal(cut.changes[0].label, "录播选区：5:40.0 – 6:40.0");
+});
+
+test("the editor follows actual project writes, not reads, unrelated IDs or pending confirmations", async () => {
+  const { projectActivity } = await loadActivity();
+  const call = { id: "edit", executed: true, args: { id: 32 } };
+  for (const name of ["get_project", "get_project_composition", "get_projects", "delete_project",
+    "generate_materials", "export_project", "update_upload_draft"]) {
+    assert.equal(projectActivity({ ...call, name }, true), null);
+  }
+  assert.equal(projectActivity({ ...call, name: "set_project_clips", executed: false }, false), null);
+  for (const id of ["32", -1, 0, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(projectActivity({ ...call, name: "set_project_clips", args: { id } }, true), null);
+  }
+  for (const name of ["set_project_clips", "import_project_subtitles", "update_project_info", "update_project_output_settings"]) {
+    assert.equal(projectActivity({ ...call, name }, true).phase, "running");
+    assert.equal(projectActivity({ ...call, name }, false).projectId, 32);
+    assert.equal(projectActivity({ ...call, name, error: "failed" }, false).phase, "failed");
+  }
+  assert.equal(projectActivity({ ...call, name: "create_project" }, true).projectId, null);
+  assert.equal(projectActivity({ ...call, name: "create_project", writeReceipt: { project_id: 45 } }, false).projectId, 45);
+});
+
+test("the editor follows independent operations in any order without inferring stages", async () => {
+  const { projectActivity } = await loadActivity();
+  let current = null;
+  const advance = (name, args, meta = {}, preview) => {
+    const call = { name, args, executed: true, id: name, ...meta };
+    const started = projectActivity(call, true, undefined, current);
+    current = projectActivity(call, false, preview, started);
+    return current;
+  };
+  const id = 29;
+  const banner = { id, comment_ids: ["verified"], dry_run: false };
+  const saved = advance("highlight_danmu", banner, { writeReceipt: { id, edited_ids: ["line"] }, review: { cuts: 0 } });
+  assert.equal(saved.operation, "突出观众弹幕");
+  assert.equal(saved.review.cuts, 0);
+  assert.equal(saved.changes[0].target, "line");
+  assert.equal(advance("preview_project_frames", { id, frames: [70] }).phase, "inspected");
+  assert.equal(advance("prepare_rough_subtitles", { id }, { writeReceipt: {
+    id, visible_cues: 6, local_cues: 5, missing_material_ids: [42],
+  } }).phase, "saved");
+  assert.match(current.changes[0].label, /6 条可见字幕.*本地识别 5 条.*1 个素材/);
+  assert.equal(projectActivity({ name: "get_project_composition", args: { id: 30 }, executed: true }, true, undefined, current), null);
+  assert.equal(advance("analyze_material_rhythm", { id }).phase, "inspected");
+  const cut = { id, mode: "remove", ranges: [{ from_frame: 60, duration_frames: 90 }] };
+  const preview = { timeline: "draft", editedIds: ["c1", "c2"] };
+  assert.equal(advance("cut_project_ranges", cut, {}, preview).phase, "preview");
+  assert.deepEqual(current.changes.map(c => c.target), ["c1", "c2"]);
+  assert.equal(advance("cut_project_ranges", { ...cut, dry_run: false }, { writeReceipt: { id, edited_ids: ["a", "b"] } }).phase, "saved");
+  assert.deepEqual(current.changes.map(c => c.target), ["a", "b"]);
+  assert.equal(current.preview, undefined);
+  assert.equal(advance("get_project_composition", { id }, { review: { cuts: 1 } }).review.cuts, 1);
+  assert.match(advance("preview_project_frames", { id }, { inspection: {
+    frames: [1,2,3], page: 0, totalPages: 2, revision: "other",
+  } }).operation, /连续抽查 1\/2 页 · 3 帧/);
+  assert.equal(current.review, undefined);
+  assert.equal(advance("cut_project_ranges", cut, {}, preview).phase, "preview");
+  assert.equal(current.review, undefined);
+});
+
+test("custom style is user context only and the original conversation is unchanged", async () => {
+  let request;
+  const { agentChat } = await loadLibModule("agent/agent", [], {
+    "./messages": await loadLibModule("agent/messages"),
+    "./attachments": { protocolPartsFromAttachments: () => [] },
+    "./stream": { streamAgentChat: async value => { request = value; return final; } },
+  });
+  const history = [{ kind: "human", content: "之前" }, { kind: "human", content: "剪一条" }];
+  await agentChat(history, () => {}, { style: "custom", note: "保留笑声" });
+  assert.equal(request.clipStyle, "custom");
+  assert.equal(request.messages[0].content, "之前");
+  assert.match(request.messages[1].content, /保留笑声/);
+  assert.equal(history[1].content, "剪一条");
+  await agentChat(history, () => {}, { style: "highlight", note: "保留笑声" });
+  assert.equal(request.messages[1].content, "剪一条");
+});
+
+test("subtitle imports show only new cues and focus the selected clip", async () => {
+  const { projectActivity } = await loadActivity();
+  const call = { id: "import", name: "import_project_subtitles", executed: true, args: { id: 5, clip_id: "cut" } };
+  assert.equal(projectActivity(call, true).changes[0].label, "导入素材字幕到切片");
+  const completed = imported_cues => projectActivity({ ...call, writeReceipt: { project_id: 5, imported_cues } }, false);
+  assert.equal(completed(2).phase, "saved");
+  assert.deepEqual(completed(2).changes, [{ label: "导入 2 条素材字幕", target: "cut" }]);
+  assert.equal(completed(0).changes[0].label, "没有新增字幕");
+  assert.equal(completed(0).changes[0].target, undefined);
+});
+
+test("only completed dry runs supply a temporary timeline; saved edits focus the real IDs in request order", async () => {
+  const { projectActivity } = await loadActivity();
+  const args = { id: 5, edits: [
+    { op: "add", item: { kind: "subtitle", text: "通关" }, from_frame: 15, duration_frames: 30 },
+    { op: "remove", id: "old" },
+    { op: "update", id: "sound", item: { kind: "audio", volume: 0.5 } },
+  ] };
+  const call = { name: "edit_project_composition", id: "edit", executed: true, args };
+  const preview = { timeline: "only for this frame", editedIds: ["temp", "old", "sound"] };
+  assert.equal(projectActivity(call, true, preview).preview, undefined);
+  const draft = projectActivity(call, false, preview);
+  assert.equal(draft.phase, "preview");
+  assert.equal(draft.preview, preview.timeline);
+  assert.deepEqual(draft.changes.map(change => change.target), ["temp", undefined, "sound"]);
+  assert.match(draft.changes[0].label, /添加字幕.*通关.*15.*30/);
+  assert.match(draft.changes[2].label, /音量 50%/);
+  const saved = projectActivity({ ...call, args: { ...args, dry_run: false },
+    writeReceipt: { id: 5, edited_ids: ["real", "old", "sound"] } }, false, preview);
+  assert.equal(saved.phase, "saved");
+  assert.equal(saved.preview, undefined);
+  assert.equal(saved.changes[0].target, "real");
+  const failed = projectActivity({ ...call, error: "stale" }, false, preview);
+  assert.equal(failed.phase, "failed");
+  assert.equal(failed.preview, undefined);
+});
+
+test("cuts wait for their own task's product, including the success-before-metadata race", async () => {
+  const { projectActivity, projectTaskResult } = await loadActivity();
+  const call = { name: "generate_materials", id: "cut", executed: true, args: { create_project: true },
+    writeReceipt: { task_id: "job" } };
+  assert.equal(projectActivity({ ...call, writeReceipt: { project_id: 22 } }, false).projectId, 22);
+  const pending = projectActivity(call, false);
+  assert.equal(pending.taskId, "job");
+  const row = { id: "job", status: "success", metadata: '{"result":{"project_id":77}}' };
+  assert.equal(projectTaskResult(pending, { ...row, id: "another" }), null);
+  assert.equal(projectTaskResult(pending, { ...row, metadata: "{}" }), null);
+  assert.equal(projectTaskResult(pending, { ...row, status: "processing" }), null);
+  assert.equal(projectTaskResult(pending, { ...row, status: "cancelled" }).phase, "failed");
+  const done = projectTaskResult(pending, row);
+  assert.equal(done.projectId, 77);
+  assert.equal(done.taskId, undefined);
+  assert.equal(done.phase, "saved");
+});
 
 test("Web transport delivers split UTF-8 deltas before completion and commits only the done frame", async t => {
   const { streamAgentChat } = await load(false);
@@ -116,4 +326,27 @@ test("after an interrupted turn, resume from saved write receipts without replay
   }
   await agentChat([user, { ...failure, toolCalls: [calls[0], calls[3]] }, resume], () => {});
   assert.deepEqual(requests.at(-1).messages.map(m => m.role), ["user", "user"]);
+});
+
+test("cloud subtitle consent retains project receipts without replaying writes or live progress", async () => {
+  let sent;
+  const { agentChat } = await loadLibModule("agent/agent", [], {
+    "./messages": await loadLibModule("agent/messages"),
+    "./attachments": { protocolPartsFromAttachments: () => [] },
+    "./stream": { streamAgentChat: async request => { sent = request.messages; return final; } },
+  });
+  await agentChat([
+    { kind: "human", content: "剪一条", attachments: [] },
+    { kind: "assistant", content: "需要转写短素材", toolCalls: [
+      { id: "a", name: "generate_materials", executed: true, args: { cover: "private" },
+        progress: "running", writeReceipt: { project_id: 28, material_ids: [130] } },
+      { id: "b", name: "generate_video_subtitle", executed: false, args: { id: 130 } },
+    ] },
+    { kind: "tool", toolCallId: "b", content: '{"task_id":"voice","status":"processing"}' },
+  ], () => {});
+  assert.equal(sent[1].toolCalls.length, 1);
+  assert.equal(sent[1].toolCalls[0].id, "b");
+  assert.match(sent[1].content, /需要转写短素材.*\n.*"project_id":28/);
+  assert.doesNotMatch(JSON.stringify(sent), /private|running/);
+  assert.equal(sent[2].toolCallId, "b");
 });

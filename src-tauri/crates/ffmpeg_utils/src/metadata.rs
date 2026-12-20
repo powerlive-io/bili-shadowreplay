@@ -92,9 +92,14 @@ pub async fn extract_video_metadata(file_path: &Path) -> Result<VideoMetadata, S
 
 /// Probe a library file without allowing playlist demuxers or network protocols.
 pub async fn probe_local_media(file_path: &Path) -> Result<VideoMetadata, String> {
-    run_probe(ProbeSource::LocalFile(file_path.to_path_buf()))
+    probe_local_media_details(file_path)
         .await
         .map(|probe| probe.metadata)
+}
+
+/// Local-file restrictions also apply when a caller needs display dimensions and timing.
+pub async fn probe_local_media_details(file_path: &Path) -> Result<MediaProbe, String> {
+    run_probe(ProbeSource::LocalFile(file_path.to_path_buf())).await
 }
 
 /// Probe owned recording bytes (TS, MP4/MOV, FLV or Matroska/WebM).
@@ -194,6 +199,13 @@ pub(crate) fn open_input(
     cancelled: Arc<AtomicBool>,
 ) -> Result<format::context::Input, String> {
     open_source(ProbeSource::File(file_path.to_path_buf()), cancelled)
+}
+
+pub(crate) fn open_local_input(
+    file_path: &Path,
+    cancelled: Arc<AtomicBool>,
+) -> Result<format::context::Input, String> {
+    open_source(ProbeSource::LocalFile(file_path.to_path_buf()), cancelled)
 }
 
 pub(crate) fn open_bytes(

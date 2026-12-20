@@ -142,6 +142,8 @@ export interface TimelineSubtitle {
   start: number;
   end: number;
   text: string;
+  /** Offline recognizer evidence, not verification of the spoken words. */
+  local_asr?: "unscored" | "token_filtered";
 }
 
 /**

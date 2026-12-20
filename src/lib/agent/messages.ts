@@ -1,5 +1,23 @@
 export type MessageContent = string | unknown[];
 
+export interface ClipReview {
+  revision?: string;
+  visibleSubtitles?: number;
+  localAsrCues?: number;
+  clipsWithoutOriginalSound?: number;
+  longestShotSeconds?: number;
+  longestUncaptionedSeconds?: number;
+  hardToReadCount?: number;
+  clipsWithoutCues?: number;
+  cuts: number;
+  graphics: number;
+  interiorGraphics: number;
+  longestPlainSeconds: number;
+  reviewPacing: boolean;
+  truncatedSubtitles: number;
+  framesPastMain: number;
+}
+
 export interface ToolCall {
   id: string;
   name: string;
@@ -8,6 +26,10 @@ export interface ToolCall {
   error?: string | null;
   /** Identifiers returned by a successful write, including queued task IDs. */
   writeReceipt?: Record<string, unknown>;
+  review?: ClipReview;
+  inspection?: { revision: string; frames: number[]; page?: number | null; totalPages?: number | null };
+  /** Present only on a live draft, never part of the model conversation. */
+  progress?: string;
 }
 
 export interface ImageAttachment {
@@ -48,6 +70,9 @@ export interface AssistantMessage {
   isError?: boolean;
   /** Opaque reference to a server-side provider turn, not display content. */
   continuationId?: string;
+  /** Short-lived archive cache reference, never an authorization or a plan. */
+  draftId?: string;
+  interrupted?: "stop" | "steer";
 }
 
 export interface ToolMessage {
@@ -275,6 +300,21 @@ function timestamp(value: unknown): string {
   return new Date().toISOString();
 }
 
+function isClipReview(value: unknown): value is ClipReview {
+  return isRecord(value) && typeof value.reviewPacing === "boolean" &&
+    ["cuts", "graphics", "interiorGraphics", "longestPlainSeconds", "truncatedSubtitles", "framesPastMain"]
+      .every(key => Number.isFinite(value[key])) &&
+    ["visibleSubtitles", "localAsrCues", "clipsWithoutOriginalSound", "longestShotSeconds", "longestUncaptionedSeconds", "hardToReadCount", "clipsWithoutCues"]
+      .every(key => value[key] == null || Number.isFinite(value[key]));
+}
+
+function isInspection(value: unknown): value is ToolCall["inspection"] {
+  return isRecord(value) && typeof value.revision === "string" && Array.isArray(value.frames) &&
+    value.frames.length <= 96 && value.frames.every(Number.isSafeInteger) &&
+    (value.page == null || Number.isSafeInteger(value.page)) &&
+    (value.totalPages == null || Number.isSafeInteger(value.totalPages));
+}
+
 export function normalizeToolCalls(value: unknown): ToolCall[] {
   if (!Array.isArray(value)) return [];
 
@@ -287,6 +327,8 @@ export function normalizeToolCalls(value: unknown): ToolCall[] {
       executed: raw.executed !== false,
       error: raw.error == null ? null : String(raw.error),
       ...(isRecord(raw.writeReceipt) ? { writeReceipt: raw.writeReceipt } : {}),
+      ...(isClipReview(raw.review) ? { review: raw.review } : {}),
+      ...(isInspection(raw.inspection) ? { inspection: raw.inspection } : {}),
     }];
   });
 }
@@ -348,6 +390,8 @@ export function deserializeMessages(stored: unknown): ChatMessage[] {
         ),
         isError: fields.isError === true || raw.isError === true || additional.isError === true,
         ...(typeof fields.continuationId === "string" ? { continuationId: fields.continuationId } : {}),
+        ...(typeof fields.draftId === "string" ? { draftId: fields.draftId } : {}),
+        ...(fields.interrupted === "stop" || fields.interrupted === "steer" ? { interrupted: fields.interrupted } : {}),
       }];
     }
 

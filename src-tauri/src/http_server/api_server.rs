@@ -1064,6 +1064,23 @@ async fn handler_agent_chat(
 }
 
 #[derive(Deserialize)]
+struct InterruptAgentRequest {
+    token: String,
+    action: crate::agent::Interrupt,
+}
+
+async fn handler_interrupt_agent(
+    axum::extract::State(state): axum::extract::State<State>,
+    Json(request): Json<InterruptAgentRequest>,
+) -> Json<ApiResponse<bool>> {
+    Json(ApiResponse::success(crate::agent::interrupt_agent(
+        state,
+        request.token,
+        request.action,
+    )))
+}
+
+#[derive(Deserialize)]
 struct ConfirmAgentToolRequest {
     name: String,
     args: serde_json::Value,
@@ -3330,6 +3347,7 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
         .route("/api/upload_file", post(handler_upload_file))
         .route("/api/agent_chat", post(handler_agent_chat))
         .route("/api/agent_chat_stream", post(handler_agent_chat_stream))
+        .route("/api/interrupt_agent", post(handler_interrupt_agent))
         // Compatibility for unresolved cards in saved conversations.
         .route("/api/confirm_agent_tool", post(handler_confirm_agent_tool))
         .route("/api/get_agent_archive", post(handler_agent_archive))

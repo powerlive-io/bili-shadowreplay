@@ -1,22 +1,28 @@
 <script lang="ts">
-  import { ArrowLeft, Check, ChevronRight, Cpu, Settings, Trash2 } from "lucide-svelte";
+  import { ArrowLeft, Check, ChevronRight, Cpu, Scissors, Settings, Trash2 } from "lucide-svelte";
+  import { clipStyles, type ClipPreference } from "../agent/clip-style";
   import { tick } from "svelte";
   import { clickOutside } from "../actions/clickOutside";
   import type { LlmConfig } from "../interface";
   import { invoke, TAURI_ENV } from "../invoker";
   import { llmConnectionArgs, llmConnectionReady } from "../llm";
 
-  let { settings, busy, canClear, onModelChange, onClear, onConfigure }: {
+  let { settings, busy, canClear, onModelChange, onClear, onConfigure, preference, onStyleChange }: {
     settings: LlmConfig | null;
     busy: boolean;
     canClear: boolean;
     onModelChange: (model: string) => Promise<void>;
     onClear: () => void;
     onConfigure?: () => void;
+    preference: ClipPreference;
+    onStyleChange: (preference: ClipPreference) => void;
   } = $props();
 
   const id = $props.id();
-  let view = $state<"menu" | "model" | "clear" | null>(null);
+  let view = $state<"menu" | "model" | "style" | "clear" | null>(null);
+  const styles = Object.keys(clipStyles) as ClipPreference["style"][];
+  let selected = $state<ClipPreference["style"]>("highlight");
+  let note = $state("");
   let trigger = $state<HTMLButtonElement>();
   let panel = $state<HTMLDivElement>();
   let draft = $state("");
@@ -41,6 +47,16 @@
     discoveryId++;
     view = null;
     if (restoreFocus) trigger?.focus();
+  }
+
+  function applyStyle() {
+    if (busy || (selected === "custom" && !note.trim())) return;
+    try {
+      onStyleChange({ style: selected, note: note.trim() });
+      close(true);
+    } catch {
+      error = "无法保存偏好，请检查本地存储设置。";
+    }
   }
 
   async function chooseModel() {
@@ -106,6 +122,14 @@
           <span class="ml-auto truncate text-[11px] text-fg-muted" title={currentModel}>{currentModel || "未选择"}</span>
           <ChevronRight size={13} class="shrink-0" />
         </button>
+        <button type="button" class="ui-menu-item" onclick={() => {
+          selected = preference.style; note = preference.note; error = ""; void show("style");
+        }}>
+          <Scissors size={15} class="shrink-0" />
+          <span>剪辑风格</span>
+          <span class="ml-auto text-[11px] text-fg-muted">{clipStyles[preference.style][0]}</span>
+          <ChevronRight size={13} class="shrink-0" />
+        </button>
         <button type="button" class="ui-menu-item danger" disabled={!canClear || saving} onclick={() => show("clear")}>
           <Trash2 size={15} /> 清空上下文
         </button>
@@ -113,9 +137,33 @@
         <div class="flex items-center gap-1.5 border-b border-line px-1 pb-1.5">
           <button type="button" class="ui-btn ui-btn-icon ui-btn-sm ui-btn-ghost" aria-label="返回助手设置"
             onclick={() => { discoveryId++; void show("menu"); }}><ArrowLeft size={14} /></button>
-          <strong class="text-xs font-medium">{view === "model" ? "选择模型" : "清空上下文"}</strong>
+          <strong class="text-xs font-medium">{view === "model" ? "选择模型" : view === "style" ? "剪辑风格" : "清空上下文"}</strong>
         </div>
-        {#if view === "model"}
+        {#if view === "style"}
+          <form class="max-h-[calc(100dvh-110px)] overflow-y-auto pt-1" onsubmit={e => { e.preventDefault(); applyStyle(); }}>
+            {#each styles as style}
+              <button type="button" class="ui-menu-item" aria-pressed={selected === style} disabled={busy}
+                data-initial-focus={selected === style ? "" : undefined} onclick={() => selected = style}>
+                <span class="min-w-0 text-left">{clipStyles[style][0]}
+                  <span class="mt-0.5 block text-[11px] text-fg-muted">{clipStyles[style][1]}</span>
+                </span>
+                {#if selected === style}<Check size={15} class="ml-auto shrink-0 text-accent-fg" />{/if}
+              </button>
+            {/each}
+            <div class="space-y-2 p-2">
+              {#if selected === "custom"}
+                <textarea class="ui-input w-full resize-none" aria-label="自定义剪辑偏好" rows="3" maxlength="300"
+                  placeholder="例如：保留笑声，不加音效，每段只强调一句弹幕" disabled={busy} bind:value={note}></textarea>
+                <p class="text-[11px] text-fg-muted">启用后，偏好会随每条请求发给模型。</p>
+              {/if}
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] text-fg-muted">{busy ? "当前操作结束后可更改" : "保存在本机，对话要求优先"}</span>
+                <button class="ui-btn ui-btn-sm ui-btn-primary" disabled={busy || (selected === "custom" && !note.trim())}>应用</button>
+              </div>
+              {#if error}<p role="alert" class="text-[11px] text-danger-fg">{error}</p>{/if}
+            </div>
+          </form>
+        {:else if view === "model"}
           {#if connectionReady}
             <form class="space-y-2 p-2" onsubmit={e => { e.preventDefault(); void save(draft); }}>
               <div class="flex gap-1.5">

@@ -164,9 +164,12 @@
 
   interface Props {
     projectId: number;
+    /** Embedded playback of a supplied snapshot. Only the standalone editor
+     * owns drafts, window shortcuts and writes to the project. */
+    preview?: { project: ProjectItem; timeline: ProjectTimeline; focus?: { id: string; manual: boolean } };
   }
 
-  let { projectId }: Props = $props();
+  let { projectId, preview }: Props = $props();
 
   const HISTORY_LIMIT = 100;
   const SAVE_DELAY_MS = 800;
@@ -632,8 +635,19 @@
   const materialRefresh = createStateRefresh(loadMaterials);
 
   onMount(() => {
+    if (preview) return;
     void loadProject();
     return watchStateChanges(projectRefresh, ["projects-changed"]);
+  });
+
+  let snapshot = $derived(preview?.timeline);
+  $effect(() => {
+    if (preview) project = preview.project;
+  });
+  $effect(() => {
+    if (!snapshot) return;
+    timeline = snapshot;
+    void loadMaterialData(snapshot);
   });
 
   onMount(() => watchStateChanges(materialRefresh, ["videos-changed"]));
@@ -691,13 +705,13 @@
   }
 
   onMount(() => {
-    if (TAURI_ENV) return;
+    if (preview || TAURI_ENV) return;
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   });
 
   onMount(async () => {
-    if (!TAURI_ENV) return;
+    if (preview || !TAURI_ENV) return;
     const { getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow");
     const current = getCurrentWebviewWindow();
     unlistenClose = await current.onCloseRequested(handleCloseRequested);
@@ -756,6 +770,31 @@
     if (!length) clearPreview();
   });
 
+  // Seek after the media and its new segments are installed. Don't interrupt
+  // playback or move the playhead again on unrelated project notifications.
+  let previewFocus = $derived(preview?.focus);
+  let pictureReady = $derived(segments.length > 0);
+  $effect(() => {
+    if (!snapshot) return;
+    const focus = previewFocus;
+    if (!focus || !player || !pictureReady) {
+      selection = null;
+      return;
+    }
+    const { id } = focus;
+    const overlay = overlays.find(entry => entry.item.id === id);
+    const sound = audio.find(entry => entry.item.id === id);
+    const subtitle = subtitles.find(entry => entry.subtitle.id === id);
+    const clip = placed.find(entry => entry.clip.id === id);
+    const start = overlay?.start ?? sound?.start ?? subtitle?.start ?? clip?.offset;
+    selection = start == null ? null : { id, kind: overlay ? "overlay" : sound ? "audio" : subtitle ? "subtitle" : "clip" };
+    if (start == null || scrubbing) return;
+    untrack(() => {
+      if (focus.manual) player.pause();
+      if (!playing) seek(start);
+    });
+  });
+
   $effect(() => {
     player?.setPreviewRange(previewRange, looping);
   });
@@ -797,6 +836,7 @@
   // ---- Editing and history -------------------------------------------------
 
   function scheduleSave() {
+    if (preview) return;
     saveState = "pending";
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(autosaveTimeline, SAVE_DELAY_MS);
@@ -1941,7 +1981,7 @@
     if (uploadDraft?.id === id) uploadDraft = fresh;
   });
 
-  onMount(() => watchStateChanges(uploadRefresh, ["uploads-changed", "projects-changed", "videos-changed"]));
+  onMount(() => preview ? undefined : watchStateChanges(uploadRefresh, ["uploads-changed", "projects-changed", "videos-changed"]));
 
   // ---- Keyboard ------------------------------------------------------------
 
@@ -2030,13 +2070,14 @@
   }
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
+<svelte:window onkeydown={preview ? undefined : handleKeydown} />
 
 <!-- Out of reach of focus and clicks while the upload dialog covers it. -->
 <div
-  class="project-editor fixed inset-0 z-[1000] flex flex-col bg-[#1c1c1e] text-white"
+  class="project-editor flex flex-col bg-[#1c1c1e] text-white {preview ? 'embedded' : 'fixed inset-0 z-[1000]'}"
   inert={uploadDraft !== null}
 >
+  {#if !preview}
   <TitleBar tone="dark">
     <input
       class="title-input"
@@ -2099,6 +2140,7 @@
       </button>
     {/snippet}
   </TitleBar>
+  {/if}
 
   {#if loadError}
     <div class="flex flex-1 items-center justify-center text-sm text-red-300">加载切片失败：{loadError}</div>
@@ -2106,6 +2148,7 @@
 
   <div class="flex min-h-0 flex-1 flex-col" class:hidden={!!loadError}>
     <div class="relative flex min-h-0 flex-1 overflow-hidden">
+      {#if !preview}
       <nav class="rail" aria-label="添加">
         {#each PANELS as item (item.id)}
           <button
@@ -2144,8 +2187,10 @@
       <div class="left-panel element-panel custom-scrollbar-light" class:hidden={leftPanel !== "sticker"}>
         <StickerPanel active={leftPanel === "sticker"} bind:group={stickerGroup} onPick={addSticker} />
       </div>
+      {/if}
 
       <div class="flex min-w-0 flex-1 flex-col">
+        {#if !preview}
         <div class="overlay-toolbar">
           {#if selectedOverlay?.kind === "text" || selectedOverlay?.kind === "sticker"}
             <ElementToolbar
@@ -2252,6 +2297,7 @@
             {outputDimensions.width} × {outputDimensions.height}
           </span>
         </div>
+        {/if}
         <div class="relative min-h-0 flex-1 bg-black">
           <div bind:this={previewContainer} class="absolute inset-0 flex items-center justify-center">
             <div class="relative bg-black" style:aspect-ratio={previewAspect} style:width="{previewFrameWidth}px">
@@ -2261,6 +2307,7 @@
               <video bind:this={videoB} class="preview-video" class:visible={activeVideo === 1 && !pastMain}></video>
               <OverlayStage
                 bind:this={stage}
+                readOnly={!!preview}
                 placed={overlays}
                 trackCount={timeline.tracks.length}
                 {time}
@@ -2295,7 +2342,7 @@
               {#if timeline.clips.length === 0 && project}
                 <div class="empty-preview">
                   <Film class="h-8 w-8 text-gray-600" />
-                  <span>从左侧素材库添加素材开始剪辑</span>
+                  <span>{preview ? "主轨暂无片段" : "从左侧素材库添加素材开始剪辑"}</span>
                 </div>
               {/if}
             </div>
@@ -2303,6 +2350,7 @@
         </div>
       </div>
 
+      {#if !preview}
       <InspectorPanel
         title={inspected ? "属性" : `字幕${subtitles.length > 0 ? ` · ${subtitles.length}` : ""}`}
         tabs={[{ id: "inspect", label: "检视" }]}
@@ -2409,9 +2457,11 @@
           {/if}
         {/if}
       </InspectorPanel>
+      {/if}
     </div>
 
     <div class="transport">
+      {#if !preview}
       <div class="flex items-center gap-1">
         <button
           class="icon-button"
@@ -2468,18 +2518,19 @@
           <X class="h-4 w-4" />
         </button>
       </div>
+      {/if}
       <div class="flex items-center gap-1">
-        <button class="icon-button" title="上一帧 (Shift+←)" aria-label="上一帧" disabled={!frames} onclick={() => stepFrame(-1)}>
+        <button class="icon-button" title={preview ? "上一帧" : "上一帧 (Shift+←)"} aria-label="上一帧" disabled={!frames} onclick={() => stepFrame(-1)}>
           <StepBack class="h-4 w-4" />
         </button>
-        <button class="play-button" title="播放/暂停 (空格)" onclick={togglePlay} disabled={duration === 0}>
+        <button class="play-button" title={preview ? "播放/暂停" : "播放/暂停 (空格)"} aria-label={playing ? "暂停" : "播放"} onclick={togglePlay} disabled={duration === 0}>
           {#if playing}
             <Pause class="h-4 w-4" />
           {:else}
             <Play class="h-4 w-4" />
           {/if}
         </button>
-        <button class="icon-button" title="下一帧 (Shift+→)" aria-label="下一帧" disabled={!frames} onclick={() => stepFrame(1)}>
+        <button class="icon-button" title={preview ? "下一帧" : "下一帧 (Shift+→)"} aria-label="下一帧" disabled={!frames} onclick={() => stepFrame(1)}>
           <StepForward class="h-4 w-4" />
         </button>
         <span class="clock mx-1">{formatTimecode(time, 3)} / {formatTimecode(duration, 3)}</span>
@@ -2499,14 +2550,14 @@
           onkeydown={editFrame}
           onblur={() => (frameDraft = null)}
         />
-        <span class="text-[11px] tabular-nums text-gray-400">
+        <span class="frame-count text-[11px] tabular-nums text-gray-400">
           / {frames?.count ?? "—"} 帧
           {#if frames}<span class="ml-1">{Number(frameRate.toFixed(3))} fps</span>{/if}
         </span>
       </div>
       <div class="flex items-center justify-end gap-2">
         <span class="text-[11px] text-gray-400">缩放</span>
-        <input type="range" min="1" max="60" step="0.5" bind:value={zoom} class="w-28" data-hotkey-block />
+        <input type="range" aria-label="时间轴缩放" min="1" max="60" step="0.5" bind:value={zoom} class="w-28" data-hotkey-block />
         <button class="icon-button" title={muted ? "取消静音" : "静音"} onclick={() => (muted = !muted)}>
           {#if muted || volume === 0}
             <VolumeX class="h-4 w-4" />
@@ -2514,11 +2565,12 @@
             <Volume2 class="h-4 w-4" />
           {/if}
         </button>
-        <input type="range" min="0" max="1" step="0.05" bind:value={volume} class="w-20" data-hotkey-block />
+        <input type="range" aria-label="音量" min="0" max="1" step="0.05" bind:value={volume} class="w-20" data-hotkey-block />
       </div>
     </div>
 
     <ProjectTimelineView
+      readOnly={!!preview}
       {timeline}
       {materials}
       {peaks}
@@ -2731,6 +2783,7 @@
   </div>
 {/if}
 
+{#if !preview}
 <SubtitleStyleEditor
   bind:show={showStyleEditor}
   {roomId}
@@ -2740,6 +2793,7 @@
 />
 
 <ShortcutHelpModal bind:show={showShortcutHelp} />
+{/if}
 
 {#if uploadDraft}
   {#key uploadDraft.id}
@@ -2753,6 +2807,33 @@
 {/if}
 
 <style>
+  .embedded {
+    flex: 1;
+    min-height: 0;
+    container-type: size;
+  }
+
+  .embedded .transport {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px;
+    padding: 6px 8px;
+  }
+
+  .embedded .transport input[type="range"] {
+    width: 64px;
+  }
+
+  @container (max-width: 710px) {
+    .embedded .frame-count { display: none; }
+  }
+
+  @container (max-width: 600px) {
+    .embedded .frame-input { display: none; }
+    .embedded .transport input[aria-label="音量"] { display: none; }
+  }
+
   .title-input {
     min-width: 120px;
     max-width: 360px;
