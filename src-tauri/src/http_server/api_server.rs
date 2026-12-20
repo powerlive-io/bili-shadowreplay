@@ -61,8 +61,9 @@ use crate::{
         },
         task::{delete_task, get_tasks},
         upload::{
-            create_upload, delete_upload, get_upload, get_uploads, post_upload, update_upload,
-            update_upload_cover, update_upload_danmu, update_upload_render_settings, UploadView,
+            create_upload, delete_upload, get_upload, get_upload_archives, get_upload_seasons,
+            get_uploads, post_upload, update_upload, update_upload_cover, update_upload_danmu,
+            update_upload_render_settings, UploadView,
         },
         utils::{
             console_log, decode_data_url, get_disk_info, list_folder, sanitize_filename_advanced,
@@ -95,6 +96,7 @@ use axum::{
 use recorder::{
     danmu::DanmuEntry,
     platforms::bilibili::{
+        api::creator::{ArchivePage, Season},
         api::{QrInfo, QrStatus},
         profile::Profile,
         response::Typelist,
@@ -1573,6 +1575,36 @@ async fn handler_export_project(
     )
     .await?;
     Ok(Json(ApiResponse::success(started)))
+}
+
+#[derive(Deserialize)]
+struct UploadArchivesRequest {
+    uid: String,
+    page: u32,
+    keyword: String,
+}
+
+async fn handler_get_upload_archives(
+    state: axum::extract::State<State>,
+    Json(param): Json<UploadArchivesRequest>,
+) -> Result<Json<ApiResponse<ArchivePage>>, ApiError> {
+    Ok(Json(ApiResponse::success(
+        get_upload_archives(state.0, param.uid, param.page, param.keyword).await?,
+    )))
+}
+
+#[derive(Deserialize)]
+struct UploadSeasonsRequest {
+    uid: String,
+}
+
+async fn handler_get_upload_seasons(
+    state: axum::extract::State<State>,
+    Json(param): Json<UploadSeasonsRequest>,
+) -> Result<Json<ApiResponse<Vec<Season>>>, ApiError> {
+    Ok(Json(ApiResponse::success(
+        get_upload_seasons(state.0, param.uid).await?,
+    )))
 }
 
 async fn handler_get_uploads(
@@ -3184,6 +3216,11 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
             .route("/api/export_project", post(handler_export_project))
             .route("/api/create_upload", post(handler_create_upload))
             .route("/api/preview_upload", post(handler_preview_upload))
+            .route(
+                "/api/get_upload_archives",
+                post(handler_get_upload_archives),
+            )
+            .route("/api/get_upload_seasons", post(handler_get_upload_seasons))
             .route("/api/save_upload_draft", post(handler_save_upload_draft))
             .route(
                 "/api/design_upload_cover",

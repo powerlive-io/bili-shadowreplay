@@ -3,13 +3,17 @@
     AlertCircle,
     CheckCircle2,
     ChevronDown,
+    CircleUserRound,
     Clapperboard,
     ExternalLink,
+    FilePlus2,
     FileVideo,
     Film,
     Image as Picture,
     ListChecks,
+    ListPlus,
     Loader2,
+    Megaphone,
     Pen,
     SlidersHorizontal,
     Sparkles,
@@ -38,6 +42,7 @@
     saveRoomTemplate,
     sourceDescription,
     sourceLabels,
+    targetBlocker,
   } from "../../uploads";
   import type { CoverProject } from "../../cover-elements";
   import CoverEditor from "../cover/CoverEditor.svelte";
@@ -46,6 +51,7 @@
   import TypeSelect from "../TypeSelect.svelte";
   import TagInput from "../TagInput.svelte";
   import RenderSettingsFields from "../RenderSettingsFields.svelte";
+  import UploadDestination from "./UploadDestination.svelte";
 
   interface Props {
     upload: UploadItem;
@@ -93,6 +99,16 @@
     editable && !busy && (upload.danmu_available || danmu),
   );
   let active = $derived(isUploadActive(upload));
+  let append = $derived(profile.target?.kind === "append");
+  let seasonReady = $state(false);
+  let destination = $derived.by(() => {
+    const target = profile.target;
+    if (target?.kind === "append" && target.archive) return `追加至「${target.archive.title}」`;
+    if (target?.kind === "season" && target.season && target.section) {
+      return `加入「${target.season.title}」 / ${target.section.title || "默认分组"}`;
+    }
+    return "";
+  });
   let blocker = $derived(
     upload.source_state === "missing"
       ? "来源已不存在"
@@ -100,7 +116,8 @@
         ? "请填写标题"
         : !uid
           ? "请选择投稿账号"
-          : "",
+          : targetBlocker(profile.target) ||
+            (profile.target?.kind === "season" && !seasonReady ? "请确认合集和分组" : ""),
   );
   let SourceIcon = $derived(
     upload.source === "material" ? Film : upload.source === "project" ? Clapperboard : FileVideo,
@@ -176,6 +193,12 @@
 
   function setTags(tags: string[]) {
     profile.tag = tags.join(",");
+  }
+
+  function changeAccount(next: string) {
+    if (uid === next) return;
+    uid = next;
+    if (profile.target) profile.target = { kind: profile.target.kind };
   }
 
   async function saveDraft() {
@@ -325,10 +348,24 @@
         <BilibiliIcon class="h-6 w-6 text-accent-fg" />
         {editable ? "视频投稿" : "投稿详情"}
       </h3>
-      {#if editable && dirty}<span class="draft-marker">未保存</span>{/if}
+      {#if editable && dirty}<span class="draft-marker" title="未保存"><span>未保存</span></span>{/if}
+      <label class="account-block">
+        <CircleUserRound size={15} />
+        <select aria-label="投稿账号" value={uid} onchange={(event) => changeAccount(event.currentTarget.value)}
+          title={accounts.find((account) => account.uid === uid)?.name || "投稿账号"}
+          disabled={!editable || busy || accounts.length === 0} class="ui-input">
+          <option value="">{accounts.length ? "选择投稿账号" : "未登录"}</option>
+          {#each accounts as account (account.uid)}
+            <option value={account.uid}>{account.name}</option>
+          {/each}
+          {#if uid && !accounts.some(account => account.uid === uid)}
+            <option value={uid}>{uid}</option>
+          {/if}
+        </select>
+      </label>
       <button
         type="button"
-        class="ui-btn ui-btn-icon ui-btn-ghost ml-auto"
+        class="ui-btn ui-btn-icon ui-btn-ghost"
         aria-label="关闭"
         disabled={busy || generatingCover}
         bind:this={closeButton}
@@ -342,7 +379,7 @@
       {#if upload.status === "posted"}
         <div class="flex items-center gap-2.5 rounded-[10px] border border-success/40 bg-success-soft px-3.5 py-2.5 text-[12px] text-success-fg">
           <CheckCircle2 class="h-4 w-4 shrink-0" />
-          <span class="min-w-0 flex-1">已投稿，B 站稿件审核通过后即可观看。</span>
+          <span class="min-w-0 flex-1">{append ? "已追加分 P" : "已投稿"}，B 站稿件审核通过后即可观看。</span>
           <a
             href={`https://www.bilibili.com/video/${upload.bvid}`}
             target="_blank"
@@ -353,6 +390,9 @@
             <ExternalLink class="h-3 w-3" />
           </a>
         </div>
+        {#if upload.message}
+          <p class="bg-warning-soft px-3.5 py-2 text-xs text-warning-fg">{upload.message}</p>
+        {/if}
       {:else if active}
         <div class="flex items-center gap-2.5 rounded-[10px] border border-accent/40 bg-accent-soft px-3.5 py-2.5 text-[12px] text-accent-fg">
           <Loader2 class="h-4 w-4 shrink-0 animate-spin" />
@@ -379,18 +419,20 @@
       <div class="sheet-columns">
         <aside class="media-column" aria-label="视频来源与封面">
           <section>
-            <h4 class="field-label">视频封面</h4>
+            <h4 class="field-label">{append ? "分 P 预览" : "视频封面"}</h4>
             <div class="cover-frame">
               {#if coverUrl && !coverFailed}
                 <img src={coverUrl} alt="视频封面" onerror={() => (coverFailed = true)} />
               {:else}
                 <div class="empty-frame">
                   <Picture size={28} strokeWidth={1.3} />
-                  <span>尚未设置封面</span>
+                  <span>{append ? "暂无预览" : "尚未设置封面"}</span>
                 </div>
               {/if}
             </div>
-            {#if editable}
+            {#if append}
+              <p class="ui-hint mt-2">新分 P 排在末尾，原封面和稿件信息不变。</p>
+            {:else if editable}
               <div class="cover-tools">
                 <button type="button" class="ui-btn ui-btn-sm ui-btn-ghost"
                   disabled={busy || generatingCover} onclick={openCover}>
@@ -473,42 +515,61 @@
           class="copy-column"
           disabled={!editable || busy}
         >
+          {#if editable}
+            <div class="ui-tabs mode-switch" role="radiogroup" aria-label="投稿方式">
+              <label>
+                <input class="sr-only" type="radio" name="destination" checked={!append} onchange={() => profile.target = undefined} />
+                <span class="ui-tab" class:active={!append}><FilePlus2 size={16} />新稿件</span>
+              </label>
+              <label>
+                <input class="sr-only" type="radio" name="destination" checked={append} onchange={() => profile.target = { kind: "append" }} />
+                <span class="ui-tab" class:active={append}><ListPlus size={17} />追加分 P</span>
+              </label>
+            </div>
+          {/if}
           <label class="title-field">
-            <span class="field-label">视频标题 <span class="char-count" aria-hidden="true">{profile.title.length} / 80</span></span>
+            <span class="field-label">{append ? "分 P 标题" : "视频标题"} <span class="char-count" aria-hidden="true">{profile.title.length} / 80</span></span>
             <input
               type="text"
               bind:this={titleInput}
               bind:value={profile.title}
-              placeholder="输入视频标题"
+              placeholder={append ? "输入新分 P 的标题" : "输入视频标题"}
               maxlength="80"
               class="headline-input"
             />
           </label>
-          <div class="form-row">
-            <span class="field-label">视频分区</span>
-            <div class="min-w-0">
-              <TypeSelect bind:value={profile.tid} bind:fallback={fallbackTid} disabled={!editable || busy} />
+          {#if !append}
+            <div class="form-row">
+              <span class="field-label">视频分区</span>
+              <div class="min-w-0">
+                <TypeSelect bind:value={profile.tid} bind:fallback={fallbackTid} disabled={!editable || busy} />
+              </div>
             </div>
-          </div>
-          <label class="form-row">
-            <span class="field-label">视频简介</span>
-            <textarea bind:value={profile.desc} placeholder="介绍这段视频…" rows="3" class="ui-input block w-full resize-y"></textarea>
-          </label>
-          <div class="form-row">
-            <span class="field-label">标签</span>
-            <div class="min-w-0">
-              <TagInput
-                value={[...new Set(profile.tag.split(",").map((tag) => tag.trim()).filter(Boolean))]}
-                onChange={setTags}
-                hint=""
-                disabled={!editable || busy}
-              />
+            <label class="form-row">
+              <span class="field-label">视频简介</span>
+              <textarea bind:value={profile.desc} placeholder="介绍这段视频…" rows="3" class="ui-input block w-full resize-y"></textarea>
+            </label>
+            <div class="form-row">
+              <span class="field-label">标签</span>
+              <div class="min-w-0">
+                <TagInput
+                  value={[...new Set(profile.tag.split(",").map((tag) => tag.trim()).filter(Boolean))]}
+                  onChange={setTags}
+                  hint=""
+                  disabled={!editable || busy}
+                />
+              </div>
             </div>
-          </div>
-          <details class="dynamic-options" open={!!base.id && !!originalProfile.dynamic}>
-            <summary>投稿动态 <span class="text-xs font-normal text-fg-muted">选填</span><ChevronDown class="disclosure-arrow" size={14} /></summary>
-            <textarea aria-label="投稿动态" bind:value={profile.dynamic} placeholder="输入动态内容" rows="2" class="ui-input mt-2 w-full resize-y"></textarea>
-          </details>
+          {/if}
+          {#key uid}
+            <UploadDestination {uid} {editable} bind:target={profile.target} bind:seasonReady />
+          {/key}
+          {#if !append}
+            <details class="dynamic-options" open={!!base.id && !!originalProfile.dynamic}>
+              <summary><Megaphone size={15} />投稿动态<ChevronDown class="disclosure-arrow" size={15} /></summary>
+              <textarea aria-label="投稿动态" bind:value={profile.dynamic} placeholder="输入动态内容" rows="2" class="ui-input mt-2 w-full resize-y"></textarea>
+            </details>
+          {/if}
         </fieldset>
       </div>
     </div>
@@ -525,24 +586,13 @@
           <button type="button" class="ui-btn ui-btn-primary" disabled={!editable} onclick={saveDraft}>保存草稿</button>
         </div>
       </div>
-    {:else}
+    {:else if editable}
       {#if saveError}<p role="alert" class="save-error"><AlertCircle size={15} />草稿未保存：{saveError}</p>{/if}
       <div class="publish-bar">
-        <div class="account-block">
-          <label><span>投稿账号</span>
-            <select bind:value={uid} disabled={!editable || busy || accounts.length === 0} class="ui-input">
-              <option value="">{accounts.length ? "选择账号" : "未登录"}</option>
-              {#each accounts as account (account.uid)}
-                <option value={account.uid}>{account.name}</option>
-              {/each}
-              {#if uid && !accounts.some(account => account.uid === uid)}
-                <option value={uid}>{uid}</option>
-              {/if}
-            </select>
-          </label>
-          {#if editable && accounts.length === 0}<p>可先存草稿，投稿前请在「账号」页登录。</p>{/if}
-        </div>
-        {#if editable}<div class="publish-actions">
+        <p class="min-w-0 truncate text-xs text-fg-muted" title={blocker || destination} role="status">
+          {accounts.length === 0 ? "可先存草稿，投稿前请在「账号」页登录。" : blocker || destination}
+        </p>
+        <div class="publish-actions">
           <button type="button" class="ui-btn" disabled={busy || generatingCover} onclick={saveDraft}>{saving ? "保存中…" : "保存草稿"}</button>
           <button
             type="button"
@@ -553,12 +603,14 @@
           >
             {#if posting}
               <Loader2 class="h-3.5 w-3.5 animate-spin" />
+            {:else if append}
+              <ListPlus size={16} />
             {:else}
               <Upload class="h-3.5 w-3.5" />
             {/if}
-            {upload.status === "failed" ? "重新投稿" : "投稿"}
+            {append ? "追加分 P" : upload.status === "failed" ? "重新投稿" : "投稿"}
           </button>
-        </div>{/if}
+        </div>
       </div>
     {/if}
   </div>
@@ -586,32 +638,37 @@
     flex: none;
     align-items: center;
     gap: 12px;
-    padding: 7px 20px;
+    padding: 10px 20px;
   }
   .sheet-head { border-bottom: 1px solid rgb(var(--c-line)); }
-  .sheet-head h3, .field-label, summary, .account-block label {
+  .sheet-head h3, .field-label, summary {
     display: flex;
     align-items: center;
     gap: 8px;
   }
-  .sheet-head h3 { font-size: 18px; font-weight: 650; }
-  .draft-marker, .char-count, .account-block p, .decision-bar p {
+  .sheet-head h3 { flex: none; font-size: 16px; font-weight: 650; }
+  .draft-marker, .char-count, .decision-bar p {
     font-size: 12px;
     color: rgb(var(--c-fg-muted));
   }
-  .draft-marker { border-left: 1px solid rgb(var(--c-line-strong)); padding-left: 12px; }
+  .draft-marker { flex: none; }
   .sheet-columns { display: grid; grid-template-columns: minmax(0, 36%) minmax(0, 1fr); }
-  .media-column, .copy-column { min-width: 0; padding: 16px 20px; }
+  .media-column, .copy-column { min-width: 0; padding: 18px 20px; }
   .media-column { background: rgb(var(--c-canvas)); border-right: 1px solid rgb(var(--c-line)); }
-  .copy-column { display: grid; align-content: start; gap: 12px; }
-  .form-row { display: grid; grid-template-columns: 4em minmax(0, 1fr); gap: 10px; align-items: start; }
-  .form-row .field-label { margin: 0; min-height: 30px; }
+  .copy-column { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 14px; }
+  .mode-switch { display: grid; grid-template-columns: 1fr 1fr; }
+  .mode-switch .ui-tab { width: 100%; height: 32px; cursor: pointer; font-size: 13px; font-weight: 550; }
+  .mode-switch .active { color: rgb(var(--c-accent-fg)); font-weight: 650; }
+  .mode-switch input:focus-visible + span { outline: 2px solid rgb(var(--c-accent)); outline-offset: 1px; }
+  .form-row { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 14px; align-items: start; }
+  .form-row .field-label { margin: 0; min-height: 32px; }
   .copy-column :global(.ui-input), .account-block select { font-size: 13px; }
+  .copy-column :global(select.ui-input) { height: 32px; }
   .field-label { margin-bottom: 8px; font-size: 13px; font-weight: 600; }
   .cover-frame {
     aspect-ratio: 16 / 9;
     overflow: hidden;
-    border-radius: 4px;
+    border-radius: 8px;
     background: #273343;
     color: #dce4ef;
   }
@@ -637,20 +694,22 @@
   details[open] > summary :global(.disclosure-arrow) { transform: rotate(180deg); }
   .char-count { margin-left: auto; font-variant-numeric: tabular-nums; font-weight: normal; }
   .headline-input {
-    width: 100%; min-width: 0; padding: 2px 0 10px;
+    width: 100%; min-width: 0; padding: 0 0 9px;
     border: 0; border-bottom: 1px solid rgb(var(--c-line-strong)); border-radius: 0;
     background: transparent; color: rgb(var(--c-fg));
-    font: 600 24px/1.35 system-ui, sans-serif;
+    font: 600 20px/1.35 system-ui, sans-serif;
   }
   .headline-input:focus { border-color: rgb(var(--c-accent-fg)); box-shadow: 0 1px rgb(var(--c-accent-fg)); outline: none; }
   .headline-input::placeholder { color: rgb(var(--c-fg-muted)); font-weight: 400; }
-  .dynamic-options { border-top: 1px solid rgb(var(--c-line)); padding-top: 12px; }
+  .dynamic-options { border-top: 1px solid rgb(var(--c-line)); padding-top: 13px; }
+  .dynamic-options summary :global(svg) { color: rgb(var(--c-fg-muted)); }
   .publish-bar, .decision-bar { justify-content: space-between; border-top: 1px solid rgb(var(--c-line)); }
-  .account-block { min-width: 0; }
-  .account-block label { font-size: 12px; font-weight: 600; }
-  .account-block select { max-width: min(220px, 60%); }
-  .account-block p, .decision-bar p { margin-top: 3px; line-height: 1.5; }
+  .account-block { position: relative; margin-left: auto; min-width: 0; max-width: 230px; }
+  .account-block :global(svg) { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); color: rgb(var(--c-fg-muted)); pointer-events: none; }
+  .account-block select { padding-left: 32px; max-width: 100%; text-overflow: ellipsis; }
+  .decision-bar p { margin-top: 3px; line-height: 1.5; }
   .publish-actions, .decision-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .publish-actions { flex-shrink: 0; }
   .publish-actions .ui-btn, .decision-actions .ui-btn { min-height: 36px; padding-inline: 15px; }
   .upload-sheet .ui-btn-primary { background-color: #0066d6; }
   .upload-sheet .ui-btn-primary:hover:not(:disabled) { background-color: #0056b5; }
@@ -675,6 +734,14 @@
     .cover-tools .ui-btn { padding-inline: 3px; }
     .publish-bar, .decision-bar { align-items: start; flex-wrap: wrap; }
     .publish-actions, .decision-actions { margin-left: auto; }
-    .headline-input { font-size: 21px; }
+    .publish-bar p { max-width: 100%; }
+    .publish-bar p:empty { display: none; }
+    .sheet-head { gap: 6px; padding-inline: 12px; }
+    .sheet-head h3 { gap: 5px; font-size: 14px; }
+    .account-block select { font-size: 12px; }
+  }
+  @media (max-width: 440px) {
+    .draft-marker { width: 6px; height: 6px; border-radius: 50%; background: rgb(var(--c-accent)); }
+    .draft-marker span { position: absolute; clip-path: inset(50%); }
   }
 </style>

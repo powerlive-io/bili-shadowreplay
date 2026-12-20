@@ -1430,6 +1430,8 @@ fn setup_invoke_handlers(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<
         crate::handlers::sticker::add_cover_sticker,
         crate::handlers::sticker::delete_cover_sticker,
         crate::handlers::upload::get_uploads,
+        crate::handlers::upload::get_upload_archives,
+        crate::handlers::upload::get_upload_seasons,
         crate::handlers::upload::get_upload,
         crate::handlers::upload::create_upload,
         crate::handlers::upload::draft::preview_upload,

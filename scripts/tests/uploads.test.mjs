@@ -71,6 +71,27 @@ test("stored forms are completed and broken ones fall back to defaults", async (
   assert.equal(api.uploadTitle({ profile: "" }), "未命名投稿");
 });
 
+test("an account destination survives its draft but is never inherited by another upload", async () => {
+  const storage = {};
+  const api = await loadModule(storage);
+  for (const target of [
+    { kind: "append", archive: { aid: 123, bvid: "BV123", title: "回放" } },
+    { kind: "season", season: { id: 1, title: "合集" }, section: { id: 2, title: "正片" } },
+  ]) {
+    const profile = { ...DEFAULT_PROFILE, target, tag: "录播" };
+    const saved = JSON.stringify(profile);
+    assert.deepEqual(plain(api.parseProfile(saved).target), target);
+    assert.equal(api.targetBlocker(target), "");
+    assert.ok(api.targetBlocker({ kind: target.kind }));
+    api.saveRoomTemplate("1", profile);
+    assert.equal(JSON.parse(storage["profile-1"]).target, undefined);
+    assert.equal(api.draftProfile("1", "next").tag, "录播");
+    assert.equal(api.draftProfile("1", "next", saved).target, undefined);
+  }
+  assert.ok(api.targetBlocker({ kind: "season", season: { id: 1, title: "合集" } }));
+  assert.equal(api.targetBlocker(), "");
+});
+
 test("only projects with visible subtitles carry an ASS document", async () => {
   const api = await loadModule();
   const clips = [{ id: "c1", material_id: 1, start: 10, end: 20 }];

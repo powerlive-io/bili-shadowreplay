@@ -39,7 +39,7 @@ pub struct UploadRow {
     /// `posting` prepares the media; only `submitting` can have sent the
     /// non-idempotent request. `unconfirmed` requires manual verification.
     pub status: String,
-    /// Why the last attempt failed.
+    /// Why the last attempt failed, or a warning after publication.
     pub message: String,
     pub bvid: String,
     pub created_at: String,
@@ -358,12 +358,14 @@ impl Database {
         id: i64,
         bvid: &str,
         profile: &str,
+        warning: &str,
         updated_at: &str,
     ) -> Result<(), DatabaseError> {
         let applied = self.apply_upload_update(
             sqlx::query(
-                "UPDATE uploads SET status = 'posted', message = '', bvid = $1, profile = $2, updated_at = $3 WHERE id = $4 AND status = 'submitting'",
+                "UPDATE uploads SET status = 'posted', message = $1, bvid = $2, profile = $3, updated_at = $4 WHERE id = $5 AND status = 'submitting'",
             )
+            .bind(warning)
             .bind(bvid)
             .bind(profile)
             .bind(updated_at)
@@ -647,10 +649,12 @@ mod tests {
         assert!(db.begin_submission(id, "t4").await.unwrap());
         assert!(!db.begin_submission(id, "t4").await.unwrap());
         assert!(!db.delete_upload(id).await.unwrap());
-        db.mark_upload_posted(id, "BV1xx", "{}", "t5")
+        db.mark_upload_posted(id, "BV1xx", "{}", "未能确认加入合集", "t5")
             .await
             .unwrap();
         let posted = db.get_upload(id).await.unwrap();
+        assert_eq!(posted.message, "未能确认加入合集");
+        assert!(!db.claim_upload(id, "t6").await.unwrap());
         assert_eq!(
             (posted.status.as_str(), posted.bvid.as_str()),
             ("posted", "BV1xx")
@@ -756,7 +760,7 @@ mod tests {
             .unwrap();
         assert!(db.claim_upload(posted.id, "t8").await.unwrap());
         assert!(db.begin_submission(posted.id, "t8").await.unwrap());
-        db.mark_upload_posted(posted.id, "BV123", "{}", "t9")
+        db.mark_upload_posted(posted.id, "BV123", "{}", "", "t9")
             .await
             .unwrap();
         assert!(db.claim_legacy_upload(material).await.is_err());

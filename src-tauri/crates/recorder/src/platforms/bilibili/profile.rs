@@ -1,7 +1,40 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Archive {
+    pub aid: u64,
+    pub bvid: String,
+    pub title: String,
+}
+
+pub(super) fn valid_bvid(bvid: &str) -> bool {
+    bvid.starts_with("BV") && bvid.len() > 2 && bvid.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct NamedId {
+    pub id: u64,
+    pub title: String,
+}
+
+/// Local draft selection, never part of Bilibili's add/edit payload.
+/// Incomplete selections can be saved but cannot be submitted.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UploadTarget {
+    Append {
+        archive: Option<Archive>,
+    },
+    Season {
+        season: Option<NamedId>,
+        section: Option<NamedId>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Profile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<UploadTarget>,
     pub videos: Vec<Video>,
     pub cover: String,
     pub cover43: Option<String>,
@@ -38,6 +71,7 @@ pub struct Subtitle {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            target: None,
             videos: Vec::new(),
             cover: String::new(),
             cover43: None,
@@ -63,6 +97,27 @@ impl Default for Profile {
             up_close_reply: false,
             up_close_danmu: false,
             web_os: 0,
+        }
+    }
+}
+
+impl Profile {
+    pub fn is_append(&self) -> bool {
+        matches!(self.target, Some(UploadTarget::Append { .. }))
+    }
+
+    pub fn validate_target(&self) -> Result<(), &'static str> {
+        match &self.target {
+            None => Ok(()),
+            Some(UploadTarget::Append { archive: Some(a) }) if a.aid > 0 && valid_bvid(&a.bvid) => {
+                Ok(())
+            }
+            Some(UploadTarget::Append { .. }) => Err("请选择要追加分 P 的稿件"),
+            Some(UploadTarget::Season {
+                season: Some(s),
+                section: Some(g),
+            }) if s.id > 0 && g.id > 0 => Ok(()),
+            Some(UploadTarget::Season { .. }) => Err("请选择合集和分组"),
         }
     }
 }

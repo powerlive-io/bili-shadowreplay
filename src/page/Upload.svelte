@@ -375,6 +375,9 @@
                         >
                           {upload.bvid}
                         </a>
+                        {#if upload.message}
+                          <span class="max-w-full truncate text-warning-fg" title={upload.message}>{upload.message}</span>
+                        {/if}
                       {:else if upload.status === "unconfirmed"}
                         <span class="text-warning-fg" title={upload.message}>请到 B 站核实稿件</span>
                       {:else if upload.status === "failed"}

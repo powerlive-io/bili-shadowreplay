@@ -6,7 +6,7 @@ import ts from "typescript";
 
 const source = await readFile(new URL("../../src/lib/components/upload/UploadEditor.svelte", import.meta.url), "utf8");
 const ast = ts.createSourceFile("editor.ts", source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1], ts.ScriptTarget.Latest, true);
-const names = ["close", "saveDraft", "persist", "draftSource", "saveCover", "setTags", "generateCover", "post"];
+const names = ["close", "saveDraft", "persist", "draftSource", "saveCover", "setTags", "generateCover", "post", "changeAccount"];
 const handlers = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text));
 const code = ts.transpileModule(handlers.map(node => node.getText(ast)).join("\n"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
@@ -90,4 +90,17 @@ test("direct posting uses the id returned by the explicit save", async () => {
   assert.equal(f.calls[1][0], "post_upload");
   assert.equal(f.calls[1][1].id, 42);
   assert.equal(f.calls[2], "closed");
+});
+
+test("switching accounts clears the previous selection without silently switching to a new post", () => {
+  for (const target of [{ kind: "append", archive: { aid: 9 } }, { kind: "season", season: { id: 1 }, section: { id: 2 } }]) {
+    const f = editor();
+    f.uid = "1";
+    f.profile.target = target;
+    f.changeAccount("1");
+    assert.equal(f.profile.target, target);
+    f.changeAccount("2");
+    assert.equal(f.uid, "2");
+    assert.deepEqual({ ...f.profile.target }, { kind: target.kind });
+  }
 });

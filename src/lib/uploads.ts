@@ -7,6 +7,7 @@ import {
   type ProjectItem,
   type SubtitleStyle,
   type UploadItem,
+  type UploadTarget,
   type VideoItem,
 } from "./interface";
 import { parseTimeline, projectCues, visibleSubtitles } from "./project-timeline";
@@ -74,9 +75,19 @@ export function parseProfile(json: string): Profile {
   }
 }
 
-/** Keep the form as the room's template for its next upload. */
+export function targetBlocker(target?: UploadTarget) {
+  if (target?.kind === "append" && !target.archive) return "请选择要追加分 P 的稿件";
+  if (target?.kind === "season" && (!target.season || !target.section)) return "请选择合集和分组";
+  return "";
+}
+
+/** Account-specific destinations belong to one draft, never its room or project. */
+function withoutTarget({ target: _, ...profile }: Profile): Profile {
+  return profile;
+}
+
 export function saveRoomTemplate(roomId: string, profile: Profile) {
-  if (roomId) localStorage.setItem("profile-" + roomId, JSON.stringify(profile));
+  if (roomId) localStorage.setItem("profile-" + roomId, JSON.stringify(withoutTarget(profile)));
 }
 
 /**
@@ -85,12 +96,12 @@ export function saveRoomTemplate(roomId: string, profile: Profile) {
  */
 export function draftProfile(roomId: string, title: string, saved = ""): Profile {
   if (saved) {
-    const profile = parseProfile(saved);
+    const profile = withoutTarget(parseProfile(saved));
     return { ...profile, title: profile.title || title };
   }
   const template = roomId ? localStorage.getItem("profile-" + roomId) : null;
   const profile = template?.includes("videos") ? parseProfile(template) : default_profile();
-  return { ...profile, title, videos: [] };
+  return { ...withoutTarget(profile), title, videos: [] };
 }
 
 /**
