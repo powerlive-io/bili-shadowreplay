@@ -87,6 +87,21 @@ pub struct HlsRecordingOptions {
     pub read_timeout: Option<Duration>,
 }
 
+const INPUT_OPEN: &str = "打开录制输入失败:";
+const INPUT_READ: &str = "读取录制数据失败:";
+
+/// Only classify the primary error, never the native diagnostics appended to it.
+/// Muxer and output failures are not evidence against a live source.
+pub fn recording_input_failure_stage(error: &str) -> Option<&'static str> {
+    if error.starts_with(INPUT_OPEN) {
+        Some("input_open")
+    } else if error.starts_with(INPUT_READ) {
+        Some("input_read")
+    } else {
+        None
+    }
+}
+
 /// Record the automatically selected video/audio streams, omitting subtitles.
 /// Disabling `enabled` stops input I/O and finishes the current segment. Dropping
 /// this future instead cancels all I/O; the blocking worker still owns its files.
@@ -190,7 +205,7 @@ fn record_sync(
         Err(_) if !enabled.load(Ordering::Acquire) && !cancelled.load(Ordering::Acquire) => {
             return Ok(())
         }
-        Err(error) => return Err(format!("打开录制输入失败: {error}")),
+        Err(error) => return Err(format!("{INPUT_OPEN} {error}")),
     };
     let audio = crate::audio::audio_stream(&input);
     if options.audio_only && audio.is_none() {
@@ -291,7 +306,7 @@ fn record_sync(
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            Err(error) => break Err(format!("读取录制数据失败: {error}")),
+            Err(error) => break Err(format!("{INPUT_READ} {error}")),
         }
         let Some(route) = routes.get_mut(packet.stream()).and_then(Option::as_mut) else {
             continue;

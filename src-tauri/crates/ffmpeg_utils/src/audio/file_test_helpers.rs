@@ -2,6 +2,12 @@ use super::*;
 
 use std::{collections::BTreeMap, path::Path};
 
+pub(super) fn pcm_s16le_samples(bytes: &[u8]) -> Vec<i16> {
+    let (samples, remainder) = bytes.as_chunks::<2>();
+    assert!(remainder.is_empty(), "incomplete 16-bit PCM sample");
+    samples.iter().copied().map(i16::from_le_bytes).collect()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Chapter {
     start: i64,

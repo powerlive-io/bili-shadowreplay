@@ -101,10 +101,7 @@ async fn native_import_keeps_pcm_and_converts_float_without_a_cli() {
         .iter()
         .flat_map(|packet| packet.data.iter().copied())
         .collect();
-    let samples: Vec<_> = bytes
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes(pair.try_into().unwrap()))
-        .collect();
+    let samples = pcm_s16le_samples(&bytes);
     assert!(samples
         .iter()
         .enumerate()

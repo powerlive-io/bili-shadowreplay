@@ -20,6 +20,21 @@ pub enum PullUrl {
 }
 
 impl PullUrl {
+    // Never use a signed URL as a log label or as the key across room polls.
+    pub(super) fn host(&self) -> String {
+        url::Url::parse(self.url())
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    pub(super) fn protocol(&self) -> &'static str {
+        match self {
+            Self::Flv(_) => "flv",
+            Self::Hls(_) => "hls",
+        }
+    }
+
     pub fn url(&self) -> &str {
         match self {
             PullUrl::Flv(url) | PullUrl::Hls(url) => url,
@@ -116,13 +131,14 @@ impl LiveStreamExtractor {
             return Ok((user_info, room_info, StreamInfo::default()));
         }
 
-        // One FLV pull URL per CDN node; the decoded `liveLineUrl` (HLS) is
-        // the last resort when the page ships no FLV entries.
+        // A listed FLV line may reject the probe or drop the actual pull.
+        // Keep HLS last, but don't let a malformed fallback break working FLV.
         let mut candidates = Self::pull_urls_from_v_stream_info(&global_init);
-        if candidates.is_empty() {
-            if let Some(url) = Self::pull_url_from_live_line_url(&global_init)? {
-                candidates.push(url);
-            }
+        match Self::pull_url_from_live_line_url(&global_init) {
+            Ok(Some(url)) => candidates.push(url),
+            Ok(None) => {}
+            Err(error) if candidates.is_empty() => return Err(error),
+            Err(_) => log::warn!("Ignoring malformed Huya HLS fallback"),
         }
 
         if candidates.is_empty() {
@@ -443,7 +459,7 @@ impl LiveStreamExtractor {
 
 #[cfg(test)]
 mod tests {
-    use base64::{engine::general_purpose, Engine as _};
+    use base64::engine::general_purpose;
 
     use super::*;
 
@@ -1798,28 +1814,26 @@ mod tests {
         assert_eq!(user_info.user_avatar, "https://huyaimg.msstatic.com/avatar/1003/23/3be5ff7cff0f6d08fee796ac537ef0_180_135.jpg?1525686175");
         assert_eq!(room_info.room_id, "857824");
         assert!(!stream_info.candidates.is_empty());
-        // The fixture ships three FLV CDN lines (AL/TX/HS); all must be FLV
-        // candidates, not the HLS fallback, and none may reuse the page's own
-        // server signature.
-        assert!(stream_info
-            .candidates
+        let (fallback, flv) = stream_info.candidates.split_last().unwrap();
+        assert!(matches!(fallback, PullUrl::Hls(_)));
+        assert_eq!(fallback.host(), "hs.hls.huya.com");
+        assert!(flv
             .iter()
             .all(|candidate| matches!(candidate, PullUrl::Flv(_))));
-        let hosts: Vec<&str> = stream_info
-            .candidates
-            .iter()
-            .map(|candidate| {
-                let url = candidate.url();
-                let without_scheme = url.split("//").nth(1).unwrap_or(url);
-                without_scheme.split('/').next().unwrap_or_default()
-            })
-            .collect();
         assert_eq!(
-            hosts,
+            flv.iter().map(PullUrl::host).collect::<Vec<_>>(),
             vec!["hs.flv.huya.com", "tx.flv.huya.com", "al.flv.huya.com"]
         );
         assert!(stream_info.candidates.iter().all(|candidate| !candidate
             .url()
             .contains("wsSecret=7abc7dec8809146f31f92046eb044e3b")));
+
+        let broken_fallback = js_content.replace("Ly9ocy5obHM", "!invalid!");
+        let (_, _, stream) = LiveStreamExtractor::extract_infos(&broken_fallback).unwrap();
+        assert_eq!(stream.candidates.len(), flv.len());
+        assert!(stream
+            .candidates
+            .iter()
+            .all(|url| matches!(url, PullUrl::Flv(_))));
     }
 }

@@ -162,8 +162,9 @@ async fn native_objects_mux_and_resume_without_any_output_directory() {
         .iter()
         .flat_map(|key| {
             let bytes = &before[key];
-            assert_eq!(bytes.len() % 188, 0);
-            assert!(bytes.chunks_exact(188).all(|packet| packet[0] == 0x47));
+            let (packets, remainder) = bytes.as_chunks::<188>();
+            assert!(remainder.is_empty());
+            assert!(packets.iter().all(|packet| packet[0] == 0x47));
             memory_packets(bytes)
         })
         .collect();

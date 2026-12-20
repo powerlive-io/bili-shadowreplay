@@ -40,7 +40,8 @@ pub use command::path_str;
 #[cfg(any(test, feature = "cli-test-oracles"))]
 pub use command::{ffmpeg_command, ffmpeg_path, ffprobe_command, ffprobe_path};
 pub use hls::{
-    audio_segment_ts, record_to_hls, record_to_hls_objects, HlsObjectStore, HlsRecordingOptions,
+    audio_segment_ts, record_to_hls, record_to_hls_objects, recording_input_failure_stage,
+    HlsObjectStore, HlsRecordingOptions,
 };
 pub use image::normalize_image_to_png;
 pub use media::{

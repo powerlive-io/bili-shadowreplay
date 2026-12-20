@@ -41,13 +41,15 @@ fn png(width: u32, height: u32) -> Vec<u8> {
     let stride = width as usize * 4 + 1;
     let mut pixels = vec![0; stride * height as usize];
     for row in pixels.chunks_mut(stride) {
-        for (x, pixel) in row[1..].chunks_exact_mut(4).enumerate() {
-            pixel.copy_from_slice(&[
+        let (rgba, remainder) = row[1..].as_chunks_mut::<4>();
+        assert!(remainder.is_empty());
+        for (x, pixel) in rgba.iter_mut().enumerate() {
+            *pixel = [
                 220,
                 40 + (x % 40) as u8 * 5,
                 25,
                 if x < width as usize / 2 { 128 } else { 255 },
-            ]);
+            ];
         }
     }
     let mut result = b"\x89PNG\r\n\x1a\n".to_vec();

@@ -14,7 +14,7 @@ use reqwest::header::HeaderMap;
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::core::playlist::{playlist_content_preview, HlsPlaylist};
+use crate::core::playlist::HlsPlaylist;
 use crate::core::{Codec, Format};
 use crate::errors::RecorderError;
 use crate::startup::RecordingTrace;
@@ -69,6 +69,10 @@ pub enum HlsVariantSelection {
 /// rendition, distinguish exhausting its CDNs from a later recording failure.
 pub enum HlsStartup {
     Direct,
+    /// Keep the request identity that verified this media playlist.
+    Probed {
+        headers: HeaderMap,
+    },
     /// The primary CDN may have no mirrors; its initial GET still has the
     /// same deadline and exhaustion semantics as a multi-node pull.
     RankedCdns {
@@ -96,6 +100,8 @@ pub struct HlsRecorder {
     storage: RecordingStorage,
     playlist: Arc<Mutex<HlsPlaylist>>,
     headers: HeaderMap,
+    // Segment URLs can point to other hosts. Never copy playlist cookies.
+    segment_headers: HeaderMap,
 
     control: super::PullControl,
 
@@ -529,6 +535,7 @@ impl HlsRecorder {
             storage,
             playlist: Arc::new(Mutex::new(playlist)),
             headers,
+            segment_headers: HeaderMap::new(),
             control: enabled.into(),
             sequence: Arc::new(Mutex::new(sequence)),
             updated_at: Arc::new(AtomicI64::new(chrono::Utc::now().timestamp_millis())),
@@ -576,8 +583,18 @@ impl HlsRecorder {
     }
 
     async fn run_with_policy(&mut self, startup: HlsStartup) -> Result<(), RecorderError> {
-        let HlsStartup::RankedCdns { fallbacks } = startup else {
-            return self.start().await;
+        let fallbacks = match startup {
+            HlsStartup::Direct => return self.start().await,
+            HlsStartup::Probed { headers } => {
+                for name in [reqwest::header::USER_AGENT, reqwest::header::REFERER] {
+                    if let Some(value) = headers.get(&name) {
+                        self.segment_headers.insert(name, value.clone());
+                    }
+                }
+                self.headers = headers;
+                return self.start().await;
+            }
+            HlsStartup::RankedCdns { fallbacks } => fallbacks,
         };
 
         let mut remaining = fallbacks.into_iter();
@@ -694,7 +711,8 @@ impl HlsRecorder {
         self.observe_ad_ranges(&bytes).await?;
         let (_, playlist) =
             m3u8_rs::parse_playlist(&bytes).map_err(|_| RecorderError::M3u8ParseFailed {
-                content: playlist_content_preview(&bytes),
+                // A CDN error page may echo the signed playlist URL.
+                content: format!("Invalid remote HLS playlist ({} bytes)", bytes.len()),
             })?;
         Ok(playlist)
     }
@@ -964,10 +982,7 @@ impl HlsRecorder {
                 ));
             }
             let url = source_stream.ts_url(&segment.uri);
-            let bytes = self
-                .control
-                .read(fetch_source_bytes(&self.client, &url))
-                .await?;
+            let bytes = self.control.read(self.fetch_source_bytes(&url)).await?;
             let init = init.read().await.bytes.clone();
             let audio = ffmpeg_utils::audio_segment_ts(init, bytes)
                 .await
@@ -994,15 +1009,7 @@ impl HlsRecorder {
             &segment.uri,
             self.segment_fallback_extension().await,
         );
-        let size = download(
-            &self.client,
-            &self.control,
-            &source_url,
-            &self.storage,
-            &local_uri,
-            DOWNLOAD_RETRY,
-        )
-        .await?;
+        let size = self.download(&source_url, &local_uri).await?;
 
         segment.uri = local_uri;
         Ok(DownloadedSegment {
@@ -1109,15 +1116,7 @@ impl HlsRecorder {
         }
 
         let local_uri = local_init_filename(&source_map.uri);
-        let init_size = download(
-            &self.client,
-            &self.control,
-            &source_url,
-            &self.storage,
-            &local_uri,
-            DOWNLOAD_RETRY,
-        )
-        .await?;
+        let init_size = self.download(&source_url, &local_uri).await?;
         log::info!(
             "[{}] Cached fMP4 init segment as {local_uri} ({} bytes)",
             self.room_id,
@@ -1279,10 +1278,7 @@ impl HlsRecorder {
                 }
                 let url = selected_stream.ts_url(&map.uri);
                 if cache.read().await.url != url {
-                    let bytes = self
-                        .control
-                        .read(fetch_source_bytes(&self.client, &url))
-                        .await?;
+                    let bytes = self.control.read(self.fetch_source_bytes(&url)).await?;
                     *cache.write().await = AudioSourceInit { url, bytes };
                 }
             }
@@ -1479,56 +1475,47 @@ async fn persist_sequence(storage: &RecordingStorage, sequence: u64) -> std::io:
         .await
 }
 
-async fn segment_response(
-    client: &reqwest::Client,
-    url: &str,
-) -> Result<reqwest::Response, RecorderError> {
-    let response = client.get(url).send().await?;
-    if let Some(peer) = response.remote_addr() {
-        log::debug!(
-            "HLS segment connection: {}",
-            if peer.is_ipv4() { "IPv4" } else { "IPv6" }
-        );
+impl HlsRecorder {
+    async fn segment_response(&self, url: &str) -> Result<reqwest::Response, RecorderError> {
+        let response = self
+            .client
+            .get(url)
+            .headers(self.segment_headers.clone())
+            .send()
+            .await?;
+        if let Some(peer) = response.remote_addr() {
+            log::debug!(
+                "HLS segment connection: {}",
+                if peer.is_ipv4() { "IPv4" } else { "IPv6" }
+            );
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            log::warn!("Download segment failed: {status}");
+            return Err(RecorderError::InvalidResponseStatus { status });
+        }
+        Ok(response)
     }
-    if !response.status().is_success() {
-        let status = response.status();
-        log::warn!("Download segment failed: {status}");
-        return Err(RecorderError::InvalidResponseStatus { status });
+
+    async fn fetch_source_bytes(&self, url: &str) -> Result<Vec<u8>, RecorderError> {
+        retry_download(DOWNLOAD_RETRY, || async {
+            Ok(self.segment_response(url).await?.bytes().await?.to_vec())
+        })
+        .await
     }
-    Ok(response)
-}
 
-async fn fetch_source_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, RecorderError> {
-    retry_download(DOWNLOAD_RETRY, || async {
-        Ok(segment_response(client, url).await?.bytes().await?.to_vec())
-    })
-    .await
-}
-
-async fn download_inner(
-    client: &reqwest::Client,
-    control: &super::PullControl,
-    url: &str,
-    storage: &RecordingStorage,
-    key: &str,
-) -> Result<u64, RecorderError> {
-    let bytes = control
-        .read(async { Ok(segment_response(client, url).await?.bytes().await?) })
-        .await?;
-    let size = bytes.len() as u64;
-    storage.write(key, &bytes).await?;
-    Ok(size)
-}
-
-async fn download(
-    client: &reqwest::Client,
-    control: &super::PullControl,
-    url: &str,
-    storage: &RecordingStorage,
-    key: &str,
-    retry: u32,
-) -> Result<u64, RecorderError> {
-    retry_download(retry, || download_inner(client, control, url, storage, key)).await
+    async fn download(&self, url: &str, key: &str) -> Result<u64, RecorderError> {
+        retry_download(DOWNLOAD_RETRY, || async {
+            let bytes = self
+                .control
+                .read(async { Ok(self.segment_response(url).await?.bytes().await?) })
+                .await?;
+            let size = bytes.len() as u64;
+            self.storage.write(key, &bytes).await?;
+            Ok(size)
+        })
+        .await
+    }
 }
 
 async fn retry_download<T, F: Future<Output = Result<T, RecorderError>>>(
@@ -1543,12 +1530,18 @@ async fn retry_download<T, F: Future<Output = Result<T, RecorderError>>>(
                 | RecorderError::RecordingDisabled
                 | RecorderError::UpdateTimeout),
             ) => return Err(error),
+            // Only network and HTTP failures implicate the source. Drop the
+            // underlying request error because it can contain a signed URL.
+            Err(RecorderError::ClientError(_) | RecorderError::InvalidResponseStatus { .. })
+                if i == attempts =>
+            {
+                return Err(RecorderError::HlsSegmentDownloadFailed);
+            }
             Err(_) if i == attempts => break,
             Err(_) => log::warn!("Segment download failed, retry {i}"),
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    // Request errors may include signed source URLs; do not expose them.
     Err(RecorderError::IoError(std::io::Error::other(
         "Download failed",
     )))
@@ -1927,6 +1920,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probed_playlist_and_media_use_the_verified_identity_without_forwarding_cookies() {
+        let server = MockServer::start().await;
+        let (recorder, _dir, mut events) = native_probe_recorder(&server).await;
+        let identity = |request: &Request| {
+            request
+                .headers
+                .get("user-agent")
+                .is_some_and(|ua| ua == "probe")
+                && request
+                    .headers
+                    .get("referer")
+                    .is_some_and(|r| r == "https://player.test/")
+        };
+        Mock::given(path("/master.m3u8"))
+            .and(identity)
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.4,\nzero.ts\n"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/zero.ts"))
+            .and(identity)
+            .and(|request: &Request| !request.headers.contains_key("cookie"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(probe_fixture("probe-h264.ts")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", "probe".parse().unwrap());
+        headers.insert("referer", "https://player.test/".parse().unwrap());
+        headers.insert("cookie", "playlist-only".parse().unwrap());
+        let pull = recorder.start_with_policy(HlsStartup::Probed { headers });
+        tokio::select! {
+            result = pull => panic!("pull stopped before first media: {result:?}"),
+            event = events.recv() => assert!(matches!(event, Ok(RecorderEvent::RecordUpdate { .. }))),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("no recorded segment"),
+        }
+    }
+
+    #[tokio::test]
     async fn sequence_zero_is_recorded_once_even_after_restart() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -1955,6 +1989,37 @@ mod tests {
         assert_eq!(archive.playlist.segments.len(), 1);
         assert_eq!(archive.playlist.segments[0].uri, "segment-0.ts");
         server.verify().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_storage_retries_are_not_source_failures() {
+        let result = retry_download(DOWNLOAD_RETRY, || async {
+            Err::<(), _>(RecorderError::IoError(std::io::Error::other(
+                "write failed",
+            )))
+        })
+        .await;
+        assert!(matches!(result, Err(RecorderError::IoError(_))));
+    }
+
+    #[tokio::test]
+    async fn forbidden_segments_report_source_failure_without_the_signed_url() {
+        let server = MockServer::start().await;
+        Mock::given(path("/master.m3u8"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nsegment.ts?signature=private\n",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(path("/segment.ts"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(u64::from(DOWNLOAD_RETRY))
+            .mount(&server)
+            .await;
+        let (recorder, _directory, _) = native_probe_recorder(&server).await;
+        let error = recorder.update_entries().await.unwrap_err();
+        assert!(matches!(error, RecorderError::HlsSegmentDownloadFailed));
+        assert!(!error.to_string().contains("private"));
     }
 
     #[tokio::test(start_paused = true)]
