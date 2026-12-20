@@ -41,7 +41,7 @@
   {#if message.isError}
     <span class="error"><AlertTriangle size={14} /> 回复失败</span>
   {:else if streaming}
-    <span role="status" class="status">{runningIds.length ? "查询中" : message.content ? "正在生成" : "等待模型"}</span>
+    <span role="status" class="status">{runningIds.length ? "正在处理" : message.content ? "正在生成" : "等待模型"}</span>
   {/if}
   <AgentToolTrace calls={traces} {runningIds} resolution={getToolCallState} />
   {#each parts as part}

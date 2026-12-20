@@ -1,12 +1,18 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { ArrowDown, Clapperboard, ListVideo, Search, Trash2 } from "lucide-svelte";
+  import { ArrowDown, Clapperboard, ListVideo, PanelRightOpen, Search, Trash2, X } from "lucide-svelte";
   import { registerCommands } from "../lib/stores/commands";
-  import { agentChat } from "../lib/agent/agent";
+  import { agentChat, type AgentControl } from "../lib/agent/agent";
+  import { loadClipPreference, saveClipPreference } from "../lib/agent/clip-style";
   import { loadConversation, saveConversation } from "../lib/agent/conversation-store";
+  import { projectActivity, projectTaskResult, type ProjectActivity } from "../lib/agent/project-activity";
+  import type { ProjectPreview } from "../lib/agent/stream";
   import { invokeToolByName } from "../lib/agent/tools";
+  import type { TaskRow } from "../lib/db";
   import { invoke } from "../lib/invoker";
   import type { LlmConfig } from "../lib/interface";
+  import { pageVisibility } from "../lib/page-visibility";
+  import { createStateRefresh, watchStateChanges } from "../lib/state-refresh";
   import { llmConnectionArgs, llmConnectionReady } from "../lib/llm";
   import type { ChatMessage, AssistantMessage, ToolMessage, ToolCall, MessageAttachment } from "../lib/agent/messages";
   import AgentComposer from "../lib/components/AgentComposer.svelte";
@@ -16,26 +22,45 @@
   import PageTitlebar from "../lib/components/PageTitlebar.svelte";
   import AgentSettingsMenu from "../lib/components/AgentSettingsMenu.svelte";
 
+  type Submission = { content: string; attachments?: MessageAttachment[]; clearDraft?: () => void };
+  type Interruption = { action: "stop" } | { action: "steer"; input: Submission };
+  type Turn = { control?: AgentControl; request?: Interruption };
+
   let { onNavigateSettings }: { onNavigateSettings?: () => void } = $props();
   let composerKey = $state(0);
   let messages = $state<ChatMessage[]>([]);
   let draft = $state.raw<AssistantMessage | null>(null);
   let runningIds = $state<string[]>([]);
-  let busy = $state(false);
+  let active = $state<Turn | null>(null);
+  let resolving = $state(false);
+  let busy = $derived(!!active || resolving);
+  let controlNotice = $state("");
+  let controlStatus = $derived(controlNotice || (active?.request?.action === "steer"
+    ? "正在结束当前步骤，随后发送新指令…"
+    : active?.request ? "正在停止，已执行的操作不会撤销。" : ""));
   let switchingModel = $state(false);
   let loaded = $state(false);
   let restoring = $state(false);
   let storageError = $state("");
   let settings = $state<LlmConfig | null>(null);
+  let preference = $state.raw(loadClipPreference());
   let configured = $derived(Boolean(settings?.model.trim() && llmConnectionReady(settings)));
   let starting = $derived(loaded && !messages.length);
   let viewport: HTMLDivElement;
   let transcript: HTMLDivElement;
   let following = $state(true);
   let disposed = false;
+  const visible = pageVisibility();
+  let activity = $state.raw<ProjectActivity | null>(null);
+  let followingEdit = false;
+  let editorProgress = $derived(draft?.toolCalls.find(c =>
+    c.id === activity?.callId || (activity?.taskId && c.name === "get_task" && c.args.id === activity.taskId)
+  )?.progress);
+  let editorOpen = $state(false);
+  let dismissed = false;
   let results = $derived(new Map(messages.filter((m): m is ToolMessage => m.kind === "tool").map(m => [m.toolCallId, m])));
   let pending = $derived(messages.some(m => m.kind === "assistant" && m.toolCalls.some(c => !c.executed && !results.has(c.id))));
-  let enabled = $derived(loaded && configured && !busy && !pending && !switchingModel);
+  let enabled = $derived(loaded && configured && !resolving && !active?.request && !pending && !switchingModel);
   let canClear = $derived(loaded && !busy && !switchingModel && messages.length > 0);
   const prompts = [
     { icon: ListVideo, title: "浏览最近录播", text: "列出最近三场录播，给我录播预览和时长。" },
@@ -55,8 +80,44 @@
   }
   function clear() {
     if (!canClear) return;
+    activity = null;
+    controlNotice = "";
     messages = []; composerKey++; following = true; void persist();
   }
+
+  function followProject(call: ToolCall, running: boolean, preview?: ProjectPreview) {
+    if (call.name === "delete_project" && call.executed && !running && !call.error && call.args.id === activity?.projectId) {
+      activity = null;
+      return;
+    }
+    const next = projectActivity(call, running, preview, followingEdit ? activity : null);
+    if (!next) return;
+    followingEdit = true;
+    activity = next;
+    if (!dismissed) editorOpen = true;
+  }
+
+  // Longer cuts return a task ID first. Never switch an editor back to an
+  // older task if another edit takes over while its snapshot is in flight.
+  $effect(() => {
+    const pending = activity;
+    if (!pending?.taskId || pending.phase !== "running" || editorProgress || !editorOpen || !visible()) return;
+    const refresh = createStateRefresh(async () => {
+      const rows = await invoke<TaskRow[]>("get_tasks");
+      const task = rows.find(row => row.id === pending.taskId);
+      if (task && activity === pending && !disposed) {
+        const result = projectTaskResult(pending, task);
+        if (result) activity = result;
+      }
+    });
+    return watchStateChanges(refresh, ["tasks-changed"]);
+  });
+
+  function closeEditor() {
+    editorOpen = false;
+    dismissed = true;
+  }
+
   async function loadSettings() {
     try { settings = await invoke<LlmConfig>("get_llm_config"); }
     catch { settings = null; }
@@ -75,53 +136,118 @@
     }
   }
 
+  // The request and the server's control handle can arrive in either order.
+  // An acknowledgement never starts a second run: only the final frame can.
+  function interrupt(request: Interruption) {
+    if (!active || active.request) return;
+    controlNotice = "";
+    active.request = request;
+    void dispatchControl(active);
+  }
+
+  async function dispatchControl(turn: Turn) {
+    if (!turn.control || !turn.request) return;
+    const action = disposed ? "stop" : turn.request.action;
+    try {
+      if (await turn.control(action)) return;
+      if (active === turn && !disposed) controlNotice = "本轮回复已结束，正在接收结果…";
+    } catch {
+      if (active !== turn || disposed) return;
+      turn.request = undefined;
+      controlNotice = action === "stop" ? "未能停止生成，请重试。" : "未能调整方向，请重试。";
+    }
+  }
+
   // Deltas are transient. Batch DOM work to a paint and only persist the server's final response.
   async function respond() {
+    active = {};
+    const turn = active;
+    controlNotice = "";
+    dismissed = false;
     const timestamp = new Date().toISOString();
     const calls = new Map<string, ToolCall>();
     const running = new Set<string>();
+    let response: AssistantMessage | undefined;
     let content = "", paint = 0;
     draft = { kind: "assistant", timestamp, content, toolCalls: [] };
     function publish() {
       paint = 0;
-      if (disposed) return;
+      if (disposed || active !== turn) return;
       draft = { kind: "assistant", timestamp, content, toolCalls: [...calls.values()] };
       runningIds = [...running];
     }
     try {
-      const response = await agentChat(messages, event => {
-        if (disposed) return;
+      response = await agentChat(messages, event => {
+        if (disposed || active !== turn) return;
         if (event.type === "text") content += event.delta;
         else if (event.type === "nextTurn") content = "";
         else if (event.type === "tool") {
-          calls.set(event.call.id, event.call);
+          calls.set(event.call.id, event.progress ? { ...event.call, progress: event.progress } : event.call);
           if (event.running) running.add(event.call.id); else running.delete(event.call.id);
+          // A heartbeat is not a new edit. Do not reopen a dismissed panel or
+          // let an older job take focus away from a more recent operation.
+          if (!event.progress) followProject(event.call, event.running, event.preview);
         }
         if (!paint) paint = requestAnimationFrame(publish);
+      }, preference, control => {
+        if (active !== turn || turn.control) return;
+        turn.control = control;
+        void dispatchControl(turn);
       });
-      if (!disposed) messages = [...messages, response];
+      if (!disposed) {
+        // The desktop command may finish before the last channel frame.
+        for (const call of response.toolCalls) {
+          if (!calls.has(call.id) || running.has(call.id)) followProject(call, false);
+        }
+        messages = [...messages, response];
+      }
     } catch (e) {
       if (!disposed) messages = [...messages, {
         kind: "assistant", isError: true, timestamp, content: `未能完成回复：${String(e)}`,
         // An interrupted draft must never surface a new actionable confirmation.
-        toolCalls: [...calls.values()].filter(c => c.executed && !running.has(c.id)),
+        toolCalls: [...calls.values()]
+          .filter(c => c.executed && (!running.has(c.id) || c.writeReceipt?.task_id))
+          .map(({ progress, ...call }) => call),
       }];
     } finally {
       cancelAnimationFrame(paint);
-      draft = null; runningIds = [];
+      if (activity?.phase === "running" && !activity.taskId) {
+        const submitted = calls.get(activity.callId);
+        const taskId = submitted?.writeReceipt?.task_id;
+        activity = typeof taskId === "string" ? { ...activity, taskId } : { ...activity, phase: "interrupted" };
+      }
+      active = null; draft = null; runningIds = []; controlNotice = "";
       if (!disposed) void persist();
     }
+
+    if (disposed || turn.request?.action !== "steer") return;
+    if (response?.interrupted === "steer" && !response.isError && enabled) {
+      send(turn.request.input, true);
+    } else {
+      controlNotice = "新指令尚未发送，已保留在输入框。";
+    }
   }
-  async function send(content: string, attachments: MessageAttachment[] = []) {
-    if (!enabled || (!content.trim() && !attachments.length)) return;
-    busy = true; following = true;
+
+  function submit(content: string, attachments: MessageAttachment[], clearDraft: () => void) {
+    if (!enabled || disposed) return;
+    const input = { content, attachments, clearDraft };
+    if (active) interrupt({ action: "steer", input });
+    else send(input);
+  }
+
+  function send({ content, attachments = [], clearDraft }: Submission, steering = false) {
+    if (busy || !enabled || disposed || (!content.trim() && !attachments.length)) return;
+    clearDraft?.();
+    if (!steering) followingEdit = false;
+    following = true;
     messages = [...messages, { kind: "human", content, attachments, timestamp: new Date().toISOString() }];
     void persist();
-    try { await respond(); } finally { busy = false; }
+    void respond();
   }
+
   async function resolveCall(call: ToolCall, accept: boolean) {
-    if (!loaded || busy || switchingModel || call.executed || !call.id || results.has(call.id)) return;
-    busy = true; following = true;
+    if (disposed || !loaded || busy || switchingModel || call.executed || !call.id || results.has(call.id)) return;
+    resolving = true; following = true;
     const result: ToolMessage = { kind: "tool", name: call.name, toolCallId: call.id,
       timestamp: new Date().toISOString(), resolution: accept ? "confirmed" : "rejected",
       status: accept ? "success" : "error", content: "" };
@@ -130,14 +256,20 @@
         try {
           const value = await invokeToolByName(call.name, call.args);
           result.content = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+          if (call.name === "generate_materials" && value && typeof value === "object") {
+            const job = value as { task_id?: string; result?: { project_id?: number } };
+            followProject({ ...call, executed: true, writeReceipt: {
+              task_id: job.task_id, project_id: job.result?.project_id,
+            } }, false);
+          }
         } catch (e) {
           result.status = "error";
           result.content = JSON.stringify({ error: true, message: String(e), tool: call.name, args: call.args });
         }
       } else result.content = JSON.stringify({ rejected: true, tool: call.name, args: call.args });
       messages = [...messages, result]; void persist();
-      if (!pending && configured) await respond();
-    } finally { busy = false; }
+    } finally { resolving = false; }
+    if (!disposed && !pending && configured) void respond();
   }
   onMount(() => {
     void restore(); void loadSettings();
@@ -147,15 +279,26 @@
       available: () => canClear, run: clear }]);
     const resize = new ResizeObserver(() => { if (following) viewport.scrollTop = viewport.scrollHeight; });
     resize.observe(transcript);
-    return () => { disposed = true; resize.disconnect(); unregister(); window.removeEventListener("llm-config-updated", loadSettings); };
+    return () => {
+      disposed = true;
+      interrupt({ action: "stop" });
+      resize.disconnect(); unregister(); window.removeEventListener("llm-config-updated", loadSettings);
+    };
   });
 </script>
 
 <PageTitlebar title="助手">
-  <AgentSettingsMenu {settings} busy={busy || switchingModel} {canClear}
+  {#if activity && !editorOpen}
+    <button class="ui-btn ui-btn-sm ui-btn-ghost" onclick={() => { dismissed = false; editorOpen = true; }}>
+      <PanelRightOpen size={15} />切片编辑器
+    </button>
+  {/if}
+  <AgentSettingsMenu {settings} busy={busy || switchingModel || pending} {canClear}
+    {preference} onStyleChange={value => { saveClipPreference(value); preference = value; }}
     onModelChange={changeModel} onClear={clear} onConfigure={onNavigateSettings} />
 </PageTitlebar>
 
+<div class="workspace">
 <div class="desk" class:starting role="region" aria-label="AI 助手">
   <div class="viewport" bind:this={viewport} onscroll={() => following = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 64}>
     <div class="transcript select-text" bind:this={transcript}>
@@ -166,7 +309,7 @@
           <h2>从哪场录播开始？</h2>
           <p>{configured ? "输入直播间、录播标题，或一句你记得的弹幕。也可以直接让我剪一条高光。" : "连接 OpenAI 兼容模型或 Ollama，再查找和回看录播。"}</p>
           {#if configured}
-            <p class="mt-2 text-xs text-fg-muted">所选模型可直接读取字幕、画面等资料，并按你的要求执行编辑，不会逐项弹窗。</p>
+            <p class="mt-2 text-xs text-fg-muted">可以直接调整已有切片，按需用本地识别补字幕。字幕和画面可发给所选模型；云端转写、整场转写和录播总结会先请你确认。</p>
           {/if}
           {#if !configured}<button class="ui-btn ui-btn-primary mt-4" onclick={onNavigateSettings}>配置模型</button>{/if}
         </div>
@@ -191,16 +334,37 @@
     {/if}
     {#if storageError}<p role="alert" class="pb-2 text-xs text-danger-fg">{storageError} <button class="underline" onclick={() => loaded ? persist() : restore()}>重试</button></p>{/if}
     {#if !starting || configured}
+      {#if controlStatus}<p role="status" class="pb-2 text-xs text-fg-secondary">{controlStatus}</p>{/if}
       {#key composerKey}
-      <AgentComposer {enabled} onSend={send} placeholder={!configured ? "请先配置模型" : pending ? "请先确认或拒绝待执行操作" : "问小轴，或拖入图片、字幕和文本…"} />
+      <AgentComposer {enabled} onSend={submit} onStop={active ? () => interrupt({ action: "stop" }) : undefined}
+        interrupting={!!active?.request}
+        placeholder={!configured ? "请先配置模型" : pending ? "请先确认或拒绝待执行操作"
+          : active ? "补充或修改要求，按 Enter 调整方向…" : "问小轴，或拖入图片、字幕和文本…"} />
       {/key}
     {/if}
     {#if starting && configured}
       <div class="starters">{#each prompts as item}
-        <button disabled={!enabled} onclick={() => send(item.text)}><item.icon size={16} />{item.title}</button>
+        <button disabled={!enabled} onclick={() => send({ content: item.text })}><item.icon size={16} />{item.title}</button>
       {/each}</div>
     {/if}
   </footer>
+</div>
+{#if activity && editorOpen && visible()}
+  <aside class="dark bg-surface text-fg" aria-label="切片编辑器">
+    {#await import("../lib/components/AgentProjectPanel.svelte")}
+      <p role="status" class="p-4 text-xs text-fg-muted">正在打开切片编辑器…</p>
+    {:then { default: AgentProjectPanel }}
+      {#key activity.projectId}
+        <AgentProjectPanel {activity} progress={editorProgress} onClose={closeEditor} />
+      {/key}
+    {:catch}
+      <div class="flex items-center justify-between p-3 text-xs" role="alert">
+        无法加载切片编辑器，请关闭后重试。
+        <button class="ui-btn ui-btn-icon ui-btn-ghost" onclick={closeEditor} aria-label="关闭切片编辑器"><X size={16} /></button>
+      </div>
+    {/await}
+  </aside>
+{/if}
 </div>
 
 <script module lang="ts">
@@ -209,10 +373,17 @@
 </script>
 
 <style>
-  .desk {height:100%;min-height:0;display:grid;grid-template-rows:minmax(0,1fr) auto;background:rgb(var(--c-chat-canvas));color:rgb(var(--c-fg))}
+  .workspace {display:flex;height:100%;min-height:0;container-type:inline-size}
+  .desk {flex:1;min-width:0;min-height:0;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto;background:rgb(var(--c-chat-canvas));color:rgb(var(--c-fg))}
+  aside {display:flex;flex-direction:column;width:58%;min-width:0;min-height:0;overflow:hidden}
+  .desk:has(+ aside) :is(.transcript, footer) {padding-inline:16px}
+  @container (max-width:760px) {
+    .desk:has(+ aside) {display:none}
+    aside {width:100%}
+  }
   .viewport {overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
   .transcript, footer {max-width:800px;width:100%;margin-inline:auto;padding-inline:clamp(14px,4vw,34px)}
-  .transcript {display:grid;align-content:start;gap:22px;padding-block:24px}
+  .transcript {display:grid;grid-template-columns:minmax(0,1fr);align-content:start;gap:22px;padding-block:24px}
   footer {padding-block:8px 16px}
   .desk.starting {grid-template-rows:auto auto;align-content:start;overflow-y:auto}
   .starting .viewport {overflow:visible}

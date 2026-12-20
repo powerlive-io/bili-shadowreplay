@@ -49,12 +49,60 @@ fn resolve_video_path(output_dir: &Path, file: &str) -> PathBuf {
 
 /// Extract frames from a video at specific timestamps or evenly distributed
 #[cfg_attr(feature = "gui", tauri::command)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub async fn extract_video_frames(
     state: state_type!(),
     video_id: i64,
     timestamps: Vec<f64>,
     max_frames: usize,
 ) -> Result<Vec<VideoFrame>, String> {
+    let (video_path, timestamps) = frame_request(state, video_id, timestamps, max_frames).await?;
+    let mut frames = Vec::new();
+    for timestamp in timestamps {
+        frames.push(VideoFrame {
+            timestamp,
+            image_base64: extract_frame_at_timestamp(&video_path, timestamp).await?,
+        });
+    }
+    Ok(frames)
+}
+
+/// Agent/MCP inspection only. Keep the desktop command's original size and quality.
+pub(crate) async fn extract_inspection_frames(
+    state: state_type!(),
+    video_id: i64,
+    timestamps: Vec<f64>,
+    max_frames: usize,
+) -> Result<Vec<VideoFrame>, String> {
+    // Bound simultaneous decoder sessions even across different MCP clients.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _slot = SLOTS.acquire().await.map_err(|error| error.to_string())?;
+    let (video_path, timestamps) =
+        frame_request(state, video_id, timestamps, max_frames.min(10)).await?;
+    inspection_frames(&video_path, timestamps).await
+}
+
+async fn inspection_frames(
+    video_path: &Path,
+    timestamps: Vec<f64>,
+) -> Result<Vec<VideoFrame>, String> {
+    let images = ffmpeg_utils::extract_jpeg_previews(video_path, &timestamps, Some(5), 768).await?;
+    Ok(timestamps
+        .into_iter()
+        .zip(images)
+        .map(|(timestamp, image)| VideoFrame {
+            timestamp,
+            image_base64: base64::engine::general_purpose::STANDARD.encode(image),
+        })
+        .collect())
+}
+
+async fn frame_request(
+    state: state_type!(),
+    video_id: i64,
+    timestamps: Vec<f64>,
+    max_frames: usize,
+) -> Result<(PathBuf, Vec<f64>), String> {
     // Get video info
     let video = state
         .db
@@ -68,36 +116,28 @@ pub async fn extract_video_frames(
         return Err(format!("Video file not found: {}", video_path.display()));
     }
 
-    // Get video duration
     let metadata = get_video_metadata_internal(&video_path).await?;
+    Ok((
+        video_path,
+        frame_timestamps(timestamps, max_frames, metadata.duration),
+    ))
+}
 
-    // Determine timestamps to extract
-    let extract_timestamps = if timestamps.is_empty() {
-        // Evenly distribute frames
+fn frame_timestamps(timestamps: Vec<f64>, max_frames: usize, duration: f64) -> Vec<f64> {
+    if timestamps.is_empty() {
         let count = max_frames.min(10);
         (0..count)
-            .map(|i| (i as f64 / count as f64) * metadata.duration)
-            .collect::<Vec<_>>()
+            .map(|i| (i as f64 / count as f64) * duration)
+            .collect()
     } else {
-        timestamps.into_iter().take(max_frames).collect()
-    };
-
-    let mut frames = Vec::new();
-
-    for ts in extract_timestamps {
-        if ts > metadata.duration {
-            continue;
-        }
-
-        // Extract directly into memory, including concurrent requests.
-        let frame_data = extract_frame_at_timestamp(&video_path, ts).await?;
-        frames.push(VideoFrame {
-            timestamp: ts,
-            image_base64: frame_data,
-        });
+        // Limit first. Keep NaN for the native timestamp validator, just as
+        // the original single-frame path did.
+        timestamps
+            .into_iter()
+            .take(max_frames)
+            .filter(|time| *time <= duration || time.is_nan())
+            .collect()
     }
-
-    Ok(frames)
 }
 
 /// Extract a single frame at a specific timestamp
@@ -485,6 +525,40 @@ pub async fn get_archive_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_selection_limits_before_filtering_and_preserves_explicit_timestamps() {
+        assert_eq!(
+            frame_timestamps(vec![3.0, 8.0, 0.25, 3.0, 1.0], 4, 3.0),
+            [3.0, 0.25, 3.0]
+        );
+        assert_eq!(frame_timestamps(vec![], 3, 9.0), [0.0, 3.0, 6.0]);
+        assert!(frame_timestamps(vec![], 0, 9.0).is_empty());
+        assert_eq!(frame_timestamps(vec![], 11, 9.0).len(), 10);
+        // The desktop command has no ten-frame cap on explicit timestamps.
+        assert_eq!(frame_timestamps(vec![1.0; 11], 11, 9.0).len(), 11);
+    }
+
+    #[tokio::test]
+    async fn inspection_frames_pair_base64_jpegs_with_original_timestamps_without_gui() {
+        let video_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("crates/ffmpeg_utils/src/video_frame/fixtures/seek.mp4");
+        let times = vec![0.45, 0.0, 1.0, 0.45, 0.1000009];
+        let frames = inspection_frames(&video_path, times.clone()).await.unwrap();
+        assert_eq!(frames.len(), times.len());
+        for (frame, time) in frames.iter().zip(times) {
+            assert_eq!(frame.timestamp, time);
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&frame.image_base64)
+                .unwrap();
+            assert_eq!(
+                bytes,
+                ffmpeg_utils::extract_jpeg(&video_path, time, Some(5))
+                    .await
+                    .unwrap()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn frame_extraction_returns_base64_jpeg_without_gui() {

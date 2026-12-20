@@ -10,9 +10,37 @@ use rig_core::{
     streaming::StreamingCompletionResponse,
     OneOrMany,
 };
+use std::sync::Arc;
+
+mod context;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone)]
-pub(super) struct ChatModel<M>(pub M);
+pub(super) struct ChatModel<M>(pub M, pub Option<Arc<super::Run>>);
+
+impl<M> ChatModel<M> {
+    fn check_active(&self) -> Result<(), CompletionError> {
+        if self
+            .1
+            .as_ref()
+            .is_some_and(|r| r.control.action().is_some())
+        {
+            return Err(CompletionError::ResponseError("对话已中断".into()));
+        }
+        Ok(())
+    }
+
+    fn prepare(&self, mut request: CompletionRequest) -> CompletionRequest {
+        if let Some(run) = &self.1 {
+            super::tool_plan::prepare(&mut request, run);
+        }
+        // Work on Rig's outgoing copy, while tool images are still distinct
+        // from actual user attachments. Neither the replay nor the trace changes.
+        context::compact(&mut request.chat_history);
+        with_tool_images(request)
+    }
+}
 
 fn with_tool_images(mut request: CompletionRequest) -> CompletionRequest {
     let mut messages = Vec::new();
@@ -57,20 +85,22 @@ impl<M: CompletionModel> CompletionModel for ChatModel<M> {
     type Client = M::Client;
 
     fn make(client: &Self::Client, model: impl Into<String>) -> Self {
-        Self(M::make(client, model))
+        Self(M::make(client, model), None)
     }
 
     async fn completion(
         &self,
         request: CompletionRequest,
     ) -> Result<CompletionResponse<Self::Response>, CompletionError> {
-        self.0.completion(with_tool_images(request)).await
+        self.check_active()?;
+        self.0.completion(self.prepare(request)).await
     }
 
     async fn stream(
         &self,
         request: CompletionRequest,
     ) -> Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError> {
-        self.0.stream(with_tool_images(request)).await
+        self.check_active()?;
+        self.0.stream(self.prepare(request)).await
     }
 }

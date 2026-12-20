@@ -15,7 +15,7 @@ macro_rules! command_state {
     }};
 }
 
-mod jobs;
+pub(crate) mod jobs;
 mod protocol;
 pub(crate) mod tools;
 mod workflow;

@@ -62,7 +62,8 @@ type whisper_progress_callback = unsafe extern "C" fn(
 );
 
 extern "C" {
-    fn whisper_rs_init_from_file(path_model: *const c_char) -> *mut std::ffi::c_void;
+    fn whisper_rs_init_from_file(path_model: *const c_char, use_gpu: bool)
+        -> *mut std::ffi::c_void;
 
     fn whisper_init_state(ctx: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 
@@ -197,8 +198,17 @@ impl Drop for FullParams {
 impl WhisperContext {
     /// Load a whisper model from the given file path.
     pub fn new(model_path: &str) -> Result<Self, String> {
+        Self::load(model_path, true)
+    }
+
+    /// For unattended jobs that must not depend on a Metal/CUDA device.
+    pub fn new_cpu(model_path: &str) -> Result<Self, String> {
+        Self::load(model_path, false)
+    }
+
+    fn load(model_path: &str, use_gpu: bool) -> Result<Self, String> {
         let path = CString::new(model_path).map_err(|e| format!("Invalid path: {e}"))?;
-        let ctx = unsafe { whisper_rs_init_from_file(path.as_ptr()) };
+        let ctx = unsafe { whisper_rs_init_from_file(path.as_ptr(), use_gpu) };
 
         if ctx.is_null() {
             return Err(format!("Failed to load whisper model from {model_path}"));
@@ -494,11 +504,12 @@ mod tests {
     #[test]
     fn reports_model_open_failure() {
         assert!(WhisperContext::new("").is_err());
+        assert!(WhisperContext::new_cpu("").is_err());
     }
 
     #[test]
     fn runs_stateful_inference_with_native_params() {
-        let mut ctx = WhisperContext::new(concat!(
+        let mut ctx = WhisperContext::new_cpu(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/whisper.cpp/models/for-tests-ggml-tiny.en.bin"
         ))

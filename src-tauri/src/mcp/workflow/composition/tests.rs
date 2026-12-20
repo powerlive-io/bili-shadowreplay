@@ -1,6 +1,6 @@
 use super::*;
 
-fn example() -> Composition {
+pub(super) fn example() -> Composition {
     let mut timeline = Timeline::from_materials(&[(1, 4.0), (2, 5.0)]);
     timeline.clips[0].start = 2.0;
     timeline.clips[1].start = 1.0;
@@ -31,10 +31,10 @@ fn example() -> Composition {
     }
 }
 
-fn apply(c: &mut Composition, edits: Value) -> Result<Vec<String>, String> {
+pub(super) fn apply(c: &mut Composition, edits: Value) -> Result<Vec<String>, String> {
     let edits = serde_json::from_value(edits).map_err(|e| e.to_string())?;
     let ids = changes::apply(&mut c.timeline, c.fps, &c.sources, edits)?;
-    c.sources.validate(&c.timeline, &ids, c.fps)?;
+    c.sources.validate(&c.timeline, Some(&ids), c.fps)?;
     Ok(ids)
 }
 
@@ -59,10 +59,162 @@ fn schema_advertises_the_editor_kinds_but_no_unstructured_input() {
         .collect();
     assert_eq!(
         kinds,
-        ["clip", "text", "sticker", "video", "audio", "subtitle"]
+        ["clip", "text", "sticker", "video", "audio", "subtitle", "zoom"]
     );
     assert!(BUILTINS.contains("1f600"));
     assert!(!BUILTINS.contains("../1f600"));
+}
+
+#[test]
+fn punch_in_uses_the_playing_source_without_echo_or_crossing_a_cut() {
+    let mut c = example();
+    let zoom = json!({"op":"add","from_frame":75,"duration_frames":30,
+        "item":{"kind":"zoom","scale":1.5,"focus_x":1.0}});
+    apply(&mut c, json!([zoom])).unwrap();
+    let p = &c.timeline.placed_overlays()[0];
+    let v = p.overlay.video().unwrap();
+    assert_eq!(p.start, 2.5);
+    assert_eq!(v.source_start, 1.5);
+    assert_eq!(v.material_id, 2);
+    assert_eq!(v.volume, 0.0);
+    assert_eq!(
+        (v.element.width, v.element.x, v.element.y),
+        (2880., 480., 540.)
+    );
+    assert!(apply(&mut c, json!([zoom])).is_err());
+    let mut crossing = zoom;
+    crossing["from_frame"] = json!(45);
+    assert!(apply(&mut example(), json!([crossing])).is_err());
+}
+
+#[test]
+fn bookend_titles_do_not_hide_an_unedited_middle_and_plain_splits_are_not_cuts() {
+    let mut c = example();
+    c.fps = 60.0;
+    c.timeline = Timeline::from_materials(&[(1, 73.667)]);
+    c.sources.materials.get_mut(&1).unwrap().duration = 74.0;
+    apply(&mut c, json!([
+        {"op":"add","from_frame":0,"duration_frames":150,"item":{"kind":"text","text":"开头"}},
+        {"op":"add","from_frame":4220,"duration_frames":170,"item":{"kind":"text","text":"收尾"}}
+    ])).unwrap();
+    let checks = c.editorial_checks();
+    assert_eq!(checks["cuts"], 0);
+    assert_eq!(checks["interior_graphics"], 0);
+    assert_eq!(checks["longest_plain_from_frame"], 150);
+    assert_eq!(checks["longest_plain_seconds"], 67.83);
+    assert_eq!(checks["review_pacing"], true);
+
+    c.timeline = Timeline::from_materials(&[(1, 10.0), (1, 20.0)]);
+    c.timeline.clips[1].start = 10.0;
+    assert_eq!(c.editorial_checks()["cuts"], 0);
+    c.timeline.clips[1].start = 12.0;
+    assert_eq!(c.editorial_checks()["cuts"], 1);
+    assert_eq!(c.editorial_checks()["review_pacing"], false);
+}
+
+#[test]
+fn packaging_does_not_improve_dialogue_coverage_or_break_up_a_long_take() {
+    let mut c = example();
+    c.timeline = Timeline::from_materials(&[(2, 21.5), (1, 26.), (2, 8.)]);
+    for media in c.sources.materials.values_mut() {
+        media.duration = 30.;
+    }
+    let id = c.timeline.clips[0].id.clone();
+    c.timeline
+        .set_clip_subtitles(&id, vec![(0., 20., "开场".into())]);
+    let before = c.quality_checks();
+    let edits = (0..11)
+        .map(|i| {
+            json!({"op":"add","from_frame":i*150,"duration_frames":60,
+        "item":{"kind":"text","text":"咋这样".repeat(13),"font_size":32}})
+        })
+        .collect();
+    apply(&mut c, Value::Array(edits)).unwrap();
+    let after = c.quality_checks();
+    assert_eq!(after["editorial"]["longest_shot_seconds"], 26.);
+    assert_eq!(after["editorial"]["longest_shot_from_frame"], 645);
+    assert_eq!(after["editorial"]["review_pacing"], true);
+    assert_eq!(after["editorial"]["hard_to_read_count"], 11);
+    assert!(
+        after["editorial"]["longest_plain_seconds"]
+            .as_f64()
+            .unwrap()
+            < 7.
+    );
+    assert_eq!(after["clips_without_cues"], before["clips_without_cues"]);
+    assert_eq!(after["longest_uncaptioned_seconds"], 35.5);
+}
+
+#[test]
+fn quality_checks_review_all_cues_and_report_only_auditable_facts() {
+    let mut c = example();
+    let id = c.timeline.clips[0].id.clone();
+    c.timeline.subtitles = [(0.1, 1.0), (1.5, 2.5), (2.6, 3.0), (3.1, 4.5)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (start, end))| crate::project::TimelineSubtitle {
+            id: format!("s{i}"),
+            clip_id: id.clone(),
+            start,
+            end,
+            text: "字幕".into(),
+            local_asr: None,
+        })
+        .collect();
+    let view = c.view(0, 1, None);
+    let checks = &view["quality_checks"];
+    assert_eq!(checks["visible_subtitles"], 3);
+    assert_eq!(checks["truncated_subtitles"], 2);
+    assert_eq!(checks["truncated_cue_examples"], json!(["s1", "s3"]));
+    assert_eq!(checks["clips_without_original_sound"], json!([id]));
+    assert_eq!(checks["frames_past_main_video"], 0);
+}
+
+#[test]
+fn truncation_requires_a_whole_lost_project_frame_on_either_edge() {
+    for fps in [24., 30000. / 1001., 60., 120.] {
+        let mut c = example();
+        c.fps = fps;
+        let id = c.timeline.clips[0].id.clone();
+        c.timeline.set_clip_subtitles(
+            &id,
+            vec![
+                (2. - 1. / 300., 2.5, "入点差 3.3 ms".into()),
+                (2.5, 4. + 1. / 300., "出点差 3.3 ms".into()),
+                (2. - 0.95 / fps, 4. + 0.95 / fps, "不足一帧".into()),
+                (2. - 1. / fps, 3., "缺首帧".into()),
+                (3., 4. + 1.1 / fps, "缺尾帧".into()),
+            ],
+        );
+        let checks = c.quality_checks();
+        assert_eq!(checks["visible_subtitles"], 5);
+        assert_eq!(checks["truncated_subtitles"], 2, "fps={fps}");
+        assert_eq!(
+            checks["truncated_cue_examples"],
+            json!([c.timeline.subtitles[3].id, c.timeline.subtitles[4].id])
+        );
+    }
+}
+
+#[test]
+fn local_draft_count_covers_all_pages_and_ignores_hidden_cues() {
+    use crate::project::LocalAsr;
+
+    let mut c = example();
+    let id = c.timeline.clips[0].id.clone();
+    c.timeline.set_clip_subtitles(
+        &id,
+        vec![
+            (2., 3., "编辑原文".into()),
+            (3., 4., "本地草稿".into()),
+            (4., 5., "隐藏".into()),
+        ],
+    );
+    c.timeline.subtitles[2].local_asr = Some(LocalAsr::TokenFiltered);
+    assert_eq!(c.quality_checks()["local_asr_cues"], 0);
+    c.timeline.subtitles[1].local_asr = Some(LocalAsr::Unscored);
+    let view = c.view(0, 1, None);
+    assert_eq!(view["quality_checks"]["local_asr_cues"], 1);
 }
 
 #[test]
@@ -283,7 +435,14 @@ async fn dry_run_and_failed_or_stale_plans_never_change_the_saved_timeline() {
     let mut args = json!({"id":id, "revision":view["revision"], "edits":[
         {"op":"add","from_frame":10,"duration_frames":90,"item":{"kind":"sticker","sticker_id":"builtin:1f600"}}
     ]});
-    let preview = edit(&state, &args).await.unwrap();
+    let (preview, draft) = edit(&state, &args).await.unwrap();
+    let draft = draft.unwrap();
+    assert_eq!(preview["edited_ids"], json!(draft.edited_ids));
+    assert_eq!(
+        Timeline::parse(&draft.timeline).unwrap().tracks[0].items[0].id,
+        draft.edited_ids[0]
+    );
+    assert!(preview.get("timeline").is_none());
     assert_eq!(preview["dry_run"], true);
     assert_eq!(preview["revision"], view["revision"]);
     assert_eq!(preview["items"][0]["element"]["src"], "builtin:1f600");
@@ -299,13 +458,14 @@ async fn dry_run_and_failed_or_stale_plans_never_change_the_saved_timeline() {
         project.timeline
     );
     // Concurrent approvals of the same plan must not add two stickers.
-    let saved = match tokio::join!(edit(&state, &args), edit(&state, &args)) {
+    let (saved, draft) = match tokio::join!(edit(&state, &args), edit(&state, &args)) {
         (Ok(saved), Err(stale)) | (Err(stale), Ok(saved)) => {
             assert_eq!(stale, STALE);
             saved
         }
         other => panic!("Expected exactly one successful commit: {other:?}"),
     };
+    assert!(draft.is_none());
     assert_ne!(saved["revision"], view["revision"]);
     assert_eq!(edit(&state, &args).await.unwrap_err(), STALE);
     let current = get(&state, &json!({"id":id})).await.unwrap();

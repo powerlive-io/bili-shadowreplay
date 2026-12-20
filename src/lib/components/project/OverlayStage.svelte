@@ -29,6 +29,7 @@
   // moves, turns and scales them as the cover editor does.
 
   interface Props {
+    readOnly?: boolean;
     /** Visible overlays, bottom track first. */
     placed: PlacedOverlay[];
     trackCount: number;
@@ -65,6 +66,7 @@
   }
 
   let {
+    readOnly = false,
     placed,
     trackCount,
     time,
@@ -338,6 +340,10 @@
     </div>
   {/if}
 
+  {#if readOnly}
+    <button class="absolute inset-0 focus-visible:outline-accent" style:z-index={trackCount + 2}
+      aria-label={playing ? "暂停预览" : "播放预览"} onclick={onBackground}></button>
+  {:else}
   <!-- Focusable so the arrow keys reach the selected overlay. -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
   <div
@@ -395,6 +401,7 @@
       {/key}
     {/if}
   </div>
+  {/if}
 </div>
 
 <style>

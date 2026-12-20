@@ -34,12 +34,17 @@ pub(super) struct ReplayScope {
 
 impl ReplayScope {
     pub(super) fn for_model(connection: &LlmConnection<'_>, model: &str) -> Option<Self> {
-        matches!(connection.provider, LlmProvider::Glm | LlmProvider::Kimi).then(|| Self {
+        matches!(connection.provider, LlmProvider::Glm | LlmProvider::Kimi)
+            .then(|| Self::new(connection, model))
+    }
+
+    pub(super) fn new(connection: &LlmConnection<'_>, model: &str) -> Self {
+        Self {
             provider: connection.provider,
             endpoint: connection.endpoint.to_owned(),
             model: model.to_owned(),
             key_digest: Sha256::digest(connection.api_key.as_bytes()).into(),
-        })
+        }
     }
 }
 

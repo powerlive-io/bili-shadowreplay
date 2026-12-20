@@ -37,7 +37,7 @@ use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait
 use crate::project::{
     srt_cues, AudioSource, OverlayContent, RenderSettings, Timeline, TimelineClip,
 };
-use crate::recorder_manager::ClipRangeParams;
+use crate::recorder_manager::{ClipRangeParams, DanmuCache};
 use crate::state::State;
 use crate::state_type;
 use crate::task::{Task, TaskPriority};
@@ -337,6 +337,11 @@ pub async fn get_project(state: state_type!(), id: i64) -> Result<ProjectView, S
     let project = state.db.get_project(id).await?;
     single_project_view(&state, project).await
 }
+
+mod rough_subtitles;
+mod subtitle_import;
+pub(crate) use rough_subtitles::prepare_rough_subtitles;
+pub(crate) use subtitle_import::import_project_subtitles;
 
 /// Anchor each clip to the cached subtitles of its material.
 async fn import_material_subtitles(
@@ -968,16 +973,21 @@ pub async fn generate_materials(
             create_project,
             merge,
             align_project: false,
+            defer_subtitles: false,
+            danmu_cache: None,
         },
     )
     .await
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct MaterialOptions {
     pub create_project: bool,
     pub merge: bool,
     pub align_project: bool,
+    /// The assistant can request subtitles separately for a project. Never
+    /// send audio to a configured cloud service as a side effect of that cut.
+    pub defer_subtitles: bool,
+    pub danmu_cache: Option<DanmuCache>,
 }
 
 pub(crate) async fn generate_materials_with_options(
@@ -1081,8 +1091,10 @@ async fn generate_materials_inner(
         } else {
             reporter.clone()
         };
-        materials.push(create_material(state, &stage, &material_params).await?);
+        let cache = options.danmu_cache.as_ref();
+        materials.push(create_material(state, &stage, &material_params, cache).await?);
     }
+    drop(options.danmu_cache);
     notify_materials_created(state, &params.room_id, &materials).await?;
 
     let project = if options.create_project {
@@ -1114,10 +1126,12 @@ async fn generate_materials_inner(
         None
     };
 
-    for material in &materials {
-        if auto_subtitle_material(state, task_id, material.id).await {
-            if let Some(project) = &project {
-                attach_material_subtitles(state, project.project.id, material).await?;
+    if !options.defer_subtitles {
+        for material in &materials {
+            if auto_subtitle_material(state, task_id, material.id).await {
+                if let Some(project) = &project {
+                    attach_material_subtitles(state, project.project.id, material).await?;
+                }
             }
         }
     }
@@ -1151,9 +1165,12 @@ fn aligned_timeline(
         let subtitles = cues
             .iter()
             .filter_map(|(a, b, text)| {
-                let from = map(*a).max(start);
-                let to = map(*b).min(end);
-                (from < to).then(|| (from, to, text.clone()))
+                // Keep the handles that actually exist in the copied media:
+                // subtitle_span clips them for playback; review can still
+                // distinguish a cut through dialogue from a complete cue.
+                let from = map(*a).max(0.0);
+                let to = map(*b).min(material_duration(material));
+                (from.max(start) < to.min(end)).then(|| (from, to, text.clone()))
             })
             .collect();
         timeline.set_clip_subtitles(&id, subtitles);
@@ -1503,7 +1520,9 @@ enum ExportFonts {
     Prepared(tempfile::TempDir),
 }
 
+pub(crate) mod review_frames;
 mod saved_export;
+pub(crate) use review_frames::preview_project_frames;
 pub(crate) use saved_export::export_saved_project;
 
 /// Export the timeline to `target`, a file the user picked, or without one to

@@ -38,7 +38,7 @@ before(async () => {
           import AIMessage from "/src/lib/components/AIMessage.svelte";
           const view = mount(AIMessage, { target: document.body, props: {
             message: window.message, formatTime: () => "", onToolCallConfirm: window.confirmCall,
-            onToolCallReject: window.rejectCall, getToolCallState: window.resolution, streaming: window.streaming,
+            onToolCallReject: window.rejectCall, getToolCallState: window.resolution, streaming: window.streaming, runningIds: window.runningIds,
           }});
           window.cleanup = () => unmount(view);
         `;
@@ -49,7 +49,7 @@ before(async () => {
   bundle = result.output.find(file => file.type === "chunk").code;
 });
 
-async function reply(t, content, props = {}, { streaming = false, archiveApi, resolution } = {}) {
+async function reply(t, content, props = {}, { streaming = false, runningIds = [], archiveApi, resolution } = {}) {
   const { window } = new JSDOM("", { runScripts: "outside-only", pretendToBeVisual: true });
   t.after(async () => { try { await window.cleanup?.(); } finally { window.close(); } });
   window.message = { kind: "assistant", content, timestamp: "2026-01-01", toolCalls: [], ...props };
@@ -59,6 +59,7 @@ async function reply(t, content, props = {}, { streaming = false, archiveApi, re
   window.rejectCall = call => rejected.push(call.id);
   window.resolution = resolution;
   window.streaming = streaming;
+  window.runningIds = runningIds;
   window.archiveApi = archiveApi || (() => assert.fail("unexpected archive lookup"));
   window.eval(bundle);
   await new Promise(resolve => setImmediate(resolve));
@@ -347,6 +348,38 @@ test("approval follows prose, identifies the real deletion target and leaves con
     assert.equal(resolved.doc.querySelector('[aria-label="待确认操作"]'), null);
     assert.match(resolved.doc.querySelector(".trace").textContent, state === "confirmed" ? /已确认/ : /已拒绝/);
   }
+});
+
+test("archive transcription warns about scope and cost without executing on display", async t => {
+  const call = { id: "voice", name: "generate_archive_subtitle", args: { room_id: "42", live_id: "100" }, executed: false };
+  const { doc, confirmed } = await reply(t, "需要转写。", { toolCalls: [call] });
+  const card = doc.querySelector('[aria-label="待确认操作"]');
+  assert.match(card.textContent, /整场录播.*费用.*短素材/);
+  assert.deepEqual(confirmed, []);
+  [...card.querySelectorAll("button")].find(b => b.textContent.includes("生成录播字幕")).click();
+  assert.deepEqual(confirmed, ["voice"]);
+});
+
+test("background heartbeats show live progress with a single tool entry", async t => {
+  const call = { id: "job", name: "generate_materials", args: {}, executed: true, progress: "正在裁剪 · 已等待 30 秒", writeReceipt: { task_id: "mcp-cut" } };
+  const { doc } = await reply(t, "", { toolCalls: [call] }, { streaming: true, runningIds: ["job"] });
+  assert.match(doc.querySelector(".trace > summary").textContent, /正在裁剪.*30 秒/);
+  assert.equal(doc.querySelectorAll(".trace li").length, 1);
+  assert.match(doc.querySelector(".trace li").textContent, /mcp-cut/);
+});
+
+test("rough cut and visual review traces show actual coverage without private payloads", async t => {
+  const { doc } = await reply(t, "", { toolCalls: [
+    { id: "asr", name: "prepare_rough_subtitles", args: { id: 30 }, executed: true,
+      writeReceipt: { visible_cues: 6, local_cues: 4, missing_material_ids: [133] } },
+    { id: "tiles", name: "preview_project_frames", args: { id: 30 }, executed: true,
+      inspection: { page: 0, totalPages: 2, frames: [1,2,3], revision: "snapshot" } },
+  ] });
+  assert.match(doc.body.textContent, /切片字幕：6 条可见/);
+  assert.match(doc.body.textContent, /本地识别 4 条/);
+  assert.match(doc.body.textContent, /缺少字幕的素材：133/);
+  assert.match(doc.body.textContent, /自动抽查 1\/2 页 · 3 帧，不含声音/);
+  assert.doesNotMatch(doc.body.textContent, /snapshot/);
 });
 
 test("unknown tools never abbreviate the proposed action or interpret arguments as markup", async t => {

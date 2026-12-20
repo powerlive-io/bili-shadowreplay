@@ -128,6 +128,97 @@ async fn native_jpeg_quality_and_seek_work_without_a_cli() {
     assert!(extract_jpeg(&fixture(), 1.2, None).await.is_err());
 }
 
+async fn assert_preview_seeks(source: &Path, times: &[f64]) {
+    let images = extract_jpeg_previews(source, times, Some(5), 768)
+        .await
+        .unwrap();
+    assert_eq!(images.len(), times.len());
+    for (&time, image) in times.iter().zip(images) {
+        let single = extract_jpeg(source, time, Some(5)).await.unwrap();
+        assert!(
+            image == single,
+            "preview differs from single seek at {time}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn previews_match_accurate_seeks_in_request_order_without_a_cli() {
+    // Multiple targets hit one B-frame. The final frame is delayed until EOF.
+    assert_preview_seeks(
+        &fixture(),
+        &[1.0, 0.45, 0.04, 0.1, 0.1000009, 0.45, 0.9, 0.0],
+    )
+    .await;
+    // Exercise a new seek/flush between groups, starting between stream ticks.
+    assert_preview_seeks(&fixture(), &[1.0, 0.10006, 0.20004, 0.10006]).await;
+}
+
+#[tokio::test]
+async fn local_project_samples_hold_pictures_and_reject_manifests() {
+    // 10 fps, including a final delayed B-frame displayed through 1.1 s.
+    let images = extract_local_jpeg_previews(&fixture(), &[1.09, 0.04, 0.1, 0.09], Some(5), 768)
+        .await
+        .unwrap();
+    for (image, time) in images.iter().zip([1.0, 0.0, 0.1, 0.0]) {
+        assert_eq!(
+            image,
+            &extract_jpeg(&fixture(), time, Some(5)).await.unwrap()
+        );
+    }
+    let root = tempfile::tempdir().unwrap();
+    let manifest = root.path().join("fake.mp4");
+    fs::copy(fixture(), root.path().join("video.mp4")).unwrap();
+    fs::write(&manifest, "ffconcat version 1.0\nfile video.mp4\n").unwrap();
+    assert!(extract_local_jpeg_previews(&manifest, &[0.0], None, 768)
+        .await
+        .is_err());
+}
+
+#[test]
+fn preview_plan_shares_indexed_gops_but_seeks_across_distant_ones() {
+    // This MP4 has a keyframe every second. The two distinct requests in
+    // the first GOP exceed the short sequential-decode threshold.
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/video/test.mp4");
+    let input = open_input(&source, Arc::new(AtomicBool::new(false))).unwrap();
+    let targets = plan_targets(
+        &input,
+        video_stream(&input).unwrap(),
+        &[3_600_000, 800_000, 200_000, 800_000],
+    )
+    .unwrap();
+    let groups: Vec<_> = targets
+        .chunk_by(FrameTarget::shares_decode)
+        .map(<[_]>::len)
+        .collect();
+    assert_eq!(groups, [3, 1]);
+}
+
+#[tokio::test]
+async fn previews_validate_the_entire_batch_without_a_cli() {
+    let source = fixture();
+    assert!(extract_jpeg_previews(&source, &[], None, 768)
+        .await
+        .unwrap()
+        .is_empty());
+    for times in [
+        vec![0.0; 11],
+        vec![0.0, -1.0],
+        vec![0.0, f64::NAN],
+        vec![0.0, f64::INFINITY],
+        vec![0.0, 1.2],
+    ] {
+        assert!(extract_jpeg_previews(&source, &times, None, 768)
+            .await
+            .is_err());
+    }
+    for (quality, edge) in [(Some(32), 768), (None, 0), (None, 2049)] {
+        assert!(extract_jpeg_previews(&source, &[0.0], quality, edge)
+            .await
+            .is_err());
+    }
+}
+
 /// The pixel size declared by a JPEG's SOF marker.
 fn jpeg_size(data: &[u8]) -> (usize, usize) {
     let mut i = 2;
@@ -150,14 +241,38 @@ async fn scaled_extraction_shrinks_wide_frames_only() {
     let source = directory.path().join("宽幅.ppm");
     ppm(&source, 320, 180);
     let full = extract_jpeg(&source, 0.0, Some(2)).await.unwrap();
-    let scaled = extract_jpeg_scaled(&source, 0.0, Some(2), Some(160)).await.unwrap();
+    let scaled = extract_jpeg_scaled(&source, 0.0, Some(2), Some(160))
+        .await
+        .unwrap();
     jpeg(&full);
     jpeg(&scaled);
     assert_eq!(jpeg_size(&full), (320, 180));
     assert_eq!(jpeg_size(&scaled), (160, 90));
     // At the frame's own width there is nothing to shrink.
-    let unscaled = extract_jpeg_scaled(&source, 0.0, Some(2), Some(320)).await.unwrap();
+    let unscaled = extract_jpeg_scaled(&source, 0.0, Some(2), Some(320))
+        .await
+        .unwrap();
     assert_eq!(jpeg_size(&unscaled), (320, 180));
+}
+
+#[tokio::test]
+async fn previews_shrink_both_orientations_without_upscaling() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("sample.ppm");
+    for (width, height, expected) in [
+        (320, 180, (160, 90)),
+        (180, 320, (90, 160)),
+        (96, 64, (96, 64)),
+    ] {
+        ppm(&source, width, height);
+        let images = extract_jpeg_previews(&source, &[0.0, 0.0], Some(5), 160)
+            .await
+            .unwrap();
+        assert_eq!(jpeg_size(&images[0]), expected);
+        assert_eq!(images[0], images[1]);
+        let full = extract_jpeg(&source, 0.0, Some(2)).await.unwrap();
+        assert_eq!(jpeg_size(&full), (width, height));
+    }
 }
 
 #[tokio::test]
@@ -400,6 +515,7 @@ async fn native_jpeg_matches_cli_rotations_offsets_and_automatic_video_mapping()
         for timestamp in [0.0, 0.45, 0.9] {
             assert_oracle(&source, timestamp, Some(2), directory.path()).await;
         }
+        assert_preview_seeks(&source, &[0.45, 0.0, 0.2]).await;
     }
     let source = directory.path().join("multitrack.mp4");
     cli(

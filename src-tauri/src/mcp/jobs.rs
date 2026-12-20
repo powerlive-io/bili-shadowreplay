@@ -132,22 +132,24 @@ async fn finish(
     }
 }
 
-/// Keep polling local instead of spending a model round trip per status check.
 /// Queued handlers can report success just before `finish` attaches the IDs.
-pub(super) async fn wait_for_task(state: &State, id: &str, seconds: u64) -> Result<Value, String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds.min(30));
-    loop {
-        let result = task(state, id).await?;
-        let row = &result["task"];
-        let running = matches!(row["status"].as_str(), Some("pending" | "processing"));
-        let awaiting_ids = id.starts_with("mcp-")
+pub(crate) fn needs_wait(row: &Value) -> bool {
+    matches!(row["status"].as_str(), Some("pending" | "processing"))
+        || (row["id"].as_str().is_some_and(|id| id.starts_with("mcp-"))
             && row["status"] == "success"
             && matches!(
                 row["task_type"].as_str(),
                 Some("generate_materials" | "clip_range")
             )
-            && row["metadata"].get("result").is_none();
-        if !(running || awaiting_ids) || tokio::time::Instant::now() >= deadline {
+            && row["metadata"].get("result").is_none())
+}
+
+/// External MCP clients control their own polling interval.
+pub(super) async fn wait_for_task(state: &State, id: &str, seconds: u64) -> Result<Value, String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds.min(30));
+    loop {
+        let result = task(state, id).await?;
+        if !needs_wait(&result["task"]) || tokio::time::Instant::now() >= deadline {
             return Ok(result);
         }
         tokio::time::sleep_until(
@@ -158,7 +160,7 @@ pub(super) async fn wait_for_task(state: &State, id: &str, seconds: u64) -> Resu
 }
 
 /// A task as `get_task` reports it, with its metadata parsed.
-pub(super) async fn task(state: &State, id: &str) -> Result<Value, String> {
+pub(crate) async fn task(state: &State, id: &str) -> Result<Value, String> {
     let task = state
         .db
         .get_task(id)
@@ -234,7 +236,7 @@ mod tests {
         State {
             temp_storage: crate::temp_storage::TempStorage::new().unwrap(),
             mcp_server: Arc::new(McpServer::default()),
-            agent_replay: Default::default(),
+            agent: Default::default(),
             db,
             config,
             webhook_poster,

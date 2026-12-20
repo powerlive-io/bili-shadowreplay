@@ -122,6 +122,11 @@ pub trait StorageBackend: Send + Sync {
     async fn transfer_revision(&self, _key: &str) -> io::Result<String> {
         Err(io::ErrorKind::Unsupported.into())
     }
+    /// A validator for reusing an object without reading its contents again.
+    /// Backends with only weak transfer validators must opt out.
+    async fn cache_revision(&self, key: &str) -> io::Result<String> {
+        self.transfer_revision(key).await
+    }
     /// Repeat destination durability barriers for verified objects, including
     /// the proof. Remote stores rely on their publication acknowledgements.
     async fn sync_transfer(&self, _keys: Vec<String>) -> io::Result<()> {
@@ -232,6 +237,14 @@ fn in_subtree(key: &str, prefix: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectMetadata {
     pub size: u64,
+}
+
+/// Both parts of a logical log matter: appending to a transferred base can
+/// advance the committed chunk count without changing the base object.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LogRevision {
+    base: Option<String>,
+    chunks: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -849,6 +862,10 @@ impl StorageBackend for ScopedBackend {
         self.backend.transfer_revision(&self.key(key)?).await
     }
 
+    async fn cache_revision(&self, key: &str) -> io::Result<String> {
+        self.backend.cache_revision(&self.key(key)?).await
+    }
+
     async fn sync_transfer(&self, keys: Vec<String>) -> io::Result<()> {
         let scoped = keys
             .into_iter()
@@ -1126,6 +1143,22 @@ impl RecordingStorage {
     pub async fn log_exists(&self, key: &str) -> io::Result<bool> {
         validate_key(key)?;
         self.backend.log_exists(key).await
+    }
+
+    /// Validate a log without downloading the base or any committed chunks.
+    /// Chunks are immutable once published by the append protocol. `None`
+    /// means absent; on error callers must not reuse previously read data.
+    pub async fn log_revision(&self, key: &str) -> io::Result<Option<LogRevision>> {
+        validate_key(key)?;
+        let base = async {
+            match self.backend.cache_revision(key).await {
+                Ok(revision) => Ok(Some(revision)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        let (base, chunks) = futures::try_join!(base, logs::count(self.backend.as_ref(), key))?;
+        Ok((base.is_some() || chunks.is_some()).then_some(LogRevision { base, chunks }))
     }
 
     pub async fn list(

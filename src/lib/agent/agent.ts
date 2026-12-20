@@ -1,5 +1,7 @@
-import { streamAgentChat, type AgentProgress } from "./stream";
+import { streamAgentChat, type AgentControl, type AgentProgress } from "./stream";
+export type { AgentControl } from "./stream";
 import { protocolPartsFromAttachments } from "./attachments";
+import type { ClipPreference } from "./clip-style";
 import {
   isAssistantMessage,
   isToolMessage,
@@ -19,18 +21,31 @@ function completedWrite(call: ToolCall) {
   return call.executed && !call.error && call.writeReceipt != null;
 }
 
-// A failed turn has no provider continuation. Send a factual assistant note,
-// not the API error, private tool payloads or synthetic executable calls.
-function recoveryNote(message: AssistantMessage): string {
+// Keep the actual project and task IDs available for follow-ups even if the
+// model replied briefly. Never replay inputs as executable tool calls.
+function assistantContext(message: AssistantMessage, followup: boolean): string {
+  const text = message.isError ? "" : contentText(message);
+  // Older successful turns already have their visible replies. Avoid sending
+  // every prior edit's receipt again on each turn of a long conversation.
+  if (!followup && !message.isError && !message.interrupted && message.toolCalls.every(c => c.executed)) return text;
   const writes = message.toolCalls.filter(completedWrite)
     .map(({ name, writeReceipt }) => ({ name, result: writeReceipt }));
-  return writes.length ? `回复中断前的写入回执：${JSON.stringify(writes)}` : "";
+  const sources = new Set(message.toolCalls
+    .filter(c => c.name === "find_clip_candidates" && c.executed && !c.error)
+    .map(({ args: { platform, room_id, live_id } }) => JSON.stringify({ platform, room_id, live_id })));
+  return [
+    text,
+    sources.size === 1 && !writes.length && `查询过的录播（仅供参考）：${[...sources][0]}`,
+    writes.length > 0 && `已有写入回执：${JSON.stringify(writes)}`,
+  ].filter(Boolean).join("\n");
 }
 
-/** Keep legacy tool calls paired with their explicit client-side resolutions. */
+/** Keep pending tool calls paired with their explicit client-side resolutions. */
 export async function agentChat(
   conversation: ChatMessage[],
   onProgress: (frame: AgentProgress) => void,
+  preference?: ClipPreference,
+  onControl?: (control: AgentControl) => void,
 ): Promise<AssistantMessage> {
   const toolResultIds = new Set(
     conversation.filter(isToolMessage).map((message) => message.toolCallId),
@@ -55,10 +70,11 @@ export async function agentChat(
       return !(
         isAssistantMessage(message) &&
         message.isError === true &&
+        !message.draftId &&
         !message.toolCalls.some((call) => call.executed === false || completedWrite(call))
       );
     })
-    .map((message) => {
+    .map((message, index, history) => {
       if (message.kind === "human") {
         const parts = protocolPartsFromAttachments(message.attachments);
         return parts.length > 0
@@ -74,15 +90,21 @@ export async function agentChat(
       }
       return {
         role: "assistant",
-        content: message.isError ? recoveryNote(message) : contentText(message),
+        content: assistantContext(message, index === history.length - 2),
         ...(message.continuationId ? { continuationId: message.continuationId } : {}),
+        ...(message.draftId ? { draftId: message.draftId } : {}),
         toolCalls: message.toolCalls
           .filter((call) => protocolToolCallIds.has(call.id))
           .map(({ id, name, args }) => ({ id, name, args })),
       };
     });
 
-  const response = await streamAgentChat({ messages, supportsOpenUI: true }, onProgress);
+  // Free text belongs to the user's message, never the system prompt.
+  if (preference?.style === "custom" && preference.note) {
+    const current = [...messages].reverse().find(m => m.role === "user");
+    if (current) current.content += `\n\n剪辑偏好（仅剪辑时参考，本次明确要求优先）：${preference.note}`;
+  }
+  const response = await streamAgentChat({ messages, supportsOpenUI: true, clipStyle: preference?.style }, onProgress, onControl);
 
   return {
     kind: "assistant",
@@ -93,5 +115,7 @@ export async function agentChat(
     toolCalls: normalizeToolCalls(response.toolCalls),
     isError: Boolean(response.error),
     ...(response.continuationId ? { continuationId: response.continuationId } : {}),
+    ...(response.draftId ? { draftId: response.draftId } : {}),
+    ...(response.interrupted ? { interrupted: response.interrupted } : {}),
   };
 }

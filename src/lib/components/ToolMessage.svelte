@@ -5,13 +5,20 @@
   import CopyMarkdownButton from "./CopyMarkdownButton.svelte";
   let { message }: { message: ToolMessage } = $props();
   let expanded = $state(false);
+  let queued = $derived.by(() => {
+    if (message.status !== "success" || typeof message.content !== "string") return false;
+    try {
+      const result = JSON.parse(message.content);
+      return Boolean(result?.task_id && ["pending", "processing"].includes(result.status));
+    } catch { return false; }
+  });
 </script>
 
 <details class="rounded-md border-l-2 border-line pl-3 text-[12px] text-fg-secondary" bind:open={expanded}>
   <summary class="cursor-pointer py-1">
     <CornerDownRight class="inline" size={13} /> {toolLabel(message.name)} ·
     <span class:text-danger-fg={message.status === "error" && message.resolution !== "rejected"}>
-      {message.resolution === "rejected" ? "已拒绝" : message.status === "success" ? "执行成功" : "执行失败"}
+      {message.resolution === "rejected" ? "已拒绝" : queued ? "已提交后台任务" : message.status === "success" ? "执行成功" : "执行失败"}
     </span>
   </summary>
   {#if expanded}

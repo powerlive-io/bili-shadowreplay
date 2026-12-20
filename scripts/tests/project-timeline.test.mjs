@@ -140,6 +140,19 @@ test("splitting moves later subtitles and duplicates the one crossing the cut", 
   assert.equal(api.splitClip(t, 10).clipId, null);
 });
 
+test("local ASR provenance survives split and save until the editor changes a line", () => {
+  const draft = { ...sub("s", "a", 1, 3, "听见了吗"), local_asr: "unscored" };
+  const original = timeline([clip("a", 1, 0, 4)], [draft]);
+  const split = api.splitClip(original, 2).timeline;
+  const saved = api.parseTimeline(JSON.stringify(split));
+  assert.deepEqual(plain(saved.subtitles.map((s) => s.local_asr)), ["unscored", "unscored"]);
+  const unchanged = api.updateSubtitleText(saved, "s", draft.text);
+  assert.equal(unchanged.subtitles[0].local_asr, "unscored");
+  const edited = api.updateSubtitleText(unchanged, "s", "听清了吗");
+  assert.deepEqual(plain(edited.subtitles[0]), sub("s", "a", 1, 3, "听清了吗"));
+  assert.equal(edited.subtitles[1].local_asr, "unscored");
+});
+
 test("trimming stays within the material and keeps a minimum length", () => {
   const t = timeline([clip("a", 1, 10, 20)]);
   assert.deepEqual(plain(api.trimClip(t, "a", "start", -5, 30).clips[0]), clip("a", 1, 0, 20));

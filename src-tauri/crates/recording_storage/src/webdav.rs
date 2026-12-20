@@ -615,6 +615,18 @@ impl StorageBackend for WebDavBackend {
         }
         serde_json::to_string(&(size, etag, modified)).map_err(io::Error::other)
     }
+    async fn cache_revision(&self, key: &str) -> io::Result<String> {
+        // Last-Modified has only second resolution and a weak ETag does not
+        // guarantee byte equality, even when the object length is unchanged.
+        let response = self.head(key).await?;
+        response
+            .headers()
+            .get(header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .filter(|etag| !etag.is_empty() && !etag.starts_with("W/"))
+            .map(str::to_owned)
+            .ok_or_else(|| io::ErrorKind::Unsupported.into())
+    }
     async fn remove(&self, key: &str) -> io::Result<()> {
         validate_key(key)?;
         let url = self.url(key)?;

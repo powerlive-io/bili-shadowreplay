@@ -6,7 +6,7 @@
 use crate::state::State;
 use crate::state_type;
 use chrono::{DateTime, Utc};
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -447,7 +447,7 @@ async fn read_logs(dir: &Path) -> Option<Vec<u8>> {
     let room = LOG_BYTES.saturating_sub(text.len());
     if room > 64 * 1024 {
         if let Some(previous) = previous_log(dir).await {
-            if let Some(earlier) = tail(&previous, room).await {
+            if let Some(earlier) = tail(&previous, room).await.filter(|s| !s.is_empty()) {
                 let name = previous.file_name().unwrap_or_default().to_string_lossy();
                 text = format!("===== {name} =====\n{earlier}\n===== bsr.log =====\n{text}");
             }
@@ -464,7 +464,7 @@ async fn read_logs(dir: &Path) -> Option<Vec<u8>> {
     (!text.trim().is_empty()).then(|| text.into_bytes())
 }
 
-/// The last `max_bytes` of a log, starting on a line boundary.
+/// Read at most `max_bytes` from the end of a log and keep only shareable records.
 async fn tail(path: &Path, max_bytes: usize) -> Option<String> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     // A long session can grow the log far past `max_bytes`; read only its end.
@@ -490,7 +490,40 @@ async fn tail(path: &Path, max_bytes: usize) -> Option<String> {
     } else {
         0
     };
-    Some(String::from_utf8_lossy(&bytes[skip..]).into_owned())
+    let text = String::from_utf8_lossy(&bytes[skip..]);
+    Some(without_rig_records(&text))
+}
+
+/// Older simplelog files omit the target at INFO and above. Drop whole Rig
+/// records, not just individual fields: tool results and errors can span lines.
+/// Start at the first recognizable record in *each* file, since a clipped tail
+/// can begin with arbitrary continuation lines from a discarded tool result.
+fn without_rig_records(text: &str) -> String {
+    static RECORD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[0-9]{2}:[0-9]{2}:[0-9]{2} \[(?:ERROR|WARN|INFO|DEBUG|TRACE)\] ")
+            .expect("valid simplelog prefix")
+    });
+    static RIG: LazyLock<RegexSet> = LazyLock::new(|| {
+        RegexSet::new([
+            r"gen_ai\.",
+            r"(?i)\b(executed tool|calling tool|tool call rejected)\b",
+            r"(?i)\btool .+ (with args|skipped by a hook)\b",
+            r"provider returned (an error response|a streaming error event)",
+            r"Failed to parse SSE message",
+        ])
+        .expect("valid Rig log patterns")
+    });
+
+    let mut headers = RECORD.find_iter(text).peekable();
+    let mut out = String::new();
+    while let Some(header) = headers.next() {
+        let end = headers.peek().map_or(text.len(), |next| next.start());
+        let record = &text[header.start()..end];
+        if !RIG.is_match(record) {
+            out.push_str(record);
+        }
+    }
+    out
 }
 
 /// The most recent rotated log; their timestamped names sort by age.
@@ -719,23 +752,92 @@ mod tests {
     #[tokio::test]
     async fn logs_take_the_tail_and_the_previous_run() {
         let dir = tempfile::tempdir().unwrap();
-        tokio::fs::write(dir.path().join("bsr-2025-01-01_00-00-00.log"), "old\n")
-            .await
-            .unwrap();
-        tokio::fs::write(dir.path().join("bsr-2025-02-01_00-00-00.log"), "prev\n")
-            .await
-            .unwrap();
-        tokio::fs::write(dir.path().join("bsr.log"), "now\n")
-            .await
-            .unwrap();
+        for (file, message) in [
+            ("bsr-2025-01-01_00-00-00.log", "old"),
+            ("bsr-2025-02-01_00-00-00.log", "prev"),
+            ("bsr.log", "now"),
+        ] {
+            let record = format!("12:00:00 [INFO] {message}\n");
+            tokio::fs::write(dir.path().join(file), record)
+                .await
+                .unwrap();
+        }
         let log = String::from_utf8(read_logs(dir.path()).await.unwrap()).unwrap();
         assert_eq!(
             log,
-            "===== bsr-2025-02-01_00-00-00.log =====\nprev\n\n===== bsr.log =====\nnow\n"
+            "===== bsr-2025-02-01_00-00-00.log =====\n12:00:00 [INFO] prev\n\n===== bsr.log =====\n12:00:00 [INFO] now\n"
         );
         let cut = tail(&dir.path().join("bsr.log"), 2).await.unwrap();
         assert_eq!(cut, "");
         assert!(read_logs(&dir.path().join("missing")).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn feedback_omits_rig_records_in_both_logs_but_keeps_app_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(
+            dir.path().join("bsr-2025-02-01_00-00-00.log"),
+            concat!(
+                "12:00:00 [INFO] Current version: 2.0\n",
+                "12:12:57 [INFO] chat_streaming; gen_ai.operation.name=\"chat\" gen_ai.system_instructions=\"private\"\n",
+                "12:34:36 [INFO] invoke_agent; gen_ai.prompt=\"private\"\n",
+                "12:34:37 [INFO] invoke_agent; gen_ai.completion=\"private\"\n",
+                "12:35:05 [INFO] executed tool extract_video_frames with args {\"id\":123}. outcome: success; result: {\"response\":\"private\",\n",
+                "\"parts\":[\"data:image/jpeg;base64,AAAA\"]}\n",
+                "12:35:06 [INFO] executed tool inspect with args {}. outcome: error; result: private\n",
+                "private details\n",
+            ),
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            dir.path().join("bsr.log"),
+            concat!(
+                "12:36:00 [INFO] execute_tool; gen_ai.tool.call.result=\"private\"\n",
+                "12:36:01 [INFO] Tool call rejected tool_name=\"inspect\" reason=\"private\"\n",
+                "12:36:02 [INFO] tool inspect skipped by a hook; result: private\n",
+                "12:36:03 [INFO] tool inspect with args private; result rewritten by a hook\n",
+                "12:36:04 [WARN] provider returned an error response message=private\n",
+                "12:36:05 [ERROR] Failed to parse SSE message error=private\n",
+                "12:36:06 [INFO] agent_tool name=extract_video_frames outcome=ok duration_ms=125\n",
+                "12:36:07 [WARN] retrying upload\n  url?csrf=private\n",
+            ),
+        )
+        .await
+        .unwrap();
+        let log = String::from_utf8(read_logs(dir.path()).await.unwrap()).unwrap();
+        assert_eq!(
+            log,
+            concat!(
+                "===== bsr-2025-02-01_00-00-00.log =====\n",
+                "12:00:00 [INFO] Current version: 2.0\n",
+                "\n===== bsr.log =====\n",
+                "12:36:06 [INFO] agent_tool name=extract_video_frames outcome=ok duration_ms=125\n",
+                "12:36:07 [WARN] retrying upload\n  url?csrf=[REDACTED]\n",
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn feedback_skips_orphaned_continuations_after_a_cut_inside_a_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bsr.log");
+        let huge_record = format!(
+            "12:00:00 [INFO] executed tool inspect with args {{}}. outcome: success; result: {}\nprivate continuation\nmore private text\n",
+            "A".repeat(LOG_BYTES)
+        );
+        tokio::fs::write(&path, huge_record).await.unwrap();
+        assert!(read_logs(dir.path()).await.is_none());
+        tokio::fs::rename(&path, dir.path().join("bsr-2025-02-01_00-00-00.log"))
+            .await
+            .unwrap();
+        tokio::fs::write(&path, "private fragment\n12:00:01 [INFO] restarted\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_logs(dir.path()).await.unwrap(),
+            b"12:00:01 [INFO] restarted\n"
+        );
     }
 
     #[tokio::test]

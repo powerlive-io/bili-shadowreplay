@@ -662,7 +662,13 @@ export function resizeSubtitle(
 export function updateSubtitleText(timeline: ProjectTimeline, id: string, text: string): ProjectTimeline {
   return {
     ...timeline,
-    subtitles: timeline.subtitles.map((item) => (item.id === id ? { ...item, text } : item)),
+    subtitles: timeline.subtitles.map((item) => {
+      if (item.id !== id || item.text === text) return item;
+      // Only a change to the words, not a trim or split, replaces the local draft.
+      const edited = { ...item, text };
+      delete edited.local_asr;
+      return edited;
+    }),
   };
 }
 

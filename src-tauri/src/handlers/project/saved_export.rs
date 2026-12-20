@@ -22,10 +22,15 @@ pub(super) fn check_file(output: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-async fn probe(output: &Path, key: &str) -> Result<ffmpeg_utils::VideoMetadata, String> {
+pub(super) fn local_path(output: &Path, key: &str) -> Result<PathBuf, String> {
     recording_storage::validate_key(key).map_err(|_| "素材文件路径无效")?;
     let path = output.join(key);
     check_file(output, &path)?;
+    Ok(path)
+}
+
+async fn probe(output: &Path, key: &str) -> Result<ffmpeg_utils::VideoMetadata, String> {
+    let path = local_path(output, key)?;
     ffmpeg_utils::probe_local_media(&path)
         .await
         .map_err(|e| format!("无法读取本地素材 {key}，请检查文件或从编辑器导出: {e}"))
@@ -52,7 +57,7 @@ fn builtin_png(id: &str) -> Result<Vec<u8>, String> {
     pixmap.encode_png().map_err(|e| e.to_string())
 }
 
-fn sticker_png(output: &Path, src: &str) -> Result<Vec<u8>, String> {
+pub(super) fn sticker_png(output: &Path, src: &str) -> Result<Vec<u8>, String> {
     if let Some(id) = src.strip_prefix("builtin:") {
         return builtin_png(id);
     }
@@ -75,27 +80,37 @@ fn sticker_png(output: &Path, src: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+pub(super) fn artwork(overlay: &crate::project::Overlay) -> Result<Option<Element>, String> {
+    let (kind, raw) = match &overlay.content {
+        OverlayContent::Video(_) => return Ok(None),
+        OverlayContent::Text { element } => ("text", element),
+        OverlayContent::Sticker { element } => ("sticker", element),
+    };
+    if raw["kind"] != kind {
+        return Err(format!("图层 {} 的类型错误", overlay.id));
+    }
+    let element: Element = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+    // The editor owns this JSON. Reject new effects that our model would
+    // otherwise silently ignore when deserializing.
+    let supported = serde_json::to_value(&element).map_err(|e| e.to_string())?;
+    let fields = raw.as_object().ok_or("图层数据无效")?;
+    if let Some(key) = fields.keys().find(|k| supported.get(k.as_str()).is_none()) {
+        return Err(format!("图层 {} 不支持属性 {key}", overlay.id));
+    }
+    Ok(Some(element))
+}
+
 fn overlay_images(timeline: &Timeline, output: &Path) -> Result<Vec<OverlayImage>, String> {
     let mut images = Vec::new();
     let mut ids = HashSet::new();
     let mut bytes = 0;
     for placed in timeline.placed_overlays() {
         let overlay = placed.overlay;
-        let (kind, raw) = match &overlay.content {
-            OverlayContent::Video(_) => continue,
-            OverlayContent::Text { element } => ("text", element),
-            OverlayContent::Sticker { element } => ("sticker", element),
+        let Some(element) = artwork(overlay)? else {
+            continue;
         };
-        if !ids.insert(&overlay.id) || raw["kind"] != kind {
-            return Err(format!("图层 {} 的编号重复或类型错误", overlay.id));
-        }
-        let element: Element = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
-        // The editor owns this JSON. Reject new effects that our model would
-        // otherwise silently ignore when deserializing.
-        let supported = serde_json::to_value(&element).map_err(|e| e.to_string())?;
-        let fields = raw.as_object().ok_or("图层数据无效")?;
-        if let Some(key) = fields.keys().find(|k| supported.get(k.as_str()).is_none()) {
-            return Err(format!("图层 {} 不支持属性 {key}", overlay.id));
+        if !ids.insert(&overlay.id) {
+            return Err(format!("图层 {} 的编号重复", overlay.id));
         }
         let image = element
             .render_overlay(|src| sticker_png(output, src))
@@ -156,7 +171,7 @@ async fn saved_danmus(
 
 /// Placement intentionally ignores trimmed items. Reject broken anchors first
 /// so malformed layers can't be mistaken for hidden ones.
-fn check_structure(timeline: &Timeline) -> Result<(), String> {
+pub(super) fn check_structure(timeline: &Timeline) -> Result<(), String> {
     if timeline.version != crate::project::TIMELINE_VERSION {
         return Err("不支持此时间轴版本，请使用对应版本的编辑器导出".into());
     }

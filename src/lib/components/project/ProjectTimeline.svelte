@@ -71,6 +71,7 @@
   import { formatTimecode } from "../../time-format";
 
   interface Props {
+    readOnly?: boolean;
     timeline: ProjectTimeline;
     materials: Map<number, MaterialInfo>;
     peaks: Map<number, MaterialPeaks>;
@@ -113,6 +114,7 @@
   }
 
   let {
+    readOnly = false,
     timeline,
     materials,
     peaks,
@@ -146,7 +148,7 @@
   const RULER_HEIGHT = 24;
   const LANE_HEIGHT = 28;
   /** The main video track. */
-  const MAIN_TRACK_HEIGHT = 76;
+  let mainTrackHeight = $derived(readOnly ? 54 : 76);
   /** The other video tracks. */
   const VIDEO_TRACK_HEIGHT = 48;
   const STICKER_TRACK_HEIGHT = 34;
@@ -312,6 +314,12 @@
     }
   });
 
+  // A focused audio or overlay track can be below the compact preview's fold.
+  $effect(() => {
+    if (!readOnly || !viewport || !(selectedClipId || selectedSubtitleId || selectedOverlayId || selectedAudioId)) return;
+    viewport.querySelector("[data-item].selected")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  });
+
   function assignLanes(items: PlacedSubtitle[]): number[] {
     const laneEnds: number[] = [];
     return items.map((item) => {
@@ -377,18 +385,24 @@
   // outside the timeline without pointer capture.
 
   // Ruler: scrub the playhead.
+  let stopScrub = () => {};
   function startScrub(event: PointerEvent) {
     if (event.button !== 0) return;
+    stopScrub();
     onScrub?.(true);
     onSeek(Math.min(timeAt(event.clientX), duration));
     const move = (e: PointerEvent) => onSeek(Math.min(timeAt(e.clientX), duration));
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      stopScrub = () => {};
       onScrub?.(false);
     };
+    stopScrub = up;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
   }
 
   type SelectionKind = keyof TimelineSelection;
@@ -629,6 +643,7 @@
   }
 
   onDestroy(() => {
+    stopScrub();
     cleanupSelectionGesture();
     cancelEdit?.();
   });
@@ -1166,9 +1181,9 @@
   }
 </script>
 
-<svelte:window onkeydown={cancelSelection} onblur={cancelSelection} ondragend={() => { materialDropTime = null; overlayDrop = null; audioDrop = null; snapTime = null; }} />
+<svelte:window onkeydown={readOnly ? undefined : cancelSelection} onblur={cancelSelection} ondragend={() => { materialDropTime = null; overlayDrop = null; audioDrop = null; snapTime = null; }} />
 
-<div class="timeline" title="在轨道空白处拖动框选；Ctrl / Cmd / Shift 点击增减选择；拖动选中项一起移动；Esc 取消选择">
+<div class="timeline" class:readOnly title={readOnly ? "点击或拖动时间轴预览" : "在轨道空白处拖动框选；Ctrl / Cmd / Shift 点击增减选择；拖动选中项一起移动；Esc 取消选择"}>
   <div class="labels">
     <div class="label ruler-label" style:height="{RULER_HEIGHT}px">时间</div>
     <div class="label" style:height="{subtitleTrackHeight}px" title="字幕轨道，始终在最上层">
@@ -1189,7 +1204,7 @@
         {/if}
       </div>
     {/each}
-    <div class="label main-label" style:height="{MAIN_TRACK_HEIGHT}px" title="主视频轨道：片段首尾相接，其他轨道依附于它">
+    <div class="label main-label" style:height="{mainTrackHeight}px" title="主视频轨道：片段首尾相接，其他轨道依附于它">
       <Film class="h-3.5 w-3.5 shrink-0 text-[#8b5cf6]" />
       <span class="flex flex-col leading-tight">视频<span class="text-[10px] text-[#a78bfa]">主轨</span></span>
     </div>
@@ -1206,7 +1221,7 @@
     <!-- Clips, subtitles and overlays are placed by CSS from the scale here, so
          zooming sets one variable instead of thousands of positions. -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="content" bind:this={content} onpointerdown={startMarquee} style:width="{contentWidth}px" style:--pps={pxPerSecond}>
+    <div class="content" bind:this={content} onpointerdown={readOnly ? startScrub : startMarquee} style:width="{contentWidth}px" style:--pps={pxPerSecond}>
       {#if selectionCount > 0}
         <div class="selection-status">已选 {selectionCount} 项 · 拖动一起移动 · Esc 取消</div>
       {/if}
@@ -1214,7 +1229,7 @@
         <div class="selection-box" style:left="{marquee.x}px" style:top="{marquee.y}px" style:width="{marquee.width}px" style:height="{marquee.height}px"></div>
       {/if}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="ruler" style:height="{RULER_HEIGHT}px" onpointerdown={startScrub}>
+      <div class="ruler" style:height="{RULER_HEIGHT}px" onpointerdown={readOnly ? undefined : startScrub}>
         {#if previewRange}
           <div
             class="preview-range"
@@ -1233,7 +1248,7 @@
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="track subtitle-track" style:height="{subtitleTrackHeight}px">
         {#if subtitles.length === 0}
-          <div class="track-hint">暂无字幕，可在右侧使用 AI 字幕或手动添加</div>
+          <div class="track-hint">{readOnly ? "暂无字幕" : "暂无字幕，可在右侧使用 AI 字幕或手动添加"}</div>
         {/if}
         {#each subtitles as item, index (item.subtitle.id)}
           {@const labelled = (item.end - item.start) * pxPerSecond >= LABEL_MIN_PX}
@@ -1251,7 +1266,7 @@
             style:--length={item.end - item.start}
             style:top="{4 + lanes[index] * LANE_HEIGHT}px"
             title={item.subtitle.text}
-            onpointerdown={(event) => startSubtitleDrag(event, item)}
+            onpointerdown={readOnly ? undefined : (event) => startSubtitleDrag(event, item)}
           >
             {#if labelled}
               <span>{item.subtitle.text || "空字幕"}</span>
@@ -1264,11 +1279,11 @@
       <div
         class="overlay-area"
         bind:this={overlayArea}
-        ondragover={overlayDragOver}
+        ondragover={readOnly ? undefined : overlayDragOver}
         ondragleave={(event) => {
           if (!overlayArea.contains(event.relatedTarget as Node)) overlayDrop = null;
         }}
-        ondrop={overlayDropMaterial}
+        ondrop={readOnly ? undefined : overlayDropMaterial}
       >
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <div class="track new-track" style:height="{NEW_TRACK_HEIGHT}px">
@@ -1306,7 +1321,7 @@
                 style:--start={item.start}
                 style:--length={item.end - item.start}
                 title="{overlayLabel(overlay)}（{formatTimecode(item.end - item.start)}）"
-                onpointerdown={(event) => startOverlayDrag(event, item, "overlay")}
+                onpointerdown={readOnly ? undefined : (event) => startOverlayDrag(event, item, "overlay")}
               >
                 {#if wide}
                   {#if overlay.kind === "text"}
@@ -1366,15 +1381,15 @@
         class="track video-track"
         class:target={moving?.toMain != null}
         bind:this={mainTrack}
-        style:height="{MAIN_TRACK_HEIGHT}px"
-        ondragover={dragOver}
+        style:height="{mainTrackHeight}px"
+        ondragover={readOnly ? undefined : dragOver}
         ondragleave={(event) => {
           if (!mainTrack.contains(event.relatedTarget as Node)) { materialDropTime = null; snapTime = null; }
         }}
-        ondrop={drop}
+        ondrop={readOnly ? undefined : drop}
       >
         {#if placed.length === 0}
-          <div class="track-hint">从左侧素材库拖入或点击「＋」添加素材</div>
+          <div class="track-hint">{readOnly ? "暂无片段" : "从左侧素材库拖入或点击「＋」添加素材"}</div>
         {/if}
         {#each placed as item (item.clip.id)}
           {@const material = materials.get(item.clip.material_id)}
@@ -1396,7 +1411,7 @@
             style:--start={item.offset}
             style:--length={item.duration}
             title="{material?.name ?? "素材已删除"}（{formatTimecode(item.duration)}）"
-            onpointerdown={(event) => startClipDrag(event, item)}
+            onpointerdown={readOnly ? undefined : (event) => startClipDrag(event, item)}
           >
             {#if labelled}
               <div class="clip-head">
@@ -1445,11 +1460,11 @@
       <div
         class="audio-area"
         bind:this={audioArea}
-        ondragover={audioDragOver}
+        ondragover={readOnly ? undefined : audioDragOver}
         ondragleave={(event) => {
           if (!audioArea.contains(event.relatedTarget as Node)) audioDrop = null;
         }}
-        ondrop={audioDropSound}
+        ondrop={readOnly ? undefined : audioDropSound}
       >
         {#each audioRows as track (track)}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -1480,7 +1495,7 @@
                 style:--start={item.start}
                 style:--length={item.end - item.start}
                 title="{soundLabel(sound)}（{formatTimecode(item.end - item.start)}，音量 {Math.round(sound.volume * 100)}%）"
-                onpointerdown={(event) => startOverlayDrag(event, item, "audio")}
+                onpointerdown={readOnly ? undefined : (event) => startOverlayDrag(event, item, "audio")}
               >
                 <canvas
                   class="sound-wave"
@@ -1605,6 +1620,22 @@
     border-top: 1px solid rgb(31 41 55 / 50%);
     background: #1c1c1e;
     user-select: none;
+  }
+
+  .timeline.readOnly {
+    max-height: 45cqh;
+  }
+
+  .readOnly .new-track-label,
+  .readOnly .new-track,
+  .readOnly .edge {
+    display: none;
+  }
+
+  .readOnly .content,
+  .readOnly .content [data-item] {
+    cursor: pointer;
+    touch-action: pan-y;
   }
 
   .labels {

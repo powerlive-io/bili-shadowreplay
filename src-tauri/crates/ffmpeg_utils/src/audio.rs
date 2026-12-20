@@ -1,4 +1,4 @@
-//! Streaming mono PCM decoding. The sink and its output guards stay on the
+//! Streaming PCM decoding. The sink and its output guards stay on the
 //! blocking worker until native I/O and decoder work have stopped.
 
 use std::{
@@ -16,7 +16,10 @@ use ffmpeg_next::{self as ffmpeg, codec, ffi, format, frame, media, Packet};
 use crate::metadata::{open_input, run_media};
 
 mod range;
-pub use range::{decode_audio_range, decode_audio_timeline, AudioRange};
+pub use range::{
+    decode_audio_range, decode_audio_timeline, decode_local_audio_timeline,
+    decode_local_stereo_timeline, AudioRange,
+};
 mod opus;
 pub use opus::{
     encode_opus_sample, encode_opus_sample_timeline, encode_opus_upload,
@@ -60,6 +63,7 @@ pub struct AudioDecodeOptions {
 
 pub struct AudioDecodeResult<S> {
     pub sink: S,
+    /// Sample frames per channel (including timeline padding).
     pub samples: u64,
     pub has_audio: bool,
 }

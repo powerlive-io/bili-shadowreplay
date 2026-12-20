@@ -2,7 +2,9 @@
 //! frame rate belongs to the main track, not the source of an overlay.
 
 mod changes;
+pub(in crate::mcp) mod rhythm;
 mod schema;
+mod splice;
 #[cfg(test)]
 mod tests;
 
@@ -12,14 +14,17 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::ffmpeg::project::{overlay_png_dimensions, project_frame_rate};
-use crate::project::{AudioSource, Timeline, TIMELINE_VERSION};
+use crate::mcp::tools::ProjectPreview;
+use crate::project::{
+    timeline_revision as revision, AudioSource, OverlayContent, Timeline, TIMELINE_VERSION,
+};
 use crate::state::State;
 use changes::{Edit, Item};
 
 pub(super) use schema::definitions;
+pub(in crate::mcp) use splice::cut;
 
 const MAX_EDITS: usize = 100;
 const MAX_PAGE: usize = 200;
@@ -89,7 +94,7 @@ async fn output_file(output: &Path, file: &str) -> Result<PathBuf, String> {
 
 async fn probe(output: &Path, file: &str, recorded: f64) -> Result<Media, String> {
     let path = output_file(output, file).await?;
-    let probe = ffmpeg_utils::probe_media(&path)
+    let probe = ffmpeg_utils::probe_local_media_details(&path)
         .await
         .map_err(|_| "Cannot probe library media")?;
     let meta = probe.metadata;
@@ -206,7 +211,13 @@ impl Sources {
         Ok(())
     }
 
-    fn validate(&self, timeline: &Timeline, changed: &[String], fps: f64) -> Result<(), String> {
+    fn validate(
+        &self,
+        timeline: &Timeline,
+        changed: Option<&[String]>,
+        fps: f64,
+    ) -> Result<(), String> {
+        let edited = |id: &String| changed.is_none_or(|ids| ids.contains(id));
         let material = |id| self.materials.get(&id).map(|m| m.duration);
         let audio = |id| self.audio.get(&id).copied();
         timeline.validate(material, audio)?;
@@ -214,7 +225,7 @@ impl Sources {
         // cuts and skips hidden items. New edits must fit their whole source,
         // allowing only the editor's 0.01 frame tolerance for rounded rates.
         let check = |id: &String, start: f64, duration: f64, limit: Option<f64>| {
-            if changed.contains(id)
+            if edited(id)
                 && (start < 0.0
                     || duration <= 0.0
                     || !limit.is_some_and(|limit| start + duration <= limit + 0.01 / fps))
@@ -245,7 +256,7 @@ impl Sources {
             let limit = match item.source {
                 AudioSource::File { audio_id } => audio(audio_id),
                 AudioSource::Material { material_id } => {
-                    if changed.contains(&item.id)
+                    if edited(&item.id)
                         && self
                             .materials
                             .get(&material_id)
@@ -272,14 +283,6 @@ async fn png_aspect(path: &Path) -> Result<f64, String> {
     Ok(f64::from(width) / f64::from(height))
 }
 
-fn revision(id: i64, saved: &str, fps: f64) -> String {
-    let mut hash = Sha256::new();
-    hash.update(id.to_le_bytes());
-    hash.update(fps.to_le_bytes());
-    hash.update(saved);
-    format!("{:x}", hash.finalize())
-}
-
 struct Composition {
     id: i64,
     saved: String,
@@ -300,6 +303,21 @@ fn visible_spans(timeline: &Timeline) -> HashMap<&String, (f64, f64, f64)> {
         spans.insert(&p.item.id, (p.start, p.end, p.skip));
     }
     spans
+}
+
+/// The longest uncovered interval of the main track. A zero-width span
+/// (a cut) interrupts a shot, but isn't a caption or graphic.
+fn longest_gap(spans: &mut [(f64, f64)], length: f64) -> (f64, f64) {
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cursor = 0.0_f64;
+    let mut longest = (0.0, 0.0);
+    for (start, end) in spans.iter().copied().chain([(length, length)]) {
+        if start - cursor > longest.1 {
+            longest = (cursor, start - cursor);
+        }
+        cursor = cursor.max(end);
+    }
+    longest
 }
 
 impl Composition {
@@ -336,6 +354,126 @@ impl Composition {
     /// duration before accumulating offsets: existing cuts may be sub-frame.
     fn frame(&self, seconds: f64) -> u64 {
         (seconds * self.fps - EPSILON).ceil() as u64
+    }
+
+    /// Splitting a continuous shot into adjacent pieces is not a pacing edit.
+    /// Count actual changes of source/time and visible accents, not source
+    /// subtitles. These are review cues, never instructions to delete footage.
+    fn editorial_checks(&self) -> Value {
+        let timeline = &self.timeline;
+        let length = timeline.main_duration();
+        let margin = (length * 0.1).min(5.0);
+        let mut events = Vec::new();
+        for pair in timeline.placed().windows(2) {
+            let (left, right) = (pair[0].clip, pair[1].clip);
+            if left.material_id != right.material_id
+                || (left.end - right.start).abs() > 0.5 / self.fps
+            {
+                events.push((pair[1].offset, pair[1].offset));
+            }
+        }
+        let cuts = events.len();
+        // Pacing and cue coverage are independent of packaging. Dropping an
+        // emoji every few seconds must never make a long shot pass review.
+        let shot = longest_gap(&mut events, length);
+        let mut accents = 0;
+        let mut interior = 0;
+        let mut hard_to_read = Vec::new();
+        for item in timeline.placed_overlays() {
+            if item.start >= length || item.overlay.video().is_some_and(|v| v.opacity == 0.0) {
+                continue;
+            }
+            accents += 1;
+            if item.start >= margin && item.start < length - margin {
+                interior += 1;
+            }
+            if let OverlayContent::Text { element } = &item.overlay.content {
+                let text = element["content"].as_str().unwrap_or_default();
+                let chars = text.chars().filter(|c| !c.is_whitespace()).count();
+                let size = element["fontSize"].as_f64().unwrap_or(0.);
+                if chars as f64 > 10. * (item.end - item.start) || (size > 0. && size < 36.) {
+                    hard_to_read.push(&item.overlay.id);
+                }
+            }
+            events.push((item.start, item.end.min(length)));
+        }
+        let longest = longest_gap(&mut events, length);
+        json!({
+            "cuts":cuts, "graphics":accents, "interior_graphics":interior,
+            "longest_plain_from_frame":self.frame(longest.0),
+            "longest_plain_seconds":(longest.1 * 100.).round() / 100.,
+            "longest_shot_from_frame":self.frame(shot.0),
+            "longest_shot_seconds":(shot.1 * 100.).round() / 100.,
+            "hard_to_read_count":hard_to_read.len(),
+            "hard_to_read_examples":hard_to_read.iter().take(5).collect::<Vec<_>>(),
+            "review_pacing":shot.1 >= 20.0 || (length >= 15.0 && cuts == 0)
+        })
+    }
+
+    /// Factual checks on the whole composition, including cues outside this
+    /// page. A gap in captions is not evidence of silence or a bad edit.
+    fn quality_checks(&self) -> Value {
+        let timeline = &self.timeline;
+        let clips: HashMap<_, _> = timeline
+            .placed()
+            .into_iter()
+            .map(|p| (&p.clip.id, p))
+            .collect();
+        let mut visible = 0;
+        let mut local_asr_cues = 0;
+        let mut truncated = 0;
+        let mut examples = Vec::new();
+        let mut dialogue = Vec::new();
+        let mut covered = HashSet::new();
+        for cue in &timeline.subtitles {
+            let Some(p) = clips.get(&cue.clip_id) else {
+                continue;
+            };
+            let clip = p.clip;
+            if cue.end <= clip.start || cue.start >= clip.end || cue.text.trim().is_empty() {
+                continue;
+            }
+            covered.insert(&clip.id);
+            dialogue.push((
+                p.offset + cue.start.max(clip.start) - clip.start,
+                p.offset + cue.end.min(clip.end) - clip.start,
+            ));
+            visible += 1;
+            if cue.local_asr.is_some() {
+                local_asr_cues += 1;
+            }
+            if cue.truncated_by(clip, self.fps) {
+                truncated += 1;
+                if examples.len() < 5 {
+                    examples.push(&cue.id);
+                }
+            }
+        }
+        let gap = longest_gap(&mut dialogue, timeline.main_duration());
+        let unverified: Vec<_> = timeline
+            .clips
+            .iter()
+            .filter(|c| !covered.contains(&c.id))
+            .map(|c| &c.id)
+            .collect();
+        let silent = timeline
+            .clips
+            .iter()
+            .filter(|clip| {
+                clip.volume == 0.0 || !self.sources.materials[&clip.material_id].has_audio
+            })
+            .map(|clip| &clip.id)
+            .collect::<Vec<_>>();
+        json!({
+            "visible_subtitles":visible, "truncated_subtitles":truncated,
+            "local_asr_cues":local_asr_cues,
+            "clips_without_cues":unverified,
+            "longest_uncaptioned_from_frame":self.frame(gap.0),
+            "longest_uncaptioned_seconds":(gap.1*100.).round()/100.,
+            "truncated_cue_examples":examples, "clips_without_original_sound":silent,
+            "frames_past_main_video":self.frame(timeline.duration()).saturating_sub(self.frame(timeline.main_duration())),
+            "editorial":self.editorial_checks()
+        })
     }
 
     fn view(&self, offset: usize, limit: usize, changed: Option<&[String]>) -> Value {
@@ -414,7 +552,8 @@ impl Composition {
             "id":self.id, "revision":revision(self.id, &self.saved, self.fps), "fps":self.fps,
             "width":width, "height":height, "danmu":timeline.danmu,
             "duration_frames":self.frame(timeline.duration()), "main_duration_frames":self.frame(timeline.main_duration()),
-            "clips":clips, "items":items, "total_items":total
+            "clips":clips, "items":items, "total_items":total,
+            "quality_checks":self.quality_checks()
         })
     }
 }
@@ -430,14 +569,25 @@ pub(in crate::mcp) async fn get(state: &State, args: &Value) -> Result<Value, St
     Ok(composition.view(args.offset.unwrap_or(0), limit, None))
 }
 
-pub(in crate::mcp) async fn edit(state: &State, args: &Value) -> Result<Value, String> {
+pub(in crate::mcp) async fn edit(
+    state: &State,
+    args: &Value,
+) -> Result<(Value, Option<ProjectPreview>), String> {
     let request = Request::deserialize(args).map_err(|e| e.to_string())?;
     if !(1..=MAX_EDITS).contains(&request.edits.len()) {
         return Err(format!("Provide 1 to {MAX_EDITS} edits"));
     }
-    let dry_run = request.dry_run.unwrap_or(true);
     let _operation = crate::material::output_operation().await;
-    let mut composition = Composition::load(state, request.id).await?;
+    let composition = Composition::load(state, request.id).await?;
+    apply_edits(state, composition, request).await
+}
+
+async fn apply_edits(
+    state: &State,
+    mut composition: Composition,
+    request: Request,
+) -> Result<(Value, Option<ProjectPreview>), String> {
+    let dry_run = request.dry_run.unwrap_or(true);
     let Composition {
         id,
         saved,
@@ -451,8 +601,27 @@ pub(in crate::mcp) async fn edit(state: &State, args: &Value) -> Result<Value, S
     }
     sources.stickers(state, output, &request.edits).await?;
     let changed = changes::apply(timeline, *fps, sources, request.edits)?;
+    finish_edit(state, composition, dry_run, Some(changed)).await
+}
+
+/// None means a structural edit: check all sources, show the first page of
+/// timed items and report the resulting main-track ids in playback order.
+async fn finish_edit(
+    state: &State,
+    mut composition: Composition,
+    dry_run: bool,
+    changed: Option<Vec<String>>,
+) -> Result<(Value, Option<ProjectPreview>), String> {
+    let Composition {
+        id,
+        saved,
+        output,
+        timeline,
+        fps,
+        sources,
+    } = &mut composition;
     sources.tracks(state, output, timeline).await?;
-    sources.validate(timeline, &changed, *fps)?;
+    sources.validate(timeline, changed.as_deref(), *fps)?;
     if !dry_run {
         // Do not retry or rebase a validated plan on a different timeline.
         let next = timeline.to_json();
@@ -466,8 +635,20 @@ pub(in crate::mcp) async fn edit(state: &State, args: &Value) -> Result<Value, S
         }
         *saved = next;
     }
-    let mut view = composition.view(0, MAX_EDITS, Some(&changed));
+    let mut view = composition.view(0, MAX_EDITS, changed.as_deref());
+    let changed = changed.unwrap_or_else(|| {
+        composition
+            .timeline
+            .clips
+            .iter()
+            .map(|clip| clip.id.clone())
+            .collect()
+    });
     view["dry_run"] = json!(dry_run);
     view["edited_ids"] = json!(changed);
-    Ok(view)
+    let preview = dry_run.then(|| ProjectPreview {
+        timeline: composition.timeline.to_json(),
+        edited_ids: changed,
+    });
+    Ok((view, preview))
 }

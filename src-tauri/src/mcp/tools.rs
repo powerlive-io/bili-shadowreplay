@@ -81,8 +81,14 @@ enum Action {
     GetProject,
     CreateProject,
     SetProjectClips,
+    ImportProjectSubtitles,
+    PrepareRoughSubtitles,
     GetProjectComposition,
     EditProjectComposition,
+    CutProjectRanges,
+    AnalyzeMaterialRhythm,
+    HighlightDanmu,
+    PreviewProjectFrames,
     UpdateProjectInfo,
     UpdateProjectOutputSettings,
     DeleteProject,
@@ -182,8 +188,14 @@ impl Action {
             "get_project" => Self::GetProject,
             "create_project" => Self::CreateProject,
             "set_project_clips" => Self::SetProjectClips,
+            "import_project_subtitles" => Self::ImportProjectSubtitles,
+            "prepare_rough_subtitles" => Self::PrepareRoughSubtitles,
             "get_project_composition" => Self::GetProjectComposition,
             "edit_project_composition" => Self::EditProjectComposition,
+            "cut_project_ranges" => Self::CutProjectRanges,
+            "analyze_material_rhythm" => Self::AnalyzeMaterialRhythm,
+            "highlight_danmu" => Self::HighlightDanmu,
+            "preview_project_frames" => Self::PreviewProjectFrames,
             "update_project_info" => Self::UpdateProjectInfo,
             "update_project_output_settings" => Self::UpdateProjectOutputSettings,
             "delete_project" => Self::DeleteProject,
@@ -226,6 +238,8 @@ impl Action {
             | Self::GetTask
             | Self::GetProject
             | Self::GetProjectComposition
+            | Self::AnalyzeMaterialRhythm
+            | Self::PreviewProjectFrames
             | Self::GetVideoTypelist
             | Self::GetUploads
             | Self::GetUpload
@@ -255,6 +269,7 @@ impl Action {
                 | Self::GenerateArchiveSubtitle
                 | Self::SetProjectClips
                 | Self::EditProjectComposition
+                | Self::CutProjectRanges
                 | Self::DeleteProject
                 | Self::ApplyUploadCover
                 | Self::DeleteUpload
@@ -281,6 +296,10 @@ fn resolve_action(name: &str, readonly: bool) -> Result<Action, String> {
     Ok(action)
 }
 
+pub(crate) fn mutates(name: &str) -> bool {
+    Action::from_name(name).is_some_and(|action| !action.readonly())
+}
+
 /// Rig bypasses the RPC boundary. Check the same schema it advertised before
 /// dispatch; `call` independently enforces the current build and read-only mode.
 pub(crate) fn validate_agent_args(tool: &ToolDefinition, args: &Value) -> Result<(), String> {
@@ -303,6 +322,7 @@ pub(crate) fn write_receipt(name: &str, args: &Value, output: &Value) -> Option<
         "live_id",
         "live_ids",
         "video_id",
+        "clip_id",
         "source_id",
         "parent_id",
     ] {
@@ -319,6 +339,13 @@ pub(crate) fn write_receipt(name: &str, args: &Value, output: &Value) -> Option<
         "material_ids",
         "project_id",
         "edited_ids",
+        "imported_clips",
+        "imported_cues",
+        "visible_cues",
+        "missing_material_ids",
+        "local_cues",
+        "skipped_existing",
+        "skipped_no_cues",
     ] {
         if let Some(value) = output.get(key).or_else(|| output["result"].get(key)) {
             receipt[key] = value.clone();
@@ -337,13 +364,9 @@ pub(crate) fn write_receipt(name: &str, args: &Value, output: &Value) -> Option<
     Some(receipt)
 }
 
-/// Old clients stored unresolved tool cards in IndexedDB. Only these clients
-/// call this endpoint; never use its historical policy in the agent loop.
-pub(crate) async fn confirm_legacy_call(
-    state: &State,
-    name: &str,
-    args: Value,
-) -> Result<Value, String> {
+/// Revalidate user-approved transcription and pending legacy actions against
+/// the current mode and schema. Never expose confirmation as a model tool.
+pub(crate) async fn confirm_call(state: &State, name: &str, args: Value) -> Result<Value, String> {
     let readonly = readonly(state);
     if matches!(
         resolve_action(name, readonly)?,
@@ -398,7 +421,7 @@ pub(super) fn definitions(readonly: bool) -> Vec<Value> {
                 "annotations": {
                     "readOnlyHint": action.readonly(),
                     "destructiveHint": action.destructive(),
-                    "idempotentHint": action.readonly(),
+                    "idempotentHint": action.readonly() || action == Action::ImportProjectSubtitles,
                     "openWorldHint": matches!(
                         action,
                         Action::AddRecorder
@@ -682,6 +705,14 @@ fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
                 return Err("start must be non-negative and end must be after start".into());
             }
         }
+        "import_project_subtitles" => {
+            // A misspelled clip selector must never broaden the write to every clip.
+            super::protocol::validate_arguments(
+                &workflow::import_project_subtitles_schema(),
+                args,
+                "arguments",
+            )?;
+        }
         "set_project_clips" => {
             let clips: Vec<crate::handlers::project::ClipRequest> = argument(args, "clips")?;
             if clips.is_empty()
@@ -712,6 +743,16 @@ fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
                     "Each clip range must have 0 <= start < end; provide at least one range".into(),
                 );
             }
+        }
+        "preview_project_frames" => {
+            if args.get("frames").is_some() && args.get("page").is_some() {
+                return Err("Choose either automatic page or detail frames, not both".into());
+            }
+            super::protocol::validate_arguments(
+                &workflow::preview_project_frames_schema(),
+                args,
+                "arguments",
+            )?;
         }
         "extract_video_frames" => {
             let max_frames: usize = args
@@ -818,10 +859,56 @@ async fn video_cover_result(output_dir: &Path, id: i64, cover: &str) -> Result<V
 }
 
 pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
+    call_with_preview(state, name, args, Caller::External)
+        .await
+        .map(|(output, _)| output)
+}
+
+/// A dry run has no saved revision the editor could fetch. Keep its timeline
+/// separate from the tool output sent to the model and to MCP clients.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPreview {
+    pub timeline: String,
+    pub edited_ids: Vec<String>,
+}
+
+/// Only the in-process assistant shares its archive cache and defers automatic
+/// material transcription when creating a project. Not selectable in tool JSON.
+pub(crate) enum Caller<'a> {
+    External,
+    Assistant(&'a agent::DanmuCache),
+}
+
+impl Caller<'_> {
+    fn danmu_cache(&self) -> Option<agent::DanmuCache> {
+        match self {
+            Self::Assistant(cache) => Some((*cache).clone()),
+            Self::External => None,
+        }
+    }
+}
+
+pub(crate) fn creates_rough_cut(name: &str, args: &Value) -> bool {
+    name == "generate_materials" && args["create_project"] == true
+}
+
+pub(crate) async fn call_with_preview(
+    state: &State,
+    name: &str,
+    args: Value,
+    caller: Caller<'_>,
+) -> Result<(Value, Option<ProjectPreview>), String> {
     let action = resolve_action(name, readonly(state))?;
     validate_arguments(name, &args)?;
     if action == Action::Read {
-        return agent::execute_bsr_read_tool(state, name, args).await;
+        let output = match caller {
+            Caller::Assistant(cache) => {
+                agent::execute_cached_read(state, name, args, cache).await?
+            }
+            Caller::External => agent::execute_bsr_read_tool(state, name, args).await?,
+        };
+        return Ok((output, None));
     }
 
     #[cfg(feature = "gui")]
@@ -829,7 +916,7 @@ pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value
     #[cfg(feature = "headless")]
     let command_state = state.clone();
 
-    match action {
+    let output = match action {
         Action::Read => unreachable!("read operations return before handler dispatch"),
         Action::RemoveAccount => {
             handlers::account::remove_account(
@@ -1014,13 +1101,18 @@ pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value
         }
         Action::ClipRange => {
             let params = clip_range_params(&args)?;
+            let danmu_cache = caller.danmu_cache();
             let task_id = jobs::new_task_id();
             let background = state.clone();
             let event_id = task_id.clone();
             jobs::start(state, task_id, "clip_range", None, async move {
-                let video =
-                    handlers::video::clip_range(command_state!(background), event_id, params)
-                        .await?;
+                let video = handlers::video::clip_range_with_cache(
+                    &background,
+                    event_id,
+                    params,
+                    danmu_cache,
+                )
+                .await?;
                 Ok(json!({ "video_id": video.id }))
             })
             .await
@@ -1031,6 +1123,9 @@ pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value
                 merge: args["merge"].as_bool().unwrap_or(false),
                 create_project: args["create_project"].as_bool().unwrap_or(false),
                 align_project: args["align_project"].as_bool().unwrap_or(false),
+                defer_subtitles: matches!(caller, Caller::Assistant(_))
+                    && creates_rough_cut(name, &args),
+                danmu_cache: caller.danmu_cache(),
             };
             let task_id = jobs::new_task_id();
             let background = state.clone();
@@ -1059,19 +1154,29 @@ pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value
                 metadata: json!({ "platform": platform, "room_id": room_id, "live_id": live_id }),
             };
             let background = state.clone();
+            let id = jobs::new_task_id();
+            let reporter = crate::progress::progress_reporter::ProgressReporter::new(
+                state.db.clone(),
+                &state.events,
+                &id,
+            )
+            .await?;
             jobs::start(
                 state,
-                jobs::new_task_id(),
+                id,
                 "generate_archive_subtitle",
                 Some(record),
                 async move {
-                    handlers::recorder::generate_archive_subtitle(
-                        command_state!(background),
-                        platform.clone(),
-                        room_id.clone(),
-                        live_id.clone(),
-                    )
-                    .await?;
+                    background
+                        .recorder_manager
+                        .generate_archive_subtitle_with_progress(
+                            platform.parse()?,
+                            &room_id,
+                            &live_id,
+                            Some(reporter),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
                     Ok(json!({ "platform": platform, "room_id": room_id, "live_id": live_id }))
                 },
             )
@@ -1090,8 +1195,39 @@ pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value
         Action::GetProject => workflow::get_project(state, &args).await,
         Action::CreateProject => workflow::create_project(state, &args).await,
         Action::SetProjectClips => workflow::set_project_clips(state, &args).await,
+        Action::ImportProjectSubtitles => workflow::import_project_subtitles(state, &args).await,
+        Action::PrepareRoughSubtitles => {
+            handlers::project::prepare_rough_subtitles(state, argument(&args, "id")?).await
+        }
         Action::GetProjectComposition => workflow::composition::get(state, &args).await,
-        Action::EditProjectComposition => workflow::composition::edit(state, &args).await,
+        Action::EditProjectComposition => return workflow::composition::edit(state, &args).await,
+        Action::CutProjectRanges => {
+            return workflow::composition::cut(state, &args, matches!(caller, Caller::Assistant(_)))
+                .await
+        }
+        Action::AnalyzeMaterialRhythm => workflow::composition::rhythm::analyze(state, &args).await,
+        Action::HighlightDanmu => {
+            return workflow::composition::rhythm::highlight(state, &args).await
+        }
+        Action::PreviewProjectFrames if args.get("frames").is_none() => {
+            handlers::project::review_frames::auto_preview(
+                state,
+                argument(&args, "id")?,
+                args.get("page")
+                    .map(|_| argument(&args, "page"))
+                    .transpose()?
+                    .unwrap_or(0),
+            )
+            .await
+        }
+        Action::PreviewProjectFrames => {
+            handlers::project::preview_project_frames(
+                state,
+                argument(&args, "id")?,
+                argument(&args, "frames")?,
+            )
+            .await
+        }
         Action::UpdateProjectInfo => workflow::update_project_info(state, &args).await,
         Action::UpdateProjectOutputSettings => {
             workflow::update_project_output_settings(state, &args).await
@@ -1152,7 +1288,7 @@ pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value
                 .map(|_| argument(&args, "max_frames"))
                 .transpose()?
                 .unwrap_or(5);
-            let frames = handlers::video_editing::extract_video_frames(
+            let frames = handlers::video_editing::extract_inspection_frames(
                 command_state,
                 argument(&args, "video_id")?,
                 timestamps,
@@ -1215,7 +1351,8 @@ pub(crate) async fn call(state: &State, name: &str, args: Value) -> Result<Value
             .await?;
             Ok(json!({ "path": path }))
         }
-    }
+    }?;
+    Ok((output, None))
 }
 
 #[cfg(all(test, feature = "headless"))]
@@ -1624,6 +1761,28 @@ mod tests {
 
     #[test]
     fn validates_frames_with_defaults_and_limits() {
+        assert!(validate_arguments("preview_project_frames", &json!({"id":1})).is_ok());
+        assert!(validate_arguments("preview_project_frames", &json!({"id":1, "page":0})).is_ok());
+        assert!(validate_arguments(
+            "preview_project_frames",
+            &json!({"id":1,"page":0,"frames":[5]})
+        )
+        .is_err());
+        assert!(
+            validate_arguments("preview_project_frames", &json!({"id":1, "frames":[0,5]})).is_ok()
+        );
+        for frames in [
+            json!([]),
+            json!([-1]),
+            json!([0, 1, 2, 3, 4, 5]),
+            json!([0.1]),
+        ] {
+            assert!(validate_arguments(
+                "preview_project_frames",
+                &json!({"id":1, "frames":frames})
+            )
+            .is_err());
+        }
         assert!(validate_arguments("extract_video_frames", &json!({ "video_id": 1 })).is_ok());
         assert!(validate_arguments("extract_video_frames", &json!({ "max_frames": 0 })).is_err());
         assert!(validate_arguments("extract_video_frames", &json!({ "max_frames": 11 })).is_err());
@@ -1663,8 +1822,14 @@ mod tests {
             "get_project",
             "create_project",
             "set_project_clips",
+            "import_project_subtitles",
+            "prepare_rough_subtitles",
             "get_project_composition",
             "edit_project_composition",
+            "cut_project_ranges",
+            "analyze_material_rhythm",
+            "highlight_danmu",
+            "preview_project_frames",
             "update_project_info",
             "update_project_output_settings",
             "delete_project",
@@ -1691,6 +1856,8 @@ mod tests {
             "get_projects",
             "get_project",
             "get_project_composition",
+            "analyze_material_rhythm",
+            "preview_project_frames",
             "get_uploads",
             "get_upload",
             "get_video_typelist",
@@ -1701,7 +1868,11 @@ mod tests {
             "generate_materials",
             "create_project",
             "set_project_clips",
+            "import_project_subtitles",
+            "prepare_rough_subtitles",
             "edit_project_composition",
+            "cut_project_ranges",
+            "highlight_danmu",
             "create_upload_draft",
             "delete_upload",
             "cancel_task",
@@ -1713,12 +1884,58 @@ mod tests {
         for name in [
             "set_project_clips",
             "edit_project_composition",
+            "cut_project_ranges",
             "delete_project",
             "delete_upload",
         ] {
             let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
             assert_eq!(tool["annotations"]["destructiveHint"], true);
         }
+    }
+
+    #[test]
+    fn import_project_subtitles_is_a_local_additive_write_with_a_bounded_receipt() {
+        let name = "import_project_subtitles";
+        let tool = definitions(false)
+            .into_iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(tool["annotations"]["destructiveHint"], false);
+        assert_eq!(tool["annotations"]["idempotentHint"], true);
+        assert_eq!(tool["annotations"]["openWorldHint"], false);
+        let agent = agent_definitions(false)
+            .find(|tool| tool.name == name)
+            .unwrap();
+        assert_eq!(agent.parameters, tool["inputSchema"]);
+        let args = json!({"id":12,"clip_id":"cut"});
+        for valid in [json!({"id":12}), args.clone()] {
+            validate_agent_args(&agent, &valid).unwrap();
+            validate_arguments(name, &valid).unwrap();
+        }
+        for invalid in [
+            json!({}),
+            json!({"id":0}),
+            json!({"id":12,"clip_id":null}),
+            json!({"id":12,"clip_id":""}),
+            json!({"id":12,"clipId":"cut"}),
+            json!({"id":12,"srt":"input"}),
+            json!({"id":12,"overwrite":true}),
+        ] {
+            assert!(validate_agent_args(&agent, &invalid).is_err());
+            assert!(validate_arguments(name, &invalid).is_err());
+        }
+        let output = json!({
+            "project_id":12, "imported_clips":1, "imported_cues":2345,
+            "skipped_existing":0, "skipped_no_cues":0, "subtitles":["do not retain"]
+        });
+        assert_eq!(
+            write_receipt(name, &args, &output).unwrap(),
+            json!({
+                "id":12, "clip_id":"cut", "project_id":12, "imported_clips":1,
+                "imported_cues":2345, "skipped_existing":0, "skipped_no_cues":0
+            })
+        );
     }
 
     #[test]

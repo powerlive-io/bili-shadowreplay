@@ -28,6 +28,15 @@ const EPSILON: f64 = 1e-6;
 /// Loudest a clip, picture in picture or sound is turned up to.
 pub const MAX_VOLUME: f64 = 1.5;
 
+/// A frame index is only meaningful for this exact timeline and output rate.
+pub(crate) fn timeline_revision(id: i64, saved: &str, fps: f64) -> String {
+    let mut hash = Sha256::new();
+    hash.update(id.to_le_bytes());
+    hash.update(fps.to_le_bytes());
+    hash.update(saved);
+    format!("{:x}", hash.finalize())
+}
+
 fn timeline_version() -> u32 {
     TIMELINE_VERSION
 }
@@ -208,6 +217,15 @@ impl TimelineClip {
     }
 }
 
+/// What the offline recognizer actually checked, not a claim that the
+/// sentence makes sense. Splitting or replaying a clip keeps this evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalAsr {
+    Unscored,
+    TokenFiltered,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineSubtitle {
     pub id: String,
@@ -216,6 +234,17 @@ pub struct TimelineSubtitle {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    /// Absent for editor text, imported SRTs and legacy timelines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_asr: Option<LocalAsr>,
+}
+
+impl TimelineSubtitle {
+    /// A continuous-time cue may cross a frame-aligned boundary slightly.
+    /// Do not count the rounding difference as a missing word.
+    pub(crate) fn truncated_by(&self, clip: &TimelineClip, fps: f64) -> bool {
+        (clip.start - self.start).max(self.end - clip.end) * fps >= 1.0 - EPSILON
+    }
 }
 
 /// A track above the main one; its items do not overlap in time.
@@ -771,6 +800,7 @@ impl Timeline {
                 start,
                 end,
                 text,
+                local_asr: None,
             }));
     }
 
@@ -973,6 +1003,7 @@ mod tests {
             start,
             end,
             text: "text".into(),
+            local_asr: None,
         }
     }
 

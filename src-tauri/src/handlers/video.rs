@@ -5,7 +5,7 @@ use crate::ffmpeg;
 use crate::ffmpeg::runner::TempArtifact;
 use crate::handlers::utils::{decode_data_url, get_disk_info_inner};
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
-use crate::recorder_manager::ClipRangeParams;
+use crate::recorder_manager::{ClipRangeParams, DanmuCache};
 use crate::subtitle_generator::{
     powerlive::{PowerLiveOptions, PowerLiveOverrides},
     GenerateResult, SubtitleGeneratorType,
@@ -370,6 +370,15 @@ pub async fn clip_range(
     event_id: String,
     params: ClipRangeParams,
 ) -> Result<VideoRow, String> {
+    clip_range_with_cache(&state, event_id, params, None).await
+}
+
+pub(crate) async fn clip_range_with_cache(
+    state: &State,
+    event_id: String,
+    params: ClipRangeParams,
+    danmu_cache: Option<DanmuCache>,
+) -> Result<VideoRow, String> {
     // check storage space, preserve 1GB for other usage
     let output = state.config.read().await.output.clone();
     let mut output = PathBuf::from(&output);
@@ -409,17 +418,14 @@ pub async fn clip_range(
     state.db.add_task(&task).await?;
     log::info!("Create task: {} {}", task.id, task.task_type);
 
-    #[cfg(feature = "gui")]
-    let state_clone = (*state).clone();
-    #[cfg(feature = "headless")]
     let state_clone = state.clone();
 
     let task_id = event_id.clone();
     run_queued(
-        &state,
+        state,
         &event_id,
         async move {
-            let result = clip_range_inner(&state_clone, &reporter, params).await;
+            let result = clip_range_inner(&state_clone, &reporter, params, danmu_cache).await;
             reporter.finish_task("切片", &result).await?;
             let video = result?;
             auto_subtitle_material(&state_clone, &task_id, video.id).await;
@@ -492,8 +498,9 @@ async fn clip_range_inner(
     state: &State,
     reporter: &ProgressReporter,
     params: ClipRangeParams,
+    danmu_cache: Option<DanmuCache>,
 ) -> Result<VideoRow, String> {
-    let video = create_material(state, reporter, &params).await?;
+    let video = create_material(state, reporter, &params, danmu_cache.as_ref()).await?;
     notify_materials_created(state, &params.room_id, std::slice::from_ref(&video)).await?;
     Ok(video)
 }
@@ -512,6 +519,7 @@ pub(crate) async fn create_material(
     state: &State,
     reporter: &ProgressReporter,
     params: &ClipRangeParams,
+    danmu_cache: Option<&DanmuCache>,
 ) -> Result<VideoRow, String> {
     log::info!(
         "[{}]Clip room_id: {}, ts: {}, ranges: {:?}",
@@ -544,7 +552,7 @@ pub(crate) async fn create_material(
     let mut danmu_embedded = false;
     match state
         .recorder_manager
-        .material_danmus(params, &covered)
+        .material_danmus(params, &covered, danmu_cache)
         .await
     {
         Ok(danmus) if params.danmu => {
@@ -2171,7 +2179,7 @@ mod queued_subtitle_tests {
         ));
         State {
             mcp_server: Arc::new(McpServer::default()),
-            agent_replay: Default::default(),
+            agent: Default::default(),
             temp_storage: crate::temp_storage::TempStorage::new().unwrap(),
             db,
             config,

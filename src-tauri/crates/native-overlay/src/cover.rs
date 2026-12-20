@@ -13,6 +13,9 @@ use skia_safe::{
 use std::collections::BTreeMap;
 use unicode_segmentation::UnicodeSegmentation;
 
+mod preview;
+pub use preview::PreviewFrame;
+
 type Result<T> = std::result::Result<T, String>;
 const HEIGHT: f32 = 1080.;
 const WIDE: i32 = 1920;
@@ -335,6 +338,28 @@ impl Element {
         &self,
         sticker_png: impl FnOnce(&str) -> Result<Vec<u8>>,
     ) -> Result<OverlayImage> {
+        let (picture, rx, ry) = self.overlay_picture(sticker_png)?;
+        let mut surface =
+            surfaces::raster_n32_premul((rx * 2, ry * 2)).ok_or("无法分配图层画布")?;
+        let canvas = surface.canvas();
+        canvas.clear(Color::TRANSPARENT);
+        canvas.translate((rx as f32, ry as f32));
+        canvas.draw_picture(picture, None, None);
+        let png = surface
+            .image_snapshot()
+            .encode(None, EncodedImageFormat::PNG, 100)
+            .ok_or("图层 PNG 编码失败")?;
+        Ok(OverlayImage {
+            image: format!("data:image/png;base64,{}", STANDARD.encode(png.as_bytes())),
+            x: self.x as f64 - rx as f64,
+            y: self.y as f64 - ry as f64,
+        })
+    }
+
+    fn overlay_picture(
+        &self,
+        sticker_png: impl FnOnce(&str) -> Result<Vec<u8>>,
+    ) -> Result<(skia_safe::Picture, i32, i32)> {
         if !self.x.is_finite() || !self.y.is_finite() || self.rotation.abs() > 360. {
             return Err("无效的图层位置或角度".into());
         }
@@ -357,21 +382,7 @@ impl Element {
         let picture = recorder
             .finish_recording_as_picture(None)
             .ok_or("无法绘制图层")?;
-        let mut surface =
-            surfaces::raster_n32_premul((rx * 2, ry * 2)).ok_or("无法分配图层画布")?;
-        let canvas = surface.canvas();
-        canvas.clear(Color::TRANSPARENT);
-        canvas.translate((rx as f32, ry as f32));
-        canvas.draw_picture(picture, None, None);
-        let png = surface
-            .image_snapshot()
-            .encode(None, EncodedImageFormat::PNG, 100)
-            .ok_or("图层 PNG 编码失败")?;
-        Ok(OverlayImage {
-            image: format!("data:image/png;base64,{}", STANDARD.encode(png.as_bytes())),
-            x: self.x as f64 - rx as f64,
-            y: self.y as f64 - ry as f64,
-        })
+        Ok((picture, rx, ry))
     }
 }
 

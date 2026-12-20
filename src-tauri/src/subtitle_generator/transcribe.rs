@@ -91,10 +91,44 @@ pub(super) async fn send_audio(
         .send()
         .await
         .map_err(|e| e.without_url().to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("转写请求失败：HTTP {}", response.status()));
+    let status = response.status();
+    if !status.is_success() {
+        let mut message = format!("转写请求失败：HTTP {status}");
+        if status == reqwest::StatusCode::PAYMENT_REQUIRED {
+            // Never echo raw provider text: it may include request data or
+            // credentials. Only distinguish known machine-readable reasons.
+            let detail = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let mut response = response;
+                let mut body = Vec::new();
+                while let Some(chunk) = response.chunk().await.ok()? {
+                    if body.len() + chunk.len() > 8192 {
+                        return None;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                serde_json::from_slice(&body).ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            message.push_str(payment_hint(detail.as_ref()));
+        }
+        return Err(message);
     }
     Ok(response)
+}
+
+fn payment_hint(detail: Option<&serde_json::Value>) -> &'static str {
+    let code = detail.and_then(|v| {
+        v.pointer("/error/code")
+            .or_else(|| v.get("code"))
+            .and_then(|code| code.as_str())
+    });
+    match code {
+        Some("insufficient_balance") => "（服务报告余额不足，请核对账户余额）",
+        Some("insufficient_quota" | "quota_exceeded") => "（服务报告可用额度不足，请核对转写额度）",
+        _ => "（请核对转写服务的计费状态、可用额度和本次转写时长）",
+    }
 }
 
 pub(super) fn cue(start_ms: u64, end_ms: u64, text: &str) -> Result<srtparse::Item, String> {
@@ -165,6 +199,16 @@ impl TimedTranscript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payment_errors_do_not_assume_debt_or_echo_provider_payloads() {
+        let data = serde_json::json!({"error":{"code":"insufficient_quota","message":"private"}});
+        let hint = payment_hint(Some(&data));
+        assert!(hint.contains("额度不足") && !hint.contains("private"));
+        let unknown = serde_json::json!({"code":"private"});
+        assert_eq!(payment_hint(Some(&unknown)), payment_hint(None));
+        assert!(!payment_hint(None).contains("余额不足"));
+    }
 
     #[test]
     fn seconds_to_srt_preserves_overlapping_speakers_and_chronological_order() {
