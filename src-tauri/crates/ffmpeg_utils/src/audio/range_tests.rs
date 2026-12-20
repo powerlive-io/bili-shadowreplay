@@ -274,15 +274,7 @@ fn wav_samples(path: &Path) -> Vec<i16> {
                 assert_eq!(u16::from_le_bytes(contents[14..16].try_into().unwrap()), 16);
                 format = true;
             }
-            b"data" => {
-                assert_eq!(contents.len() % 2, 0);
-                samples = Some(
-                    contents
-                        .chunks_exact(2)
-                        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
-                        .collect(),
-                );
-            }
+            b"data" => samples = Some(file_test_helpers::pcm_s16le_samples(contents)),
             _ => (),
         }
         cursor += 8 + size + size % 2;

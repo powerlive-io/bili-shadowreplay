@@ -250,10 +250,7 @@ async fn native_pcm_preview_chunks_join_the_whole_source_with_fixed_blocks_witho
     let output = directory.path().join("preview.flac");
     pcm_wav(&input, 48_000, 2, 100_001);
     let wav = fs::read(&input).unwrap();
-    let expected: Vec<_> = wav[44..]
-        .chunks_exact(2)
-        .map(|sample| i16::from_le_bytes(sample.try_into().unwrap()))
-        .collect();
+    let expected = file_test_helpers::pcm_s16le_samples(&wav[44..]);
     let first = native(&input, &output, 0.0, 1.0, 1.0).await;
     assert_samples(&first.samples, &expected[..96_000], "first chunk");
     assert_eq!(&first.info[..4], &[16, 0, 16, 0]);
@@ -800,10 +797,7 @@ async fn delayed_audio_chunks_match_file_playback_before_across_and_after_onset(
         &oracle,
     );
     let pcm = fs::read(oracle).unwrap();
-    let expected: Vec<_> = pcm
-        .chunks_exact(2)
-        .map(|sample| i16::from_le_bytes(sample.try_into().unwrap()))
-        .collect();
+    let expected = file_test_helpers::pcm_s16le_samples(&pcm);
     let output = directory.path().join("preview.flac");
     for index in 0..3 {
         let chunk = native(&input, &output, index as f64 * 10.0, 10.0, 1.0).await;

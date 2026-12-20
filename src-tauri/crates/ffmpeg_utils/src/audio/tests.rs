@@ -363,12 +363,7 @@ fn cli_pcm(path: &Path, map: Option<&str>) -> Vec<i16> {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout.len() % 2, 0);
-    output
-        .stdout
-        .chunks_exact(2)
-        .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
-        .collect()
+    file_test_helpers::pcm_s16le_samples(&output.stdout)
 }
 
 fn assert_pcm_matches(actual: &[i16], expected: &[i16], context: &str) {
