@@ -722,6 +722,7 @@ checksum = "55248b47b0caf0546f7988906588779981c43bb1bc9d0c44087278f80cdb44ba"
 name = "bili-shadowreplay"
 version = "2.29.1"
 dependencies = [
+ "anyhow",
  "async-trait",
  "axum",
  "base64 0.22.1",
@@ -731,6 +732,7 @@ dependencies = [
  "ffmpeg_utils",
  "fix-path-env",
  "fontdb",
+ "fs2",
  "futures",
  "futures-core",
  "hound",
@@ -739,6 +741,7 @@ dependencies = [
  "libc",
  "log",
  "m3u8-rs",
+ "minisign-verify",
  "native-overlay",
  "objc2-app-kit",
  "objc2-foundation 0.3.1",
@@ -754,6 +757,7 @@ dependencies = [
  "rig-core",
  "ring",
  "sanitize-filename",
+ "semver",
  "sentry",
  "serde",
  "serde_derive",
@@ -790,6 +794,7 @@ dependencies = [
  "ttf-parser",
  "url",
  "uuid",
+ "walkdir",
  "whisper-cpp-rs",
 ]
 

@@ -1,4 +1,5 @@
 import { writable } from "svelte/store";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { TAURI_ENV } from "../invoker";
@@ -66,7 +67,33 @@ export async function installUpdate(): Promise<void> {
   let downloaded = 0;
   let total: number | undefined;
   try {
+    if (!installed && pendingUpdate?.rawJson?.platforms) {
+      updateStatus.set({ phase: "downloading", downloaded });
+      const progress = new Channel<[number, number]>();
+      progress.onmessage = ([received, size]) => {
+        downloaded = received;
+        total = size;
+        updateStatus.set({
+          phase: received === size ? "installing" : "downloading",
+          downloaded, total,
+        });
+      };
+      // Pass only the checked native resource. Never start a second installer
+      // on an ambiguous IPC error: only "full" authorizes the fallback.
+      const outcome = await invoke<"full" | "installed" | "exiting">("install_delta", {
+        rid: pendingUpdate.rid, progress,
+      });
+      if (outcome === "exiting") {
+        // The Windows helper waits for this process to exit and relaunches it.
+        updateStatus.set({ phase: "restarting", downloaded, total });
+        return;
+      }
+      if (outcome !== "installed" && outcome !== "full") throw new Error("Unexpected installer response");
+      installed = outcome === "installed";
+    }
     if (!installed) {
+      downloaded = 0;
+      total = undefined;
       updateStatus.set({ phase: "downloading", downloaded });
       await pendingUpdate!.downloadAndInstall((event) => {
         if (event.event === "Started") {

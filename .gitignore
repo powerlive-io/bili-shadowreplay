@@ -29,6 +29,8 @@ dist-ssr
 src-tauri/*.exe
 src-tauri/windows-runtime/*.dll
 src-tauri/windows-runtime/*.bsr-old
+src-tauri/windows-runtime/hpatchz.exe
+src-tauri/windows-runtime/licenses/HDiffPatch.txt
 
 # test files
 src-tauri/tests/audio/*.srt
