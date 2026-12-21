@@ -104,7 +104,7 @@ use recorder::{
     RecorderInfo,
 };
 use serde::{Deserialize, Serialize};
-use tower_http::services::ServeDir;
+use tower_http::{limit::RequestBodyLimitLayer, services::ServeDir};
 
 use super::access::ApiAccess;
 
@@ -146,6 +146,16 @@ impl IntoResponse for ApiError {
 impl From<String> for ApiError {
     fn from(s: String) -> Self {
         Self(s)
+    }
+}
+
+impl From<axum::extract::multipart::MultipartError> for ApiError {
+    fn from(error: axum::extract::multipart::MultipartError) -> Self {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            Self(format!("上传请求超过 {MAX_UPLOAD_GIB} GiB 限制"))
+        } else {
+            Self(error.body_text())
+        }
     }
 }
 
@@ -2467,9 +2477,18 @@ async fn receive_batch_upload(
         files: Vec::new(),
         room_id: String::new(),
     };
-    while let Some(mut field) = multipart.next_field().await.map_err(|e| e.to_string())? {
+    while let Some(mut field) = multipart.next_field().await? {
         if file_field.is_some() && field.name() == Some("room_id") {
-            batch.room_id = field.text().await.map_err(|e| e.to_string())?;
+            // Only file contents may be large. Don't buffer an entire upload
+            // in memory if it is sent under the metadata field name.
+            let mut room_id = Vec::new();
+            while let Some(chunk) = field.chunk().await? {
+                if room_id.len() + chunk.len() > 1024 {
+                    return Err(ApiError("直播间 ID 过长".into()));
+                }
+                room_id.extend_from_slice(&chunk);
+            }
+            batch.room_id = String::from_utf8_lossy(&room_id).into_owned();
             continue;
         }
         if file_field.is_some_and(|expected| field.name() != Some(expected)) {
@@ -2503,7 +2522,7 @@ async fn receive_batch_upload(
             .map_err(|e| format!("创建文件失败: {e}"))?;
         let mut file = tokio::fs::File::from_std(file);
         let mut size = 0u64;
-        while let Some(chunk) = field.chunk().await.map_err(|e| e.to_string())? {
+        while let Some(chunk) = field.chunk().await? {
             tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
                 .await
                 .map_err(|e| format!("写入文件失败: {e}"))?;
@@ -2828,7 +2847,7 @@ async fn receive_upload(
     let mut staged_file: Option<tempfile::TempPath> = None;
     let mut file_size = 0u64;
 
-    while let Some(mut field) = multipart.next_field().await.map_err(|e| e.to_string())? {
+    while let Some(mut field) = multipart.next_field().await? {
         let name = field.name().unwrap_or("").to_string();
 
         match name.as_str() {
@@ -2851,7 +2870,7 @@ async fn receive_upload(
                 staged_file = Some(guard);
                 let mut file = tokio::fs::File::from_std(file);
 
-                while let Some(chunk) = field.chunk().await.map_err(|e| e.to_string())? {
+                while let Some(chunk) = field.chunk().await? {
                     tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
                         .await
                         .map_err(|e| format!("写入文件失败: {}", e))?;
@@ -2863,7 +2882,8 @@ async fn receive_upload(
                     .map_err(|e| format!("刷新文件缓冲区失败: {}", e))?;
             }
             "roomId" => {
-                let _ = field.text().await.map_err(|e| e.to_string())?;
+                // The room is selected at import time, not during staging.
+                while field.chunk().await?.is_some() {}
             }
             _ => {}
         }
@@ -3037,6 +3057,26 @@ async fn handler_hls(
 }
 
 const MAX_BODY_SIZE: usize = 10 * 1024 * 1024 * 1024;
+const MAX_UPLOAD_GIB: usize = 100;
+const MAX_UPLOAD_BODY_SIZE: usize = MAX_UPLOAD_GIB * 1024 * 1024 * 1024;
+
+fn upload_routes(readonly: bool) -> Router<State> {
+    let mut routes = Router::new().route("/api/upload_file", post(handler_upload_file));
+    if !readonly {
+        routes = routes
+            .route("/api/upload_files", post(handler_upload_files))
+            .route(
+                "/api/upload_and_import_files",
+                post(handler_upload_and_import_files),
+            );
+    }
+    // These handlers stream files to disk. Replace the general extractor limit
+    // only here, rejecting oversized Content-Length before staging any bytes
+    // and still enforcing the total request limit on chunked uploads.
+    routes
+        .layer(DefaultBodyLimit::disable())
+        .layer(RequestBodyLimitLayer::new(MAX_UPLOAD_BODY_SIZE))
+}
 
 async fn api_router(state: State, access: ApiAccess) -> Router {
     // In headless/Docker mode, serve cache and output from the same port (3000) so they are
@@ -3194,7 +3234,6 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
                 "/api/get_import_progress",
                 post(handler_get_import_progress),
             )
-            .route("/api/upload_files", post(handler_upload_files))
             .route("/api/create_project", post(handler_create_project))
             .route(
                 "/api/update_project_info",
@@ -3261,11 +3300,7 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
             .route("/api/post_upload", post(handler_post_upload))
             // Brings the operator's window to the settings, so viewers cannot.
             .route("/api/request_settings", post(handler_request_settings))
-            .route("/api/generate_materials", post(handler_generate_materials))
-            .route(
-                "/api/upload_and_import_files",
-                post(handler_upload_and_import_files),
-            );
+            .route("/api/generate_materials", post(handler_generate_materials));
     } else {
         log::info!("Running in readonly mode, some api routes are disabled");
     }
@@ -3381,7 +3416,7 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
         .route("/api/get_disk_info", post(handler_get_disk_info))
         .route("/api/console_log", post(handler_console_log))
         .route("/api/list_folder", post(handler_list_folder))
-        .route("/api/upload_file", post(handler_upload_file))
+        .merge(upload_routes(state.readonly))
         .route("/api/agent_chat", post(handler_agent_chat))
         .route("/api/agent_chat_stream", post(handler_agent_chat_stream))
         .route("/api/interrupt_agent", post(handler_interrupt_agent))
@@ -3444,6 +3479,45 @@ mod headless_http_tests {
             request = request.header(header::ORIGIN, origin);
         }
         request.body(Body::from("{}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn streamed_uploads_replace_the_general_limit_and_reject_oversized_requests_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(dir.path()).await;
+        // Scale down the outer limit so the actual body crosses it without
+        // having to write a multi-GiB fixture in CI.
+        let api = upload_routes(false)
+            .layer(DefaultBodyLimit::max(1))
+            .with_state(state.clone());
+        for path in [
+            "/api/upload_file",
+            "/api/upload_files",
+            "/api/upload_and_import_files",
+        ] {
+            let req = Request::post(path)
+                .header(header::CONTENT_LENGTH, MAX_UPLOAD_BODY_SIZE + 1)
+                .body(Body::empty())
+                .unwrap();
+            let response = api.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+        assert!(!state.temp_storage.root().join("uploads").exists());
+
+        let req = Request::post("/api/upload_file")
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=test")
+            .header(header::CONTENT_LENGTH, 15_u64 * 1024 * 1024 * 1024)
+            .body(Body::from(
+                "--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"video.mp4\"\r\n\r\nvideo\r\n--test--\r\n",
+            ))
+            .unwrap();
+        let response = api.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        let result: ApiResponse<FileUploadResponse> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result.data.unwrap().file_size, 5);
     }
 
     #[tokio::test]

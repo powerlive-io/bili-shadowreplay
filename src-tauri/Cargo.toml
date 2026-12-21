@@ -61,7 +61,7 @@ whisper-cpp-rs = { path = "crates/whisper-cpp-rs" }
 hound = "3.5.1"
 uuid = { workspace = true }
 axum = { version = "0.7", features = ["macros", "multipart"] }
-tower-http = { version = "0.6", features = ["cors", "fs"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "limit"] }
 futures-core = "0.3"
 futures = "0.3"
 clap = { version = "4.5.37", features = ["derive", "env"] }
