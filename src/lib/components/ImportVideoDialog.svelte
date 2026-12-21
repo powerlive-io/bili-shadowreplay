@@ -3,7 +3,6 @@
   import { Upload, X, CheckCircle } from "lucide-svelte";
   import { onDestroy } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
-  import type { ProgressUpdate, ProgressFinished } from "../interface";
 
   interface Props {
     showDialog?: boolean;
@@ -21,6 +20,7 @@
   let importing = $state(false);
   let uploading = $state(false);
   let uploadProgress = $state(0);
+  let activeUpload: XMLHttpRequest | null = null;
   let dragOver = $state(false);
   let fileInput: HTMLInputElement = $state();
   let importProgress = $state("");
@@ -107,54 +107,40 @@
 
   async function handleFileInputChange(event: Event) {
     const target = event.target as HTMLInputElement;
-    const files = target.files;
-    if (files && files.length > 0) {
-      if (files.length > 1) {
-        // 批量上传模式
-        await uploadAndImportMultipleFiles(Array.from(files));
-      } else {
-        // 单文件上传模式（保持现有逻辑）
-        const file = files[0];
-        // 提前设置文件信息，提升用户体验
-        selectedFileName = file.name;
-        videoTitle = file.name.replace(/\.[^/.]+$/, ""); // 去掉扩展名
-        selectedFileSize = file.size;
+    const files = Array.from(target.files ?? []);
+    // Allow the same file to be selected again after a failed upload.
+    target.value = "";
+    if (files.length) await uploadFiles(files);
+  }
 
-        await uploadFile(file);
-      }
-    }
+  function isVideoFile(file: File) {
+    const allowedTypes = [
+      "video/mp4",
+      "video/x-msvideo",
+      "video/quicktime",
+      "video/x-ms-wmv",
+      "video/x-flv",
+      "video/x-m4v",
+      "video/webm",
+      "video/x-matroska",
+    ];
+    return (
+      allowedTypes.includes(file.type) ||
+      /\.(mp4|mkv|avi|mov|wmv|flv|m4v|webm)$/i.test(file.name)
+    );
   }
 
   async function handleDrop(event: DragEvent) {
     event.preventDefault();
     dragOver = false;
 
-    if (TAURI_ENV) return; // Tauri模式不支持拖拽
+    if (TAURI_ENV || uploading || importing) return;
 
     const files = event.dataTransfer?.files;
     if (files && files.length > 0) {
       const file = files[0];
-      // 检查文件类型
-      const allowedTypes = [
-        "video/mp4",
-        "video/x-msvideo",
-        "video/quicktime",
-        "video/x-ms-wmv",
-        "video/x-flv",
-        "video/x-m4v",
-        "video/webm",
-        "video/x-matroska",
-      ];
-      if (
-        allowedTypes.includes(file.type) ||
-        file.name.match(/\.(mp4|mkv|avi|mov|wmv|flv|m4v|webm)$/i)
-      ) {
-        // 提前设置文件信息，提升用户体验
-        selectedFileName = file.name;
-        videoTitle = file.name.replace(/\.[^/.]+$/, ""); // 去掉扩展名
-        selectedFileSize = file.size;
-
-        await uploadFile(file);
+      if (isVideoFile(file)) {
+        await uploadFiles([file]);
       } else {
         alert(
           "请选择支持的视频文件格式 (MP4, MKV, AVI, MOV, WMV, FLV, M4V, WebM)",
@@ -163,142 +149,93 @@
     }
   }
 
-  async function uploadFile(file: File) {
-    uploading = true;
-    uploadProgress = 0;
-
-    try {
-      const formData = new FormData();
-      formData.append("file", file);
-      formData.append("roomId", roomId || IMPORTED_VIDEO_ROOM);
-
-      const xhr = new XMLHttpRequest();
-
-      // 监听上传进度
-      xhr.upload.addEventListener("progress", (e) => {
-        if (e.lengthComputable) {
-          uploadProgress = Math.round((e.loaded / e.total) * 100);
-        }
-      });
-
-      // 处理上传完成
-      xhr.addEventListener("load", async () => {
-        if (xhr.status === 200) {
-          const response = JSON.parse(xhr.responseText);
-
-          if (response.code === 0 && response.data) {
-            // 使用本地文件信息，更快更准确
-            await setSelectedFile(response.data.filePath, file.size);
-          } else {
-            throw new Error(response.message || "上传失败");
-          }
-        } else {
-          throw new Error(`上传失败: HTTP ${xhr.status}`);
-        }
-        uploading = false;
-      });
-
-      xhr.addEventListener("error", () => {
-        alert("上传失败：网络错误");
-        uploading = false;
-      });
-
-      xhr.open("POST", `${ENDPOINT}/api/upload_file`);
-      xhr.send(formData);
-    } catch (error) {
-      console.error("上传失败:", error);
-      alert("上传失败: " + error);
-      uploading = false;
-    }
+  function cancelUpload() {
+    activeUpload?.abort();
+    activeUpload = null;
   }
 
-  async function uploadAndImportMultipleFiles(files: File[]) {
-    batchImporting = true;
-    importing = true;
-    totalFiles = files.length;
-    currentFileIndex = 0;
-    importProgress = `准备批量上传和导入 ${totalFiles} 个文件...`;
+  onDestroy(cancelUpload);
 
-    // 设置当前处理的文件名列表
-    const fileNames = files.map((file) => file.name);
-
+  async function uploadFiles(files: File[]) {
+    if (uploading || importing) return;
+    const batch = files.length > 1;
+    const xhr = new XMLHttpRequest();
+    selectedFilePath = null;
+    activeUpload = xhr;
+    uploading = !batch;
+    uploadProgress = 0;
+    if (batch) {
+      batchImporting = true;
+      importing = true;
+      selectedFiles = files.map((file) => file.name);
+      importProgress = `准备批量上传和导入 ${files.length} 个文件...`;
+    }
     try {
-      // 验证所有文件格式
-      const allowedTypes = [
-        "video/mp4",
-        "video/x-msvideo",
-        "video/quicktime",
-        "video/x-ms-wmv",
-        "video/x-flv",
-        "video/x-m4v",
-        "video/webm",
-        "video/x-matroska",
-      ];
+      const formData = new FormData();
+      formData.append(
+        batch ? "room_id" : "roomId",
+        roomId || IMPORTED_VIDEO_ROOM,
+      );
       for (const file of files) {
-        if (
-          !allowedTypes.includes(file.type) &&
-          !file.name.match(/\.(mp4|mkv|avi|mov|wmv|flv|m4v|webm)$/i)
-        ) {
+        if (batch && !isVideoFile(file)) {
           throw new Error(`不支持的文件格式: ${file.name}`);
         }
+        formData.append(batch ? "files" : "file", file);
       }
 
-      const formData = new FormData();
-      formData.append("room_id", roomId || IMPORTED_VIDEO_ROOM);
-
-      files.forEach((file) => {
-        formData.append("files", file);
-      });
-
-      const xhr = new XMLHttpRequest();
-
-      // 监听上传进度
       xhr.upload.addEventListener("progress", (e) => {
-        if (e.lengthComputable) {
-          const progress = Math.round((e.loaded / e.total) * 100);
-          importProgress = `批量上传进度: ${progress}%`;
-
-          // 根据进度估算当前正在上传的文件
-          const estimatedCurrentIndex = Math.min(
-            Math.floor((progress / 100) * totalFiles),
-            totalFiles - 1,
+        if (!e.lengthComputable || xhr !== activeUpload) return;
+        uploadProgress = Math.round((e.loaded / e.total) * 100);
+        if (batch) {
+          importProgress = `批量上传进度: ${uploadProgress}%`;
+          currentFileIndex = Math.min(
+            Math.floor((e.loaded / e.total) * files.length) + 1,
+            files.length,
           );
-          currentFileName = fileNames[estimatedCurrentIndex] || fileNames[0];
         }
       });
 
-      // 处理上传完成
-      xhr.addEventListener("load", () => {
-        if (xhr.status === 200) {
-          const response = JSON.parse(xhr.responseText);
-          if (response.code === 0) {
-            // 批量上传和导入成功，关闭对话框并刷新列表
-            showDialog = false;
-            selectedFilePath = null;
-            selectedFileName = "";
-            selectedFileSize = 0;
-            videoTitle = "";
-            resetBatchImportState();
-            onImported?.();
-          } else {
-            throw new Error(response.message || "批量导入失败");
-          }
-        } else {
-          throw new Error(`批量上传失败: HTTP ${xhr.status}`);
+      const endpoint = batch ? "upload_and_import_files" : "upload_file";
+      await new Promise<void>((resolve, reject) => {
+        xhr.onload = () => resolve();
+        xhr.onerror = () => reject(new Error("网络错误"));
+        xhr.ontimeout = () => reject(new Error("上传超时"));
+        xhr.onabort = () => reject(new Error("上传已取消"));
+        xhr.open("POST", `${ENDPOINT}/api/${endpoint}`);
+        xhr.responseType = "json";
+        xhr.send(formData);
+      });
+      if (xhr !== activeUpload) return;
+
+      const response = xhr.response;
+      if (xhr.status === 413) {
+        throw new Error("上传内容过大，请检查服务器或反向代理的上传大小限制");
+      }
+      if (xhr.status !== 200 || response?.code !== 0) {
+        const fallback = xhr.status === 200 ? "服务器响应无效" : `HTTP ${xhr.status}`;
+        throw new Error(response?.message || fallback);
+      }
+      if (batch) {
+        showDialog = false;
+        onImported?.();
+      } else {
+        const path = response.data?.filePath;
+        if (typeof path !== "string" || !path) {
+          throw new Error("服务器未返回文件路径");
         }
-      });
-
-      xhr.addEventListener("error", () => {
-        alert("批量上传失败：网络错误");
-        resetBatchImportState();
-      });
-
-      xhr.open("POST", `${ENDPOINT}/api/upload_and_import_files`);
-      xhr.send(formData);
+        await setSelectedFile(path, files[0].size);
+      }
     } catch (error) {
-      console.error("批量上传失败:", error);
-      alert("批量上传失败: " + error);
-      resetBatchImportState();
+      if (xhr === activeUpload) {
+        alert(`上传失败：${error instanceof Error ? error.message : error}`);
+      }
+    } finally {
+      if (xhr === activeUpload) {
+        activeUpload = null;
+        uploading = false;
+        uploadProgress = 0;
+        if (batch) resetBatchImportState();
+      }
     }
   }
 
@@ -461,6 +398,7 @@
    * 关闭对话框并重置所有状态
    */
   function closeDialog() {
+    cancelUpload();
     showDialog = false;
     // 重置单文件导入状态
     selectedFilePath = null;
