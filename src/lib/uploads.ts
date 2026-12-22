@@ -7,11 +7,13 @@ import {
   type ProjectItem,
   type SubtitleStyle,
   type UploadItem,
+  type UploadStatus,
   type UploadTarget,
   type VideoItem,
 } from "./interface";
 import { parseTimeline, projectCues, visibleSubtitles } from "./project-timeline";
 import { buildSubtitleAss, loadSubtitleStyle } from "./subtitle-ass";
+import type { ActiveTask } from "./task-progress";
 
 /** A material or project another page asked to post. */
 export interface UploadRequest {
@@ -127,6 +129,33 @@ export function isUploadEditable(upload: UploadItem) {
 
 export function isUploadActive(upload: UploadItem) {
   return upload.status === "exporting" || upload.status === "posting" || upload.status === "submitting";
+}
+
+const statusLabels: Record<UploadStatus, string> = {
+  draft: "草稿",
+  exporting: "正在生成视频",
+  posting: "正在准备投稿",
+  submitting: "正在提交稿件",
+  unconfirmed: "待确认",
+  posted: "已投稿",
+  failed: "投稿失败",
+};
+
+/** One upload status can span several steps. Use the same live or saved message as the task center. */
+export function uploadStatusLabel(upload: UploadItem, tasks: ActiveTask[]) {
+  if (isUploadActive(upload)) {
+    for (const task of tasks) {
+      if (task.task_type !== "upload" && task.task_type !== "upload_procedure") continue;
+      const stage = task.update?.content || task.message;
+      if (!stage) continue;
+      try {
+        if (JSON.parse(task.metadata)?.upload_id === upload.id) return stage;
+      } catch {
+        // Older tasks may not have JSON metadata.
+      }
+    }
+  }
+  return statusLabels[upload.status];
 }
 
 export const sourceLabels: Record<UploadItem["source"], string> = {

@@ -591,7 +591,7 @@ pub async fn post_upload(
         id: event_id.clone(),
         task_type: "upload".to_string(),
         status: "pending".to_string(),
-        message: String::new(),
+        message: "正在准备投稿".to_string(),
         metadata: json!({ "upload_id": id, "title": profile.title }).to_string(),
         created_at: Utc::now().to_rfc3339(),
     };
@@ -638,13 +638,14 @@ async fn wait_for_render(
         return Ok(file);
     };
     set_upload_status(state, upload.id, "exporting").await?;
-    reporter.update("等待生成视频").await;
+    reporter.update("正在生成视频").await;
     match done.await {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(format!("生成视频失败: {e}")),
-        Err(_) => return Err("生成视频已取消".to_string()),
+        Ok(Err(e)) => return Err(format!("生成视频失败：{e}")),
+        Err(_) => return Err("已取消生成视频".to_string()),
     }
     set_upload_status(state, upload.id, "posting").await?;
+    reporter.update("正在准备上传").await;
     Ok(file)
 }
 
@@ -906,13 +907,13 @@ pub(crate) async fn finish_upload(
             {
                 log::error!("Failed to record rejected upload {}: {e}", upload.id);
             }
-            ("failed", format!("投稿失败: {error}"), Err(error.clone()))
+            ("failed", format!("投稿失败：{error}"), Err(error.clone()))
         }
         Err(UploadError::Preparation(error)) => {
             if let Err(e) = state.db.mark_upload_failed(upload.id, error, &now).await {
                 log::error!("Failed to record failed upload {}: {e}", upload.id);
             }
-            ("failed", format!("投稿失败: {error}"), Err(error.clone()))
+            ("failed", format!("投稿失败：{error}"), Err(error.clone()))
         }
     };
     match state
@@ -976,6 +977,60 @@ async fn mark_source_posted(
 mod tests {
     use super::*;
     use crate::events::{AppEvent, DataChange};
+
+    #[tokio::test]
+    async fn upload_task_reports_the_file_being_transferred() {
+        use crate::database::account::AccountRow;
+        use recorder::platforms::bilibili::profile::{Archive, UploadTarget};
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(root.path()).await;
+        state
+            .db
+            .add_account(&AccountRow {
+                platform: "bilibili".into(),
+                uid: "1".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // A missing cover and an empty video stop both paths before any network request.
+        let file = root.path().join("empty.mp4");
+        std::fs::write(&file, []).unwrap();
+        let cover = root.path().join("missing.jpg");
+        let mut upload = new_upload(
+            &state,
+            "file".into(),
+            0,
+            file.to_string_lossy().into(),
+            json!({}),
+        )
+        .await
+        .unwrap();
+        upload.uid = "1".into();
+        let append = UploadTarget::Append {
+            archive: Some(Archive {
+                aid: 1,
+                bvid: "BV123".into(),
+                title: "原稿件".into(),
+            }),
+        };
+        for (target, stage) in [(None, "正在上传封面"), (Some(append), "正在上传视频")]
+        {
+            let task = state.db.generate_task("upload", "", "{}").await.unwrap();
+            let reporter = ProgressReporter::new(state.db.clone(), &state.events, &task.id)
+                .await
+                .unwrap();
+            let profile = Profile {
+                target,
+                ..Default::default()
+            };
+            let result =
+                upload_video_file(&state, &reporter, &upload, &file, &cover, None, profile).await;
+            assert!(matches!(result, Err(UploadError::Preparation(_))));
+            assert_eq!(state.db.get_task(&task.id).await.unwrap().message, stage);
+        }
+    }
 
     #[tokio::test]
     async fn legacy_success_survives_missing_source_and_finishes_once() {
