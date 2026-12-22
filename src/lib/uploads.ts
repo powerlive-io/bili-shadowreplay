@@ -1,5 +1,4 @@
 import { writable } from "svelte/store";
-import type { AccountInfo } from "./db";
 import { invoke } from "./invoker";
 import {
   default_profile,
@@ -58,14 +57,6 @@ export async function draftUpload(pick: UploadPick, uploads: UploadItem[]): Prom
     : pick.source === "project" ? draftProfile(pick.item.room_id, pick.item.title, pick.item.profile)
     : draftProfile(pick.item.room_id, pick.item.title || fileStem(pick.item.file));
   return invoke<UploadItem>("preview_upload", { source, profile });
-}
-
-/** The Bilibili accounts uploads can be posted with. */
-export async function uploadAccounts(): Promise<{ uid: string; name: string }[]> {
-  const info = await invoke<AccountInfo>("get_accounts");
-  return info.accounts
-    .filter((account) => account.platform === "bilibili")
-    .map((account) => ({ uid: String(account.uid), name: account.name }));
 }
 
 /** An upload's stored form, completed with the defaults it may lack. */

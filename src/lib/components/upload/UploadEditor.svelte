@@ -45,6 +45,7 @@
     targetBlocker,
     uploadStatusLabel,
   } from "../../uploads";
+  import type { AccountOption } from "../../account-options";
   import type { CoverProject } from "../../cover-elements";
   import CoverEditor from "../cover/CoverEditor.svelte";
   import { stickerRefUrl } from "../cover/custom-stickers";
@@ -56,7 +57,7 @@
 
   interface Props {
     upload: UploadItem;
-    accounts: { uid: string; name: string }[];
+    accounts: AccountOption[];
     /** Reload `upload` from the backend. */
     onChanged: () => Promise<void>;
     onClose: () => void;

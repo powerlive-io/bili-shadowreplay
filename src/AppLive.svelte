@@ -9,7 +9,8 @@
   } from "./lib/invoker";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import Player from "./lib/components/Player.svelte";
-  import type { AccountItem, RecordItem } from "./lib/db";
+  import type { AccountOption } from "./lib/account-options";
+  import type { RecordItem } from "./lib/db";
   import { archiveFilesAvailable, archiveStorageReason } from "./lib/recording-storage";
   import { createStateRefresh, watchStateChanges } from "./lib/state-refresh";
   import ArchiveStorageBadge from "./lib/components/ArchiveStorageBadge.svelte";
@@ -391,7 +392,7 @@
   let danmu_enabled = $state(true);
   let danmu_offset = $state(0);
   let can_send_danmaku = $state(false);
-  let danmu_accounts = $state<AccountItem[]>([]);
+  let danmu_accounts = $state<AccountOption[]>([]);
   let danmu_account_uid = $state("");
   let live_recorders = $state<RecorderInfo[]>([]);
 
