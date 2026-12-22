@@ -14,11 +14,12 @@ const code = ts.transpileModule(ast.statements.filter(node => !ts.isImportDeclar
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function dialog() {
+function dialog({ listen, invoke } = {}) {
   const alerts = [];
   let request;
   let imports = 0;
   const context = vm.createContext({
+    listen, invoke,
     $props: () => ({ showDialog: true, onImported: () => imports++ }),
     $state: value => value, $derived: value => value, onDestroy() {},
     ENDPOINT: "", FormData, alert: message => alerts.push(message),
@@ -111,4 +112,43 @@ test("cancel aborts the transfer without disturbing the next upload", async () =
   await second.done;
   assert.match(d.alerts[0], /网络错误/);
   assert.equal(d.run("uploading"), false);
+});
+
+test("a failed finish subscription releases the progress listener", async () => {
+  let stopped = false;
+  const d = dialog({
+    async listen(name) {
+      if (name.startsWith("progress-finished:")) throw new Error("offline");
+      return () => { stopped = true; };
+    },
+  });
+  await assert.rejects(d.run('listenForImport("test")'), /offline/);
+  assert.equal(stopped, true);
+});
+
+test("single and batch imports wait for the matching finish event and release listeners", async () => {
+  for (const batch of [false, true]) {
+    const listeners = new Map();
+    let id;
+    const d = dialog({
+      async listen(name, callback) {
+        listeners.set(name, callback);
+        return () => listeners.delete(name);
+      },
+      async invoke(command, { eventId }) {
+        assert.equal(command, batch ? "batch_import_external_videos" : "import_external_video");
+        id = eventId;
+        listeners.get(`progress-update:${eventId}`)({ payload: { content: "正在导入第2个" } });
+      },
+    });
+    await d.run(batch ? 'selectedFiles = ["a.mp4", "b.mp4"]; startBatchImport()'
+      : 'selectedFilePath = "a.mp4"; videoTitle = "title"; startImport()');
+    assert.equal(d.run("currentFileIndex"), 2);
+    assert.equal(d.run("importing"), true);
+    assert.equal(d.imports, 0);
+    listeners.get(`progress-finished:${id}`)({ payload: { success: true } });
+    assert.equal(d.imports, 1);
+    assert.equal(listeners.size, 0);
+    assert.equal(d.run("showDialog || importing || batchImporting || !!selectedFilePath || !!videoTitle"), false);
+  }
 });

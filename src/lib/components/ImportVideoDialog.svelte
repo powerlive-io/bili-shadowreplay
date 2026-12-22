@@ -224,9 +224,38 @@
     }
   }
 
-  /**
-   * 开始批量导入视频文件
-   */
+  function clearSelectedFile() {
+    selectedFilePath = null;
+    selectedFileName = "";
+    selectedFileSize = 0;
+    videoTitle = "";
+  }
+
+  // Both commands report completion by event, independently of the RPC response.
+  async function listenForImport(eventId: string) {
+    const stopProgress = await listen(`progress-update:${eventId}`, ({ payload }) => {
+      importProgress = payload.content;
+      const match = importProgress.match(/正在导入第(\d+)个/);
+      if (match) currentFileIndex = parseInt(match[1], 10);
+    });
+    const stopFinished = await listen(`progress-finished:${eventId}`, ({ payload }) => {
+      stopProgress();
+      stopFinished();
+      if (payload.success) {
+        showDialog = false;
+        clearSelectedFile();
+        resetBatchImportState();
+        onImported?.();
+      } else {
+        alert("导入失败: " + payload.message);
+        resetBatchImportState();
+      }
+    }).catch((error) => {
+      stopProgress();
+      throw error;
+    });
+  }
+
   async function startBatchImport() {
     if (selectedFiles.length === 0) return;
 
@@ -238,44 +267,7 @@
 
     try {
       const eventId = "batch_import_" + Date.now();
-
-      const clear_update_listener = await listen(
-        `progress-update:${eventId}`,
-        (e) => {
-          importProgress = e.payload.content;
-
-          // 从进度文本中提取当前文件索引
-          const match = importProgress.match(/正在导入第(\d+)个/);
-          if (match) {
-            currentFileIndex = parseInt(match[1]);
-          }
-        },
-      );
-      const clear_finished_listener = await listen(
-        `progress-finished:${eventId}`,
-        (e) => {
-          if (e.payload.success) {
-            // 导入成功，关闭对话框并刷新列表
-            showDialog = false;
-            selectedFilePath = null;
-            selectedFileName = "";
-            selectedFileSize = 0;
-            videoTitle = "";
-            resetBatchImportState();
-            onImported?.();
-          } else {
-            alert("导入失败: " + e.payload.message);
-            resetBatchImportState();
-          }
-          // 无论成功失败都要重置状态
-          importing = false;
-          importProgress = "";
-
-          clear_update_listener();
-          clear_finished_listener();
-        },
-      );
-
+      await listenForImport(eventId);
       await invoke("batch_import_external_videos", {
         eventId: eventId,
         filePaths: selectedFiles,
@@ -308,52 +300,13 @@
 
     try {
       const eventId = "import_" + Date.now();
-
-      const clear_update_listener = await listen(
-        `progress-update:${eventId}`,
-        (e) => {
-          importProgress = e.payload.content;
-
-          // 从进度文本中提取当前文件索引
-          const match = importProgress.match(/正在导入第(\d+)个/);
-          if (match) {
-            currentFileIndex = parseInt(match[1]);
-          }
-        },
-      );
-      const clear_finished_listener = await listen(
-        `progress-finished:${eventId}`,
-        (e) => {
-          if (e.payload.success) {
-            // 导入成功，关闭对话框并刷新列表
-            showDialog = false;
-            selectedFilePath = null;
-            selectedFileName = "";
-            selectedFileSize = 0;
-            videoTitle = "";
-            resetBatchImportState();
-            onImported?.();
-          } else {
-            alert("导入失败: " + e.payload.message);
-            resetBatchImportState();
-          }
-          // 无论成功失败都要重置状态
-          importing = false;
-          importProgress = "";
-
-          clear_update_listener();
-          clear_finished_listener();
-        },
-      );
-
+      await listenForImport(eventId);
       await invoke("import_external_video", {
         eventId: eventId,
         filePath: selectedFilePath,
         title: videoTitle,
         roomId: roomId || IMPORTED_VIDEO_ROOM,
       });
-
-      // 注意：成功处理移到了progressFinishedListener中
     } catch (error) {
       console.error("导入失败:", error);
       alert("导入失败: " + error);
@@ -368,11 +321,7 @@
   function closeDialog() {
     cancelUpload();
     showDialog = false;
-    // 重置单文件导入状态
-    selectedFilePath = null;
-    selectedFileName = "";
-    selectedFileSize = 0;
-    videoTitle = "";
+    clearSelectedFile();
     uploading = false;
     uploadProgress = 0;
     importing = false;
@@ -496,12 +445,7 @@
                 {selectedFilePath}
               </p>
               <button
-                onclick={() => {
-                  selectedFilePath = null;
-                  selectedFileName = "";
-                  selectedFileSize = 0;
-                  videoTitle = "";
-                }}
+                onclick={clearSelectedFile}
                 class="mt-1 text-[12px] text-danger-fg hover:underline"
               >
                 重新选择
