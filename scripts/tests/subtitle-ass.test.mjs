@@ -42,6 +42,9 @@ test("all legacy force_style alignments migrate to their V4+ keypad positions", 
     assert.equal(styleRow(code)[18], String(ass));
     assert.equal(api.parseAssStyle(code).alignment, legacy);
   }
+  for (const alignment of [0, 4, 8, 12]) {
+    assert.throws(() => api.serializeAssStyle({ ...api.DEFAULT_SUBTITLE_STYLE, alignment }), /对齐方式无效/);
+  }
 });
 
 test("raw ASS fields and alpha survive easy controls and persistence", async () => {

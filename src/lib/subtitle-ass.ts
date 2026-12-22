@@ -14,9 +14,9 @@ const SCALE_Y = 1080 / 288;
 const LEGACY_TO_ASS: Record<number, number> = {
   1: 1, 2: 2, 3: 3, 5: 7, 6: 8, 7: 9, 9: 4, 10: 5, 11: 6,
 };
-const ASS_TO_LEGACY: Record<number, number> = {
-  1: 1, 2: 2, 3: 3, 4: 9, 5: 10, 6: 11, 7: 5, 8: 6, 9: 7,
-};
+const ASS_TO_LEGACY: Record<number, number> = Object.fromEntries(
+  Object.entries(LEGACY_TO_ASS).map(([legacy, ass]) => [ass, Number(legacy)]),
+);
 
 export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = Object.freeze({
   fontName: "Arial",
