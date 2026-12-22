@@ -1,23 +1,13 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import test from "node:test";
-import vm from "node:vm";
-import ts from "typescript";
+import { recordingStorage } from "./recording-storage-fixture.mjs";
+import { loadLibModule } from "./ts-module-fixture.mjs";
 
-async function loadModule(invoke = async () => []) {
-  const source = await readFile(new URL("../../src/lib/archives.ts", import.meta.url), "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+function loadModule(invoke = async () => [], get_static_url = async (base, path) => `/${base}/${path}`) {
+  return loadLibModule("archives", [], {
+    "./invoker": { invoke, get_static_url },
+    "./recording-storage": recordingStorage,
   });
-  const context = vm.createContext({});
-  const invoker = new vm.SyntheticModule(["invoke", "get_static_url"], function () {
-    this.setExport("invoke", invoke);
-    this.setExport("get_static_url", async (base, path) => `/${base}/${path}`);
-  }, { context });
-  const module = new vm.SourceTextModule(outputText, { context });
-  await module.link(() => invoker);
-  await module.evaluate();
-  return module.namespace;
 }
 
 const room = { platform: "bilibili", room_id: "123" };
@@ -33,6 +23,21 @@ test("room filters and calendar labels share a platform-scoped key across record
   assert.equal(archiveRoomKey(record(1)), archiveRoomKey(record(2)));
   assert.notEqual(archiveRoomKey(room), archiveRoomKey(record(1, { platform: "douyin" })));
   assert.equal(archiveKey(record(1)), "bilibili:123:0001");
+});
+
+test("archive covers skip unavailable storage and pass raw legacy paths to the resolver", async () => {
+  const unavailable = record(1, { storage_available: false, cover: "stale" });
+  const legacy = record(2, { platform: "tiktok", room_id: "@room name", live_id: "a#b" });
+  const calls = [];
+  const api = await loadModule(async () => [unavailable, legacy], async (base, path) => {
+    calls.push([base, path]);
+    return "resolved";
+  });
+  const rows = await api.loadRoomArchives(null);
+  assert.deepEqual(calls, [["cache", "tiktok/@room name/a#b/cover.jpg"]]);
+  assert.equal(rows[0].cover, "");
+  assert.equal(rows[1].cover, "resolved");
+  assert.equal(unavailable.cover, "stale");
 });
 
 test("room archives load beyond 100 entries and hydrate covers without changing API rows", async () => {

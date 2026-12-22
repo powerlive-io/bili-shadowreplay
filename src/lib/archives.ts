@@ -1,5 +1,6 @@
 import type { RecordItem } from "./db";
 import { get_static_url, invoke } from "./invoker";
+import { archiveCoverUrl } from "./recording-storage";
 
 export type ArchiveSortField = "created_at" | "title" | "length" | "size" | "room_id";
 export type ArchiveSortOrder = "asc" | "desc";
@@ -80,8 +81,7 @@ export async function loadRoomArchives(
       if (!active()) return [];
       records.set(archiveKey(record), {
         ...record,
-        cover: record.storage_available === false ? "" :
-          await get_static_url("cache", `${record.platform}/${record.room_id}/${record.live_id}/cover.jpg`),
+        cover: await archiveCoverUrl(record, get_static_url),
       });
     }
     if (!active()) return [];

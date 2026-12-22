@@ -28,6 +28,15 @@ export function archiveFilesAvailable(archive: RecordItem | null | undefined): b
   return !!archive && archive.storage_available !== false;
 }
 
+/** Leave URL encoding and error handling to the caller's static asset resolver. */
+export function archiveCoverUrl(
+  archive: RecordItem,
+  resolve: (base: string, path: string) => Promise<string>,
+): Promise<string> {
+  if (!archiveFilesAvailable(archive)) return Promise.resolve("");
+  return resolve("cache", `${archive.platform}/${archive.room_id}/${archive.live_id}/cover.jpg`);
+}
+
 export function archiveStorageLabel(archive: RecordItem): string {
   if (archiveFilesAvailable(archive)) return "";
   return archive.storage_initializing ? "加载中 · 仅可查看" : "存储不可用 · 仅记录";

@@ -2,7 +2,7 @@
   import { invoke, get_static_url } from "../invoker";
   import { formatSize } from "../size-format";
   import type { RecordItem } from "../db";
-  import { archiveFilesAvailable } from "../recording-storage";
+  import { archiveCoverUrl, archiveFilesAvailable } from "../recording-storage";
   import ArchiveStorageBadge from "./ArchiveStorageBadge.svelte";
   import { fade, scale } from "svelte/transition";
   import { X, FileVideo, Info } from "lucide-svelte";
@@ -54,11 +54,7 @@
       // 处理封面
       for (const archive of sameParentArchives) {
         if (seq !== loadSeq) return;
-        if (!archiveFilesAvailable(archive)) { archive.cover = ""; continue; }
-        archive.cover = await get_static_url(
-          "cache",
-          `${archive.platform}/${archive.room_id}/${archive.live_id}/cover.jpg`
-        );
+        archive.cover = await archiveCoverUrl(archive, get_static_url);
       }
 
       if (seq !== loadSeq) return;

@@ -1,6 +1,6 @@
 import type { RecordItem } from "../../db";
 import type { RecorderStatus } from "../../interface";
-import { archiveFilesAvailable, archiveStorageLabel } from "../../recording-storage";
+import { archiveCoverUrl, archiveFilesAvailable, archiveStorageLabel } from "../../recording-storage";
 import { liveRoomUrl, platformLabel } from "../../platform";
 import { formatSize } from "../../size-format";
 import { formatTimecode } from "../../time-format";
@@ -53,7 +53,7 @@ export async function resolveCatalogEntry(ref: CatalogRef): Promise<CatalogEntry
       title: row.title || "未命名录播",
       details: [["直播间", `${platformLabel(row.platform)} ${roomId}`], ["录制日期", row.created_at.slice(0, 10)]],
       duration: formatTimecode(row.length, 0),
-      cover: available ? await coverUrl("cache", `${row.platform}/${roomId}/${liveId}/cover.jpg`) : "",
+      cover: await archiveCoverUrl(row, coverUrl),
       unavailable: available ? undefined : archiveStorageLabel(row),
       action: available ? { label: "打开录播", open: () => invoke("open_live", { platform: row.platform, roomId, liveId }) } : undefined,
     };
