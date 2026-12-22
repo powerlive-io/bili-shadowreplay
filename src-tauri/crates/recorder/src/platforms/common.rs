@@ -266,7 +266,7 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
 
     /// One poll of the room status: store metadata, emit live start/end
     /// events, and distinguish routine monitoring from live recovery.
-    async fn check_live(&self) -> RoomAvailability {
+    async fn check_live(&mut self) -> RoomAvailability {
         let platform = self.platform().as_str();
         let room_id = self.room_id();
         let previous_room = self.room_info().read().await.clone();
@@ -347,6 +347,12 @@ pub trait PlatformApi: RecorderTrait + Clone + Send + Sync + 'static {
                 if self.is_throttled(&error) {
                     log::info!("[{platform}][{room_id}] Throttled, backing off");
                     return RoomAvailability::Idle;
+                }
+                if matches!(&error, RecorderError::ClientError(e) if e.is_connect() || e.is_timeout())
+                {
+                    if let Err(err) = self.refresh_http_clients() {
+                        log::warn!("[{platform}][{room_id}] HTTP client refresh failed: {err}");
+                    }
                 }
                 // The poll failed: the live may have started or ended, keep
                 // the previous status until the next poll.
@@ -862,6 +868,7 @@ mod tests {
     struct Metadata {
         room: Arc<RwLock<(String, String, Option<UserInfo>)>>,
         fail_status: Arc<AtomicBool>,
+        status_url: Option<String>,
         stream_available: bool,
         polls: Option<mpsc::UnboundedSender<Instant>>,
     }
@@ -879,6 +886,9 @@ mod tests {
             }
             if self.extra.fail_status.load(Ordering::Relaxed) {
                 return Err(RecorderError::NoStreamAvailable);
+            }
+            if let Some(url) = &self.extra.status_url {
+                self.client.get(url).send().await?.error_for_status()?;
             }
             let (title, cover, user) = self.extra.room.read().await.clone();
             Ok(RoomPoll {
@@ -1422,7 +1432,7 @@ mod tests {
             room: Arc::new(RwLock::new(("title".into(), "cover".into(), None))),
             ..Default::default()
         };
-        let recorder = Recorder::with_extra(
+        let mut recorder = Recorder::with_extra(
             PlatformType::Twitch,
             "room",
             &Account::default(),
@@ -1478,13 +1488,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn room_checks_recover_from_a_stale_proxy_on_the_next_poll() {
+        use crate::traits::RecorderBasicTrait;
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (mut recorder, _polls) = monitored_room(
+            "room",
+            true,
+            Metadata {
+                status_url: Some(server.uri()),
+                ..Default::default()
+            },
+        );
+        // Reserve a port without listening, so only the old clients see a refused proxy.
+        let proxy = tokio::net::TcpSocket::new_v4().unwrap();
+        proxy.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        recorder.client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{}", proxy.local_addr().unwrap())).unwrap())
+            .build()
+            .unwrap();
+        recorder
+            .stream_ipv4_preference
+            .store(true, Ordering::Relaxed);
+        recorder.ipv4_stream_client = Some(recorder.client.clone());
+
+        assert_eq!(recorder.check_live().await, RoomAvailability::Idle);
+        assert!(recorder.check_status.read().await.error.is_some());
+        assert_eq!(recorder.check_live().await, RoomAvailability::Live);
+        assert!(recorder.check_status.read().await.error.is_none());
+        assert!(recorder.ipv4_stream_client().is_none());
+        recorder.prepare_stream_client().unwrap();
+        assert!(recorder.ipv4_stream_client().is_some());
+
+        // A platform error is not evidence of a stale network configuration.
+        recorder.extra.fail_status.store(true, Ordering::Relaxed);
+        assert_eq!(
+            recorder.check_live().await,
+            RoomAvailability::PreviouslyLive
+        );
+        assert!(recorder.ipv4_stream_client().is_some());
+    }
+
+    #[tokio::test]
     async fn room_checks_report_failures_keep_cached_metadata_and_recover() {
         let (tx, _rx) = recorder_event_channel(4);
         let metadata = Metadata {
             room: Arc::new(RwLock::new(("latest title".into(), "cover".into(), None))),
             ..Default::default()
         };
-        let recorder = Recorder::with_extra(
+        let mut recorder = Recorder::with_extra(
             PlatformType::Twitch,
             "room",
             &Account::default(),
