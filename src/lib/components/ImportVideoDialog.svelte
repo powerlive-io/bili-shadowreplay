@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke, TAURI_ENV, ENDPOINT, listen } from "../invoker";
+  import { isVideoFile, VIDEO_ACCEPT, VIDEO_EXTENSIONS, VIDEO_FORMAT_LABELS } from "../video-files";
   import { Upload, X, CheckCircle } from "lucide-svelte";
   import { onDestroy } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
@@ -64,21 +65,7 @@
       try {
         const selected = await open({
           multiple: true,
-          filters: [
-            {
-              name: "视频文件",
-              extensions: [
-                "mp4",
-                "mkv",
-                "avi",
-                "mov",
-                "wmv",
-                "flv",
-                "m4v",
-                "webm",
-              ],
-            },
-          ],
+          filters: [{ name: "视频文件", extensions: VIDEO_EXTENSIONS }],
         });
 
         // 检查用户是否取消了选择
@@ -113,23 +100,6 @@
     if (files.length) await uploadFiles(files);
   }
 
-  function isVideoFile(file: File) {
-    const allowedTypes = [
-      "video/mp4",
-      "video/x-msvideo",
-      "video/quicktime",
-      "video/x-ms-wmv",
-      "video/x-flv",
-      "video/x-m4v",
-      "video/webm",
-      "video/x-matroska",
-    ];
-    return (
-      allowedTypes.includes(file.type) ||
-      /\.(mp4|mkv|avi|mov|wmv|flv|m4v|webm)$/i.test(file.name)
-    );
-  }
-
   async function handleDrop(event: DragEvent) {
     event.preventDefault();
     dragOver = false;
@@ -142,9 +112,7 @@
       if (isVideoFile(file)) {
         await uploadFiles([file]);
       } else {
-        alert(
-          "请选择支持的视频文件格式 (MP4, MKV, AVI, MOV, WMV, FLV, M4V, WebM)",
-        );
+        alert(`请选择支持的视频文件格式 (${VIDEO_FORMAT_LABELS})`);
       }
     }
   }
@@ -430,7 +398,7 @@
   <input
     bind:this={fileInput}
     type="file"
-    accept=".mp4,.mkv,.avi,.mov,.wmv,.flv,.m4v,.webm,video/*"
+    accept={VIDEO_ACCEPT}
     multiple
     style="display: none"
     onchange={handleFileInputChange}
@@ -553,7 +521,7 @@
                 </p>
               {/if}
               <p class="text-[11px] text-fg-muted">
-                支持 MP4, MKV, AVI, MOV, WMV, FLV, M4V, WebM 格式
+                支持 {VIDEO_FORMAT_LABELS} 格式
               </p>
             </div>
           {/if}

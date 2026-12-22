@@ -3,7 +3,9 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import { loadLibModule } from "./ts-module-fixture.mjs";
 
+const videoFiles = await loadLibModule("video-files");
 const source = await readFile(new URL("../../src/lib/components/ImportVideoDialog.svelte", import.meta.url), "utf8");
 const script = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile("dialog.ts", script, ts.ScriptTarget.Latest, true);
@@ -27,6 +29,7 @@ function dialog() {
       abort() { this.aborted = true; this.onabort(); }
       finish(status, response) { Object.assign(this, { status, response }); this.onload(); }
     },
+    ...videoFiles,
   });
   vm.runInContext(code, context);
   const run = expression => vm.runInContext(expression, context);
@@ -40,6 +43,19 @@ function dialog() {
     },
   };
 }
+
+test("native and web video filters agree with the importer and its format hint", () => {
+  const { VIDEO_EXTENSIONS, VIDEO_ACCEPT, VIDEO_FORMAT_LABELS, isVideoFile } = videoFiles;
+  assert.deepEqual(VIDEO_EXTENSIONS, ["mp4", "mkv", "avi", "mov", "wmv", "flv", "m4v", "webm"]);
+  assert.equal(VIDEO_ACCEPT, ".mp4,.mkv,.avi,.mov,.wmv,.flv,.m4v,.webm,video/*");
+  assert.equal(VIDEO_FORMAT_LABELS, "MP4, MKV, AVI, MOV, WMV, FLV, M4V, WebM");
+  for (const ext of VIDEO_EXTENSIONS) {
+    assert.ok(isVideoFile({ name: `clip.${ext.toUpperCase()}`, type: "" }));
+  }
+  assert.ok(isVideoFile({ name: "no-extension", type: "video/quicktime" }));
+  assert.equal(isVideoFile({ name: "clip.mp4.txt", type: "video/unknown" }), false);
+  assert.equal(isVideoFile({ name: "mp4", type: "" }), false);
+});
 
 test("an API rejection at 64% clears progress and the same video can be retried", async () => {
   const d = dialog();
