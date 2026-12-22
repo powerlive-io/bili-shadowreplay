@@ -69,15 +69,12 @@ export interface ActiveTask extends TaskRow {
 export function mergeActiveTasks(
   rows: TaskRow[],
   announced: TaskRow[],
-  updates: ReadonlyMap<string, ProgressUpdate>,
-): ActiveTask[] {
+): TaskRow[] {
   const listed = new Set(rows.map((row) => row.id));
   return [
     ...rows.filter((row) => isActiveTaskStatus(row.status)),
     ...announced.filter((task) => !listed.has(task.id)),
-  ]
-    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
-    .map((task) => ({ ...task, update: updates.get(task.id) ?? null }));
+  ].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
 }
 
 export function taskTypeName(taskType: string) {

@@ -116,6 +116,23 @@ test("active statuses ignore case but display aliases do not create progress sub
   assert.equal(f.listeners.size, 0);
 });
 
+test("progress updates preserve order and stay with their task across snapshots", async () => {
+  const f = await fixture();
+  f.backend.rows = [
+    row("old", "processing", "2026-10-18T10:00:00Z"),
+    row("new", "processing", "2026-10-18T12:00:00Z"),
+  ];
+  await f.refresh();
+  const snapshot = () => plain(f.tasks.map(task => [task.id, task.update?.content ?? null]));
+  f.listeners.get("progress-update:old")({ payload: { id: "old", content: "20%" } });
+  f.listeners.get("progress-update:new")({ payload: { id: "new", content: "10%" } });
+  assert.deepEqual(snapshot(), [["new", "10%"], ["old", "20%"]]);
+  f.backend.rows[1].status = "success";
+  await f.refresh();
+  assert.deepEqual(snapshot(), [["old", "20%"]]);
+  f.unsubscribe();
+});
+
 test("an announced task shows before the backend lists it and hands over to the backend row", async () => {
   const f = await fixture();
   f.store.announceTask({ id: "clip-1", task_type: "clip_range", metadata: "{}" });
