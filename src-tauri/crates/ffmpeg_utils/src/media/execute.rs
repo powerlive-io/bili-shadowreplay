@@ -551,6 +551,31 @@ pub(super) fn selected(
     }
 }
 
+/// A later HLS program map can advertise HEVC while still carrying AVC.
+/// Switching parsers then coalesces many pictures into one oversized packet.
+/// A copied MP4 track has a fixed codec, so keep parsing with the codec we
+/// probed for its header. The override is input-wide: never set it on a
+/// transport stream with multiple video tracks.
+fn pin_ts_copy_parser(input: &mut format::context::Input, routes: &[Route]) {
+    if input.format().name() != "mpegts"
+        || input
+            .streams()
+            .filter(|s| s.parameters().medium() == media::Type::Video)
+            .count()
+            != 1
+    {
+        return;
+    }
+    for route in routes {
+        if let RouteMode::Copy(copy) = &route.mode {
+            let id = copy.parameters.id();
+            if matches!(id, codec::Id::H264 | codec::Id::HEVC) {
+                unsafe { (*input.as_mut_ptr()).video_codec_id = id.into() };
+            }
+        }
+    }
+}
+
 fn execute(
     mut plan: MediaPlan,
     callback: Option<MediaProgressCallback>,
@@ -778,6 +803,9 @@ fn execute(
     }
     if routes.is_empty() {
         return Err("媒体计划没有选中任何可输出的流".into());
+    }
+    if name == "mp4" {
+        pin_ts_copy_parser(&mut input, &routes);
     }
     let (global, _) = input_metadata(&input, routes[0].input)?;
     native.output.set_metadata(global);
