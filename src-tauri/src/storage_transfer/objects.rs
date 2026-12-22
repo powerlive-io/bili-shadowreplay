@@ -238,16 +238,7 @@ impl ArchiveStorage {
         let mut result = StorageTransferResult::default();
         let operation: io::Result<()> = async {
             let (gate, route) = self.object_route(source, target).await?;
-            let journals = self
-                .db
-                .storage_transfer_journals()
-                .await
-                .map_err(database_error)?;
-            *self
-                .pending_transfers
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) =
-                journals.iter().map(TransferJournal::key).collect();
+            let journals = self.reconcile_transfer_journals().await?;
             let mut work = BTreeMap::new();
             for (platform, room, live) in self
                 .db
@@ -367,24 +358,7 @@ impl ArchiveStorage {
                         phase: "copying".into(),
                         mode: "object".into(),
                     };
-                    self.pending_transfers
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(key.clone());
-                    if let Err(error) = self.db.begin_storage_transfer(&journal).await {
-                        if self
-                            .db
-                            .storage_transfer_journals()
-                            .await
-                            .is_ok_and(|journals| !journals.iter().any(|entry| entry.key() == key))
-                        {
-                            self.pending_transfers
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .remove(&key);
-                        }
-                        return Err(database_error(error));
-                    }
+                    self.begin_transfer_journal(&journal).await?;
                     (journal, manifest)
                 };
                 if journal.phase == "copying" {
