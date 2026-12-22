@@ -14,9 +14,9 @@ const SCALE_Y = 1080 / 288;
 const LEGACY_TO_ASS: Record<number, number> = {
   1: 1, 2: 2, 3: 3, 5: 7, 6: 8, 7: 9, 9: 4, 10: 5, 11: 6,
 };
-const ASS_TO_LEGACY: Record<number, number> = {
-  1: 1, 2: 2, 3: 3, 4: 9, 5: 10, 6: 11, 7: 5, 8: 6, 9: 7,
-};
+const ASS_TO_LEGACY: Record<number, number> = Object.fromEntries(
+  Object.entries(LEGACY_TO_ASS).map(([legacy, ass]) => [ass, Number(legacy)]),
+);
 
 export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = Object.freeze({
   fontName: "Arial",
@@ -41,9 +41,11 @@ export const ASS_STYLE_FORMAT = FIELDS.join(", ");
 export const ASS_FIELD = Object.freeze(
   Object.fromEntries(FIELDS.map((field, index) => [field, index])),
 ) as Readonly<Record<AssStyleField, number>>;
-const COLOR_FIELDS = new Set([3, 4, 5, 6]);
-const FLAG_FIELDS = new Set([7, 8, 9, 10]);
-const INTEGER_FIELDS = new Set([7, 8, 9, 10, 15, 18, 19, 20, 21, 22]);
+const COLOR_FIELDS = new Set<AssStyleField>(["PrimaryColour", "SecondaryColour", "OutlineColour", "BackColour"]);
+const FLAG_FIELDS = new Set<AssStyleField>(["Bold", "Italic", "Underline", "StrikeOut"]);
+const INTEGER_FIELDS = new Set<AssStyleField>([...FLAG_FIELDS, "BorderStyle", "Alignment", "MarginL", "MarginR", "MarginV", "Encoding"]);
+const POSITIVE_FIELDS = new Set<AssStyleField>(["Fontsize", "ScaleX", "ScaleY"]);
+const NONNEGATIVE_FIELDS = new Set<AssStyleField>(["Outline", "Shadow", "MarginL", "MarginR", "MarginV", "Encoding"]);
 
 function numberText(value: number): string {
   // Avoid floating point noise after a round trip through legacy coordinates.
@@ -80,18 +82,20 @@ function validateValues(values: string[]): string[] {
   return values.map((raw, index) => {
     const value = raw.trim();
     const field = FIELDS[index];
-    if (index < 2) return safeName(value, index === 0 ? "样式名" : "字体名");
-    if (COLOR_FIELDS.has(index)) return assColor(value);
+    if (field === "Name") return safeName(value, "样式名");
+    if (field === "Fontname") return safeName(value, "字体名");
+    if (COLOR_FIELDS.has(field)) return assColor(value);
     if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) throw new Error(`${field} 必须是有效数字`);
     const numeric = Number(value);
     if (!Number.isFinite(numeric) || Math.abs(numeric) > 1_000_000) throw new Error(`${field} 数值超出有效范围`);
-    if (INTEGER_FIELDS.has(index) && !Number.isInteger(numeric)) throw new Error(`${field} 必须是整数`);
-    if (FLAG_FIELDS.has(index) && ![0, -1, 1].includes(numeric)) throw new Error(`${field} 只能为 0（关闭）、-1 或 1（开启）`);
-    if (index === 15 && numeric !== 1 && numeric !== 3) throw new Error("BorderStyle 只能为 1（描边）或 3（背景框）");
-    if (index === 18 && (numeric < 1 || numeric > 9)) throw new Error("Alignment 必须为 1 到 9（数字键盘方位）");
-    if ([2, 11, 12].includes(index) && numeric <= 0) throw new Error(`${field} 必须大于 0`);
-    if ([16, 17, 19, 20, 21, 22].includes(index) && numeric < 0) throw new Error(`${field} 不能为负数`);
-    return INTEGER_FIELDS.has(index) ? String(numeric) : value;
+    const integer = INTEGER_FIELDS.has(field);
+    if (integer && !Number.isInteger(numeric)) throw new Error(`${field} 必须是整数`);
+    if (FLAG_FIELDS.has(field) && ![0, -1, 1].includes(numeric)) throw new Error(`${field} 只能为 0（关闭）、-1 或 1（开启）`);
+    if (field === "BorderStyle" && numeric !== 1 && numeric !== 3) throw new Error("BorderStyle 只能为 1（描边）或 3（背景框）");
+    if (field === "Alignment" && (numeric < 1 || numeric > 9)) throw new Error("Alignment 必须为 1 到 9（数字键盘方位）");
+    if (POSITIVE_FIELDS.has(field) && numeric <= 0) throw new Error(`${field} 必须大于 0`);
+    if (NONNEGATIVE_FIELDS.has(field) && numeric < 0) throw new Error(`${field} 不能为负数`);
+    return integer ? String(numeric) : value;
   });
 }
 
@@ -131,15 +135,15 @@ function readValues(code: string): string[] {
 
 function styleFromValues(values: string[]): SubtitleStyle {
   return {
-    fontName: values[1],
-    fontSize: Number(values[2]) / SCALE_Y,
-    fontColor: htmlColor(values[3]),
-    outlineColor: htmlColor(values[5]),
-    outlineWidth: Number(values[16]) / SCALE_Y,
-    alignment: ASS_TO_LEGACY[Number(values[18])],
-    marginL: Number(values[19]) / SCALE_X,
-    marginR: Number(values[20]) / SCALE_X,
-    marginV: Number(values[21]) / SCALE_Y,
+    fontName: values[ASS_FIELD.Fontname],
+    fontSize: Number(values[ASS_FIELD.Fontsize]) / SCALE_Y,
+    fontColor: htmlColor(values[ASS_FIELD.PrimaryColour]),
+    outlineColor: htmlColor(values[ASS_FIELD.OutlineColour]),
+    outlineWidth: Number(values[ASS_FIELD.Outline]) / SCALE_Y,
+    alignment: ASS_TO_LEGACY[Number(values[ASS_FIELD.Alignment])],
+    marginL: Number(values[ASS_FIELD.MarginL]) / SCALE_X,
+    marginR: Number(values[ASS_FIELD.MarginR]) / SCALE_X,
+    marginV: Number(values[ASS_FIELD.MarginV]) / SCALE_Y,
     assStyle: canonicalSource(values),
   };
 }
@@ -312,7 +316,7 @@ export function buildSubtitleAss(cues: readonly SubtitleCue[], style: SubtitleSt
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start) continue;
     // All cues share a layer for native subtitle collision avoidance. LayerOrder
     // only breaks ties in read order; distinct layers would overlap instead.
-    events.push(`Dialogue: 0,${assTime(start)},${assTime(end)},${values[0]},,0,0,0,,${cueText(cue.text)}`);
+    events.push(`Dialogue: 0,${assTime(start)},${assTime(end)},${values[ASS_FIELD.Name]},,0,0,0,,${cueText(cue.text)}`);
   }
   return `[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\nScaledBorderAndShadow: yes\nYCbCr Matrix: None\n\n${canonicalSource(values)}\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n${events.join("\n")}\n`;
 }

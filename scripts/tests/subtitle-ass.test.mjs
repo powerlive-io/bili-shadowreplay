@@ -42,6 +42,9 @@ test("all legacy force_style alignments migrate to their V4+ keypad positions", 
     assert.equal(styleRow(code)[18], String(ass));
     assert.equal(api.parseAssStyle(code).alignment, legacy);
   }
+  for (const alignment of [0, 4, 8, 12]) {
+    assert.throws(() => api.serializeAssStyle({ ...api.DEFAULT_SUBTITLE_STYLE, alignment }), /对齐方式无效/);
+  }
 });
 
 test("raw ASS fields and alpha survive easy controls and persistence", async () => {
@@ -115,6 +118,21 @@ test("standard reordered Format is interpreted and canonicalized", async () => {
   const values = styleRow(source);
   const code = `Format: ${fields.reverse().join(", ")}\nStyle: ${values.reverse().join(",")}`;
   assert.equal(api.serializeAssStyle(api.parseAssStyle(code)), source);
+});
+
+test("reordered fields retain their validation rules and map to distinct style controls", async () => {
+  const api = await loadModule();
+  const fields = api.ASS_STYLE_FORMAT.split(", ").reverse();
+  const values = styleRow(api.serializeAssStyle(api.DEFAULT_SUBTITLE_STYLE)).reverse();
+  const source = () => `Format: ${fields.join(",")}\nStyle: ${values.join(",")}`;
+  values[fields.indexOf("MarginL")] = "25";
+  values[fields.indexOf("MarginR")] = "50";
+  values[fields.indexOf("MarginV")] = "45";
+  values[fields.indexOf("Shadow")] = "0.5";
+  const style = api.parseAssStyle(source());
+  assert.deepEqual([style.marginL, style.marginR, style.marginV], [5, 10, 12]);
+  values[fields.indexOf("MarginR")] = "0.5";
+  assert.throws(() => api.parseAssStyle(source()), /MarginR 必须是整数/);
 });
 
 test("invalid style values and document injection are rejected before rendering", async () => {
