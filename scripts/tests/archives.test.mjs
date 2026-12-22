@@ -27,6 +27,14 @@ const record = (index, props = {}) => ({
   length: index, size: index * 1000, cover: null, ...props,
 });
 
+test("room filters and calendar labels share a platform-scoped key across recordings", async () => {
+  const { archiveRoomKey, archiveKey } = await loadModule();
+  assert.equal(archiveRoomKey(room), "bilibili:123");
+  assert.equal(archiveRoomKey(record(1)), archiveRoomKey(record(2)));
+  assert.notEqual(archiveRoomKey(room), archiveRoomKey(record(1, { platform: "douyin" })));
+  assert.equal(archiveKey(record(1)), "bilibili:123:0001");
+});
+
 test("room archives load beyond 100 entries and hydrate covers without changing API rows", async () => {
   const rows = Array.from({ length: 237 }, (_, index) => record(index));
   const requests = [];

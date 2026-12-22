@@ -5,7 +5,7 @@
     ArrowDown, ArrowUp, CalendarDays, ChevronLeft, ChevronRight, FileVideo, History,
     List, Loader2, MoreVertical, Play, Sparkles, Trash2,
   } from "lucide-svelte";
-  import { archiveKey, sortArchives, type ArchiveSortField, type ArchiveSortOrder } from "../archives";
+  import { archiveKey, archiveRoomKey, sortArchives, type ArchiveSortField, type ArchiveSortOrder } from "../archives";
   import { archiveFilesAvailable, archiveStorageReason } from "../recording-storage";
   import ArchiveStorageBadge from "./ArchiveStorageBadge.svelte";
   import type { RecordItem, RecordSummaryStatus } from "../db";
@@ -81,11 +81,11 @@
     ? archives.find((archive) => archiveKey(archive) === openMenuArchiveKey) ?? null : null);
 
   const roomOptions = $derived(rooms.map((room) => ({
-    key: `${room.room_info.platform}:${room.room_info.room_id}`,
+    key: archiveRoomKey(room.room_info),
     label: `${room.user_info.user_name || room.room_info.room_title || platformLabel(room.room_info.platform)} (${room.room_info.room_id})`,
   })).sort((a, b) => a.label.localeCompare(b.label)));
   const filtered = $derived(sortArchives(archives.filter((archive) => !selectedRoomKey ||
-    `${archive.platform}:${archive.room_id}` === selectedRoomKey), sortBy, sortOrder));
+    archiveRoomKey(archive) === selectedRoomKey), sortBy, sortOrder));
   const totalPages = $derived(Math.max(1, Math.ceil(filtered.length / pageSize)));
   const page = $derived(Math.min(currentPage, totalPages));
   const filteredArchives = $derived(filtered.slice((page - 1) * pageSize, page * pageSize));

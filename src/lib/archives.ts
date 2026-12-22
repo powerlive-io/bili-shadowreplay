@@ -5,8 +5,12 @@ export type ArchiveSortField = "created_at" | "title" | "length" | "size" | "roo
 export type ArchiveSortOrder = "asc" | "desc";
 export type ArchiveRoom = { platform: string; room_id: string };
 
+export function archiveRoomKey(room: ArchiveRoom): string {
+  return `${room.platform}:${room.room_id}`;
+}
+
 export function archiveKey(record: ArchiveRoom & { live_id: string }): string {
-  return `${record.platform}:${record.room_id}:${record.live_id}`;
+  return `${archiveRoomKey(record)}:${record.live_id}`;
 }
 
 /** Room totals use every archive once, including progress newer than the archive snapshot. */
