@@ -3,7 +3,9 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import { loadLibModule } from "./ts-module-fixture.mjs";
 
+const videoFiles = await loadLibModule("video-files");
 const source = await readFile(new URL("../../src/lib/components/ImportVideoDialog.svelte", import.meta.url), "utf8");
 const script = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile("dialog.ts", script, ts.ScriptTarget.Latest, true);
@@ -12,11 +14,12 @@ const code = ts.transpileModule(ast.statements.filter(node => !ts.isImportDeclar
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function dialog() {
+function dialog({ listen, invoke } = {}) {
   const alerts = [];
   let request;
   let imports = 0;
   const context = vm.createContext({
+    listen, invoke,
     $props: () => ({ showDialog: true, onImported: () => imports++ }),
     $state: value => value, $derived: value => value, onDestroy() {},
     ENDPOINT: "", FormData, alert: message => alerts.push(message),
@@ -27,6 +30,7 @@ function dialog() {
       abort() { this.aborted = true; this.onabort(); }
       finish(status, response) { Object.assign(this, { status, response }); this.onload(); }
     },
+    ...videoFiles,
   });
   vm.runInContext(code, context);
   const run = expression => vm.runInContext(expression, context);
@@ -40,6 +44,19 @@ function dialog() {
     },
   };
 }
+
+test("native and web video filters agree with the importer and its format hint", () => {
+  const { VIDEO_EXTENSIONS, VIDEO_ACCEPT, VIDEO_FORMAT_LABELS, isVideoFile } = videoFiles;
+  assert.deepEqual(VIDEO_EXTENSIONS, ["mp4", "mkv", "avi", "mov", "wmv", "flv", "m4v", "webm"]);
+  assert.equal(VIDEO_ACCEPT, ".mp4,.mkv,.avi,.mov,.wmv,.flv,.m4v,.webm,video/*");
+  assert.equal(VIDEO_FORMAT_LABELS, "MP4, MKV, AVI, MOV, WMV, FLV, M4V, WebM");
+  for (const ext of VIDEO_EXTENSIONS) {
+    assert.ok(isVideoFile({ name: `clip.${ext.toUpperCase()}`, type: "" }));
+  }
+  assert.ok(isVideoFile({ name: "no-extension", type: "video/quicktime" }));
+  assert.equal(isVideoFile({ name: "clip.mp4.txt", type: "video/unknown" }), false);
+  assert.equal(isVideoFile({ name: "mp4", type: "" }), false);
+});
 
 test("an API rejection at 64% clears progress and the same video can be retried", async () => {
   const d = dialog();
@@ -95,4 +112,43 @@ test("cancel aborts the transfer without disturbing the next upload", async () =
   await second.done;
   assert.match(d.alerts[0], /网络错误/);
   assert.equal(d.run("uploading"), false);
+});
+
+test("a failed finish subscription releases the progress listener", async () => {
+  let stopped = false;
+  const d = dialog({
+    async listen(name) {
+      if (name.startsWith("progress-finished:")) throw new Error("offline");
+      return () => { stopped = true; };
+    },
+  });
+  await assert.rejects(d.run('listenForImport("test")'), /offline/);
+  assert.equal(stopped, true);
+});
+
+test("single and batch imports wait for the matching finish event and release listeners", async () => {
+  for (const batch of [false, true]) {
+    const listeners = new Map();
+    let id;
+    const d = dialog({
+      async listen(name, callback) {
+        listeners.set(name, callback);
+        return () => listeners.delete(name);
+      },
+      async invoke(command, { eventId }) {
+        assert.equal(command, batch ? "batch_import_external_videos" : "import_external_video");
+        id = eventId;
+        listeners.get(`progress-update:${eventId}`)({ payload: { content: "正在导入第2个" } });
+      },
+    });
+    await d.run(batch ? 'selectedFiles = ["a.mp4", "b.mp4"]; startBatchImport()'
+      : 'selectedFilePath = "a.mp4"; videoTitle = "title"; startImport()');
+    assert.equal(d.run("currentFileIndex"), 2);
+    assert.equal(d.run("importing"), true);
+    assert.equal(d.imports, 0);
+    listeners.get(`progress-finished:${id}`)({ payload: { success: true } });
+    assert.equal(d.imports, 1);
+    assert.equal(listeners.size, 0);
+    assert.equal(d.run("showDialog || importing || batchImporting || !!selectedFilePath || !!videoTitle"), false);
+  }
 });

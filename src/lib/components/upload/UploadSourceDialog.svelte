@@ -6,6 +6,7 @@
   import { ENDPOINT, get_static_url, invoke, TAURI_ENV } from "../../invoker";
   import type { ProjectItem, UploadSource, VideoItem } from "../../interface";
   import type { UploadPick } from "../../uploads";
+  import { VIDEO_ACCEPT, VIDEO_EXTENSIONS } from "../../video-files";
 
   interface Props {
     onPick: (pick: UploadPick) => Promise<void>;
@@ -14,7 +15,6 @@
 
   let { onPick, onClose }: Props = $props();
 
-  const VIDEO_EXTENSIONS = ["mp4", "mkv", "avi", "mov", "wmv", "flv", "m4v", "webm"];
   const tabs = [
     { value: "material", label: "素材", icon: Film },
     { value: "project", label: "切片", icon: Clapperboard },
@@ -263,7 +263,7 @@
             <input
               bind:this={fileInput}
               type="file"
-              accept={VIDEO_EXTENSIONS.map((extension) => "." + extension).join(",") + ",video/*"}
+              accept={VIDEO_ACCEPT}
               class="hidden"
               onchange={(event) => {
                 const selected = event.currentTarget.files?.[0];

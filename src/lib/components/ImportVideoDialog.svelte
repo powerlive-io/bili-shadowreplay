@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke, TAURI_ENV, ENDPOINT, listen } from "../invoker";
+  import { isVideoFile, VIDEO_ACCEPT, VIDEO_EXTENSIONS, VIDEO_FORMAT_LABELS } from "../video-files";
   import { Upload, X, CheckCircle } from "lucide-svelte";
   import { onDestroy } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
@@ -64,21 +65,7 @@
       try {
         const selected = await open({
           multiple: true,
-          filters: [
-            {
-              name: "视频文件",
-              extensions: [
-                "mp4",
-                "mkv",
-                "avi",
-                "mov",
-                "wmv",
-                "flv",
-                "m4v",
-                "webm",
-              ],
-            },
-          ],
+          filters: [{ name: "视频文件", extensions: VIDEO_EXTENSIONS }],
         });
 
         // 检查用户是否取消了选择
@@ -113,23 +100,6 @@
     if (files.length) await uploadFiles(files);
   }
 
-  function isVideoFile(file: File) {
-    const allowedTypes = [
-      "video/mp4",
-      "video/x-msvideo",
-      "video/quicktime",
-      "video/x-ms-wmv",
-      "video/x-flv",
-      "video/x-m4v",
-      "video/webm",
-      "video/x-matroska",
-    ];
-    return (
-      allowedTypes.includes(file.type) ||
-      /\.(mp4|mkv|avi|mov|wmv|flv|m4v|webm)$/i.test(file.name)
-    );
-  }
-
   async function handleDrop(event: DragEvent) {
     event.preventDefault();
     dragOver = false;
@@ -142,9 +112,7 @@
       if (isVideoFile(file)) {
         await uploadFiles([file]);
       } else {
-        alert(
-          "请选择支持的视频文件格式 (MP4, MKV, AVI, MOV, WMV, FLV, M4V, WebM)",
-        );
+        alert(`请选择支持的视频文件格式 (${VIDEO_FORMAT_LABELS})`);
       }
     }
   }
@@ -256,9 +224,38 @@
     }
   }
 
-  /**
-   * 开始批量导入视频文件
-   */
+  function clearSelectedFile() {
+    selectedFilePath = null;
+    selectedFileName = "";
+    selectedFileSize = 0;
+    videoTitle = "";
+  }
+
+  // Both commands report completion by event, independently of the RPC response.
+  async function listenForImport(eventId: string) {
+    const stopProgress = await listen(`progress-update:${eventId}`, ({ payload }) => {
+      importProgress = payload.content;
+      const match = importProgress.match(/正在导入第(\d+)个/);
+      if (match) currentFileIndex = parseInt(match[1], 10);
+    });
+    const stopFinished = await listen(`progress-finished:${eventId}`, ({ payload }) => {
+      stopProgress();
+      stopFinished();
+      if (payload.success) {
+        showDialog = false;
+        clearSelectedFile();
+        resetBatchImportState();
+        onImported?.();
+      } else {
+        alert("导入失败: " + payload.message);
+        resetBatchImportState();
+      }
+    }).catch((error) => {
+      stopProgress();
+      throw error;
+    });
+  }
+
   async function startBatchImport() {
     if (selectedFiles.length === 0) return;
 
@@ -270,44 +267,7 @@
 
     try {
       const eventId = "batch_import_" + Date.now();
-
-      const clear_update_listener = await listen(
-        `progress-update:${eventId}`,
-        (e) => {
-          importProgress = e.payload.content;
-
-          // 从进度文本中提取当前文件索引
-          const match = importProgress.match(/正在导入第(\d+)个/);
-          if (match) {
-            currentFileIndex = parseInt(match[1]);
-          }
-        },
-      );
-      const clear_finished_listener = await listen(
-        `progress-finished:${eventId}`,
-        (e) => {
-          if (e.payload.success) {
-            // 导入成功，关闭对话框并刷新列表
-            showDialog = false;
-            selectedFilePath = null;
-            selectedFileName = "";
-            selectedFileSize = 0;
-            videoTitle = "";
-            resetBatchImportState();
-            onImported?.();
-          } else {
-            alert("导入失败: " + e.payload.message);
-            resetBatchImportState();
-          }
-          // 无论成功失败都要重置状态
-          importing = false;
-          importProgress = "";
-
-          clear_update_listener();
-          clear_finished_listener();
-        },
-      );
-
+      await listenForImport(eventId);
       await invoke("batch_import_external_videos", {
         eventId: eventId,
         filePaths: selectedFiles,
@@ -340,52 +300,13 @@
 
     try {
       const eventId = "import_" + Date.now();
-
-      const clear_update_listener = await listen(
-        `progress-update:${eventId}`,
-        (e) => {
-          importProgress = e.payload.content;
-
-          // 从进度文本中提取当前文件索引
-          const match = importProgress.match(/正在导入第(\d+)个/);
-          if (match) {
-            currentFileIndex = parseInt(match[1]);
-          }
-        },
-      );
-      const clear_finished_listener = await listen(
-        `progress-finished:${eventId}`,
-        (e) => {
-          if (e.payload.success) {
-            // 导入成功，关闭对话框并刷新列表
-            showDialog = false;
-            selectedFilePath = null;
-            selectedFileName = "";
-            selectedFileSize = 0;
-            videoTitle = "";
-            resetBatchImportState();
-            onImported?.();
-          } else {
-            alert("导入失败: " + e.payload.message);
-            resetBatchImportState();
-          }
-          // 无论成功失败都要重置状态
-          importing = false;
-          importProgress = "";
-
-          clear_update_listener();
-          clear_finished_listener();
-        },
-      );
-
+      await listenForImport(eventId);
       await invoke("import_external_video", {
         eventId: eventId,
         filePath: selectedFilePath,
         title: videoTitle,
         roomId: roomId || IMPORTED_VIDEO_ROOM,
       });
-
-      // 注意：成功处理移到了progressFinishedListener中
     } catch (error) {
       console.error("导入失败:", error);
       alert("导入失败: " + error);
@@ -400,11 +321,7 @@
   function closeDialog() {
     cancelUpload();
     showDialog = false;
-    // 重置单文件导入状态
-    selectedFilePath = null;
-    selectedFileName = "";
-    selectedFileSize = 0;
-    videoTitle = "";
+    clearSelectedFile();
     uploading = false;
     uploadProgress = 0;
     importing = false;
@@ -430,7 +347,7 @@
   <input
     bind:this={fileInput}
     type="file"
-    accept=".mp4,.mkv,.avi,.mov,.wmv,.flv,.m4v,.webm,video/*"
+    accept={VIDEO_ACCEPT}
     multiple
     style="display: none"
     onchange={handleFileInputChange}
@@ -528,12 +445,7 @@
                 {selectedFilePath}
               </p>
               <button
-                onclick={() => {
-                  selectedFilePath = null;
-                  selectedFileName = "";
-                  selectedFileSize = 0;
-                  videoTitle = "";
-                }}
+                onclick={clearSelectedFile}
                 class="mt-1 text-[12px] text-danger-fg hover:underline"
               >
                 重新选择
@@ -553,7 +465,7 @@
                 </p>
               {/if}
               <p class="text-[11px] text-fg-muted">
-                支持 MP4, MKV, AVI, MOV, WMV, FLV, M4V, WebM 格式
+                支持 {VIDEO_FORMAT_LABELS} 格式
               </p>
             </div>
           {/if}
