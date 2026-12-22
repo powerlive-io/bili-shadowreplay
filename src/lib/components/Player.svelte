@@ -233,20 +233,36 @@
       video.pause();
     }
   }
-  export function setVolume(nextVolume: number) {
-    if (!video) return;
-    volume = Math.min(1, Math.max(0, nextVolume));
+  let last_nonzero_volume = 1;
+
+  function syncVolume() {
+    volume = video.volume;
+    muted = video.muted;
     if (volume > 0) last_nonzero_volume = volume;
-    video.volume = volume;
+  }
+
+  function initVolume() {
+    const key = `volume:${room_id}`;
+    const saved = localStorage.getItem(key);
+    if (saved !== null) setVolume(parseFloat(saved));
+
+    video.addEventListener("volumechange", () => {
+      syncVolume();
+      localStorage.setItem(key, volume.toString());
+    });
+  }
+
+  export function setVolume(nextVolume: number) {
+    if (!video || !Number.isFinite(nextVolume)) return;
+    video.volume = Math.min(1, Math.max(0, nextVolume));
     video.muted = false;
-    muted = false;
+    syncVolume();
   }
   export function toggleMute() {
     if (!video) return;
-    const nextMuted = !video.muted && video.volume > 0;
-    if (!nextMuted && video.volume === 0) setVolume(last_nonzero_volume);
-    video.muted = nextMuted;
-    muted = nextMuted;
+    if (video.volume === 0) return setVolume(last_nonzero_volume);
+    video.muted = !video.muted;
+    syncVolume();
   }
   export function setPlaybackRate(rate: number) {
     if (!video || !PLAYBACK_RATES.some((preset) => preset === rate)) return;
@@ -291,7 +307,6 @@
     }
   }
 
-  let last_nonzero_volume = 1;
   let shaka_player: any;
   let start = $state(0);
   let end = $state(0);
@@ -743,20 +758,7 @@ ${mediaPlaylistUrl}`;
 
     if (destroyed) return;
     sampleFrameDuration();
-    // init video volume from localStorage
-    let localVolume = localStorage.getItem(`volume:${room_id}`);
-    if (localVolume != undefined) {
-      console.log("Load local volume", localVolume);
-      volume = Math.min(1, Math.max(0, parseFloat(localVolume)));
-      setVolume(volume);
-    }
-
-    video.addEventListener("volumechange", (event) => {
-      volume = video.volume;
-      muted = video.muted;
-      if (volume > 0) last_nonzero_volume = volume;
-      localStorage.setItem(`volume:${room_id}`, volume.toString());
-    });
+    initVolume();
     video.addEventListener("play", () => {
       is_playing = true;
     });
