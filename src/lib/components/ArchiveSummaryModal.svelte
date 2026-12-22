@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { archiveKey } from "../archives";
+  import { parseSummaryHighlights } from "../archive-summary";
   import { renderSafeMarkdown } from "../safe-markdown";
   import { AlertCircle, Loader2, RefreshCw, Sparkles, X } from "lucide-svelte";
   import { invoke } from "../invoker";
@@ -16,7 +17,6 @@
     RecordItem,
     RecordSummary,
     RecordSummaryStatus,
-    SummaryHighlight,
     TaskRow,
   } from "../db";
   import type { LlmConfig } from "../interface";
@@ -133,16 +133,6 @@
     }
   }
 
-  function parseHighlights(value: string | null | undefined): SummaryHighlight[] {
-    if (!value) return [];
-    try {
-      const parsed = JSON.parse(value);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-
   function emitStatus() {
     if (!summary) return;
     onUpdated?.({
@@ -192,7 +182,7 @@
     llmConfig !== null && llmMissingApiKey(llmConfig)
   );
   let llmConfigUnavailable = $derived(llmConfigLoading || llmConfigError);
-  let highlights = $derived(parseHighlights(summary?.highlights_json));
+  let highlights = $derived(parseSummaryHighlights(summary?.highlights_json));
   let summaryMarkdown = $derived(summary?.summary_markdown || "");
 </script>
 

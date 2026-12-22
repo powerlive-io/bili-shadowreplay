@@ -1,8 +1,9 @@
 <script module lang="ts">
   import { SvelteMap } from "svelte/reactivity";
   import { archiveKey } from "../archives";
+  import { parseSummaryHighlights } from "../archive-summary";
   import { readDanmuOffset } from "../danmu-offset";
-  import type { RecordItem, RecordSummary, SummaryHighlight } from "../db";
+  import type { RecordItem, RecordSummary } from "../db";
   import { generateEventId, generateMaterials, type ClipRangeParams, type LlmConfig, type RenderSettings } from "../interface";
   import { invoke } from "../invoker";
   import { llmMissingApiKey } from "../llm";
@@ -55,18 +56,6 @@
 
   function delay(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
-  }
-
-  function parseSummaryHighlights(
-    value: string | null | undefined,
-  ): SummaryHighlight[] {
-    if (!value) return [];
-    try {
-      const parsed = JSON.parse(value);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
   }
 
   function llmSummaryStageText(stage: string) {
@@ -169,9 +158,7 @@
         }
       }
 
-      const highlights = parseSummaryHighlights(summary.highlights_json).filter(
-        (highlight) => highlight.end_seconds > highlight.start_seconds,
-      );
+      const highlights = parseSummaryHighlights(summary.highlights_json);
       if (highlights.length === 0) {
         setState({ phase: "done", message: "Summary 中没有可用的高光时间段" });
         return;

@@ -8,6 +8,7 @@ import { loadLibModule } from "./ts-module-fixture.mjs";
 
 const llm = await loadLibModule("llm");
 const danmuOffset = await loadLibModule("danmu-offset");
+const archiveSummary = await loadLibModule("archive-summary");
 
 function deferred() {
   let resolve, reject;
@@ -59,6 +60,7 @@ async function fixture({ commands = {}, getItem = () => null } = {}) {
       },
     },
     "../archives": { archiveKey: (a) => `${a.platform}:${a.room_id}:${a.live_id}` },
+    "../archive-summary": archiveSummary,
     "../danmu-offset": danmuOffset,
     "../llm": llm,
     "../recording-storage": recordingStorage,
@@ -169,6 +171,33 @@ test("opening and dismissing the confirmation does not start a run", async () =>
   assert.deepEqual(JSON.parse(JSON.stringify(calls.slice(1))), [
     { danmu: true, renderSettings: { codec: "hevc", bitrate_kbps: 10000 }, namePrefix: "" }, "close",
   ]);
+});
+
+test("summary highlights preserve valid entries in order and ignore malformed ranges", () => {
+  const { parseSummaryHighlights } = archiveSummary;
+  for (const value of [null, undefined, "", "{", "null", "{}"]) {
+    assert.deepEqual(parseSummaryHighlights(value), []);
+  }
+  const full = { title: "First", start_seconds: 5.5, end_seconds: 9, reason: "why", excerpt: "quote" };
+  const short = { title: "Second", start_seconds: 0, end_seconds: 1.25 };
+  assert.deepEqual(parseSummaryHighlights(JSON.stringify([
+    full, null, {}, { ...full, title: 42 }, { ...full, start_seconds: -1 },
+    { ...full, end_seconds: "10" }, { ...full, end_seconds: 5 }, { ...full, end_seconds: 5.5 }, short,
+  ])), [full, { ...short, reason: "", excerpt: "" }]);
+});
+
+test("a damaged summary entry does not block later clips or use up an output number", async () => {
+  const highlights_json = JSON.stringify([null, { title: "Valid", start_seconds: 0, end_seconds: 5 }]);
+  const f = await fixture({ commands: { get_archive_summary: () => summary({ highlights_json }) } });
+  const completion = f.handlers.generateLlmClips({ danmu: false, namePrefix: "clip" });
+  await tick();
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0].params.output_stem, "clip-01");
+  assert.equal(f.requests[0].params.note, "Valid");
+  f.requests[0].resolve({ id: 1 });
+  await completion;
+  assert.equal(f.state().message, "已生成 1/1 个切片");
+  assert.deepEqual(f.alerts, []);
 });
 
 test("reuses a successful summary and one saved danmu offset for every highlight", async () => {

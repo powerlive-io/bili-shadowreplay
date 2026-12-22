@@ -7,6 +7,7 @@ import { recordingStorage } from "./recording-storage-fixture.mjs";
 import { loadLibModule } from "./ts-module-fixture.mjs";
 
 const llm = await loadLibModule("llm");
+const archiveSummary = await loadLibModule("archive-summary");
 const source = await readFile(new URL("../../src/lib/components/ArchiveSummaryModal.svelte", import.meta.url), "utf8");
 const script = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const { outputText } = ts.transpileModule(`${script}
@@ -36,6 +37,7 @@ async function fixture(invoke = () => { throw new Error("Unexpected API request"
   const dependencies = {
     "../recording-storage": recordingStorage,
     "../archives": { archiveKey: record => `${record.platform}:${record.room_id}:${record.live_id}` },
+    "../archive-summary": archiveSummary,
     "../llm": llm,
     svelte: { untrack: fn => fn() },
     "../page-visibility": { pageVisibility: () => () => visible },
