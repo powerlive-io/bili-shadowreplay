@@ -68,6 +68,7 @@ async fn copied_transport_stream_keeps_playing_across_clock_resets() {
     remux(&source, &target).await;
     let movie = snapshot(&target);
     assert_eq!(movie.streams.len(), 2);
+    let mut starts = Vec::new();
     for stream in movie.streams {
         let seconds = |ticks: i64| {
             ticks as f64 * f64::from(stream.time_base.0) / f64::from(stream.time_base.1)
@@ -81,10 +82,23 @@ async fn copied_transport_stream_keeps_playing_across_clock_resets() {
         if stream.kind == media::Type::Video {
             assert_eq!(stream.packets.len(), 160);
         }
+        // Compare the same point inside each fragment, away from any
+        // overlapping AAC padding at its boundary.
+        assert_eq!(stream.packets.len() % 4, 0);
+        let times: Vec<_> = stream
+            .packets
+            .chunks_exact(stream.packets.len() / 4)
+            .map(|part| seconds(part[5].pts.unwrap()))
+            .collect();
+        starts.push(times);
         for pair in stream.packets.windows(2) {
             let delta = seconds(pair[1].dts.unwrap() - pair[0].dts.unwrap());
             assert!((0.01..0.1).contains(&delta), "{:?}: {delta}s", stream.kind);
         }
+    }
+    let initial = starts[0][0] - starts[1][0];
+    for (a, b) in starts[0].iter().zip(&starts[1]) {
+        assert!((a - b - initial).abs() < 0.001, "A/V drift: {starts:?}");
     }
 }
 

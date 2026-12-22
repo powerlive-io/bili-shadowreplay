@@ -1,6 +1,6 @@
 //! Discard exact retransmissions before rebasing MPEG-TS/HLS clock resets.
 //! Treating a replay as a fresh clock would extend video but not audio.
-use crate::discontinuity::Clock;
+use crate::discontinuity::{Clock, InputClock};
 use ffmpeg_next::{ffi, format, media, Packet, Rational};
 use std::collections::VecDeque;
 
@@ -10,6 +10,7 @@ const WINDOW_SECONDS: i64 = 30;
 
 pub(super) struct TransportTimeline {
     streams: Vec<Option<Track>>,
+    clock: InputClock,
 }
 
 struct Track {
@@ -25,6 +26,7 @@ impl TransportTimeline {
         let discontinuous =
             unsafe { (*input.format().as_ptr()).flags & ffi::AVFMT_TS_DISCONT != 0 };
         Self {
+            clock: InputClock::default(),
             streams: input
                 .streams()
                 .map(|stream| {
@@ -62,7 +64,7 @@ impl TransportTimeline {
             return Ok(false);
         }
         if let Some(clock) = &mut track.clock {
-            clock.correct(packet, track.base)?;
+            clock.correct(packet, track.base, &mut self.clock)?;
         }
         Ok(true)
     }
@@ -168,6 +170,41 @@ mod tests {
     }
 
     #[test]
+    fn repeated_resets_preserve_av_sync_across_time_bases_and_packet_order() {
+        let track = |rate| {
+            Some(Track {
+                history: History::new(0, rate * WINDOW_SECONDS),
+                clock: Some(Clock::default()),
+                base: Rational(1, rate as i32),
+            })
+        };
+        let mut timeline = TransportTimeline {
+            streams: vec![track(90_000), track(48_000)],
+            clock: InputClock::default(),
+        };
+        // Each two-second picture is accompanied by 95 AAC packets, i.e.
+        // 26.67 ms of extra padding. The source audio starts 40 ms later.
+        for segment in 0..=40 {
+            let mut video = packet(0, &[segment]);
+            video.set_duration(180_000);
+            let mut audio = packet(1920, &[segment]);
+            audio.set_stream(1);
+            audio.set_duration(95 * 1024);
+            let pair = if segment % 2 == 0 {
+                [&mut video, &mut audio]
+            } else {
+                [&mut audio, &mut video]
+            };
+            for item in pair {
+                assert!(timeline.accept(item).unwrap());
+            }
+            let skew =
+                audio.pts().unwrap() as f64 / 48_000.0 - video.pts().unwrap() as f64 / 90_000.0;
+            assert!((skew - 0.04).abs() < 0.000_025, "segment {segment}: {skew}");
+        }
+    }
+
+    #[test]
     fn removes_only_exact_replay_and_preserves_forward_repeated_sounds() {
         let mut history = History::new(0, 48_000 * WINDOW_SECONDS);
         for time in [0, 1024, 2048] {
@@ -225,6 +262,7 @@ mod tests {
         };
         let mut replay = TransportTimeline {
             streams: vec![track(0), track(1)],
+            clock: InputClock::default(),
         };
         let mut first = packet(0, b"same");
         assert!(replay.accept(&mut first).unwrap());
