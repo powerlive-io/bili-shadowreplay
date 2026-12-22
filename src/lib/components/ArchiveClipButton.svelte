@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from "svelte";
   import { Scissors } from "lucide-svelte";
   import type { RecordItem } from "../db";
+  import { isRangeActive } from "../archive-ranges";
   import { readDanmuOffset } from "../danmu-offset";
   import { archiveFilesAvailable } from "../recording-storage";
   import {
@@ -52,7 +53,7 @@
   /** Requests still awaiting a result; several may run at once. */
   let inFlight = 0;
 
-  let activeRanges = $derived(ranges.filter((range) => range.activated !== false));
+  let activeRanges = $derived(ranges.filter(isRangeActive));
   let merged = $derived(mergeRanges && activeRanges.length > 1);
 
   function openConfirm() {

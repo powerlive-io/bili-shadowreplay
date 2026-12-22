@@ -8,6 +8,7 @@
     Trash2,
   } from "lucide-svelte";
   import type { RecordItem } from "../db";
+  import { isRangeActive } from "../archive-ranges";
   import type { DanmuEntry, GeneratedMaterials, Marker, Range } from "../interface";
   import { onDestroy } from "svelte";
   import ArchiveClipButton from "./ArchiveClipButton.svelte";
@@ -131,9 +132,8 @@
     pendingPeakThreshold = peakThreshold;
   });
 
-  let activeRanges = $derived(
-    ranges.filter((range) => range.activated !== false),
-  );
+  let activeRanges = $derived(ranges.filter(isRangeActive));
+  let allRangesActive = $derived(ranges.length > 0 && activeRanges.length === ranges.length);
   let activeDuration = $derived(
     activeRanges.reduce(
       (total, range) => total + Math.max(0, range.end - range.start),
@@ -317,21 +317,18 @@
       </div>
       <label
         class="select-all-toggle"
-        class:checked={ranges.length > 0 &&
-          ranges.every((range) => range.activated !== false)}
+        class:checked={allRangesActive}
       >
         <input
           type="checkbox"
-          checked={ranges.length > 0 &&
-            ranges.every((range) => range.activated !== false)}
+          checked={allRangesActive}
           onchange={(event) => {
             const active = (event.currentTarget as HTMLInputElement).checked;
             ranges = ranges.map((range) => ({ ...range, activated: active }));
           }}
         />
         <span class="check-mark" aria-hidden="true">
-          {#if ranges.length > 0 &&
-            ranges.every((range) => range.activated !== false)}
+          {#if allRangesActive}
             <Check size={10} strokeWidth={2.5} />
           {/if}
         </span>
@@ -341,19 +338,20 @@
 
     <section class="range-list" aria-label="选区列表">
       {#each ranges as range, index}
+        {@const active = isRangeActive(range)}
         <article
           class="range-card"
           class:selected={selectedRangeIndex === index}
-          class:inactive={range.activated === false}
+          class:inactive={!active}
         >
           <label
             class="range-toggle"
-            class:checked={range.activated !== false}
-            title={range.activated === false ? "启用选区" : "停用选区"}
+            class:checked={active}
+            title={active ? "停用选区" : "启用选区"}
           >
             <input
               type="checkbox"
-              checked={range.activated !== false}
+              checked={active}
               onchange={(event) =>
                 toggleRange(
                   index,
@@ -361,7 +359,7 @@
                 )}
             />
             <span class="check-mark" aria-hidden="true">
-              {#if range.activated !== false}
+              {#if active}
                 <Check size={10} strokeWidth={2.5} />
               {/if}
             </span>
