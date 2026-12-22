@@ -10,7 +10,6 @@ use crate::subtitle_generator::{
     powerlive::{PowerLiveOptions, PowerLiveOverrides},
     GenerateResult, SubtitleGeneratorType,
 };
-use crate::task::{Task, TaskPriority};
 use crate::webhook::events;
 use base64::Engine;
 use chrono::{Local, Utc};
@@ -437,28 +436,15 @@ pub(crate) async fn run_queued<T: Send + 'static>(
     failed_message: &str,
 ) -> Result<T, String> {
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-    let enqueue_result = state
+    state
         .task_manager
-        .add_task(Task::new(
-            task_id.to_string(),
-            TaskPriority::Normal,
-            async move {
-                let result = job.await;
-                let task_result = result.as_ref().map(|_| ()).map_err(Clone::clone);
-                let _ = result_tx.send(result);
-                task_result
-            },
-        ))
-        .await;
-    if let Err(error) = enqueue_result {
-        // The caller already recorded the task; never leave it pending with no
-        // worker that could run or cancel it.
-        state
-            .db
-            .finish_active_task(task_id, "failed", &format!("加入队列失败: {error}"), None)
-            .await?;
-        return Err(error);
-    }
+        .enqueue_recorded(&state.db, task_id, "加入队列失败", async move {
+            let result = job.await;
+            let task_result = result.as_ref().map(|_| ()).map_err(Clone::clone);
+            let _ = result_tx.send(result);
+            task_result
+        })
+        .await?;
 
     match result_rx.await {
         Ok(result) => result,
@@ -1453,40 +1439,24 @@ pub async fn encode_video_subtitle(
     #[cfg(feature = "headless")]
     let state_clone = state.clone();
 
-    let enqueue_result = state
+    state
         .task_manager
-        .add_task(Task::new(
-            event_id.clone(),
-            TaskPriority::Normal,
-            async move {
-                reporter.update("准备字幕压制").await;
-                let result = encode_video_subtitle_inner(
-                    &state_clone,
-                    &reporter,
-                    SubtitleEncodingJob {
-                        video,
-                        subtitle,
-                        render_settings,
-                    },
-                )
-                .await;
-                reporter.finish_task("字幕编码", &result).await?;
-                result.map(|_| ())
-            },
-        ))
-        .await;
-    if let Err(error) = enqueue_result {
-        state
-            .db
-            .finish_active_task(
-                &event_id,
-                "failed",
-                &format!("加入压制队列失败: {error}"),
-                None,
+        .enqueue_recorded(&state.db, &event_id, "加入压制队列失败", async move {
+            reporter.update("准备字幕压制").await;
+            let result = encode_video_subtitle_inner(
+                &state_clone,
+                &reporter,
+                SubtitleEncodingJob {
+                    video,
+                    subtitle,
+                    render_settings,
+                },
             )
-            .await?;
-        return Err(error);
-    }
+            .await;
+            reporter.finish_task("字幕编码", &result).await?;
+            result.map(|_| ())
+        })
+        .await?;
     Ok(task)
 }
 
@@ -2160,7 +2130,7 @@ mod queued_subtitle_tests {
         events::EventBus,
         mcp::McpServer,
         recorder_manager::RecorderManager,
-        task::{TaskManager, TaskManagerConfig},
+        task::{Task, TaskManager, TaskManagerConfig, TaskPriority},
         webhook::poster::{WebhookConfig, WebhookPoster},
     };
     use std::sync::Arc;
@@ -2490,12 +2460,47 @@ mod queued_subtitle_tests {
                 .unwrap_err(),
             "Queue is full"
         );
-        assert_eq!(
-            state.db.get_task("overflow").await.unwrap().status,
-            "failed"
-        );
+        let rejected = state.db.get_task("overflow").await.unwrap();
+        assert_eq!(rejected.status, "failed");
+        assert_eq!(rejected.message, "加入压制队列失败: Queue is full");
         assert_eq!(state.task_manager.queue_size().await, 1);
         cancel(state, "first".into()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_rejection_preserves_already_finished_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), 1, false).await;
+        state
+            .task_manager
+            .add_task(Task::new_with_default_priority("held".into(), async {
+                Ok(())
+            }))
+            .await
+            .unwrap();
+        for status in ["cancelled", "success", "failed"] {
+            let task = state
+                .db
+                .generate_task("export_project", "", "{}")
+                .await
+                .unwrap();
+            assert!(state
+                .db
+                .finish_active_task(&task.id, status, "original", None)
+                .await
+                .unwrap());
+            let error = state
+                .task_manager
+                .enqueue_recorded(&state.db, &task.id, "加入导出队列失败", async {
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error, "Queue is full");
+            let stored = state.db.get_task(&task.id).await.unwrap();
+            assert_eq!(stored.status, status);
+            assert_eq!(stored.message, "original");
+        }
     }
 
     #[tokio::test]
@@ -2707,10 +2712,9 @@ mod queued_subtitle_tests {
                 .unwrap_err(),
             "Queue is full"
         );
-        assert_eq!(
-            state.db.get_task("overflow").await.unwrap().status,
-            "failed"
-        );
+        let rejected = state.db.get_task("overflow").await.unwrap();
+        assert_eq!(rejected.status, "failed");
+        assert_eq!(rejected.message, "加入队列失败: Queue is full");
 
         cancel(state.clone(), "first".into()).await.unwrap();
         timeout(Duration::from_secs(1), first)

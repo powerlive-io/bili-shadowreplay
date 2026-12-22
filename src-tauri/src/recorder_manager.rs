@@ -10,7 +10,7 @@ use crate::ffmpeg::playlist::clock_repair;
 use crate::ffmpeg::{transcode, ClipTiming, Range};
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
 use crate::subtitle_generator::{powerlive::PowerLiveOptions, SubtitleGeneratorType};
-use crate::task::{Task, TaskManager, TaskPriority};
+use crate::task::TaskManager;
 use crate::webhook::events::{self, Payload};
 use crate::webhook::poster::WebhookPoster;
 use chrono::DateTime;
@@ -743,31 +743,19 @@ impl RecorderManager {
         };
         log::info!("Create task: {task_id} generate_whole_clip");
         let manager = self.clone();
-        let enqueue_result = self
-            .task_manager
-            .add_task(Task::new(
-                task_id.to_string(),
-                TaskPriority::Normal,
-                async move {
-                    let result = manager
-                        .generate_whole_clip(Some(&reporter), params)
-                        .await
-                        .map_err(|error| error.to_string());
-                    if let Err(e) = &result {
-                        log::error!("Failed to generate whole clip: {e}");
-                    }
-                    reporter.finish_task("素材生成", &result).await?;
-                    result
-                },
-            ))
-            .await;
-        if let Err(error) = enqueue_result {
-            self.db
-                .finish_active_task(task_id, "failed", &format!("加入队列失败: {error}"), None)
-                .await?;
-            return Err(error);
-        }
-        Ok(())
+        self.task_manager
+            .enqueue_recorded(&self.db, task_id, "加入队列失败", async move {
+                let result = manager
+                    .generate_whole_clip(Some(&reporter), params)
+                    .await
+                    .map_err(|error| error.to_string());
+                if let Err(e) = &result {
+                    log::error!("Failed to generate whole clip: {e}");
+                }
+                reporter.finish_task("素材生成", &result).await?;
+                result
+            })
+            .await
     }
 
     async fn monitor_recorders(&self) {
@@ -2598,7 +2586,7 @@ mod live_end_tests {
     #[tokio::test]
     async fn auto_generate_live_end_validates_and_snapshots_queued_settings() {
         use crate::project::{EncodingPriority, RenderSettings, VideoCodec};
-        use crate::task::TaskManagerConfig;
+        use crate::task::{Task, TaskManagerConfig, TaskPriority};
         use crate::webhook::poster::WebhookConfig;
         use tokio::time::{timeout, Duration};
 
