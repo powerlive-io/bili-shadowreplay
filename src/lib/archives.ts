@@ -13,6 +13,11 @@ export function archiveKey(record: ArchiveRoom & { live_id: string }): string {
   return `${archiveRoomKey(record)}:${record.live_id}`;
 }
 
+/** Resolve an open menu or dialog against the latest archive snapshot. */
+export function findArchive(records: readonly RecordItem[], key: string | null): RecordItem | null {
+  return key ? records.find((record) => archiveKey(record) === key) ?? null : null;
+}
+
 /** Room totals use every archive once, including progress newer than the archive snapshot. */
 export function summarizeRoomArchives(
   records: readonly RecordItem[],

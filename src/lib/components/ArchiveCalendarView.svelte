@@ -5,7 +5,7 @@
     ARCHIVE_CALENDAR_SPANS, archiveCalendarCenter, buildArchiveCalendar, calendarDateKey, latestArchiveDate,
     type ArchiveCalendarEvent,
   } from "../archive-calendar";
-  import { archiveKey, archiveRoomKey } from "../archives";
+  import { archiveKey, archiveRoomKey, findArchive } from "../archives";
   import type { RecordItem } from "../db";
   import type { RecorderInfo } from "../interface";
   import { trapFocus } from "../focus-trap";
@@ -48,7 +48,7 @@
     const offsets = heights.map(height => { const offset = top; top += height + 8; return offset; });
     return { offsets, height: Math.max(96, top + 8) };
   });
-  const selectedArchive = $derived(archives.find(archive => archiveKey(archive) === selectedKey) ?? null);
+  const selectedArchive = $derived(findArchive(archives, selectedKey));
   const selectedEvent = $derived(layout.events.find(event => archiveKey(event.archive) === selectedKey));
   const roomNames = $derived(new Map(rooms.map(room => [
     archiveRoomKey(room.room_info), room.user_info.user_name || room.room_info.room_id,

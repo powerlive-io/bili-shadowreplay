@@ -5,7 +5,7 @@
     ArrowDown, ArrowUp, CalendarDays, ChevronLeft, ChevronRight, FileVideo, History,
     List, Loader2, MoreVertical, Play, Sparkles, Trash2,
   } from "lucide-svelte";
-  import { archiveKey, archiveRoomKey, sortArchives, type ArchiveSortField, type ArchiveSortOrder } from "../archives";
+  import { archiveKey, archiveRoomKey, findArchive, sortArchives, type ArchiveSortField, type ArchiveSortOrder } from "../archives";
   import { archiveFilesAvailable, archiveStorageReason } from "../recording-storage";
   import ArchiveStorageBadge from "./ArchiveStorageBadge.svelte";
   import type { RecordItem, RecordSummaryStatus } from "../db";
@@ -63,7 +63,7 @@
   let showWholeClipModal = $state(false);
   let wholeClipArchive: RecordItem | null = $state(null);
   let llmClipKey: string | null = $state(null);
-  const llmClipArchive = $derived(llmClipKey ? archives.find((item) => archiveKey(item) === llmClipKey) : null);
+  const llmClipArchive = $derived(findArchive(archives, llmClipKey));
   let showSummaryModal = $state(false);
   let summaryArchive: RecordItem | null = $state(null);
   let calendarMenuOpen = $state(false);
@@ -77,8 +77,7 @@
   // A pointerdown that dismisses the menu also ends in a click; keep that click
   // from reaching a dialog backdrop that would close the whole dialog.
   let suppressClickUntil = 0;
-  const menuArchive = $derived(openMenuArchiveKey
-    ? archives.find((archive) => archiveKey(archive) === openMenuArchiveKey) ?? null : null);
+  const menuArchive = $derived(findArchive(archives, openMenuArchiveKey));
 
   const roomOptions = $derived(rooms.map((room) => ({
     key: archiveRoomKey(room.room_info),
@@ -102,10 +101,10 @@
   $effect(() => { if (llmClipKey && !llmClipArchive) llmClipKey = null; });
   // Keep open dialogs on the latest per-archive availability after storage edits.
   $effect(() => {
-    if (summaryArchive) summaryArchive = archives.find((item) => archiveKey(item) === archiveKey(summaryArchive!)) ?? null;
-    if (wholeClipArchive) wholeClipArchive = archives.find((item) => archiveKey(item) === archiveKey(wholeClipArchive!)) ?? null;
+    if (summaryArchive) summaryArchive = findArchive(archives, archiveKey(summaryArchive));
+    if (wholeClipArchive) wholeClipArchive = findArchive(archives, archiveKey(wholeClipArchive));
     if (archiveToDelete) {
-      archiveToDelete = archives.find((item) => archiveKey(item) === archiveKey(archiveToDelete!)) ?? null;
+      archiveToDelete = findArchive(archives, archiveKey(archiveToDelete));
       // A vanished single target must not turn its confirmation into a batch delete.
       if (!archiveToDelete) showDeleteConfirm = false;
     }

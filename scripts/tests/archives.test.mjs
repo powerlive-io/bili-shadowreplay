@@ -100,6 +100,16 @@ test("only a caller that needs wall-clock coverage opts in on every archive page
   assert.deepEqual(requested, [undefined, undefined, true, true]);
 });
 
+test("open archive actions follow the latest exact record or clear a vanished target", async () => {
+  const { archiveKey, findArchive } = await loadModule();
+  const key = archiveKey(record(1));
+  const others = [record(1, { platform: "douyin" }), record(1, { room_id: "456" }), record(2)];
+  const refreshed = record(1, { storage_available: false });
+  assert.equal(findArchive([...others, refreshed], key), refreshed);
+  assert.equal(findArchive(others, key), null);
+  assert.equal(findArchive([refreshed], null), null);
+});
+
 test("sorting works across the full archive collection with stable ties and no mutation", async () => {
   const api = await loadModule();
   const rows = [record(3, { title: "b" }), record(1, { title: "A" }), record(2, { title: "a" })];
