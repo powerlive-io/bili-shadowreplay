@@ -8,7 +8,7 @@
   import { getStorageInitializationStatus } from "../lib/storage-initialization";
   import type { RecorderList } from "../lib/interface";
   import type { RecordItem } from "../lib/db";
-  import { archiveFilesAvailable, archiveStorageReason } from "../lib/recording-storage";
+  import { archiveCoverUrl, archiveFilesAvailable, archiveStorageReason } from "../lib/recording-storage";
   import ArchiveStorageBadge from "../lib/components/ArchiveStorageBadge.svelte";
   import DiskUsagePanel from "../lib/components/DiskUsagePanel.svelte";
   import { onMount } from "svelte";
@@ -117,9 +117,7 @@
     });
     const records = await Promise.all(refreshed.slice(0, visibleCount).map(async (record) => ({
       ...record,
-      cover: archiveFilesAvailable(record)
-        ? await get_static_url("cache", `${record.platform}/${record.room_id}/${record.live_id}/cover.jpg`)
-        : "",
+      cover: await archiveCoverUrl(record, get_static_url),
     })));
     hasMore = refreshed.length > visibleCount;
     recent_records = records;
@@ -138,11 +136,7 @@
       })) as RecordItem[];
 
       for (const record of newRecords) {
-        if (!archiveFilesAvailable(record)) { record.cover = ""; continue; }
-        record.cover = await get_static_url(
-          "cache",
-          `${record.platform}/${record.room_id}/${record.live_id}/cover.jpg`,
-        );
+        record.cover = await archiveCoverUrl(record, get_static_url);
       }
 
       if (hasNewRecords) {
