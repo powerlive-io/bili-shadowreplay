@@ -2837,6 +2837,50 @@ mod queued_subtitle_tests {
     }
 
     #[tokio::test]
+    async fn whole_clip_worker_reports_failure_on_the_submitted_task() {
+        use crate::events::AppEvent;
+        use tokio::time::{timeout, Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path(), 1, true).await;
+        let mut events = state.events.subscribe();
+        // Platform parsing happens in the worker, before it needs a recording.
+        let task = crate::handlers::recorder::generate_whole_clip(
+            state.clone(),
+            false,
+            "unknown".into(),
+            "room".into(),
+            "parent".into(),
+            Some(vec!["part".into()]),
+            Some("output".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let (id, success, message) = timeout(Duration::from_secs(3), async {
+            loop {
+                if let AppEvent::ProgressFinished {
+                    id,
+                    success,
+                    message,
+                } = events.recv().await.unwrap()
+                {
+                    break (id, success, message);
+                }
+            }
+        })
+        .await
+        .expect("the queued worker must publish its result");
+        assert_eq!(id, task.id);
+        assert!(!success);
+        assert_eq!(message, "素材生成失败: Invalid platform type: unknown");
+        let stored = state.db.get_task(&id).await.unwrap();
+        assert_eq!(stored.status, "failed");
+        assert_eq!(stored.message, message);
+        assert_eq!(stored.metadata, task.metadata);
+    }
+
+    #[tokio::test]
     async fn whole_clip_rejected_by_a_full_queue_is_marked_failed() {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path(), 1, false).await;
@@ -2863,6 +2907,7 @@ mod queued_subtitle_tests {
             .find(|task| task.task_type == "generate_whole_clip")
             .expect("the rejected whole clip task is still recorded");
         assert_eq!(whole_clip.status, "failed");
+        assert_eq!(whole_clip.message, "加入队列失败: Queue is full");
         cancel(state, "first".into()).await.unwrap();
     }
 

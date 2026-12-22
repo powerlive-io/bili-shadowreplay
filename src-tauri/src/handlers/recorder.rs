@@ -4,14 +4,11 @@ use crate::danmu2ass;
 use crate::database::record::RecordRow;
 use crate::database::recorder::RecorderRow;
 use crate::database::task::TaskRow;
-use crate::progress::progress_reporter::ProgressReporter;
 use crate::recorder_manager::{
     ArchiveRecord, GenerateWholeClipParams, RecorderList, RecorderManagerError, RecorderStatus,
 };
 use crate::state::State;
 use crate::state_type;
-use crate::task::Task;
-use crate::task::TaskPriority;
 use crate::webhook::events;
 use recorder::account::Account;
 use recorder::danmu::DanmuEntry;
@@ -692,50 +689,21 @@ pub async fn generate_whole_clip(
         )
         .await?;
 
-    let reporter = ProgressReporter::new(state.db.clone(), &state.events, &task.id).await?;
-
-    log::info!("Create task: {} {}", task.id, task.task_type);
-    // create a tokio task to run in background
-    #[cfg(feature = "gui")]
-    let state_clone = (*state).clone();
-    #[cfg(feature = "headless")]
-    let state_clone = state.clone();
-
-    let enqueue_result = state
-        .task_manager
-        .add_task(Task::new(
-            task.id.clone(),
-            TaskPriority::Normal,
-            async move {
-                let result = state_clone
-                    .recorder_manager
-                    .generate_whole_clip(
-                        Some(&reporter),
-                        GenerateWholeClipParams {
-                            encode_danmu,
-                            platform,
-                            room_id,
-                            parent_id,
-                            selected_live_ids,
-                            output_name,
-                            render_settings,
-                        },
-                    )
-                    .await
-                    .map_err(|error| error.to_string());
-                reporter.finish_task("素材生成", &result).await?;
-                result
+    state
+        .recorder_manager
+        .enqueue_whole_clip(
+            &task.id,
+            GenerateWholeClipParams {
+                encode_danmu,
+                platform,
+                room_id,
+                parent_id,
+                selected_live_ids,
+                output_name,
+                render_settings,
             },
-        ))
-        .await;
-    if let Err(error) = enqueue_result {
-        // Never leave the recorded task pending with no worker to run or cancel it.
-        state
-            .db
-            .finish_active_task(&task.id, "failed", &format!("加入队列失败: {error}"), None)
-            .await?;
-        return Err(error);
-    }
+        )
+        .await?;
     Ok(task)
 }
 

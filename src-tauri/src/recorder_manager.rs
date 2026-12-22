@@ -720,26 +720,36 @@ impl RecorderManager {
             return;
         };
 
-        let Ok(reporter) = ProgressReporter::new(self.db.clone(), &self.events, &task.id).await
-        else {
-            log::error!("Failed to create reporter");
-            let _ = self
-                .db
-                .finish_active_task(&task.id, "failed", "Failed to create reporter", None)
-                .await;
-            return;
+        if let Err(error) = self.enqueue_whole_clip(&task.id, params).await {
+            log::error!("Failed to queue whole clip for {recorder_id}: {error}");
+        }
+    }
+
+    /// Manual and end-of-live requests already have a pending row. If setup or
+    /// queue admission fails, no worker will be available to finish that row.
+    pub(crate) async fn enqueue_whole_clip(
+        &self,
+        task_id: &str,
+        params: GenerateWholeClipParams,
+    ) -> Result<(), String> {
+        let reporter = match ProgressReporter::new(self.db.clone(), &self.events, task_id).await {
+            Ok(reporter) => reporter,
+            Err(error) => {
+                self.db
+                    .finish_active_task(task_id, "failed", "Failed to create reporter", None)
+                    .await?;
+                return Err(error);
+            }
         };
-
-        log::info!("Create task: {} {}", task.id, task.task_type);
-
-        let self_clone = self.clone();
+        log::info!("Create task: {task_id} generate_whole_clip");
+        let manager = self.clone();
         let enqueue_result = self
             .task_manager
             .add_task(Task::new(
-                task.id.clone(),
+                task_id.to_string(),
                 TaskPriority::Normal,
                 async move {
-                    let result = self_clone
+                    let result = manager
                         .generate_whole_clip(Some(&reporter), params)
                         .await
                         .map_err(|error| error.to_string());
@@ -752,12 +762,12 @@ impl RecorderManager {
             ))
             .await;
         if let Err(error) = enqueue_result {
-            log::error!("Failed to queue whole clip for {recorder_id}: {error}");
-            let _ = self
-                .db
-                .finish_active_task(&task.id, "failed", &format!("加入队列失败: {error}"), None)
-                .await;
+            self.db
+                .finish_active_task(task_id, "failed", &format!("加入队列失败: {error}"), None)
+                .await?;
+            return Err(error);
         }
+        Ok(())
     }
 
     async fn monitor_recorders(&self) {
