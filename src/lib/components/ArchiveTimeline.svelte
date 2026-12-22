@@ -14,6 +14,7 @@
   } from "lucide-svelte";
   import type { Marker, Range, RecorderInfo } from "../interface";
   import { PLAYBACK_RATES } from "../playback-rates";
+  import { formatPlaybackTime as formatTime } from "../time-format";
   import {
     downsampleHeatPoints,
     layoutHeatBars,
@@ -174,16 +175,6 @@
   );
   let range_track: HTMLElement;
   let drag_state: { index: number; edge: "start" | "end" } | null = null;
-
-  function formatTime(seconds: number) {
-    const total = Math.max(0, Math.floor(seconds || 0));
-    const hours = Math.floor(total / 3600);
-    const minutes = Math.floor((total % 3600) / 60);
-    const rest = total % 60;
-    return [hours, minutes, rest]
-      .map((part) => part.toString().padStart(2, "0"))
-      .join(":");
-  }
 
   function handleTrackClick(event: MouseEvent) {
     if (timelineDuration <= 0) return;

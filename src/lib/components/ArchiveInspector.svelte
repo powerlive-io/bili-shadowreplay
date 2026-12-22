@@ -18,6 +18,7 @@
   import { virtualListWindow } from "../live-preview-perf";
   import { formatScPrice, getScColors, isSuperChat } from "../superchat";
   import { danmuContent } from "../danmu-content";
+  import { formatPlaybackTime as formatTime } from "../time-format";
 
   type InspectorTab = "ranges" | "danmu" | "markers" | "clips";
   type DanmuPeak = {
@@ -211,16 +212,6 @@
     { id: "markers", label: "标记", count: markers.length },
     { id: "clips", label: "素材" },
   ]);
-
-  function formatTime(seconds: number) {
-    const total = Math.max(0, Math.floor(seconds || 0));
-    const hours = Math.floor(total / 3600);
-    const minutes = Math.floor((total % 3600) / 60);
-    const rest = total % 60;
-    return [hours, minutes, rest]
-      .map((part) => part.toString().padStart(2, "0"))
-      .join(":");
-  }
 
   function toggleRange(index: number, active: boolean) {
     ranges = ranges.map((range, rangeIndex) =>

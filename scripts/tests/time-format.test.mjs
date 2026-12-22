@@ -40,6 +40,15 @@ test("precision is configurable and negatives clamp to zero", async () => {
   assert.equal(formatTimecode(-5), "0:00.0");
 });
 
+test("archive playback stays on the current second even when clips round up", async () => {
+  const { formatPlaybackTime } = await loadModule();
+  assert.equal(formatPlaybackTime(NaN), "00:00:00");
+  assert.equal(formatPlaybackTime(-1.2), "00:00:00");
+  assert.equal(formatPlaybackTime(59.99), "00:00:59");
+  assert.equal(formatPlaybackTime(3599.5), "00:59:59");
+  assert.equal(formatPlaybackTime(3600), "01:00:00");
+});
+
 test("clip boundaries and durations round to whole seconds before splitting", async () => {
   const { formatClipTime, formatClipDuration } = await loadModule();
   for (const [seconds, time, duration] of [
