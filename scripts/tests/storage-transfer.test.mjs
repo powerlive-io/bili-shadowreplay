@@ -575,6 +575,20 @@ test("remote capacity stays unknown rather than claiming zero or sufficient spac
   assert.match(body, /<button(?=[^>]*>开始转移)(?![^>]*disabled)[^>]*>/);
 });
 
+test("active transfers take precedence over failures until only retryable rows remain", async () => {
+  const failed = task({ id: "older", status: "error", message: "old error" });
+  const done = task({ id: "done", status: "success", message: "already done" });
+  const active = task({ status: "Processing", message: "still busy" });
+  const busy = await showTransfer({ rows: [failed, active, done] });
+  assert.match(busy, /still busy/);
+  assert.match(busy, /在任务中心查看/);
+  assert.doesNotMatch(busy, /old error|already done|重新检查这次转移|忽略转移结果/);
+  const idle = await showTransfer({ rows: [failed, done] });
+  assert.match(idle, /old error/);
+  assert.match(idle, /重新检查这次转移/);
+  assert.doesNotMatch(idle, /already done|在任务中心查看/);
+});
+
 test("rendered plans expose space and blockers, and task failures expose partial success and retry guidance", async () => {
   const successful = await showTransfer({ preview: plan({ cleanup_count: 2 }) });
   assert.match(successful, /待转移录播（估算）<\/dt><dd[^>]*>3 条 <span[^>]*>\/ 1.0 KiB/);

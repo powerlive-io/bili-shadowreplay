@@ -65,11 +65,12 @@
   const currentPlan = $derived(planKey === selectionKey ? plan : null);
   const canStart = $derived(!disabled && !busy && !scanning && !!currentPlan?.can_transfer &&
     currentPlan.blockers.length === 0 && currentPlan.recording_count + currentPlan.cleanup_count > 0 && confirmed);
-  const activeTransfer = $derived(tasks.some(task => isActiveTaskStatus(task.status)));
+  const activeTransfers = $derived(tasks.filter(task => isActiveTaskStatus(task.status)));
+  const activeTransfer = $derived(activeTransfers.length > 0);
   const step = $derived(currentPlan?.can_transfer && currentPlan.blockers.length === 0 ? 3 : scanning || currentPlan ? 2 : 1);
   // Completed transfers live in the task center; failures stay inline until dismissed.
-  const shownTasks = $derived(tasks.some(task => isActiveTaskStatus(task.status))
-    ? tasks.filter(task => isActiveTaskStatus(task.status))
+  const shownTasks = $derived(activeTransfer
+    ? activeTransfers
     : tasks.filter(task => (task.status === "failed" || task.status === "error") && !dismissed.has(task.id)));
   const taskRefresh = createStateRefresh(loadTasks);
 
@@ -90,7 +91,7 @@
   });
 
   function updateBusy() {
-    busy = starting || !tasksKnown || tasks.some(task => isActiveTaskStatus(task.status));
+    busy = starting || !tasksKnown || activeTransfer;
   }
 
   function dismissTask(id: string) {
@@ -115,11 +116,11 @@
       const transfers = rows.filter(task => task.task_type === "storage_transfer");
       // A just-queued task must not disappear behind an older server snapshot.
       const ids = new Set(transfers.map(task => task.id));
-      tasks = [...transfers, ...tasks.filter(task => isActiveTaskStatus(task.status) && !ids.has(task.id))]
+      tasks = [...transfers, ...activeTransfers.filter(task => !ids.has(task.id))]
         .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
       tasksKnown = true;
       tasksError = "";
-      if (tasks.some(task => isActiveTaskStatus(task.status))) invalidatePlan();
+      if (activeTransfer) invalidatePlan();
     } catch (e) {
       if (disposed || revision !== taskRevision) return;
       tasksKnown = false;
@@ -233,18 +234,16 @@
   {/if}
   {#each shownTasks as task (task.id)}
     {@const result = transferResult(task)}
-    {@const failed = task.status === "failed" || task.status === "error"}
     <div class="relative rounded-[8px] border border-line bg-sunken/40 p-4" aria-live="polite">
-      {#if !isActiveTaskStatus(task.status)}
+      {#if !activeTransfer}
         <button type="button" class="absolute right-2 top-2 inline-flex h-6 w-6 items-center justify-center rounded-[6px] text-fg-muted transition-colors hover:bg-control-hover hover:text-fg"
           title="忽略这次转移结果" aria-label={`忽略转移结果：${describeTask(task) || task.id}`} onclick={() => dismissTask(task.id)}>
           <X class="h-3.5 w-3.5" />
         </button>
       {/if}
-      <div class="flex items-start gap-3" class:pr-7={!isActiveTaskStatus(task.status)}>
-        {#if isActiveTaskStatus(task.status)}<Loader2 class="mt-0.5 h-4 w-4 shrink-0 animate-spin text-accent-fg motion-reduce:animate-none" />
-        {:else if failed}<CircleAlert class="mt-0.5 h-4 w-4 shrink-0 text-warning-fg" />
-        {:else}<Check class="mt-0.5 h-4 w-4 shrink-0 text-success-fg" />{/if}
+      <div class="flex items-start gap-3" class:pr-7={!activeTransfer}>
+        {#if activeTransfer}<Loader2 class="mt-0.5 h-4 w-4 shrink-0 animate-spin text-accent-fg motion-reduce:animate-none" />
+        {:else}<CircleAlert class="mt-0.5 h-4 w-4 shrink-0 text-warning-fg" />{/if}
         <div class="min-w-0 flex-1 space-y-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <p class="break-all text-[13px] font-medium text-fg">{describeTask(task)}</p>
@@ -261,16 +260,16 @@
               </details>
             {/if}
           {/if}
-          {#if isActiveTaskStatus(task.status)}
+          {#if activeTransfer}
             <p class="ui-hint">可以关闭窗口，转移会在后台继续。期间暂不能修改存储配置。</p>
-          {:else if failed}
+          {:else}
             <p class="ui-hint">已完成的录播不会回滚。解决问题后可重新检查，继续转移或清理来源。</p>
           {/if}
           <div class="flex flex-wrap gap-2">
-            {#if failed}<button class="ui-btn ui-btn-sm" type="button" disabled={disabled || busy || scanning} onclick={() => retryTask(task)}>重新检查这次转移</button>{/if}
-            {#if isActiveTaskStatus(task.status)}
+            {#if activeTransfer}
               <button class="ui-btn ui-btn-ghost ui-btn-sm" type="button" onclick={() => openTaskCenter(task.id)}>在任务中心查看</button>
             {:else}
+              <button class="ui-btn ui-btn-sm" type="button" disabled={disabled || busy || scanning} onclick={() => retryTask(task)}>重新检查这次转移</button>
               <button class="ui-btn ui-btn-ghost ui-btn-sm" type="button" onclick={() => detailTask = task}>任务详情</button>
             {/if}
           </div>
