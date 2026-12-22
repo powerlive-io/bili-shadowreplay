@@ -5,7 +5,7 @@
     ARCHIVE_CALENDAR_SPANS, archiveCalendarCenter, buildArchiveCalendar, calendarDateKey, latestArchiveDate,
     type ArchiveCalendarEvent,
   } from "../archive-calendar";
-  import { archiveKey } from "../archives";
+  import { archiveKey, archiveRoomKey, findArchive } from "../archives";
   import type { RecordItem } from "../db";
   import type { RecorderInfo } from "../interface";
   import { trapFocus } from "../focus-trap";
@@ -48,10 +48,10 @@
     const offsets = heights.map(height => { const offset = top; top += height + 8; return offset; });
     return { offsets, height: Math.max(96, top + 8) };
   });
-  const selectedArchive = $derived(archives.find(archive => archiveKey(archive) === selectedKey) ?? null);
+  const selectedArchive = $derived(findArchive(archives, selectedKey));
   const selectedEvent = $derived(layout.events.find(event => archiveKey(event.archive) === selectedKey));
   const roomNames = $derived(new Map(rooms.map(room => [
-    `${room.room_info.platform}:${room.room_info.room_id}`, room.user_info.user_name || room.room_info.room_id,
+    archiveRoomKey(room.room_info), room.user_info.user_name || room.room_info.room_id,
   ])));
 
   $effect(() => {
@@ -230,7 +230,7 @@
       <div class="min-w-0 flex-1">
         <h3 id={`${id}-event-title`} class="select-text break-words text-[13px] font-medium leading-snug text-fg">{selectedArchive.title || "未命名录播"}</h3>
         <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-fg-muted">
-          <span class="min-w-0 truncate">{platformLabel(selectedArchive.platform)} · {roomNames.get(`${selectedArchive.platform}:${selectedArchive.room_id}`) || selectedArchive.room_id}</span>
+          <span class="min-w-0 truncate">{platformLabel(selectedArchive.platform)} · {roomNames.get(archiveRoomKey(selectedArchive)) || selectedArchive.room_id}</span>
           {#if recordingKeys.has(archiveKey(selectedArchive))}<span class="ui-badge ui-badge-danger">录制中</span>{/if}
         </div>
         <ArchiveStorageBadge archive={selectedArchive} />
