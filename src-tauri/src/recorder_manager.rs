@@ -6,6 +6,7 @@ use crate::database::recorder::RecorderRow;
 use crate::database::video::VideoRow;
 use crate::database::{Database, DatabaseError};
 use crate::events::{DataChange, EventBus};
+use crate::ffmpeg::playlist::clock_repair;
 use crate::ffmpeg::{transcode, ClipTiming, Range};
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
 use crate::subtitle_generator::{powerlive::PowerLiveOptions, SubtitleGeneratorType};
@@ -1299,6 +1300,10 @@ impl RecorderManager {
         if self.is_outdated_playlist(platform, room_id, live_id).await {
             pl.end_list = true;
         }
+        for index in clock_repair::repair(&storage, &mut pl).await? {
+            pl.segments[index].uri.push('?');
+            pl.segments[index].uri.push_str(clock_repair::REBASE_QUERY);
+        }
         // Old on-disk archives may lack EVENT and a usable TARGETDURATION.
         // Repair the response too, without rewriting an actively recorded file.
         normalize_archive_playlist(&mut pl);
@@ -1708,15 +1713,60 @@ impl RecorderManager {
         })
     }
 
-    /// Ordinary list and statistics consumers must never resolve media storage.
-    /// Only the calendar needs the wall-clock intervals from the retained segments.
+    /// Only investigate catalog lengths consistent with a 32-bit FLV wrap.
+    /// A long recording is not by itself proof: require a broken EXTINF and
+    /// measure the affected media before changing the returned length.
+    pub(crate) async fn recover_archive_length(&self, record: &mut RecordRow) {
+        const HALF_FLV_CYCLE_SECONDS: f64 = (1_u64 << 31) as f64 / 1000.0;
+        if record.length < HALF_FLV_CYCLE_SECONDS
+            || !record.storage_available
+            || record.storage_initializing
+        {
+            return;
+        }
+        // Never trigger a remote download from an archive list refresh.
+        let Ok(config) = self.archive_storage.configuration().await else {
+            return;
+        };
+        if !config
+            .backends
+            .get(&record.storage_backend_id)
+            .is_some_and(|b| b.kind == "local")
+        {
+            return;
+        }
+        let Ok(storage) = self
+            .archive_storage
+            .recording(&record.platform, &record.room_id, &record.live_id)
+            .await
+        else {
+            return;
+        };
+        let Ok(mut playlist) = Self::read_playlist(&storage).await else {
+            return;
+        };
+        if clock_repair::repair(&storage, &mut playlist)
+            .await
+            .is_ok_and(|indices| !indices.is_empty())
+        {
+            record.length = playlist
+                .segments
+                .iter()
+                .map(|s| f64::from(s.duration))
+                .sum();
+        }
+    }
+
+    /// Ordinary lists are metadata-only. Only the calendar needs the
+    /// wall-clock intervals from the retained segments.
     pub async fn archive_records(
         &self,
         records: Vec<RecordRow>,
         include_timing: bool,
     ) -> Vec<ArchiveRecord> {
         let mut archives = Vec::with_capacity(records.len());
-        for record in records {
+        for mut record in records {
+            self.recover_archive_length(&mut record).await;
             let timing = if include_timing && record.storage_available {
                 match self
                     .archive_storage
@@ -1991,8 +2041,8 @@ impl RecorderManager {
     }
 
     pub async fn handle_hls_request(&self, uri: &str) -> Result<Vec<u8>, RecorderManagerError> {
-        let path = uri.split('?').next().unwrap_or(uri);
-        let params = uri.split('?').nth(1).unwrap_or("");
+        let (path, params) = uri.split_once('?').unwrap_or((uri, ""));
+        let rebase = params == clock_repair::REBASE_QUERY;
         let path_segs: Vec<&str> = path.split('/').collect();
 
         if path_segs.len() < 4 {
@@ -2074,11 +2124,12 @@ impl RecorderManager {
             playlist.write_to(&mut bytes)?;
             Ok(bytes)
         } else {
-            Ok(self
-                .recording_storage(platform, room_id, live_id)
-                .await?
-                .read(&remaining_path)
-                .await?)
+            let storage = self.recording_storage(platform, room_id, live_id).await?;
+            if rebase {
+                let path = clock_repair::rebase_segment(&storage, &remaining_path).await?;
+                return Ok(tokio::fs::read(path).await?);
+            }
+            Ok(storage.read(&remaining_path).await?)
         }
     }
 
@@ -3054,6 +3105,69 @@ mod archive_storage_tests {
             .unwrap();
         storage.write("segment.ts", live.as_bytes()).await.unwrap();
         storage
+    }
+
+    #[tokio::test]
+    async fn wrapped_flv_archive_uses_the_same_timeline_for_playback_and_range_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let storage = archive(&manager, PlatformType::BiliBili, "old", "default").await;
+        let original = b"#EXTM3U\n#EXT-X-TARGETDURATION:4290647\n#EXTINF:4290647.296,\n0.ts\n#EXTINF:0.4,\n1.ts\n#EXT-X-ENDLIST\n";
+        let ts = include_bytes!("../crates/recorder/tests/fixtures/probe-h264.ts");
+        storage.write("playlist.m3u8", original).await.unwrap();
+        storage.write("0.ts", ts).await.unwrap();
+        storage.write("1.ts", ts).await.unwrap();
+        manager
+            .db
+            .update_record_delta("old", 4290647.696, 1024)
+            .await
+            .unwrap();
+        let row = manager
+            .db
+            .get_record("bilibili", "room", "old")
+            .await
+            .unwrap();
+        let records = manager.archive_records(vec![row], false).await;
+        assert!((records[0].record.length - 0.8).abs() < 0.01);
+
+        let bytes = manager
+            .handle_hls_request("bilibili/room/old/playlist.m3u8")
+            .await
+            .unwrap();
+        let (_, playlist) = m3u8_rs::parse_media_playlist(&bytes).unwrap();
+        assert_eq!(playlist.target_duration, 1);
+        assert_eq!(playlist.segments.len(), 2);
+        assert!(playlist.segments[1].discontinuity);
+        assert!((playlist.segments[0].duration - 0.4).abs() < 0.01);
+        let uri = &playlist.segments[0].uri;
+        assert!(uri.starts_with("0.ts?"));
+        let repaired = manager
+            .handle_hls_request(&format!("bilibili/room/old/{uri}"))
+            .await
+            .unwrap();
+        let metadata = ffmpeg_utils::extract_video_metadata_from_bytes(repaired)
+            .await
+            .unwrap();
+        assert_eq!(metadata.video_codec, "h264");
+        assert!((metadata.duration - 0.4).abs() < 0.01);
+
+        let assets = crate::recording_materialization::materialize(
+            &storage,
+            &[Range {
+                start: 0.5,
+                end: 0.7,
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(assets.read("1.ts").await.unwrap(), ts);
+        assert!(!assets.path("0.ts").unwrap().exists());
+        let snapshot = assets.read("playlist.m3u8").await.unwrap();
+        let (_, snapshot) = m3u8_rs::parse_media_playlist(&snapshot).unwrap();
+        assert_eq!(snapshot.segments[0].uri, "0.ts");
+        assert_eq!(snapshot.segments[0].duration, playlist.segments[0].duration);
+        assert_eq!(storage.read("playlist.m3u8").await.unwrap(), original);
+        assert_eq!(storage.read("0.ts").await.unwrap(), ts);
     }
 
     #[tokio::test]

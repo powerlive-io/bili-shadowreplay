@@ -372,7 +372,12 @@ pub async fn get_archive(
     room_id: String,
     live_id: String,
 ) -> Result<RecordRow, String> {
-    Ok(state.db.get_record(&platform, &room_id, &live_id).await?)
+    let mut record = state.db.get_record(&platform, &room_id, &live_id).await?;
+    state
+        .recorder_manager
+        .recover_archive_length(&mut record)
+        .await;
+    Ok(record)
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]

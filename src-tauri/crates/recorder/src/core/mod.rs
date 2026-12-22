@@ -58,6 +58,8 @@ pub mod playlist;
 mod storage_io;
 pub mod stream_info;
 
+pub use storage_io::NATIVE_HLS_OBJECT_BYTES;
+
 pub use stream_info::{
     CdnNode, Codec as StreamCodec, Format as StreamFormat, PlatformStreamInfo, Quality,
     RecorderType, StreamVariant,

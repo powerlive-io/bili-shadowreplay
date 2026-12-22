@@ -42,6 +42,29 @@ fn rejects_unsafe_and_nonportable_names() {
 }
 
 #[tokio::test]
+#[cfg(windows)]
+async fn replacing_a_playlist_survives_a_brief_delete_sharing_conflict() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = RecordingStorage::local(dir.path());
+    storage.write("playlist.m3u8", b"old").await.unwrap();
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(dir.path().join("playlist.m3u8"))
+        .unwrap();
+    let release = async move {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        drop(reader);
+    };
+    let (result, ()) = tokio::join!(storage.write("playlist.m3u8", b"new"), release);
+    result.unwrap();
+    assert_eq!(storage.read("playlist.m3u8").await.unwrap(), b"new");
+}
+
+#[tokio::test]
 async fn scopes_preserve_layout_and_isolate_recordings() {
     let dir = tempfile::tempdir().unwrap();
     let store = RecordingStore::local(dir.path());

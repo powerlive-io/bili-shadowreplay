@@ -77,12 +77,19 @@ pub(crate) async fn materialize_with_progress<R: ProgressReporterTrait>(
     if let Some(reporter) = reporter {
         reporter.update(&format!("{stage}：读取播放列表")).await;
     }
-    let bytes = storage.read("playlist.m3u8").await?;
-    let (_, playlist) = m3u8_rs::parse_media_playlist(&bytes).map_err(|_| {
+    let mut bytes = storage.read("playlist.m3u8").await?;
+    let (_, mut playlist) = m3u8_rs::parse_media_playlist(&bytes).map_err(|_| {
         RecorderManagerError::M3u8ParseFailed {
             content: String::from_utf8_lossy(&bytes).into_owned(),
         }
     })?;
+    if !crate::ffmpeg::playlist::clock_repair::repair(storage, &mut playlist)
+        .await?
+        .is_empty()
+    {
+        bytes.clear();
+        playlist.write_to(&mut bytes)?;
+    }
     let keys = dependency_keys(&playlist, ranges)?;
     let mut last_update: Option<Instant> = None;
     let assets = storage
