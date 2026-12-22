@@ -43,6 +43,19 @@ test("backgrounds and stickers set CORS before requesting remote images, but onl
   assert.deepEqual(await Promise.all(requests), images);
 });
 
+test("sticker insertion keeps valid proportions and falls back to a square for missing dimensions", async () => {
+  const { images, loadStickerAspect } = await fixture();
+  for (const [naturalWidth, naturalHeight, expected] of [
+    [640, 320, 2], [320, 640, 0.5], [0, 0, 1], [0, 320, 1], [640, 0, 1],
+  ]) {
+    const pending = loadStickerAspect(`/${naturalWidth}x${naturalHeight}.svg`);
+    const image = images.at(-1);
+    Object.assign(image, { naturalWidth, naturalHeight });
+    image.onload();
+    assert.equal(await pending, expected);
+  }
+});
+
 test("forgotten sticker loads cannot draw stale artwork or evict a replacement", async () => {
   const { images, loadSticker, forgetSticker, drawElements } = await fixture();
   const src = "/art.png";
@@ -67,11 +80,14 @@ test("forgotten sticker loads cannot draw stale artwork or evict a replacement",
   assert.equal(drawn[0], images[2]);
 });
 
-test("failed stickers can be retried", async () => {
-  const { images, loadSticker } = await fixture();
+test("a failed sticker rejects pending aspect reads and can be retried", async () => {
+  const { images, loadSticker, loadStickerAspect } = await fixture();
   const first = loadSticker("/retry.png");
+  const aspect = loadStickerAspect("/retry.png");
+  assert.equal(images.length, 1);
   images[0].onerror();
   await assert.rejects(first, /Failed to load sticker/);
+  await assert.rejects(aspect, /Failed to load sticker/);
   const retry = loadSticker("/retry.png");
   images[1].onload();
   assert.equal(await retry, images[1]);
