@@ -112,6 +112,19 @@ test("downsample keeps the hottest bars under a fixed DOM budget", async () => {
   assert.ok(sampled.some((point) => point.count === 80 && point.level === "core"));
 });
 
+test("peak keywords match any substring once per comment without changing order", async () => {
+  const { filterDanmuByKeywords } = await loadModule();
+  const records = [
+    { ts: 1, content: "GG 精彩" },
+    { ts: 2, content: "hello" },
+    { ts: 3, content: "gg!" },
+    { ts: 4, content: "太精彩了" },
+  ];
+  assert.equal(filterDanmuByKeywords(records, []), records);
+  assert.deepEqual(filterDanmuByKeywords(records, ["gG", "精彩"]), [records[0], records[2], records[3]]);
+  assert.deepEqual(filterDanmuByKeywords(records, ["missing"]), []);
+});
+
 test("danmu statistic buckets use seconds, not milliseconds", async () => {
   const api = await loadModule();
   const points = api.bucketDanmuStatistics(

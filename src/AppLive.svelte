@@ -39,6 +39,7 @@
   import { MediaQuery } from "svelte/reactivity";
   import {
     createThrottledRunner,
+    filterDanmuByKeywords,
     PEAK_DETECT_INTERVAL_MS,
   } from "./lib/live-preview-perf";
 
@@ -121,21 +122,11 @@
     );
   }
 
-  function filter_danmu_by_keywords(
-    records: DanmuEntry[],
-    keywords: string[],
-  ): DanmuEntry[] {
-    if (keywords.length === 0) return records;
-    return records.filter((entry) =>
-      keywords.some((keyword) =>
-        entry.content.toLowerCase().includes(keyword.toLowerCase()),
-      ),
-    );
-  }
+  const keywordMatches = $derived(filterDanmuByKeywords(danmu_records, danmu_keywords));
 
   // 检测弹幕峰值区间
   function detect_danmu_peaks(threshold_percent = peak_threshold) {
-    const records = filter_danmu_by_keywords(danmu_records, danmu_keywords);
+    const records = keywordMatches;
     if (records.length === 0) {
       danmu_peaks = [];
       danmu_heat_points = [];
@@ -846,6 +837,7 @@
       danmuPeaks={danmu_peaks}
       peakThreshold={peak_threshold}
       danmuKeywords={danmu_keywords}
+      hasKeywordMatches={keywordMatches.length > 0}
       onPeakThresholdChange={handlePeakThresholdChange}
       onDanmuKeywordsChange={handleDanmuKeywordsChange}
       {videos}

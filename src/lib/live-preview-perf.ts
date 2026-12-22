@@ -169,6 +169,18 @@ export function downsampleHeatPoints(
   return sampled;
 }
 
+export function filterDanmuByKeywords<T extends { content: string }>(
+  records: T[],
+  keywords: string[],
+): T[] {
+  if (keywords.length === 0) return records;
+  const terms = keywords.map((keyword) => keyword.toLowerCase());
+  return records.filter((entry) => {
+    const text = entry.content.toLowerCase();
+    return terms.some((term) => text.includes(term));
+  });
+}
+
 export function bucketDanmuStatistics(
   records: { ts: number; content: string }[],
   options: {
