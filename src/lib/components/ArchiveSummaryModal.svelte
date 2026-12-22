@@ -8,6 +8,7 @@
   import { archiveFilesAvailable, archiveStorageReason } from "../recording-storage";
   import { trapFocus } from "../focus-trap";
   import { pageVisibility } from "../page-visibility";
+  import { formatClipTime } from "../time-format";
   import ArchiveClipButton from "./ArchiveClipButton.svelte";
   import CopyMarkdownButton from "./CopyMarkdownButton.svelte";
   import TaskCenterButton from "./TaskCenterButton.svelte";
@@ -153,16 +154,6 @@
     });
   }
 
-  function formatTime(seconds: number): string {
-    const total = Math.max(0, Math.round(seconds));
-    const hours = Math.floor(total / 3600);
-    const minutes = Math.floor((total % 3600) / 60);
-    const secs = total % 60;
-    return [hours, minutes, secs]
-      .map((part) => part.toString().padStart(2, "0"))
-      .join(":");
-  }
-
   function stageText(stage: string): string {
     switch (stage) {
       case "extracting_audio":
@@ -263,7 +254,7 @@
                       <span class="text-[13px] font-medium text-fg">{highlight.title}</span>
                       <div class="flex shrink-0 items-center gap-2">
                         <span class="whitespace-nowrap rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-medium tabular-nums text-accent-fg">
-                          {formatTime(highlight.start_seconds)}–{formatTime(highlight.end_seconds)}
+                          {formatClipTime(highlight.start_seconds)}–{formatClipTime(highlight.end_seconds)}
                         </span>
                         <ArchiveClipButton
                           {archive}
