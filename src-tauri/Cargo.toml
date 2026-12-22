@@ -28,6 +28,11 @@ workspace = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+anyhow = { version = "1", optional = true }
+fs2 = { version = "0.4", optional = true }
+minisign-verify = { version = "0.2", optional = true }
+semver = { version = "1", optional = true }
+walkdir = { version = "2", optional = true }
 danmu_stream = { path = "crates/danmu_stream" }
 ffmpeg_utils = { path = "crates/ffmpeg_utils" }
 native-overlay = { path = "crates/native-overlay" }
@@ -112,6 +117,12 @@ headless = []
 default = ["gui", "credential-encryption"]
 credential-encryption = ["dep:keyring"]
 gui = [
+    "dep:anyhow",
+    "dep:fs2",
+    "dep:minisign-verify",
+    "dep:semver",
+    "dep:walkdir",
+    "reqwest/blocking",
     "tauri",
     "tauri-plugin-single-instance",
     "tauri-plugin-dialog",

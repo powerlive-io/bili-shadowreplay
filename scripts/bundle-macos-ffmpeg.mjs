@@ -1,12 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { prepareMacosBundleSigning } from "./macos-bundle-signing.mjs";
 import { assertMacosDeployment } from "./macos-deployment.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const nativeRoot = path.join(repository, "src-tauri");
+const bundleHpatchz = process.env.BSR_BUNDLE_HDIFFPATCH === "1";
 const run = (program, args) => execFileSync(program, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 const systemLibrary = (name) => name.startsWith("/usr/lib/") || name.startsWith("/System/Library/");
 
@@ -29,11 +30,45 @@ function rpaths(binary) {
   return result;
 }
 
+function signHpatchz(executable, identity, minimum) {
+  const team = process.env.APPLE_TEAM_ID;
+  if (!team || !identity.startsWith("Developer ID Application: ") || !identity.endsWith(` (${team})`)) {
+    throw new Error("Signing hpatchz requires the app's Developer ID Application identity and APPLE_TEAM_ID");
+  }
+  // Tauri copies macOS.files verbatim, so sign the matching slice before
+  // Tauri seals the app. Keep the original universal CLI for CI patch tests.
+  const directory = path.join(nativeRoot, "target/hdiffpatch");
+  const helper = path.join(directory, "signed/hpatchz");
+  fs.mkdirSync(path.dirname(helper), { recursive: true });
+  run("lipo", [path.join(directory, "hpatchz"), "-thin", run("lipo", ["-archs", executable]), "-output", helper]);
+  assertMacosDeployment(run("otool", ["-l", helper]), minimum, helper);
+  run("codesign", ["--force", "--sign", identity, "--options", "runtime", "--timestamp", helper]);
+}
+
+function verifyHpatchz(application, executable) {
+  const helper = path.join(application, "Contents/MacOS/hpatchz");
+  fs.accessSync(helper, fs.constants.X_OK);
+  fs.accessSync(path.join(application, "Contents/Resources/licenses/HDiffPatch.txt"));
+  if (run("lipo", ["-archs", helper]) !== run("lipo", ["-archs", executable])) {
+    throw new Error("hpatchz architecture differs from the app");
+  }
+  const team = process.env.APPLE_TEAM_ID;
+  if (!team) throw new Error("Verifying hpatchz requires APPLE_TEAM_ID");
+  const requirement = `anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "${team}"`;
+  run("codesign", ["--verify", "--strict", `-R=${requirement}`, application, helper]);
+  // codesign writes the signature details to stderr even on success.
+  const signature = spawnSync("codesign", ["--display", "--verbose=4", helper], { encoding: "utf8" });
+  if (signature.status !== 0 || !/^CodeDirectory .*flags=.*\bruntime\b/m.test(signature.stderr) || !/^Timestamp=.+/m.test(signature.stderr)) {
+    throw new Error(`Expected a timestamped hardened runtime signature on hpatchz:\n${signature.stderr}`);
+  }
+}
+
 function verify(application) {
   const minimum = run("plutil", ["-extract", "LSMinimumSystemVersion", "raw", "-o", "-", path.join(application, "Contents/Info.plist")]);
   const executable = path.join(application, "Contents/MacOS/bili-shadowreplay");
   const directory = path.join(application, "Contents/Frameworks");
   if (!fs.existsSync(path.join(directory, "libvulkan.dylib"))) throw new Error("Bundled MoltenVK runtime is missing");
+  if (bundleHpatchz) verifyHpatchz(application, executable);
   const files = [executable, ...fs.readdirSync(directory).filter((name) => name.endsWith(".dylib")).map((name) => path.join(directory, name))];
   for (const file of files) {
     assertMacosDeployment(run("otool", ["-l", file]), minimum, file);
@@ -145,6 +180,7 @@ if (process.argv[2] === "--verify") {
     libraries.set(moltenSource, { name: "libvulkan.dylib", links: collect(moltenSource) });
     const entitlements = path.join(temporary, "Entitlements.plist");
     const identity = prepareMacosBundleSigning(config.bundle.macOS, entitlements);
+    if (bundleHpatchz) signHpatchz(executable, identity, minimum);
     for (const [source, { name: libraryName, links }] of libraries) {
       const copy = path.join(temporary, libraryName);
       fs.copyFileSync(source, copy);

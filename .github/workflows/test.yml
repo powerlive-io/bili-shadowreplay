@@ -23,6 +23,15 @@ jobs:
       # Runs every scripts/tests/*.test.mjs, so new test files need no CI change.
       - run: yarn test
 
+  windows-delta:
+    name: Windows delta installation and rollback
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - shell: powershell
+        run: ./scripts/test-windows-delta-install.ps1
+
   linux-ffmpeg-runtime:
     name: Linux FFmpeg runtime tests
     runs-on: ubuntu-24.04

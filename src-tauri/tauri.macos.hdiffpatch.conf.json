@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "macOS": {
+      "files": {
+        "MacOS/hpatchz": "./target/hdiffpatch/signed/hpatchz"
+      }
+    },
+    "resources": {
+      "licenses/HDiffPatch.txt": "licenses/HDiffPatch.txt"
+    }
+  }
+}

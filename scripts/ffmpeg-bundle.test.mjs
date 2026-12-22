@@ -142,6 +142,27 @@ int main(void) {
     assert.match(launched.stderr, /Contents\/Frameworks\/libvulkan\.dylib/);
     assert.doesNotMatch(launched.stderr, /\/opt\/homebrew\/|\/usr\/local\/Cellar\//);
 
+    // The release overlay must not pass verification with a missing helper
+    // or merely a valid ad-hoc seal on the app and its helper.
+    const verifyRelease = () => spawnSync(process.execPath, [hook, "--verify", application], {
+      encoding: "utf8",
+      env: { ...process.env, BSR_BUNDLE_HDIFFPATCH: "1", APPLE_TEAM_ID: "TESTTEAMID" },
+    });
+    const missing = verifyRelease();
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /ENOENT.*MacOS\/hpatchz/);
+    const overlay = JSON.parse(fs.readFileSync(path.join(repository, "src-tauri/tauri.macos.hdiffpatch.conf.json"), "utf8")).bundle;
+    for (const dest of Object.keys(overlay.macOS.files)) fs.copyFileSync(binary, path.join(contents, dest));
+    for (const [source, dest] of Object.entries(overlay.resources)) {
+      fs.copyFileSync(path.join(repository, "src-tauri", source), path.join(contents, "Resources", dest));
+    }
+    run("codesign", ["--force", "--sign", "-", "--options", "runtime", path.join(contents, "MacOS/hpatchz")]);
+    run("codesign", ["--force", "--sign", "-", "--options", "runtime", application]);
+    run("codesign", ["--verify", "--deep", "--strict", application]);
+    const wrongIdentity = verifyRelease();
+    assert.notEqual(wrongIdentity.status, 0);
+    assert.match(wrongIdentity.stderr, /codesign --verify --strict -R=/);
+
     // An explicit CI target must not reuse an old native executable.
     const oldNative = path.join(directory, "cargo-target/release/bili-shadowreplay");
     fs.mkdirSync(path.dirname(oldNative), { recursive: true });

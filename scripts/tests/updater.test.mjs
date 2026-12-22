@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { createManifest, mergeManifests, releaseInfo } from "../updater-manifest.mjs";
+import { buildPatch, inventory } from "../delta-update.mjs";
 
-async function fixture({ desktop = true, check = async () => null, relaunch = async () => {} } = {}) {
+async function fixture({ desktop = true, check = async () => null, relaunch = async () => {}, invoke } = {}) {
   const context = vm.createContext({ __APP_VERSION__: "2.24.0" });
   const writable = (initial) => {
     let value = initial;
@@ -13,6 +16,7 @@ async function fixture({ desktop = true, check = async () => null, relaunch = as
   };
   const dependencies = {
     "svelte/store": { writable },
+    "@tauri-apps/api/core": { Channel: class {}, invoke },
     "@tauri-apps/plugin-updater": { check },
     "@tauri-apps/plugin-process": { relaunch },
     "../invoker": { TAURI_ENV: desktop },
@@ -134,6 +138,39 @@ test("web deployments never call desktop update or restart APIs", async () => {
   assert.equal(f.updateStatus.value.phase, "idle");
 });
 
+for (const outcome of ["installed", "exiting", "full"]) {
+  test(`native delta result: ${outcome}`, async () => {
+    let full = 0, restarts = 0;
+    const f = await fixture({
+      check: async () => ({
+        rid: 32, version: "2.26.0", rawJson: { platforms: {} },
+        downloadAndInstall: async (send) => {
+          full++;
+          send({ event: "Started", data: { contentLength: 400 } });
+          send({ event: "Progress", data: { chunkLength: 400 } });
+          assert.equal(f.updateStatus.value.downloaded, 400);
+        },
+      }),
+      invoke: async (name, { rid, progress }) => {
+        assert.equal(name, "install_delta");
+        assert.equal(rid, 32);
+        progress.onmessage([20, 30]);
+        assert.equal(f.updateStatus.value.downloaded, 20);
+        assert.equal(f.updateStatus.value.total, 30);
+        progress.onmessage([30, 30]);
+        assert.equal(f.updateStatus.value.phase, "installing");
+        return outcome;
+      },
+      relaunch: async () => { restarts++; },
+    });
+    await f.checkForUpdates();
+    await f.installUpdate();
+    assert.equal(f.updateStatus.value.phase, "restarting");
+    assert.equal(full, outcome === "full" ? 1 : 0);
+    assert.equal(restarts, outcome === "exiting" ? 0 : 1);
+  });
+}
+
 const targets = ["darwin-x86_64", "darwin-aarch64", "linux-x86_64", "windows-x86_64-cpu", "windows-x86_64-cuda"];
 function manifest(target) {
   const name = target.startsWith("darwin") ? "bili-shadowreplay.app.tar.gz"
@@ -178,4 +215,32 @@ test("release metadata isolates prereleases and rejects tag/package version mism
   assert.equal(releaseInfo("2.25.0-beta.2", "refs/heads/main").prerelease, true);
   assert.throws(() => releaseInfo("2.24.0", "refs/tags/v2.25.0-rc.1"), /does not match/);
   assert.throws(() => releaseInfo("2.24.0-rc.1", "refs/tags/v2.24.0"), /does not match/);
+});
+
+test("release tree digest matches the client and refuses links or Windows layout changes", async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "bsr-delta-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const oldRoot = path.join(dir, "before"), newRoot = path.join(dir, "after");
+  await mkdir(oldRoot);
+  await mkdir(path.join(newRoot, "foo"), { recursive: true });
+  await writeFile(path.join(newRoot, "foo/é"), "hello");
+  await writeFile(path.join(newRoot, "b"), "world");
+  assert.deepEqual(inventory(newRoot), {
+    hash: "5f7812fb35c9e3b58e79044b83dbb27382eef9d15571382d538d1cb60d2595d0",
+    names: ["b", "foo/é"], size: 10,
+  });
+  assert.equal(buildPatch({ oldRoot, newRoot, target: "windows-x86_64-cpu" }), null);
+  if (process.platform !== "win32") {
+    await symlink(newRoot, path.join(oldRoot, "link"));
+    assert.throws(() => inventory(oldRoot), /Unsupported file type/);
+  }
+});
+
+test("merging release indexes preserves per-target history without reserializing signed payloads", () => {
+  const all = targets.map(manifest);
+  const history = [{ payload: '{"from": "2.23.0"}', signature: "old" }, { payload: '{"from":"2.24.0"}', signature: "new" }];
+  all[0].platforms[targets[0]].deltas = history;
+  const { platforms } = JSON.parse(JSON.stringify(mergeManifests(all)));
+  assert.deepEqual(platforms[targets[0]].deltas, history);
+  for (const other of targets.slice(1)) assert.equal(platforms[other].deltas, undefined);
 });

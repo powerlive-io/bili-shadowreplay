@@ -9,6 +9,8 @@ mod config;
 mod constants;
 mod danmu2ass;
 mod database;
+#[cfg(feature = "gui")]
+mod delta;
 mod events;
 mod feedback;
 mod ffmpeg;
@@ -1234,15 +1236,7 @@ fn setup_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::W
     let updater = tauri_plugin_updater::Builder::new();
     // Keep CPU and CUDA installations on their respective Windows release tracks.
     #[cfg(target_os = "windows")]
-    let updater = updater.target(format!(
-        "windows-{}-{}",
-        std::env::consts::ARCH,
-        if cfg!(feature = "cuda") {
-            "cuda"
-        } else {
-            "cpu"
-        }
-    ));
+    let updater = updater.target(delta::target());
     let builder = builder
         .plugin(updater.build())
         .plugin(tauri_plugin_process::init())
@@ -1309,6 +1303,7 @@ fn setup_event_handlers(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<t
 #[cfg(feature = "gui")]
 fn setup_invoke_handlers(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     builder.invoke_handler(tauri::generate_handler![
+        crate::delta::install_delta,
         crate::handlers::events::set_event_rooms,
         crate::handlers::account::get_accounts,
         crate::handlers::account::add_account,

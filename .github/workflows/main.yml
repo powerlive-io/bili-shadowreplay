@@ -250,6 +250,10 @@ jobs:
         if: runner.os == 'macOS'
         run: node --test scripts/ffmpeg-bundle.test.mjs
 
+      - name: Set up HDiffPatch
+        if: runner.os == 'macOS' || runner.os == 'Windows'
+        run: node scripts/setup-hdiffpatch.mjs
+
       # The beforeBundleCommand signs embedded dylibs before Tauri signs the app.
       - name: Import Developer ID certificate into a temporary keychain
         if: runner.os == 'macOS'
@@ -283,7 +287,7 @@ jobs:
           prerelease: ${{ steps.release_info.outputs.prerelease }}
           # Merge once after all builds to avoid CPU/CUDA collisions and upload races.
           includeUpdaterJson: false
-          args: ${{ matrix.args }} ${{ matrix.features == 'cuda' && '--config src-tauri/tauri.windows.cuda.conf.json' || '' }}
+          args: ${{ matrix.args }} ${{ matrix.features == 'cuda' && '--config src-tauri/tauri.windows.cuda.conf.json' || '' }} ${{ runner.os == 'macOS' && '--config src-tauri/tauri.macos.hdiffpatch.conf.json' || '' }}
 
       - name: Verify Linux packaged runtime without the build SDK
         if: runner.os == 'Linux'
@@ -310,6 +314,16 @@ jobs:
           UPDATER_VERSION: ${{ steps.tauri.outputs.appVersion }}
           UPDATER_TARGET: ${{ matrix.updater-target }}
         run: node scripts/updater-manifest.mjs create updater-${{ matrix.updater-target }}.json
+
+      - name: Publish verified delta and carry forward signed patch history
+        if: runner.os != 'Linux' && steps.release_info.outputs.prerelease == 'false' && (inputs.platforms == '' || inputs.platforms == 'all')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPDATER_ARTIFACTS: ${{ steps.tauri.outputs.artifactPaths }}
+          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+        run: node scripts/delta-update.mjs updater-${{ matrix.updater-target }}.json
 
       - name: Collect updater manifests
         uses: actions/upload-artifact@v4

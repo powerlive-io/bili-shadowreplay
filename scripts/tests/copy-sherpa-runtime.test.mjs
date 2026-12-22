@@ -39,15 +39,16 @@ function fixture(callback) {
   }
 }
 
-function runHook(files, profile, targetDirectory) {
+function runHook(files, profile, targetDirectory, bundleHdiffpatch = false) {
   const env = { ...process.env };
   // Windows environment keys are case-insensitive. Avoid inheriting another
   // spelling from a developer's shell alongside this test's controlled values.
   for (const key of Object.keys(env)) {
-    if (["CARGO_TARGET_DIR", "TAURI_ENV_DEBUG"].includes(key.toUpperCase())) delete env[key];
+    if (["CARGO_TARGET_DIR", "TAURI_ENV_DEBUG", "BSR_BUNDLE_HDIFFPATCH"].includes(key.toUpperCase())) delete env[key];
   }
   if (targetDirectory !== undefined) env.CARGO_TARGET_DIR = targetDirectory;
   if (profile === "debug") env.TAURI_ENV_DEBUG = "true";
+  if (bundleHdiffpatch) env.BSR_BUNDLE_HDIFFPATCH = "1";
   const result = spawnSync(process.execPath, [files.hook], {
     cwd: files.cwd,
     env,
@@ -87,6 +88,33 @@ test("keeps the default release directory when CARGO_TARGET_DIR is absent", () =
     runHook(files, "release");
     for (const dll of dlls) {
       assert.equal(fs.readFileSync(path.join(files.destination, dll), "utf8"), `default release:${dll}`);
+    }
+  });
+});
+
+test("only opted-in releases stage hpatchz and its notice, never hdiffz", () => {
+  fixture((files) => {
+    const tools = path.join(files.native, "target/hdiffpatch");
+    const helper = path.join(files.destination, "hpatchz.exe");
+    const notice = path.join(files.destination, "licenses/HDiffPatch.txt");
+    const cargo = path.join(files.temporary, "external cargo target");
+    writeDlls(path.join(cargo, "release"), "release");
+    writeDlls(path.join(cargo, "debug"), "debug");
+    fs.mkdirSync(tools, { recursive: true });
+    fs.writeFileSync(path.join(tools, "hdiffz.exe"), "generator");
+    fs.writeFileSync(path.join(tools, "hpatchz.exe"), "patcher");
+    fs.mkdirSync(path.join(files.native, "licenses"));
+    fs.writeFileSync(path.join(files.native, "licenses/HDiffPatch.txt"), "notice");
+
+    for (const profile of ["release", "debug"]) {
+      runHook(files, "release", cargo, true);
+      assert.equal(fs.readFileSync(helper, "utf8"), "patcher");
+      assert.equal(fs.readFileSync(notice, "utf8"), "notice");
+      assert.equal(fs.existsSync(path.join(files.destination, "hdiffz.exe")), false);
+
+      runHook(files, profile, cargo, profile === "debug");
+      assert.equal(fs.existsSync(helper), false);
+      assert.equal(fs.existsSync(notice), false);
     }
   });
 });

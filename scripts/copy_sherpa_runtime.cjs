@@ -31,3 +31,16 @@ for (const dll of runtimeDlls) {
 
   fs.copyFileSync(source, path.join(destinationDirectory, dll));
 }
+
+// Tauri maps windows-runtime to the install root for both CPU and CUDA.
+const helper = path.join(destinationDirectory, "hpatchz.exe");
+const notice = path.join(destinationDirectory, "licenses/HDiffPatch.txt");
+if (process.env.BSR_BUNDLE_HDIFFPATCH === "1" && profile === "release") {
+  fs.mkdirSync(path.dirname(notice), { recursive: true });
+  fs.copyFileSync(path.join(nativeRoot, "licenses/HDiffPatch.txt"), notice);
+  fs.copyFileSync(path.join(nativeRoot, "target/hdiffpatch/hpatchz.exe"), helper);
+} else {
+  // Don't accidentally include files left by a previous release build.
+  fs.rmSync(helper, { force: true });
+  fs.rmSync(notice, { force: true });
+}
