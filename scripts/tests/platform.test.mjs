@@ -33,6 +33,33 @@ test("unknown platform labels cannot resolve inherited object properties", async
   }
 });
 
+test("room deep links distinguish dialog prefill from page navigation", async () => {
+  const { parseRoomDeepLink } = await loadModule();
+  for (const [target, platform, canNavigate] of [
+    ["live.bilibili.com/123?ref=home", "bilibili", true],
+    ["live.bilibili.com/?ref=home", "bilibili", false],
+    ["live.douyin.com/123", "douyin", true],
+    ["www.douyu.com/?rid=123", "douyu", true],
+    ["live.douyu.com/123/", "douyu", true],
+    ["live.kuaishou.com/u/", "kuaishou", false],
+    ["live.kuaishou.com/u/name", "kuaishou", true],
+    ["live.tiktok.com/@name", "tiktok", true],
+    ["twitch.tv/", "twitch", false],
+    ["www.twitch.tv/name/videos", "twitch", true],
+    ["m.twitch.tv/name", "twitch", true],
+    ["www.youtube.com/watch?v=123", "youtube", true],
+    ["youtube.com/@name/live", "youtube", true],
+    ["youtu.be/123", "youtube", true],
+  ]) {
+    const link = parseRoomDeepLink(`bsr://${target}`);
+    assert.equal(link?.platform, platform, target);
+    assert.equal(link?.canNavigate, canNavigate, target);
+  }
+  for (const url of ["https://twitch.tv/name", "bsr://twitch.tv", "bsr://twitch.tv.example/name", "bsr://powerlive/login"]) {
+    assert.equal(parseRoomDeepLink(url), null, url);
+  }
+});
+
 test("live room urls follow each platform's room page", async () => {
   const { liveRoomUrl } = await loadModule();
   assert.equal(liveRoomUrl("bilibili", "167537"), "https://live.bilibili.com/167537");

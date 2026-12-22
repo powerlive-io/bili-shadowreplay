@@ -1,6 +1,6 @@
 <script lang="ts">
   import { createStateRefresh, watchStateChanges } from "../lib/state-refresh";
-  import { liveRoomUrl } from "../lib/platform";
+  import { liveRoomUrl, parseRoomDeepLink } from "../lib/platform";
   import { invoke, open, onOpenUrl, platformImageSrc } from "../lib/invoker";
   import { fade, scale } from "svelte/transition";
   import { Dropdown, DropdownItem } from "flowbite-svelte";
@@ -401,57 +401,12 @@
   onMount(async () => {
     await onOpenUrl((urls: string[]) => {
       console.log("Received Deep Link:", urls);
-      if (urls.length > 0) {
-        const url = urls[0];
-        // extract platform and room_id from url
-        // url example:
-        // bsr://live.bilibili.com/167537?live_from=85001&spm_id_from=333.1365.live_users.item.click
-        // bsr://live.douyin.com/200525029536
-
-        let platform = "";
-
-        if (url.startsWith("bsr://live.bilibili.com/")) {
-          platform = "bilibili";
-        }
-
-        if (url.startsWith("bsr://live.douyin.com/")) {
-          platform = "douyin";
-        }
-
-        if (url.startsWith("bsr://www.douyu.com/") || url.startsWith("bsr://live.douyu.com/")) {
-          platform = "douyu";
-        }
-
-        if (url.startsWith("bsr://live.kuaishou.com/")) {
-          platform = "kuaishou";
-        }
-
-        if (url.startsWith("bsr://live.tiktok.com/")) {
-          platform = "tiktok";
-        }
-
-        if (
-          url.startsWith("bsr://www.twitch.tv/") ||
-          url.startsWith("bsr://m.twitch.tv/") ||
-          url.startsWith("bsr://twitch.tv/")
-        ) {
-          platform = "twitch";
-        }
-
-        if (
-          url.startsWith("bsr://www.youtube.com/") ||
-          url.startsWith("bsr://youtube.com/") ||
-          url.startsWith("bsr://youtu.be/")
-        ) {
-          platform = "youtube";
-        }
-
-        if (url && platform) {
-          addModal = true;
-          addRoom = url;
-          selectedPlatform = platform;
-        }
-      }
+      if (!urls.length) return;
+      const link = parseRoomDeepLink(urls[0]);
+      if (!link) return;
+      addModal = true;
+      addRoom = urls[0];
+      selectedPlatform = link.platform;
     });
   });
 </script>

@@ -11,6 +11,7 @@
   import Account from "./page/Account.svelte";
   import About from "./page/About.svelte";
   import { listen, log, onOpenUrl } from "./lib/invoker";
+  import { parseRoomDeepLink } from "./lib/platform";
   import Clip from "./page/Clip.svelte";
   import Material from "./page/Material.svelte";
   import Upload from "./page/Upload.svelte";
@@ -64,69 +65,7 @@
   onMount(async () => {
     await onOpenUrl((urls: string[]) => {
       console.log("Received Deep Link:", urls);
-      if (urls.length > 0) {
-        const url = urls[0];
-        // extract platform and room_id from url
-        // url example:
-        // bsr://live.bilibili.com/167537?live_from=85001&spm_id_from=333.1365.live_users.item.click
-        // bsr://live.douyin.com/200525029536
-
-        let platform = "";
-        let room_id = "";
-
-        if (url.startsWith("bsr://live.bilibili.com/")) {
-          // 1. remove bsr://live.bilibili.com/
-          // 2. remove all query params
-          room_id = url.replace("bsr://live.bilibili.com/", "").split("?")[0];
-          platform = "bilibili";
-        }
-
-        if (url.startsWith("bsr://live.douyin.com/")) {
-          room_id = url.replace("bsr://live.douyin.com/", "").split("?")[0];
-          platform = "douyin";
-        }
-
-        if (url.startsWith("bsr://www.douyu.com/") || url.startsWith("bsr://live.douyu.com/")) {
-          room_id = url.split(/[?#]/)[0].replace(/\/+$/, "").split("/").pop() || "";
-          platform = "douyu";
-        }
-
-        if (url.startsWith("bsr://live.kuaishou.com/")) {
-          room_id = url.replace("bsr://live.kuaishou.com/", "").split("?")[0];
-          room_id = room_id.replace(/^u\//, "");
-          platform = "kuaishou";
-        }
-
-        if (url.startsWith("bsr://live.tiktok.com/")) {
-          room_id = url.replace("bsr://live.tiktok.com/", "").split("?")[0];
-          platform = "tiktok";
-        }
-
-        if (
-          url.startsWith("bsr://www.twitch.tv/") ||
-          url.startsWith("bsr://m.twitch.tv/") ||
-          url.startsWith("bsr://twitch.tv/")
-        ) {
-          room_id = url
-            .replace(/^bsr:\/\/(?:(?:www|m)\.)?twitch\.tv\//, "")
-            .split(/[?/]/)[0];
-          platform = "twitch";
-        }
-
-        if (
-          url.startsWith("bsr://www.youtube.com/") ||
-          url.startsWith("bsr://youtube.com/") ||
-          url.startsWith("bsr://youtu.be/")
-        ) {
-          room_id = url.replace("bsr://", "https://");
-          platform = "youtube";
-        }
-
-        if (platform && room_id) {
-          // switch to room page
-          active = "直播间";
-        }
-      }
+      if (urls.length && parseRoomDeepLink(urls[0])?.canNavigate) active = "直播间";
     });
   });
 

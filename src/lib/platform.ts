@@ -16,6 +16,37 @@ export function platformLabel(platform: string | undefined): string {
   return labels.get(platform.toLowerCase()) ?? platform;
 }
 
+/** A recognized link can prefill the room dialog even when it won't switch pages. */
+export function parseRoomDeepLink(url: string): { platform: string; canNavigate: boolean } | null {
+  const prefix = /^bsr:\/\/([^/]+)\//.exec(url);
+  if (!prefix) return null;
+  const path = url.slice(prefix[0].length).split("?")[0];
+  switch (prefix[1]) {
+    case "live.bilibili.com":
+      return { platform: "bilibili", canNavigate: !!path };
+    case "live.douyin.com":
+      return { platform: "douyin", canNavigate: !!path };
+    case "www.douyu.com":
+    case "live.douyu.com":
+      // Douyu links can specify the room in the query instead of the path.
+      return { platform: "douyu", canNavigate: true };
+    case "live.kuaishou.com":
+      return { platform: "kuaishou", canNavigate: !!path.replace(/^u\//, "") };
+    case "live.tiktok.com":
+      return { platform: "tiktok", canNavigate: !!path };
+    case "www.twitch.tv":
+    case "m.twitch.tv":
+    case "twitch.tv":
+      return { platform: "twitch", canNavigate: !!path.split("/")[0] };
+    case "www.youtube.com":
+    case "youtube.com":
+    case "youtu.be":
+      return { platform: "youtube", canNavigate: true };
+    default:
+      return null;
+  }
+}
+
 /**
  * Web page of a live room, or null when the platform has none. Room ids that
  * are already URLs are returned as they are.
