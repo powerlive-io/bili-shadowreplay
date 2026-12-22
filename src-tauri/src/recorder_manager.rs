@@ -1133,7 +1133,7 @@ impl RecorderManager {
         let id = recorder_key(platform.as_str(), room_id);
         let room_id = room_id.to_owned();
         tokio::spawn(async move {
-            let recorder = manager.recorders.read().await.get(&id).cloned();
+            let recorder = manager.loaded_recorder(&id).await;
             let live_id = if let Some(recorder) = &recorder {
                 recorder.stop().await;
                 Some(recorder.live_id().read().await.clone())
@@ -1630,18 +1630,19 @@ impl RecorderManager {
         merge_recorder_catalog(loaded, stored)
     }
 
+    /// Release the map guard before awaiting a recorder's own locks or shutdown.
+    async fn loaded_recorder(&self, id: &str) -> Option<Arc<dyn RecorderTrait + Send + Sync>> {
+        self.recorders.read().await.get(id).cloned()
+    }
+
     pub async fn get_recorder_info(
         &self,
         platform: PlatformType,
         room_id: &str,
     ) -> Option<RecorderInfo> {
         let recorder_id = recorder_key(platform.as_str(), room_id);
-        let recorder = self.recorders.read().await.get(&recorder_id).cloned();
-        if let Some(recorder) = recorder {
-            Some(recorder.info().await)
-        } else {
-            None
-        }
+        let recorder = self.loaded_recorder(&recorder_id).await?;
+        Some(recorder.info().await)
     }
 
     pub async fn get_archive_disk_usage(&self) -> Result<i64, RecorderManagerError> {
@@ -1654,7 +1655,7 @@ impl RecorderManager {
         room_id: &str,
     ) -> Result<RecorderStatus, RecorderManagerError> {
         let recorder_id = recorder_key(platform.as_str(), room_id);
-        let recorder = self.recorders.read().await.get(&recorder_id).cloned();
+        let recorder = self.loaded_recorder(&recorder_id).await;
         let (info, check, check_interval_secs, active) = if let Some(recorder) = recorder {
             (
                 recorder.info().await,
@@ -2122,8 +2123,7 @@ impl RecorderManager {
         }
 
         let recorder_id = recorder_key(platform.as_str(), room_id);
-        let recorder = self.recorders.read().await.get(&recorder_id).cloned();
-        if let Some(recorder) = recorder {
+        if let Some(recorder) = self.loaded_recorder(&recorder_id).await {
             if enabled {
                 recorder.enable().await;
             } else {
@@ -2946,6 +2946,35 @@ mod archive_storage_tests {
             archive_timing: Arc::new(ArchiveTimingCache::default()),
             archive_storage,
         }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_room_info_does_not_block_recorder_map_writes() {
+        use recorder::traits::RecorderBasicTrait;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let recorder = DouyuRecorder::new(
+            "6",
+            &Account::default(),
+            manager.archive_storage.recording_writer(),
+            manager.event_tx.clone(),
+            Default::default(),
+            false,
+        )
+        .unwrap();
+        let room = recorder.room_info().write_owned().await;
+        manager
+            .recorders
+            .write()
+            .await
+            .insert("douyu:6".into(), Arc::new(recorder));
+
+        let info = manager.get_recorder_info(PlatformType::Douyu, "6");
+        tokio::pin!(info);
+        assert!(futures::poll!(&mut info).is_pending());
+        assert!(manager.recorders.try_write().is_ok());
+        drop(room);
+        assert_eq!(info.await.unwrap().room_info.room_id, "6");
     }
 
     #[tokio::test]
