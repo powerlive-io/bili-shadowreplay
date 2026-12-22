@@ -11,10 +11,10 @@ const presets = await readFile(new URL("../../src/lib/playback-rates.ts", import
 const player = await readFile(new URL("../../src/lib/components/Player.svelte", import.meta.url), "utf8");
 const script = player.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const parsed = ts.createSourceFile("Player.ts", script, ts.ScriptTarget.Latest, true);
-const setter = parsed.statements.find((node) =>
-  ts.isFunctionDeclaration(node) && node.name?.text === "setPlaybackRate");
-// Exercise the actual exported player method with a media-element stand-in.
-const code = ts.transpileModule(`${presets}\n${setter.getText(parsed)}`, {
+const setters = parsed.statements.filter(node =>
+  ts.isFunctionDeclaration(node) && ["setPlaybackRate", "setDanmuOffset"].includes(node.name?.text));
+// Exercise the actual exported player methods with stand-ins for media and storage.
+const code = ts.transpileModule(`${presets}\n${setters.map(node => node.getText(parsed)).join("\n")}`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 }).outputText.replace(/^export /gm, "");
 
@@ -58,6 +58,20 @@ test("speed changes before the video is ready are harmless", () => {
   const f = fixture(null);
   f.set(2);
   assert.equal(f.context.playback_rate, 1);
+});
+
+test("player offsets stay precise during playback and restore by live ID in whole seconds", async () => {
+  const { readDanmuOffset, saveDanmuOffset } = await loadLibModule("danmu-offset");
+  const saved = new Map();
+  const localStorage = { getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value) };
+  const state = vm.createContext({ localStorage, saveDanmuOffset, live_id: "live", local_offset: 0 });
+  vm.runInContext(code, state);
+  state.setDanmuOffset(-2.75);
+  for (const invalid of [NaN, Infinity, -Infinity]) state.setDanmuOffset(invalid);
+  assert.equal(state.local_offset, -2.75);
+  assert.equal(saved.get("local_offset:live"), "-2.75");
+  assert.equal(readDanmuOffset(localStorage, "live"), -2);
+  assert.equal(readDanmuOffset(localStorage, "other"), 0);
 });
 
 function playerKeydown(bindings = {}) {

@@ -15,6 +15,7 @@
   } from "../interface";
   import { keepEventSubscription } from "../event-subscription";
   import { createDanmuHistoryLoader, type DanmuHistoryState } from "../danmu-history";
+  import { readDanmuOffset, saveDanmuOffset } from "../danmu-offset";
   import { PLAYBACK_RATES } from "../playback-rates";
   import { saveRecordingScreenshot } from "../recording-screenshot";
   import { estimateFrameDuration, frameStepSeconds, tsFrameDuration } from "../archive-frame-step";
@@ -258,7 +259,7 @@
   export function setDanmuOffset(offset: number) {
     if (!Number.isFinite(offset)) return;
     local_offset = offset;
-    localStorage.setItem(`local_offset:${live_id}`, offset.toString());
+    saveDanmuOffset(localStorage, live_id, offset);
   }
   export async function sendDanmaku(message: string) {
     const value = message.trim();
@@ -296,8 +297,7 @@
   let end = $state(0);
 
   $effect(() => {
-    local_offset =
-      parseInt(localStorage.getItem(`local_offset:${live_id}`) || "0", 10) || 0;
+    local_offset = readDanmuOffset(localStorage, live_id);
   });
 
   // 获取当前区间
@@ -1157,11 +1157,7 @@ ${mediaPlaylistUrl}`;
 
     // Handle offset input changes
     offsetInput.addEventListener("change", () => {
-      const offset = parseFloat(offsetInput.value);
-      if (!isNaN(offset)) {
-        local_offset = offset;
-        localStorage.setItem(`local_offset:${live_id}`, offset.toString());
-      }
+      setDanmuOffset(parseFloat(offsetInput.value));
     });
 
     // Toggle menu visibility

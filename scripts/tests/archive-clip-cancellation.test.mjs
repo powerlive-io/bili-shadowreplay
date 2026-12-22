@@ -4,6 +4,9 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { recordingStorage } from "./recording-storage-fixture.mjs";
+import { loadLibModule } from "./ts-module-fixture.mjs";
+
+const danmuOffset = await loadLibModule("danmu-offset");
 
 function deferred() {
   let resolve, reject;
@@ -11,7 +14,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-async function fixture({ variant = "primary", withCallback = true } = {}) {
+async function fixture({ variant = "primary", withCallback = true, localOffset, savedOffset = null } = {}) {
   const alerts = [], failures = [], generated = [], requests = [];
   const announced = [], settled = [], opened = [];
   const cancelled = new Set();
@@ -24,13 +27,15 @@ async function fixture({ variant = "primary", withCallback = true } = {}) {
       archive: { title: "Archive", room_id: "1", live_id: "2", platform: "bilibili" },
       ranges: [{ start: 0, end: 10 }],
       variant,
+      localOffset,
       ...(withCallback ? { onGenerated: (video) => generated.push(video) } : {}),
       onFailed: (message) => failures.push(message),
     }),
-    localStorage: { getItem: () => null },
+    localStorage: { getItem: key => key === "local_offset:2" ? savedOffset : null },
     alert: (message) => alerts.push(message),
   });
   const dependencies = {
+    "../danmu-offset": danmuOffset,
     "../recording-storage": recordingStorage,
     svelte: { onMount() {}, onDestroy() {} },
     "lucide-svelte": { Scissors() {} },
@@ -89,6 +94,19 @@ async function startClip(f) {
   assert.equal(f.requests.length, count + 1);
   return { completion, request: f.requests.at(-1) };
 }
+
+test("manual clips restore whole offset seconds unless explicitly overridden, including zero", async () => {
+  for (const [savedOffset, localOffset, expected] of [
+    [null, undefined, 0], ["bad", undefined, 0], ["-2.75", undefined, -2], ["4", 0, 0],
+  ]) {
+    const f = await fixture({ savedOffset, localOffset });
+    const { completion, request } = await startClip(f);
+    assert.equal(request.params.local_offset, expected);
+    assert.equal(JSON.parse(f.announced[0].metadata).params.local_offset, expected);
+    request.resolve({ id: 1 });
+    await completion;
+  }
+});
 
 test("a started clip is announced, highlighted, and settled with its result", async () => {
   const f = await fixture();

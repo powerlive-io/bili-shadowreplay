@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from "svelte";
   import { Scissors } from "lucide-svelte";
   import type { RecordItem } from "../db";
+  import { readDanmuOffset } from "../danmu-offset";
   import { archiveFilesAvailable } from "../recording-storage";
   import {
     generateEventId,
@@ -81,12 +82,7 @@
       ranges: activeRanges,
       danmu: embedDanmu,
       render_settings: shouldReencode ? { ...renderSettings } : undefined,
-      local_offset:
-        localOffset ??
-        (parseInt(
-          localStorage.getItem(`local_offset:${archive.live_id}`) || "0",
-          10,
-        ) || 0),
+      local_offset: localOffset ?? readDanmuOffset(localStorage, archive.live_id),
       fix_encoding: shouldReencode,
     };
     announceTask({
