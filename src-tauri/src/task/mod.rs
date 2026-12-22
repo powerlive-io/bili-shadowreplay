@@ -48,7 +48,6 @@ impl Task {
         }
     }
 
-    #[allow(dead_code)]
     pub fn new_with_default_priority<F>(task_id: String, task_fn: F) -> Self
     where
         F: Future<Output = Result<(), String>> + Send + 'static,
@@ -187,6 +186,30 @@ impl TaskManager {
         // Cancel all running tasks
         for task in self.state.lock().unwrap().running.values() {
             task.abort.abort();
+        }
+    }
+
+    /// Submit a normal-priority job after its task row has been inserted.
+    /// Rejected jobs have no worker to close the row. Only fail it if another
+    /// caller hasn't already committed a terminal result.
+    pub(crate) fn enqueue_recorded<'a>(
+        &'a self,
+        db: &'a crate::database::Database,
+        task_id: &'a str,
+        failure_prefix: &'a str,
+        job: impl Future<Output = Result<(), String>> + Send + 'static,
+    ) -> impl Future<Output = Result<(), String>> + 'a {
+        // Box the job before constructing the submission future. Otherwise the
+        // entire export worker becomes part of the caller's async stack frame.
+        let task = Task::new_with_default_priority(task_id.to_owned(), job);
+        async move {
+            if let Err(error) = self.add_task(task).await {
+                let message = format!("{failure_prefix}: {error}");
+                db.finish_active_task(task_id, "failed", &message, None)
+                    .await?;
+                return Err(error);
+            }
+            Ok(())
         }
     }
 

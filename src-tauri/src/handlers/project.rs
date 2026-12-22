@@ -40,7 +40,6 @@ use crate::project::{
 use crate::recorder_manager::{ClipRangeParams, DanmuCache};
 use crate::state::State;
 use crate::state_type;
-use crate::task::{Task, TaskPriority};
 
 #[cfg(feature = "gui")]
 use tauri::State as TauriState;
@@ -1692,34 +1691,18 @@ async fn queue_export(
         None
     };
     let (done_tx, done) = oneshot::channel();
-    let enqueue_result = state
+    state
         .task_manager
-        .add_task(Task::new(
-            event_id.to_string(),
-            TaskPriority::Normal,
-            async move {
-                reporter.update("准备导出").await;
-                let result = export_project_inner(&state_clone, &reporter, job, &output).await;
-                reporter
-                    .finish_task_with("导出", &result, |_| ("导出完成".into(), completed))
-                    .await?;
-                let _ = done_tx.send(result.clone());
-                result
-            },
-        ))
-        .await;
-    if let Err(error) = enqueue_result {
-        state
-            .db
-            .finish_active_task(
-                event_id,
-                "failed",
-                &format!("加入导出队列失败: {error}"),
-                None,
-            )
-            .await?;
-        return Err(error);
-    }
+        .enqueue_recorded(&state.db, event_id, "加入导出队列失败", async move {
+            reporter.update("准备导出").await;
+            let result = export_project_inner(&state_clone, &reporter, job, &output).await;
+            reporter
+                .finish_task_with("导出", &result, |_| ("导出完成".into(), completed))
+                .await?;
+            let _ = done_tx.send(result.clone());
+            result
+        })
+        .await?;
     Ok((task, done))
 }
 
