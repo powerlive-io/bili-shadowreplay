@@ -349,10 +349,9 @@ async fn live_end_parent_id(
         .then_some(parent_id))
 }
 
-/// Room numbers are not unique across platforms. The live map already keys
-/// `platform:room_id`; the catalog fallback must use the same identity or an
-/// unloaded Bilibili room disappears behind a loaded Douyu room with the same number.
-fn recorder_catalog_key(platform: &str, room_id: &str) -> String {
+/// The live map, removal claims and catalog fallback must agree even when
+/// different platforms use the same room number.
+fn recorder_key(platform: &str, room_id: &str) -> String {
     format!("{platform}:{room_id}")
 }
 
@@ -382,14 +381,14 @@ fn offline_recorder(recorder: RecorderRow) -> RecorderInfo {
 fn merge_recorder_catalog(mut loaded: Vec<RecorderInfo>, stored: Vec<RecorderRow>) -> RecorderList {
     let mut seen = HashSet::new();
     for recorder in &loaded {
-        seen.insert(recorder_catalog_key(
+        seen.insert(recorder_key(
             &recorder.room_info.platform,
             &recorder.room_info.room_id,
         ));
     }
     let count = stored.len();
     for recorder in stored {
-        if seen.insert(recorder_catalog_key(&recorder.platform, &recorder.room_id)) {
+        if seen.insert(recorder_key(&recorder.platform, &recorder.room_id)) {
             loaded.push(offline_recorder(recorder));
         }
     }
@@ -675,7 +674,7 @@ impl RecorderManager {
             return;
         }
 
-        let recorder_id = format!("{}:{}", platform.as_str(), room_id);
+        let recorder_id = recorder_key(platform.as_str(), room_id);
         log::info!("Start auto generate for {recorder_id}");
         let parent_id = match live_end_parent_id(&self.db, platform, room_id, recorder).await {
             Ok(Some(parent_id)) => parent_id,
@@ -804,7 +803,7 @@ impl RecorderManager {
             let loaded: HashSet<String> = self.recorders.read().await.keys().cloned().collect();
             let mut recorders_to_add = Vec::new();
             for (platform, room_id) in recorder_map.keys() {
-                let recorder_id = format!("{}:{}", platform.as_str(), room_id);
+                let recorder_id = recorder_key(platform.as_str(), room_id);
                 if !loaded.contains(&recorder_id) && !removing.contains(&recorder_id) {
                     recorders_to_add.push((*platform, room_id.clone()));
                 }
@@ -919,7 +918,7 @@ impl RecorderManager {
         if !require_catalog {
             crate::archive_storage::validate_component(room_id)?;
         }
-        let recorder_id = format!("{}:{}", platform.as_str(), room_id);
+        let recorder_id = recorder_key(platform.as_str(), room_id);
         if self.recorders.read().await.contains_key(&recorder_id) {
             return Err(RecorderManagerError::AlreadyExisted {
                 room_id: room_id.to_string(),
@@ -1101,7 +1100,7 @@ impl RecorderManager {
             .recorders
             .write()
             .await
-            .remove(&format!("{}:{room_id}", platform.as_str()));
+            .remove(&recorder_key(platform.as_str(), room_id));
         if let Some(recorder) = recorder {
             recorder.stop().await;
         }
@@ -1111,7 +1110,7 @@ impl RecorderManager {
     /// Keep the recorder reserved until its event-stream barrier has passed so
     /// neither catalog refresh nor a replacement producer races old updates.
     async fn abort_failed_recording(&self, platform: PlatformType, room_id: &str, live_id: &str) {
-        let id = format!("{}:{room_id}", platform.as_str());
+        let id = recorder_key(platform.as_str(), room_id);
         let Some(claim) = self.to_remove.write().await.claim(&id) else {
             // Both removal paths already stop and drain the producer.
             return;
@@ -1131,10 +1130,10 @@ impl RecorderManager {
         failed_live: Option<String>,
     ) -> tokio::task::JoinHandle<Result<bool, RecorderManagerError>> {
         let manager = self.clone();
-        let id = recorder_catalog_key(platform.as_str(), room_id);
+        let id = recorder_key(platform.as_str(), room_id);
         let room_id = room_id.to_owned();
         tokio::spawn(async move {
-            let recorder = manager.recorders.read().await.get(&id).cloned();
+            let recorder = manager.loaded_recorder(&id).await;
             let live_id = if let Some(recorder) = &recorder {
                 recorder.stop().await;
                 Some(recorder.live_id().read().await.clone())
@@ -1190,7 +1189,7 @@ impl RecorderManager {
         // recorder (for example the platform account is missing). Those rooms
         // are not in the live map, but their archives are real and the room
         // list still offers removal.
-        let recorder_id = format!("{}:{}", platform.as_str(), room_id);
+        let recorder_id = recorder_key(platform.as_str(), room_id);
         let claim = self
             .to_remove
             .write()
@@ -1631,18 +1630,19 @@ impl RecorderManager {
         merge_recorder_catalog(loaded, stored)
     }
 
+    /// Release the map guard before awaiting a recorder's own locks or shutdown.
+    async fn loaded_recorder(&self, id: &str) -> Option<Arc<dyn RecorderTrait + Send + Sync>> {
+        self.recorders.read().await.get(id).cloned()
+    }
+
     pub async fn get_recorder_info(
         &self,
         platform: PlatformType,
         room_id: &str,
     ) -> Option<RecorderInfo> {
-        let recorder_id = format!("{}:{}", platform.as_str(), room_id);
-        let recorder = self.recorders.read().await.get(&recorder_id).cloned();
-        if let Some(recorder) = recorder {
-            Some(recorder.info().await)
-        } else {
-            None
-        }
+        let recorder_id = recorder_key(platform.as_str(), room_id);
+        let recorder = self.loaded_recorder(&recorder_id).await?;
+        Some(recorder.info().await)
     }
 
     pub async fn get_archive_disk_usage(&self) -> Result<i64, RecorderManagerError> {
@@ -1654,8 +1654,8 @@ impl RecorderManager {
         platform: PlatformType,
         room_id: &str,
     ) -> Result<RecorderStatus, RecorderManagerError> {
-        let recorder_id = format!("{}:{room_id}", platform.as_str());
-        let recorder = self.recorders.read().await.get(&recorder_id).cloned();
+        let recorder_id = recorder_key(platform.as_str(), room_id);
+        let recorder = self.loaded_recorder(&recorder_id).await;
         let (info, check, check_interval_secs, active) = if let Some(recorder) = recorder {
             (
                 recorder.info().await,
@@ -2093,7 +2093,7 @@ impl RecorderManager {
         self.db
             .set_recorder_audio_only(platform.as_str(), room_id, enabled)
             .await?;
-        if let Some(recorder) = recorders.get(&format!("{}:{room_id}", platform.as_str())) {
+        if let Some(recorder) = recorders.get(&recorder_key(platform.as_str(), room_id)) {
             recorder.recording_mode().set_preference(enabled);
         }
         Ok(())
@@ -2122,9 +2122,8 @@ impl RecorderManager {
             log::error!("Failed to update recorder auto_start: {e}");
         }
 
-        let recorder_id = format!("{}:{}", platform.as_str(), room_id);
-        let recorder = self.recorders.read().await.get(&recorder_id).cloned();
-        if let Some(recorder) = recorder {
+        let recorder_id = recorder_key(platform.as_str(), room_id);
+        if let Some(recorder) = self.loaded_recorder(&recorder_id).await {
             if enabled {
                 recorder.enable().await;
             } else {
@@ -2775,7 +2774,10 @@ mod hls_path_tests {
 
 #[cfg(test)]
 mod recorder_catalog_tests {
-    use super::{merge_recorder_catalog, RecorderInfo, RecorderRow, RoomInfo, UserInfo};
+    use super::{
+        merge_recorder_catalog, recorder_key, RecorderInfo, RecorderRow, RoomInfo, RoomRemovals,
+        UserInfo,
+    };
 
     fn loaded(platform: &str, room_id: &str) -> RecorderInfo {
         RecorderInfo {
@@ -2822,6 +2824,16 @@ mod recorder_catalog_tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn removal_claims_distinguish_platforms_and_preserve_room_ids() {
+        let mut removals = RoomRemovals::default();
+        let _claim = removals.claim(&recorder_key("douyu", "6")).unwrap();
+        assert!(removals.contains("douyu:6"));
+        assert!(!removals.contains(&recorder_key("bilibili", "6")));
+        assert_eq!(recorder_key("youtube", "@Name"), "youtube:@Name");
+        assert_eq!(recorder_key("bilibili", ""), "bilibili:");
     }
 
     #[test]
@@ -2934,6 +2946,35 @@ mod archive_storage_tests {
             archive_timing: Arc::new(ArchiveTimingCache::default()),
             archive_storage,
         }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_room_info_does_not_block_recorder_map_writes() {
+        use recorder::traits::RecorderBasicTrait;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let recorder = DouyuRecorder::new(
+            "6",
+            &Account::default(),
+            manager.archive_storage.recording_writer(),
+            manager.event_tx.clone(),
+            Default::default(),
+            false,
+        )
+        .unwrap();
+        let room = recorder.room_info().write_owned().await;
+        manager
+            .recorders
+            .write()
+            .await
+            .insert("douyu:6".into(), Arc::new(recorder));
+
+        let info = manager.get_recorder_info(PlatformType::Douyu, "6");
+        tokio::pin!(info);
+        assert!(futures::poll!(&mut info).is_pending());
+        assert!(manager.recorders.try_write().is_ok());
+        drop(room);
+        assert_eq!(info.await.unwrap().room_info.room_id, "6");
     }
 
     #[tokio::test]
