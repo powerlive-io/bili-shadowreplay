@@ -31,6 +31,11 @@ export function formatClipTime(seconds: number): string {
     .join(":");
 }
 
+/** Playback shows the current whole second, never the next clip boundary. */
+export function formatPlaybackTime(seconds: number): string {
+  return formatClipTime(Math.floor(seconds || 0));
+}
+
 export function formatClipDuration(seconds: number): string {
   const [hours, minutes, secs] = roundedTimeParts(seconds);
   const parts: string[] = [];
