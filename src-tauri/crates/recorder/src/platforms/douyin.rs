@@ -36,6 +36,9 @@ pub struct DouyinExtra {
 }
 
 fn stream_candidates(stream_data: &str, hls_pull_url: String) -> Vec<Candidate> {
+    // A working playlist (even a working live edge) does not prove its
+    // oldest segment is readable. It is the first GET of a new archive.
+    let hls = |url, label| Candidate::hls(url, label).with_first_segment_probe();
     let mut streams = collect_available_streams(stream_data);
     streams.retain(|stream| stream.quality != "ao");
     // Preserve the SDK's quality order, but exhaust original HLS routes
@@ -51,13 +54,13 @@ fn stream_candidates(stream_data: &str, hls_pull_url: String) -> Vec<Candidate> 
         .map(|stream| {
             let label = stream.label();
             match stream.format {
-                "hls" => Candidate::hls(stream.url, label),
+                "hls" => hls(stream.url, label),
                 _ => Candidate::flv(stream.url, label),
             }
         })
         .collect();
     if !hls_pull_url.is_empty() {
-        candidates.insert(origin_count, Candidate::hls(hls_pull_url, "default".into()));
+        candidates.insert(origin_count, hls(hls_pull_url, "default".into()));
     }
     candidates
 }
@@ -181,6 +184,7 @@ impl RecorderTrait for DouyinRecorder {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+    use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
     async fn clear_stream_keeps_the_fresh_polls_bridge() {
@@ -234,5 +238,71 @@ mod tests {
             stream_candidates("{", "default".into())[0].url.url(),
             "default"
         );
+    }
+
+    async fn hls_candidates(server: &MockServer, fallback: ResponseTemplate) -> Vec<Candidate> {
+        let base = server.uri();
+        for route in ["sdk", "default"] {
+            Mock::given(path(format!("/{route}.m3u8")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n{route}.ts\n#EXTINF:4,\nlatest.ts\n"
+                )))
+                .mount(server).await;
+        }
+        Mock::given(path("/sdk.ts"))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(server)
+            .await;
+        Mock::given(path("/default.ts"))
+            .respond_with(fallback)
+            .expect(1)
+            .mount(server)
+            .await;
+        let data = serde_json::json!({
+            "data": {"origin": {"main": {"hls": format!("{base}/sdk.m3u8")}}}
+        });
+        stream_candidates(&data.to_string(), format!("{base}/default.m3u8"))
+    }
+
+    #[tokio::test]
+    async fn rejects_unavailable_first_segments_before_starting_an_archive() {
+        let server = MockServer::start().await;
+        let (tx, mut rx) = broadcast::channel(4);
+        let directory = tempfile::tempdir().unwrap();
+        let recorder = DouyinRecorder::new(
+            "room",
+            "user",
+            &Account::default(),
+            directory.path().to_owned(),
+            tx,
+            Arc::new(AtomicU64::new(30)),
+            true,
+        )
+        .unwrap();
+        *recorder.extra.live_stream.write().await =
+            hls_candidates(&server, ResponseTemplate::new(200)).await;
+        let trace = crate::startup::RecordingTrace::new("douyin", "room", "attempt");
+        crate::platforms::common::record_and_finalize(&recorder, "attempt", &trace).await;
+        assert!(rx.try_recv().is_err());
+        assert!(directory.path().read_dir().unwrap().next().is_none());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_readable_hls_when_the_primary_segment_is_gone() {
+        let server = MockServer::start().await;
+        let fallback = ResponseTemplate::new(200)
+            .set_body_bytes(include_bytes!("../../tests/fixtures/probe-h264.ts").as_slice());
+        let selected = crate::platforms::fallback::probe_candidates(
+            &reqwest::Client::new(),
+            hls_candidates(&server, fallback).await,
+            &reqwest::header::HeaderMap::new(),
+            PlatformType::Douyin,
+            "room",
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected.url.url(), format!("{}/default.m3u8", server.uri()));
     }
 }

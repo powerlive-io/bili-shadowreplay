@@ -23,9 +23,7 @@ use crate::timeline::{
     append_skipped_ad_range_to_storage, load_skipped_ad_ranges_from_storage, AdTimeRange,
 };
 use crate::{core::HlsStream, events::RecorderEvent};
-use ffmpeg_utils::{
-    extract_video_metadata_from_bytes, extract_video_metadata_from_parts, VideoMetadata,
-};
+use ffmpeg_utils::{is_timestamp_discontinuity, probe_media_from_parts, MediaProbe, VideoMetadata};
 
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(20);
 const UPDATE_INTERVAL: Duration = Duration::from_secs(1);
@@ -113,7 +111,7 @@ pub struct HlsRecorder {
     sequence: Arc<Mutex<Option<u64>>>,
     updated_at: Arc<AtomicI64>,
 
-    pre_metadata: Arc<RwLock<Option<VideoMetadata>>>,
+    pre_metadata: Arc<RwLock<Option<MediaProbe>>>,
     /// Current fMP4 `#EXT-X-MAP` initialization segment, when the source uses
     /// fragmented MP4 instead of MPEG-TS. Twitch (and some Bilibili HEVC
     /// streams) require this before media segments can be probed or played.
@@ -361,14 +359,25 @@ async fn probe_stored_segment(
     storage: &RecordingStorage,
     segment_uri: &str,
     init_uri: Option<&str>,
-) -> Result<VideoMetadata, RecorderError> {
+) -> Result<MediaProbe, RecorderError> {
     let media = storage.read(segment_uri).await?;
-    let metadata = if let Some(init_uri) = init_uri {
-        extract_video_metadata_from_parts(storage.read(init_uri).await?, media).await
+    let init = if let Some(init_uri) = init_uri {
+        storage.read(init_uri).await?
     } else {
-        extract_video_metadata_from_bytes(media).await
+        Vec::new()
     };
-    metadata.map_err(RecorderError::FfmpegError)
+    probe_media_from_parts(init, media)
+        .await
+        .map_err(RecorderError::FfmpegError)
+}
+
+fn clock_changed(previous: &MediaProbe, current: &MediaProbe) -> bool {
+    let start = |probe: &MediaProbe| probe.video_start_time.or(probe.container_start_time);
+    start(previous)
+        .zip(start(current))
+        .is_some_and(|(last, now)| {
+            is_timestamp_discontinuity(now - last - previous.metadata.duration)
+        })
 }
 
 impl HlsRecorder {
@@ -518,7 +527,7 @@ impl HlsRecorder {
                 )
                 .await;
             match metadata {
-                Ok(metadata) if !metadata.seems_corrupted() => Some(metadata),
+                Ok(probe) if !probe.metadata.seems_corrupted() => Some(probe),
                 // A backend outage must not reset the archive's media baseline.
                 // Native probe failure can still describe an incomplete legacy
                 // segment, but inability to fetch its bytes is a storage error.
@@ -1208,10 +1217,7 @@ impl HlsRecorder {
     }
 
     /// Probe a downloaded segment, prepending the current fMP4 init when needed.
-    async fn probe_segment_metadata(
-        &self,
-        segment_uri: &str,
-    ) -> Result<VideoMetadata, RecorderError> {
+    async fn probe_segment_metadata(&self, segment_uri: &str) -> Result<MediaProbe, RecorderError> {
         let init = self.fmp4_init.read().await;
         probe_stored_segment(
             &self.storage,
@@ -1332,7 +1338,6 @@ impl HlsRecorder {
         let playlist_sequence = media_playlist.media_sequence;
         let last_sequence = *self.sequence.lock().await;
         let ad_ranges = self.ad_ranges_for_playlist(&media_playlist).await;
-        let mut last_metadata = self.pre_metadata.read().await.clone();
         for (i, segment) in media_playlist.segments.iter().enumerate() {
             if !self.control.running() {
                 break;
@@ -1380,12 +1385,13 @@ impl HlsRecorder {
             let using_fmp4 = self.fmp4_init.read().await.is_some();
 
             // check if the stream is changed
-            let segment_metadata = self.probe_segment_metadata(&segment.uri).await?;
+            let probe = self.probe_segment_metadata(&segment.uri).await?;
+            let segment_metadata = &probe.metadata;
             let duration_secs = if self.audio_capture.is_some() {
                 // Retain the source timeline used by preview and event offsets.
                 f64::from(segment.duration)
             } else {
-                Self::segment_duration_secs(&segment, &segment_metadata, using_fmp4)
+                Self::segment_duration_secs(&segment, segment_metadata, using_fmp4)
             };
 
             // IMPORTANT: This handles bilibili ts stream segment, which might lack of SPS/PPS and need to be appended behind last segment
@@ -1413,6 +1419,9 @@ impl HlsRecorder {
                     .append_media(&last_segment_uri, &segment.uri)
                     .await?;
                 playlist.append_last_segment(segment.clone()).await?;
+                if let Some(previous) = self.pre_metadata.write().await.as_mut() {
+                    previous.metadata.duration += f64::from(segment.duration);
+                }
 
                 *duration_delta += duration_secs;
                 *size_delta += size;
@@ -1432,25 +1441,25 @@ impl HlsRecorder {
                 continue;
             }
 
-            if let Some(previous_metadata) = &last_metadata {
+            if let Some(previous) = self.pre_metadata.read().await.as_ref() {
                 // Only a different resolution or codec makes the segments
                 // unplayable as one recording; their length naturally differs
                 // from segment to segment.
-                if !previous_metadata.same_stream_shape(&segment_metadata) {
+                if !previous.metadata.same_stream_shape(segment_metadata) {
                     return Err(RecorderError::ResolutionChanged {
                         err: "Resolution changed".to_string(),
                     });
                 }
-            } else {
-                let metadata = segment_metadata.clone();
-                *self.pre_metadata.write().await = Some(metadata.clone());
-                last_metadata = Some(metadata);
+                // A TS encoder can restart without announcing a discontinuity.
+                // Let HLS players establish a new timestamp origin at this cut.
+                if !using_fmp4 && clock_changed(previous, &probe) {
+                    segment.discontinuity = true;
+                }
             }
 
-            let mut new_segment = segment.clone();
-            new_segment.duration = duration_secs as f32;
-
-            self.playlist.lock().await.add_segment(new_segment).await?;
+            segment.duration = duration_secs as f32;
+            self.playlist.lock().await.add_segment(segment).await?;
+            *self.pre_metadata.write().await = Some(probe);
 
             *duration_delta += duration_secs;
             *size_delta += size;
@@ -2201,7 +2210,8 @@ mod tests {
         assert!(!workspace.exists());
 
         recorder.update_entries().await.unwrap();
-        let metadata = recorder.pre_metadata.read().await.clone().unwrap();
+        let probe = recorder.pre_metadata.read().await.clone().unwrap();
+        let metadata = &probe.metadata;
         assert_eq!((metadata.width, metadata.height), (1920, 1080));
         assert_eq!(metadata.video_codec, "h264");
         let archive = recorder.playlist.lock().await.playlist.clone();
@@ -2222,7 +2232,7 @@ mod tests {
         assert!(!workspace.exists());
 
         let (resumed, _) = native_probe_recorder_in_storage(&server, storage).await;
-        assert_eq!(resumed.pre_metadata.read().await.as_ref(), Some(&metadata));
+        assert_eq!(resumed.pre_metadata.read().await.as_ref(), Some(&probe));
         assert_eq!(
             resumed.fmp4_init.read().await.as_ref().unwrap().local_uri,
             *init_uri
@@ -2294,7 +2304,7 @@ mod tests {
         drop(recorder);
 
         let (resumed, _) = native_probe_recorder_in_storage(&server, storage).await;
-        let metadata = resumed.pre_metadata.read().await.clone().unwrap();
+        let metadata = resumed.pre_metadata.read().await.clone().unwrap().metadata;
         assert_eq!((metadata.width, metadata.height), (64, 48));
         assert_eq!(metadata.video_codec, "h264");
         assert_eq!(*resumed.sequence.lock().await, Some(2));
@@ -2380,7 +2390,9 @@ mod tests {
         assert!(segment.uri.ends_with(".ts"));
         let bytes = recorder.storage.read(&segment.uri).await.unwrap();
         let size = bytes.len() as u64;
-        let meta = extract_video_metadata_from_bytes(bytes).await.unwrap();
+        let meta = ffmpeg_utils::extract_video_metadata_from_bytes(bytes)
+            .await
+            .unwrap();
         assert!(meta.is_audio_only() && !meta.seems_corrupted());
         assert!(
             matches!(events.try_recv().unwrap(), RecorderEvent::RecordUpdate { duration_secs: 2.5, cached_size_bytes, .. } if cached_size_bytes == size)
@@ -2422,7 +2434,8 @@ mod tests {
 
         recorder.update_entries().await.unwrap();
 
-        let metadata = recorder.pre_metadata.read().await.clone().unwrap();
+        let probe = recorder.pre_metadata.read().await.clone().unwrap();
+        let metadata = &probe.metadata;
         assert_eq!((metadata.width, metadata.height), (1920, 1080));
         assert_eq!(metadata.video_codec, "h264");
         assert_eq!(metadata.audio_codec, "aac");
@@ -2462,12 +2475,54 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(resumed.pre_metadata.read().await.as_ref(), Some(&metadata));
+        assert_eq!(resumed.pre_metadata.read().await.as_ref(), Some(&probe));
         assert!(resumed.fmp4_init.read().await.is_some());
         assert_eq!(*resumed.sequence.lock().await, Some(2));
         server.verify().await;
         drop(resumed);
         drop(recorder);
+    }
+
+    #[tokio::test]
+    async fn marks_only_the_first_ts_after_an_unannounced_clock_reset() {
+        let server = MockServer::start().await;
+        Mock::given(path("/video.ts"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(probe_fixture("probe-h264.ts")))
+            .expect(3)
+            .mount(&server)
+            .await;
+        let (recorder, _directory, _events) = native_probe_recorder(&server).await;
+        let playlist = |sequence| MediaPlaylist {
+            media_sequence: sequence,
+            segments: vec![MediaSegment {
+                uri: "video.ts".into(),
+                duration: 0.4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        recorder.record_media_playlist(playlist(1)).await.unwrap();
+        // Simulate the previous encoder running for five minutes before the
+        // source goes back to the fixture's initial clock on the next poll.
+        recorder
+            .pre_metadata
+            .write()
+            .await
+            .as_mut()
+            .unwrap()
+            .video_start_time = Some(300.0);
+        recorder.record_media_playlist(playlist(2)).await.unwrap();
+        recorder.record_media_playlist(playlist(3)).await.unwrap();
+        let bytes = recorder.storage.read(PLAYLIST_FILE_NAME).await.unwrap();
+        let (_, archive) = m3u8_rs::parse_media_playlist(&bytes).unwrap();
+        assert_eq!(
+            archive
+                .segments
+                .iter()
+                .map(|s| s.discontinuity)
+                .collect::<Vec<_>>(),
+            [false, true, false]
+        );
     }
 
     #[tokio::test]
@@ -2508,7 +2563,7 @@ mod tests {
         );
         assert!(!directory.path().join("segment-2.ts").exists());
         assert_eq!(*recorder.sequence.lock().await, Some(2));
-        let metadata = recorder.pre_metadata.read().await.clone().unwrap();
+        let metadata = recorder.pre_metadata.read().await.clone().unwrap().metadata;
         assert_eq!((metadata.width, metadata.height), (64, 48));
         assert_eq!(metadata.video_codec, "h264");
         match events.try_recv().unwrap() {
