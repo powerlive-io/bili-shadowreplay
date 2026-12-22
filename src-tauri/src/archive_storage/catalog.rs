@@ -37,15 +37,7 @@ pub(super) fn validate_catalog_namespace(
             continue;
         }
         let overlap = match (&selected.s3, &other.s3) {
-            (Some(a), Some(b)) => {
-                a.service_endpoint()? == b.service_endpoint()?
-                    && a.bucket == b.bucket
-                    && (a.prefix.is_empty()
-                        || b.prefix.is_empty()
-                        || a.prefix == b.prefix
-                        || a.prefix.starts_with(&format!("{}/", b.prefix))
-                        || b.prefix.starts_with(&format!("{}/", a.prefix)))
-            }
+            (Some(a), Some(b)) => a.overlaps(b)?,
             (None, None) if selected.kind == "local" && other.kind == "local" => {
                 let a = resolved_root(std::path::Path::new(&selected.root))?;
                 let b = resolved_root(std::path::Path::new(&other.root))?;

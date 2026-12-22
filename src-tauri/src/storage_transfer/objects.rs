@@ -68,18 +68,7 @@ fn reject_overlap(
         }
     }
     if let (Some(source), Some(target)) = (&source.s3, &target.s3) {
-        let contains = |parent: &str, child: &str| {
-            parent.is_empty()
-                || parent == child
-                || child
-                    .strip_prefix(parent)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        };
-        if source.service_endpoint()? == target.service_endpoint()?
-            && source.bucket == target.bucket
-            && (contains(&source.prefix, &target.prefix)
-                || contains(&target.prefix, &source.prefix))
-        {
+        if source.overlaps(target)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "S3 来源与目标命名空间相同或前缀重叠",
