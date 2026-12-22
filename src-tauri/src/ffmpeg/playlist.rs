@@ -1162,6 +1162,56 @@ seg-3.mp4
     }
 
     #[tokio::test]
+    async fn whole_clip_preserves_packets_when_later_ts_segments_mislabel_avc_as_hevc() {
+        type Reporter = crate::progress::progress_reporter::ProgressReporter;
+        let directory = tempfile::tempdir().unwrap();
+        let playlist = create_test_playlist(directory.path(), 12.0).await;
+        let clean = directory.path().join("clean.mp4");
+        clip_from_playlist(None::<&Reporter>, &playlist, &clean, None)
+            .await
+            .unwrap();
+
+        // Change only the program map after the probe window. FFmpeg's default
+        // HLS PMT has AVC on PID 0x100 and AAC on 0x101. Advertise HEVC with
+        // a new table version and matching CRC, leaving the actual PES intact.
+        for index in 4..6 {
+            let path = directory.path().join(format!("playlist{index}.ts"));
+            let mut bytes = std::fs::read(&path).unwrap();
+            let mut changed = false;
+            for packet in bytes.chunks_exact_mut(188) {
+                if packet[..3] == [0x47, 0x50, 0x00] {
+                    assert_eq!(packet[17], 0x1b);
+                    assert_eq!(packet[27..31], [0x2f, 0x44, 0xb9, 0x9b], "unexpected PMT");
+                    packet[10] = 0xc3;
+                    packet[17] = 0x24;
+                    packet[27..31].copy_from_slice(&[0xe8, 0xd4, 0xd5, 0x71]);
+                    changed = true;
+                }
+            }
+            assert!(changed);
+            std::fs::write(path, bytes).unwrap();
+        }
+
+        let output = directory.path().join("whole.mp4");
+        concat_playlists_to_video(
+            None::<&Reporter>,
+            &[&playlist],
+            vec![None],
+            &crate::danmu2ass::Danmu2AssOptions::default(),
+            &output,
+            None,
+        )
+        .await
+        .unwrap();
+        let oracle = directory.path().join("oracle.mp4");
+        join_cli_reference(&[clean], &oracle).await;
+        let expected = packet_hashes(&oracle).await;
+        let actual = packet_hashes(&output).await;
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
     async fn whole_clip_without_settings_copies_matching_sources() {
         type Reporter = crate::progress::progress_reporter::ProgressReporter;
         let first = tempfile::tempdir().unwrap();
