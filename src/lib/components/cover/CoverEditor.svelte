@@ -60,7 +60,7 @@
   import {
     frameScheduler,
     forgetSticker,
-    isCrossOrigin,
+    loadCanvasImage,
     loadSticker,
     measure,
     prepareBackground,
@@ -282,16 +282,6 @@
     });
   }
 
-  function loadImage(src: string): Promise<HTMLImageElement> {
-    return new Promise((resolve, reject) => {
-      const image = new Image();
-      if (isCrossOrigin(src)) image.crossOrigin = "anonymous";
-      image.onload = () => resolve(image);
-      image.onerror = () => reject(new Error(`Failed to load ${src}`));
-      image.src = src;
-    });
-  }
-
   // Awaited before saving, so a quick save does not miss the background.
   let backgroundLoad: Promise<void> = Promise.resolve();
 
@@ -305,7 +295,7 @@
     followVideo = false;
     settleSeek();
     try {
-      const image = src === originalCover && originalImage ? originalImage : await loadImage(src);
+      const image = src === originalCover && originalImage ? originalImage : await loadCanvasImage(src, "background");
       if (src === originalCover) originalImage = image;
       if (token === backgroundToken) {
         setBackground(image, image.naturalWidth, image.naturalHeight, kind);

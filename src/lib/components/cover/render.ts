@@ -32,43 +32,44 @@ export function stickerUrl(id: string): string {
   return `${import.meta.env.BASE_URL}stickers/${id}.svg`;
 }
 
-/**
- * Whether `src` needs CORS to keep a canvas exportable. Same-origin files,
- * like the built-in stickers, are loaded without it: some webviews fail
- * CORS requests to their own custom protocol.
- */
-export function isCrossOrigin(src: string): boolean {
-  return new URL(src, location.href).origin !== location.origin;
+/** Load an exportable canvas source without caching private backgrounds. */
+export function loadCanvasImage(src: string, kind: "background" | "sticker"): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    // Some webviews fail CORS requests to their own custom protocol.
+    if (new URL(src, location.href).origin !== location.origin) image.crossOrigin = "anonymous";
+    image.onload = () => resolve(image);
+    image.onerror = () => {
+      reject(new Error(kind === "sticker" ? `Failed to load sticker ${src}` : `Failed to load ${src}`));
+    };
+    image.src = src;
+  });
 }
 
-const stickerRequests = new Map<string, Promise<HTMLImageElement>>();
-const stickerImages = new Map<string, HTMLImageElement>();
+interface StickerEntry {
+  request: Promise<HTMLImageElement>;
+  image?: HTMLImageElement;
+}
+
+const stickers = new Map<string, StickerEntry>();
 
 export function forgetSticker(src: string) {
-  stickerRequests.delete(src);
-  stickerImages.delete(src);
+  stickers.delete(src);
 }
 
 /** The sticker image at `src`, loaded once. */
 export function loadSticker(src: string): Promise<HTMLImageElement> {
-  let request = stickerRequests.get(src);
-  if (!request) {
-    request = new Promise((resolve, reject) => {
-      const image = new Image();
-      if (isCrossOrigin(src)) image.crossOrigin = "anonymous";
-      image.onload = () => {
-        if (stickerRequests.get(src) === request) stickerImages.set(src, image);
-        resolve(image);
-      };
-      image.onerror = () => {
-        if (stickerRequests.get(src) === request) stickerRequests.delete(src);
-        reject(new Error(`Failed to load sticker ${src}`));
-      };
-      image.src = src;
-    });
-    stickerRequests.set(src, request);
-  }
-  return request;
+  const cached = stickers.get(src);
+  if (cached) return cached.request;
+
+  const entry: StickerEntry = { request: loadCanvasImage(src, "sticker") };
+  stickers.set(src, entry);
+  // A forgotten request can finish after another request for the same URL.
+  void entry.request.then(
+    (image) => { entry.image = image; },
+    () => { if (stickers.get(src) === entry) stickers.delete(src); },
+  );
+  return entry.request;
 }
 
 /** Runs `draw` once per animation frame however often it is scheduled, until `cancel` stops it for good. */
@@ -180,7 +181,7 @@ export function drawElements(ctx: CanvasRenderingContext2D, elements: CoverEleme
     if (element.kind === "text") {
       drawText(ctx, element);
     } else {
-      const image = stickerImages.get(element.src);
+      const image = stickers.get(element.src)?.image;
       if (image) drawSticker(ctx, element, image);
       else pending.push(loadSticker(element.src));
     }
