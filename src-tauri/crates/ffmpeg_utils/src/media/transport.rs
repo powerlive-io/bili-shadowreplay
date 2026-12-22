@@ -1,5 +1,6 @@
-//! Discard exact audio retransmissions at MPEG-TS/HLS renewal boundaries.
-//! Run on original demux packets, before timestamps are rebased or clamped.
+//! Discard exact retransmissions before rebasing MPEG-TS/HLS clock resets.
+//! Treating a replay as a fresh clock would extend video but not audio.
+use crate::discontinuity::Clock;
 use ffmpeg_next::{ffi, format, media, Packet, Rational};
 use std::collections::VecDeque;
 
@@ -7,12 +8,18 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PACKETS: usize = 2048;
 const WINDOW_SECONDS: i64 = 30;
 
-pub(super) struct AudioReplay {
-    streams: Vec<Option<History>>,
+pub(super) struct TransportTimeline {
+    streams: Vec<Option<Track>>,
 }
 
-impl AudioReplay {
-    pub(super) fn new(input: &format::context::Input) -> Self {
+struct Track {
+    history: History,
+    clock: Option<Clock>,
+    base: Rational,
+}
+
+impl TransportTimeline {
+    pub(super) fn new(input: &format::context::Input, copy_timestamps: bool) -> Self {
         // Do not change the semantics of ordinary file copying. TS/HLS can
         // retransmit previously delivered media when a live URL is renewed.
         let discontinuous =
@@ -22,8 +29,10 @@ impl AudioReplay {
                 .streams()
                 .map(|stream| {
                     let base = stream.time_base();
+                    let medium = stream.parameters().medium();
                     (discontinuous
-                        && stream.parameters().medium() == media::Type::Audio
+                        && (medium == media::Type::Audio
+                            || (!copy_timestamps && medium == media::Type::Video))
                         && base.numerator() > 0
                         && base.denominator() > 0)
                         .then(|| {
@@ -34,18 +43,28 @@ impl AudioReplay {
                                     base.into(),
                                 )
                             };
-                            History::new(stream.index(), window)
+                            Track {
+                                history: History::new(stream.index(), window),
+                                clock: (!copy_timestamps).then(Clock::default),
+                                base,
+                            }
                         })
                 })
                 .collect(),
         }
     }
 
-    pub(super) fn is_replay(&mut self, packet: &Packet) -> bool {
-        self.streams
-            .get_mut(packet.stream())
-            .and_then(Option::as_mut)
-            .is_some_and(|history| history.is_replay(packet))
+    pub(super) fn accept(&mut self, packet: &mut Packet) -> Result<bool, String> {
+        let Some(Some(track)) = self.streams.get_mut(packet.stream()) else {
+            return Ok(true);
+        };
+        if track.history.is_replay(packet) {
+            return Ok(false);
+        }
+        if let Some(clock) = &mut track.clock {
+            clock.correct(packet, track.base)?;
+        }
+        Ok(true)
     }
 }
 
@@ -128,7 +147,7 @@ impl Drop for History {
     fn drop(&mut self) {
         if self.discarded > 0 {
             log::info!(
-                "Discarded {} exact audio replay packets in input stream {}",
+                "Discarded {} exact replay packets in input stream {}",
                 self.discarded,
                 self.stream
             );
@@ -197,17 +216,24 @@ mod tests {
 
     #[test]
     fn missing_timestamps_and_separate_streams_do_not_deduplicate() {
-        let mut replay = AudioReplay {
-            streams: vec![Some(History::new(0, 100)), Some(History::new(1, 100))],
+        let track = |index| {
+            Some(Track {
+                history: History::new(index, 100),
+                clock: None,
+                base: Rational(1, 48_000),
+            })
+        };
+        let mut replay = TransportTimeline {
+            streams: vec![track(0), track(1)],
         };
         let mut first = packet(0, b"same");
-        assert!(!replay.is_replay(&first));
+        assert!(replay.accept(&mut first).unwrap());
         first.set_stream(1);
-        assert!(!replay.is_replay(&first));
+        assert!(replay.accept(&mut first).unwrap());
         first.set_pts(None);
-        assert!(!replay.is_replay(&first));
+        assert!(replay.accept(&mut first).unwrap());
         first.set_pts(Some(0));
-        assert!(!replay.is_replay(&first));
+        assert!(replay.accept(&mut first).unwrap());
     }
 
     #[test]

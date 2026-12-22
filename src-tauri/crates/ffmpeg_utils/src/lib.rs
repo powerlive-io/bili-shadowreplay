@@ -12,6 +12,7 @@ mod audio;
 mod capabilities;
 mod command;
 mod diagnostics;
+mod discontinuity;
 mod hls;
 mod image;
 mod media;
@@ -39,6 +40,7 @@ pub use capabilities::{
 pub use command::path_str;
 #[cfg(any(test, feature = "cli-test-oracles"))]
 pub use command::{ffmpeg_command, ffmpeg_path, ffprobe_command, ffprobe_path};
+pub use discontinuity::is_timestamp_discontinuity;
 pub use hls::{
     audio_segment_ts, record_to_hls, record_to_hls_objects, recording_input_failure_stage,
     HlsObjectStore, HlsRecordingOptions,
@@ -58,7 +60,7 @@ pub use media::{
 pub use metadata::{
     extract_video_metadata, extract_video_metadata_from_bytes, extract_video_metadata_from_parts,
     extract_video_metadata_with_init, probe_local_media, probe_local_media_details, probe_media,
-    AudioStreamMetadata, MediaProbe, VideoMetadata,
+    probe_media_from_parts, AudioStreamMetadata, MediaProbe, VideoMetadata,
 };
 pub use video_frame::{
     extract_jpeg, extract_jpeg_from_bytes, extract_jpeg_previews, extract_jpeg_scaled,

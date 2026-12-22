@@ -322,7 +322,7 @@ fn label(value: &str) -> Result<(), String> {
 
 struct FileInput {
     context: format::context::Input,
-    audio_replay: super::audio_replay::AudioReplay,
+    timeline: super::transport::TransportTimeline,
     offset: i64,
     seek_target: i64,
     eof: bool,
@@ -363,7 +363,7 @@ impl FileInput {
             seek_target.checked_neg().ok_or("媒体时间戳溢出")?
         };
         Ok(Self {
-            audio_replay: super::audio_replay::AudioReplay::new(&context),
+            timeline: super::transport::TransportTimeline::new(&context, source.copy_timestamps),
             context,
             offset,
             seek_target,
@@ -1338,7 +1338,7 @@ impl Job {
             Err(e) if util::again(e) => return Ok(true),
             Err(e) => return Err(util::error(&format!("读取媒体输入{index}失败"), e)),
         }
-        if file.audio_replay.is_replay(&packet) {
+        if !file.timeline.accept(&mut packet)? {
             return Ok(true);
         }
         let original_pts = packet.pts();

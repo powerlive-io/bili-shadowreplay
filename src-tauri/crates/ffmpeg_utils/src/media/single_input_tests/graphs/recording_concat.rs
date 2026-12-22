@@ -44,6 +44,51 @@ async fn remux(source: &Path, target: &Path) {
 }
 
 #[tokio::test]
+async fn copied_transport_stream_keeps_playing_across_clock_resets() {
+    if !has_cli() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("assembled.ts");
+    let target = directory.path().join("assembled.mp4");
+    let mut bytes = Vec::new();
+    // A fresh encoder clock, a large forward jump and another reset. The
+    // forward gap alone exceeds the MP4 sample duration limit at 90 kHz.
+    for (color, start) in [
+        ("red", 300.0),
+        ("green", 0.0),
+        ("blue", 40000.0),
+        ("white", 0.0),
+    ] {
+        let part = directory.path().join(format!("{color}.ts"));
+        fragment(&part, "160x90", color, 2.0, start, "setsar=1");
+        bytes.extend(fs::read(part).unwrap());
+    }
+    fs::write(&source, bytes).unwrap();
+    remux(&source, &target).await;
+    let movie = snapshot(&target);
+    assert_eq!(movie.streams.len(), 2);
+    for stream in movie.streams {
+        let seconds = |ticks: i64| {
+            ticks as f64 * f64::from(stream.time_base.0) / f64::from(stream.time_base.1)
+        };
+        assert!(
+            (7.9..8.3).contains(&seconds(stream.duration)),
+            "{:?}: {}s",
+            stream.kind,
+            seconds(stream.duration)
+        );
+        if stream.kind == media::Type::Video {
+            assert_eq!(stream.packets.len(), 160);
+        }
+        for pair in stream.packets.windows(2) {
+            let delta = seconds(pair[1].dts.unwrap() - pair[0].dts.unwrap());
+            assert!((0.01..0.1).contains(&delta), "{:?}: {delta}s", stream.kind);
+        }
+    }
+}
+
+#[tokio::test]
 async fn renewed_hls_audio_replay_matches_the_uninterrupted_recording() {
     if !has_cli() {
         return;
@@ -114,8 +159,20 @@ async fn renewed_hls_audio_replay_matches_the_uninterrupted_recording() {
                     plan(source, &target, StreamMode::Copy, audio)
                 };
                 execute_media_plan(job, None).await.unwrap();
+                let movie = snapshot(&target);
+                let video = movie
+                    .streams
+                    .iter()
+                    .find(|s| s.kind == media::Type::Video)
+                    .unwrap();
+                let duration = video.duration as f64 * f64::from(video.time_base.0)
+                    / f64::from(video.time_base.1);
+                assert!(
+                    (5.9..6.1).contains(&duration),
+                    "shared={shared}, source={i}: {duration}s"
+                );
                 results.push(
-                    snapshot(&target)
+                    movie
                         .streams
                         .into_iter()
                         .find(|s| s.kind == media::Type::Audio)

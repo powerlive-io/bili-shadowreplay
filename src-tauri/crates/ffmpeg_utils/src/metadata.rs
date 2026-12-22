@@ -113,9 +113,14 @@ pub async fn extract_video_metadata_from_parts(
     init: Vec<u8>,
     media: Vec<u8>,
 ) -> Result<VideoMetadata, String> {
-    run_probe(ProbeSource::Bytes { init, media })
+    probe_media_from_parts(init, media)
         .await
         .map(|probe| probe.metadata)
+}
+
+/// Like `extract_video_metadata_from_parts`, retaining the segment's source clock.
+pub async fn probe_media_from_parts(init: Vec<u8>, media: Vec<u8>) -> Result<MediaProbe, String> {
+    run_probe(ProbeSource::Bytes { init, media }).await
 }
 
 /// Probe an fMP4 media segment together with its `#EXT-X-MAP` initialization.

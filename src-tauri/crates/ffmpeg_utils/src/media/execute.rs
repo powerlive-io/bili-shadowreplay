@@ -806,7 +806,7 @@ fn execute(
     };
     mux.header(&mut routes, &input)?;
     let mut copied_video_start = None;
-    let mut audio_replay = super::audio_replay::AudioReplay::new(&input);
+    let mut timeline = super::transport::TransportTimeline::new(&input, source.copy_timestamps);
     loop {
         util::check(&cancelled)?;
         if routes.iter().all(Route::done) {
@@ -824,7 +824,7 @@ fn execute(
         if routes[index].done() {
             continue;
         }
-        if audio_replay.is_replay(&packet) {
+        if !timeline.accept(&mut packet)? {
             continue;
         }
         let original_pts = packet.pts();

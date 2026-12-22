@@ -41,6 +41,12 @@ impl PullUrl {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SegmentProbe {
+    First,
+    Latest,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Candidate {
     pub url: PullUrl,
@@ -48,7 +54,7 @@ pub(crate) struct Candidate {
     // Keep the identity of the advertised route, even after HLS dispatch.
     key: String,
     cookie: Option<HeaderValue>,
-    check_segment: bool,
+    check_segment: Option<SegmentProbe>,
 }
 
 impl Candidate {
@@ -67,12 +73,17 @@ impl Candidate {
             label,
             key,
             cookie: None,
-            check_segment: false,
+            check_segment: None,
         }
     }
 
     pub fn with_segment_probe(mut self) -> Self {
-        self.check_segment = true;
+        self.check_segment = Some(SegmentProbe::Latest);
+        self
+    }
+
+    pub fn with_first_segment_probe(mut self) -> Self {
+        self.check_segment = Some(SegmentProbe::First);
         self
     }
 

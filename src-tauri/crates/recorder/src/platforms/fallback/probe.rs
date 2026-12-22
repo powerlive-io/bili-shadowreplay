@@ -5,7 +5,7 @@ use m3u8_rs::Playlist;
 use reqwest::header::{HeaderMap, COOKIE, RANGE};
 use reqwest::{Client, Url};
 
-use super::{Candidate, PullUrl, SourceHistory};
+use super::{Candidate, PullUrl, SegmentProbe, SourceHistory};
 use crate::core::hls_recorder::{construct_stream_from_variant, is_video_variant};
 use crate::core::{Codec, Format};
 use crate::errors::RecorderError;
@@ -92,7 +92,7 @@ struct Probe<'a> {
     headers: HeaderMap,
     timeout: Duration,
     origin: url::Origin,
-    check_segment: bool,
+    check_segment: Option<SegmentProbe>,
 }
 
 impl Probe<'_> {
@@ -163,10 +163,14 @@ impl Probe<'_> {
         url: Url,
         media: m3u8_rs::MediaPlaylist,
     ) -> Result<Option<PullUrl>, reqwest::Error> {
-        let Some(segment) = media.segments.last() else {
+        if media.segments.is_empty() {
             return Ok(None);
-        };
-        if self.check_segment {
+        }
+        if let Some(probe) = self.check_segment {
+            let segment = match probe {
+                SegmentProbe::First => &media.segments[0],
+                SegmentProbe::Latest => &media.segments[media.segments.len() - 1],
+            };
             let Ok(stream) =
                 construct_stream_from_variant("", url.as_str(), Format::TS, Codec::Avc).await
             else {
@@ -174,14 +178,28 @@ impl Probe<'_> {
             };
             let mut headers = self.headers.clone();
             headers.remove(COOKIE);
-            self.client
+            let request = self
+                .client
                 .get(stream.ts_url(&segment.uri))
                 .headers(headers)
-                .header(RANGE, "bytes=0-1")
-                .timeout(self.timeout)
-                .send()
-                .await?
-                .error_for_status()?;
+                .timeout(self.timeout);
+            match probe {
+                SegmentProbe::First => {
+                    // Match the recorder's GET even on CDNs that reject Range.
+                    // Stop as soon as the body starts instead of fetching it twice.
+                    let mut response = request.send().await?.error_for_status()?;
+                    if response.chunk().await?.is_none() {
+                        return Ok(None);
+                    }
+                }
+                SegmentProbe::Latest => {
+                    request
+                        .header(RANGE, "bytes=0-1")
+                        .send()
+                        .await?
+                        .error_for_status()?;
+                }
+            }
         }
         Ok(Some(PullUrl::Hls(url.into())))
     }
