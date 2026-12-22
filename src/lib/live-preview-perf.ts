@@ -107,7 +107,7 @@ export function createThrottledRunner(
   return run;
 }
 
-function clampPercent(
+export function timelinePercent(
   seconds: number,
   timelineStart: number,
   timelineDuration: number,
@@ -128,7 +128,7 @@ export function layoutHeatBars(
   return points.map((point, index) => {
     const neighbor = points[index + 1] ?? points[index - 1] ?? point;
     const gap = Math.abs(neighbor.time - point.time);
-    const left = clampPercent(point.time - gap / 2, timelineStart, timelineDuration);
+    const left = timelinePercent(point.time - gap / 2, timelineStart, timelineDuration);
     const width =
       timelineDuration <= 0
         ? 0.15
