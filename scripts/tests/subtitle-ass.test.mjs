@@ -120,6 +120,21 @@ test("standard reordered Format is interpreted and canonicalized", async () => {
   assert.equal(api.serializeAssStyle(api.parseAssStyle(code)), source);
 });
 
+test("reordered fields retain their validation rules and map to distinct style controls", async () => {
+  const api = await loadModule();
+  const fields = api.ASS_STYLE_FORMAT.split(", ").reverse();
+  const values = styleRow(api.serializeAssStyle(api.DEFAULT_SUBTITLE_STYLE)).reverse();
+  const source = () => `Format: ${fields.join(",")}\nStyle: ${values.join(",")}`;
+  values[fields.indexOf("MarginL")] = "25";
+  values[fields.indexOf("MarginR")] = "50";
+  values[fields.indexOf("MarginV")] = "45";
+  values[fields.indexOf("Shadow")] = "0.5";
+  const style = api.parseAssStyle(source());
+  assert.deepEqual([style.marginL, style.marginR, style.marginV], [5, 10, 12]);
+  values[fields.indexOf("MarginR")] = "0.5";
+  assert.throws(() => api.parseAssStyle(source()), /MarginR 必须是整数/);
+});
+
 test("invalid style values and document injection are rejected before rendering", async () => {
   const api = await loadModule();
   const source = api.serializeAssStyle(api.DEFAULT_SUBTITLE_STYLE);
