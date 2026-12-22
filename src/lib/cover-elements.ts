@@ -119,9 +119,14 @@ export function sameStyle(a: TextStyle, b: TextStyle): boolean {
   );
 }
 
+/** Quote one CSS family name without adding fallbacks. */
+export function quoteFontFamily(font: string): string {
+  return `"${font.replace(/["\\]/g, "\\$&")}"`;
+}
+
 /** CSS font-family for a family name, falling back to the default. */
 export function fontFamily(font: string): string {
-  return font ? `"${font.replace(/["\\]/g, "\\$&")}", ${DEFAULT_FONT_STACK}` : DEFAULT_FONT_STACK;
+  return font ? `${quoteFontFamily(font)}, ${DEFAULT_FONT_STACK}` : DEFAULT_FONT_STACK;
 }
 
 export function textFont(text: Pick<TextElement, "font" | "fontSize" | "bold">): string {
