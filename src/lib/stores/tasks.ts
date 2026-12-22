@@ -27,16 +27,18 @@ export const taskCenter = writable<{ open: boolean; highlight: string | null }>(
 export const activeTasks = readable<ActiveTask[]>([], (set) => {
   let rows: TaskRow[] = [];
   let pending: TaskRow[] = [];
+  let active: TaskRow[] = [];
   const updates = new Map<string, ProgressUpdate>();
   const unlisteners = new Map<string, Promise<() => void>>();
 
   function publish() {
-    set(mergeActiveTasks(rows, pending, updates));
+    set(active.map((task) => ({ ...task, update: updates.get(task.id) ?? null })));
   }
 
-  // Progress events are scoped per task, so follow exactly the active ones.
-  function followProgress() {
-    const ids = new Set(mergeActiveTasks(rows, pending, updates).map((task) => task.id));
+  // Progress changes payloads, not membership or ordering.
+  function syncActiveTasks() {
+    active = mergeActiveTasks(rows, pending);
+    const ids = new Set(active.map((task) => task.id));
     for (const [id, unlisten] of unlisteners) {
       if (ids.has(id)) continue;
       void unlisten.then((stop) => stop());
@@ -53,6 +55,7 @@ export const activeTasks = readable<ActiveTask[]>([], (set) => {
         }),
       );
     }
+    publish();
   }
 
   const refresh = createStateRefresh(async () => {
@@ -68,15 +71,13 @@ export const activeTasks = readable<ActiveTask[]>([], (set) => {
     if (replaced.size > 0) {
       announced.update((tasks) => tasks.filter((task) => !replaced.has(task.id)));
     }
-    followProgress();
-    publish();
+    syncActiveTasks();
   });
   snapshot = () => refresh.run();
   const stopWatching = watchStateChanges(refresh, ["tasks-changed"]);
   const stopAnnounced = announced.subscribe((tasks) => {
     pending = tasks;
-    followProgress();
-    publish();
+    syncActiveTasks();
   });
 
   return () => {

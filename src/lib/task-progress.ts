@@ -41,6 +41,22 @@ export function isActiveTaskStatus(status: string): boolean {
   return ACTIVE_STATUSES.has(status.toLowerCase());
 }
 
+/** Display aliases group history rows, but do not make a task active. */
+export function taskStatusGroup(status: string) {
+  switch (status.toLowerCase()) {
+    case "completed":
+    case "success": return "completed";
+    case "failed":
+    case "error": return "failed";
+    case "running":
+    case "processing": return "running";
+    case "pending":
+    case "waiting": return "waiting";
+    case "unconfirmed": return "unconfirmed";
+    default: return "unknown";
+  }
+}
+
 export interface ActiveTask extends TaskRow {
   /** Latest live progress, or null until the task reports any. */
   update: ProgressUpdate | null;
@@ -53,15 +69,12 @@ export interface ActiveTask extends TaskRow {
 export function mergeActiveTasks(
   rows: TaskRow[],
   announced: TaskRow[],
-  updates: ReadonlyMap<string, ProgressUpdate>,
-): ActiveTask[] {
+): TaskRow[] {
   const listed = new Set(rows.map((row) => row.id));
   return [
     ...rows.filter((row) => isActiveTaskStatus(row.status)),
     ...announced.filter((task) => !listed.has(task.id)),
-  ]
-    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
-    .map((task) => ({ ...task, update: updates.get(task.id) ?? null }));
+  ].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
 }
 
 export function taskTypeName(taskType: string) {

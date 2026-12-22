@@ -49,6 +49,22 @@ test("clock and remaining durations read naturally", async () => {
   assert.equal(formatRemaining(7200), "2 小时");
 });
 
+test("history aliases share a badge and count without changing active task status", async () => {
+  const { taskStatusGroup, isActiveTaskStatus } = await loadModule();
+  for (const [group, aliases] of [
+    ["completed", ["completed", "SUCCESS"]],
+    ["failed", ["failed", "Error"]],
+    ["running", ["running", "Processing"]],
+    ["waiting", ["PENDING", "waiting"]],
+    ["unconfirmed", ["unconfirmed"]],
+    ["unknown", ["cancelled", "constructor", ""]],
+  ]) {
+    for (const status of aliases) assert.equal(taskStatusGroup(status), group, status);
+  }
+  assert.equal(isActiveTaskStatus("running"), false);
+  assert.equal(isActiveTaskStatus("waiting"), false);
+});
+
 test("tasks are described from their metadata", async () => {
   const { describeTask, taskTypeName } = await loadModule();
   const clip = {

@@ -13,7 +13,7 @@
     X,
   } from "lucide-svelte";
   import type { TaskRow } from "../lib/db";
-  import { isActiveTaskStatus, taskTypeName } from "../lib/task-progress";
+  import { isActiveTaskStatus, taskStatusGroup, taskTypeName } from "../lib/task-progress";
   import PageTitlebar from "../lib/components/PageTitlebar.svelte";
   import { onMount } from "svelte";
   import { registerCommands } from "../lib/stores/commands";
@@ -72,90 +72,17 @@
     }
   }
 
-  function get_status_icon(status: string) {
-    switch (status.toLowerCase()) {
-      case "completed":
-      case "success":
-        return CheckCircle;
-      case "failed":
-      case "error":
-        return XCircle;
-      case "running":
-      case "processing":
-        return Loader2;
-      case "pending":
-      case "waiting":
-        return Clock;
-      default:
-        return AlertCircle;
-    }
-  }
+  const statusBadges = {
+    completed: { label: "已完成", icon: CheckCircle, classes: "bg-success-soft text-success-fg" },
+    failed: { label: "失败", icon: XCircle, classes: "bg-danger-soft text-danger-fg" },
+    running: { label: "进行中", icon: Loader2, classes: "bg-accent-soft text-accent-fg" },
+    waiting: { label: "等待中", icon: Clock, classes: "bg-warning-soft text-warning-fg" },
+    unconfirmed: { label: "待确认", icon: AlertCircle, classes: "bg-warning-soft text-warning-fg" },
+    unknown: { label: null, icon: AlertCircle, classes: "bg-control text-fg-muted" },
+  };
 
-  function get_status_color(status: string) {
-    switch (status.toLowerCase()) {
-      case "completed":
-      case "success":
-        return "text-success-fg";
-      case "failed":
-      case "error":
-        return "text-danger-fg";
-      case "running":
-      case "processing":
-        return "text-accent-fg";
-      case "pending":
-      case "waiting":
-      case "unconfirmed":
-        return "text-warning-fg";
-      default:
-        return "text-fg-muted";
-    }
-  }
-
-  function get_status_bg_color(status: string) {
-    switch (status.toLowerCase()) {
-      case "completed":
-      case "success":
-        return "bg-success-soft";
-      case "failed":
-      case "error":
-        return "bg-danger-soft";
-      case "running":
-      case "processing":
-        return "bg-accent-soft";
-      case "pending":
-      case "waiting":
-      case "unconfirmed":
-        return "bg-warning-soft";
-      default:
-        return "bg-control";
-    }
-  }
-
-  function get_status_name(status: string) {
-    switch (status.toLowerCase()) {
-      case "completed":
-      case "success":
-        return "已完成";
-      case "failed":
-      case "error":
-        return "失败";
-      case "running":
-      case "processing":
-        return "进行中";
-      case "pending":
-      case "waiting":
-        return "等待中";
-      case "unconfirmed":
-        return "待确认";
-      default:
-        return status;
-    }
-  }
-
-  function count_tasks(...statuses: string[]) {
-    return tasks.filter((task) =>
-      statuses.includes(task.status.toLowerCase()),
-    ).length;
+  function count_tasks(group: ReturnType<typeof taskStatusGroup>) {
+    return tasks.filter((task) => taskStatusGroup(task.status) === group).length;
   }
 
   function format_date(date_str: string) {
@@ -327,19 +254,19 @@
         <div class="flex items-center gap-2">
           <span class="h-1.5 w-1.5 rounded-full bg-accent"></span>
           <span class="text-[12px] text-fg-secondary tabular-nums">
-            进行中 {count_tasks("running", "processing")}
+            进行中 {count_tasks("running")}
           </span>
         </div>
         <div class="flex items-center gap-2">
           <span class="h-1.5 w-1.5 rounded-full bg-warning"></span>
           <span class="text-[12px] text-fg-secondary tabular-nums">
-            等待中 {count_tasks("pending", "waiting")}
+            等待中 {count_tasks("waiting")}
           </span>
         </div>
         <div class="flex items-center gap-2">
           <span class="h-1.5 w-1.5 rounded-full bg-danger"></span>
           <span class="text-[12px] text-fg-secondary tabular-nums">
-            失败 {count_tasks("failed", "error")}
+            失败 {count_tasks("failed")}
           </span>
         </div>
       </div>
@@ -378,6 +305,7 @@
 
           <div class="min-w-[820px] divide-y divide-line">
             {#each tasks as task (task.id)}
+              {@const badge = statusBadges[taskStatusGroup(task.status)]}
               <div
                 class="group transition-colors hover:bg-control-hover/50"
                 in:fade={{ duration: 120 }}
@@ -436,20 +364,15 @@
 
                   <div>
                     <span
-                      class="ui-badge text-[11px] {get_status_bg_color(
-                        task.status,
-                      )} {get_status_color(task.status)}"
+                      class="ui-badge text-[11px] {badge.classes}"
                       title={task.status}
                     >
                       {#if isActiveTaskStatus(task.status)}
                         <Loader2 class="w-3 h-3 animate-spin" />
                       {:else}
-                        {@const SvelteComponent = get_status_icon(task.status)}
-                        <SvelteComponent
-                          class="w-3 h-3"
-                        />
+                        <badge.icon class="w-3 h-3" />
                       {/if}
-                      <span>{get_status_name(task.status)}</span>
+                      <span>{badge.label ?? task.status}</span>
                     </span>
                   </div>
 
