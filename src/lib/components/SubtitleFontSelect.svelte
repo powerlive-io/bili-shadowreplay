@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { Check, ChevronDown } from "lucide-svelte";
-  import { loadSubtitleFontFamilies, type SubtitleFontFamily } from "../subtitle-fonts";
+  import { chineseFontsFirst, filterFontFamilies, loadSubtitleFontFamilies, type SubtitleFontFamily } from "../subtitle-fonts";
 
   interface Props {
     value: string;
@@ -28,17 +28,8 @@
   }
   $effect(load);
 
-  // Chinese-capable fonts first; each group keeps the backend's name order.
-  let sorted = $derived(
-    families ? [...families.filter((font) => font.chinese), ...families.filter((font) => !font.chinese)] : [],
-  );
-  let filtered = $derived.by(() => {
-    const term = query.trim().toLowerCase();
-    if (!term) return sorted;
-    return sorted.filter(
-      (font) => font.family.toLowerCase().includes(term) || font.localized?.toLowerCase().includes(term),
-    );
-  });
+  let sorted = $derived(chineseFontsFirst(families ?? []));
+  let filtered = $derived(filterFontFamilies(sorted, query));
   let current = $derived.by(() => {
     const name = value.trim().toLowerCase();
     return families?.find((font) => font.family.toLowerCase() === name || font.localized?.toLowerCase() === name);

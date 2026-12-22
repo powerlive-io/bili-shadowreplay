@@ -2,6 +2,7 @@
 import {
   fitRect,
   layoutText,
+  quoteFontFamily,
   stickerSize,
   type CoverElement,
   type Measure,
@@ -269,7 +270,7 @@ export function fontAvailable(family: string): boolean {
   let available = fontChecks.get(family);
   if (available === undefined) {
     genericWidths ??= GENERIC_FONTS.map((generic) => measure(FONT_SAMPLE, `72px ${generic}`));
-    const quoted = `"${family.replace(/["\\]/g, "\\$&")}"`;
+    const quoted = quoteFontFamily(family);
     available = GENERIC_FONTS.some(
       (generic, index) => measure(FONT_SAMPLE, `72px ${quoted}, ${generic}`) !== genericWidths[index],
     );

@@ -40,6 +40,13 @@ test("a chosen font comes first with the default stack behind it", () => {
   assert.equal(api.fontFamily('Odd "Name"'), `"Odd \\"Name\\"", ${api.DEFAULT_FONT_STACK}`);
 });
 
+test("font probes and cover rendering quote the same single family before fallbacks", () => {
+  const family = 'Odd\\Name, "SC"';
+  const quoted = '"Odd\\\\Name, \\"SC\\""';
+  assert.equal(api.quoteFontFamily(family), quoted);
+  assert.equal(api.fontFamily(family), `${quoted}, ${api.DEFAULT_FONT_STACK}`);
+});
+
 test("hit testing follows rotation and picks the topmost element", () => {
   const below = sticker({ id: 1, x: 500, y: 500, size: 200 });
   const above = sticker({ id: 2, x: 560, y: 500, size: 200 });
