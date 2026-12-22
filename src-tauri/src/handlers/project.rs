@@ -1056,6 +1056,17 @@ pub(crate) async fn generate_materials_with_options(
     .await
 }
 
+/// Keep the original cover and ranges intact for project creation. A captured
+/// frame cannot represent multiple ranges, even when joined into one material.
+fn material_template(params: &ClipRangeParams) -> ClipRangeParams {
+    let mut material = params.clone();
+    material.transition = None;
+    if params.ranges.len() > 1 {
+        material.cover = String::new();
+    }
+    material
+}
+
 async fn generate_materials_inner(
     state: &State,
     reporter: &ProgressReporter,
@@ -1066,27 +1077,18 @@ async fn generate_materials_inner(
     // No ranges means the whole recording, as for `clip_range`. A merged
     // material joins every range first, so embedded danmaku is burned once
     // over the joined video and external danmaku follows its timeline.
-    let ranges = if options.merge || params.ranges.is_empty() {
-        vec![params.ranges.clone()]
+    let count = if options.merge {
+        1
     } else {
-        params
-            .ranges
-            .iter()
-            .cloned()
-            .map(|range| vec![range])
-            .collect()
+        params.ranges.len().max(1)
     };
-    let count = ranges.len();
     let mut materials = Vec::with_capacity(count);
-    for (index, ranges) in ranges.into_iter().enumerate() {
-        let mut material_params = params.clone();
-        material_params.ranges = ranges;
-        material_params.transition = None;
-        // A captured frame only represents a single range.
-        if params.ranges.len() > 1 {
-            material_params.cover = String::new();
-        }
+    let mut material_params = material_template(&params);
+    for index in 0..count {
         let stage = if count > 1 {
+            // Each cut borrows the request only until create_material returns.
+            material_params.ranges.clear();
+            material_params.ranges.push(params.ranges[index].clone());
             reporter.stage(&format!("生成素材 {}/{count}", index + 1))
         } else {
             reporter.clone()
@@ -1094,6 +1096,7 @@ async fn generate_materials_inner(
         let cache = options.danmu_cache.as_ref();
         materials.push(create_material(state, &stage, &material_params, cache).await?);
     }
+    drop(material_params);
     drop(options.danmu_cache);
     notify_materials_created(state, &params.room_id, &materials).await?;
 
@@ -2061,6 +2064,32 @@ pub async fn create_legacy_projects(db: Arc<Database>, output: PathBuf) {
 mod tests {
     use super::*;
     use crate::project::{EncodingPriority, VideoCodec};
+
+    #[test]
+    fn material_template_preserves_project_inputs_and_only_uses_single_cut_covers() {
+        let mut params: ClipRangeParams = serde_json::from_value(json!({
+            "title": "archive", "note": "cut", "cover": "captured", "platform": "bilibili",
+            "room_id": "1", "live_id": "2", "ranges": [], "transition": "fade",
+            "local_offset": -2, "fix_encoding": false, "danmu": true
+        }))
+        .unwrap();
+        for count in 0..=2 {
+            params.ranges = (0..count)
+                .map(|i| crate::ffmpeg::Range {
+                    start: f64::from(i),
+                    end: f64::from(i + 1),
+                })
+                .collect();
+            let original = json!(params);
+            let mut expected = original.clone();
+            expected["transition"] = json!(null);
+            if count > 1 {
+                expected["cover"] = json!("");
+            }
+            assert_eq!(json!(material_template(&params)), expected);
+            assert_eq!(json!(params), original);
+        }
+    }
 
     #[tokio::test]
     async fn segments_in_the_cache_are_not_counted_as_written_again() {
