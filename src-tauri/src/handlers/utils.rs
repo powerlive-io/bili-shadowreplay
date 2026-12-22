@@ -183,6 +183,13 @@ pub struct DiskInfo {
     pub free: u64,
 }
 
+impl DiskInfo {
+    /// Keep one GiB free after all planned writes to this filesystem.
+    pub(super) fn can_fit_write(&self, bytes: u64) -> bool {
+        self.free.saturating_sub(bytes) >= 1024 * 1024 * 1024
+    }
+}
+
 mod disk_info;
 pub use disk_info::StoragePoolInfo;
 
@@ -202,9 +209,30 @@ pub async fn console_log(_state: state_type!(), level: &str, message: &str) -> R
     Ok(())
 }
 
-/// Capacity of a specific output/work directory for write preflights. Unlike
-/// dashboard telemetry, this must continue resolving the target filesystem.
-pub async fn get_disk_info_inner(target: PathBuf) -> Result<DiskInfo, ()> {
+/// Linux `df` needs an existing path even when the output directory is new.
+async fn output_probe_path(directory: &Path) -> Result<PathBuf, String> {
+    let mut target = directory.to_path_buf();
+    if target.is_relative() {
+        let cwd =
+            std::env::current_dir().map_err(|e| format!("Failed to get current directory: {e}"))?;
+        target = cwd.join(target);
+    }
+    while !tokio::fs::try_exists(&target).await.unwrap_or(false) {
+        if !target.pop() {
+            break;
+        }
+    }
+    Ok(target)
+}
+
+/// A failed capacity probe does not block writing, but resolving a relative
+/// output path still requires a working directory.
+pub(super) async fn output_disk_info(directory: &Path) -> Result<Option<DiskInfo>, String> {
+    let target = output_probe_path(directory).await?;
+    Ok(get_disk_info_inner(target).await.ok())
+}
+
+async fn get_disk_info_inner(target: PathBuf) -> Result<DiskInfo, ()> {
     #[cfg(target_os = "linux")]
     {
         // get disk info from df command
@@ -256,18 +284,13 @@ pub async fn get_disk_info_inner(target: PathBuf) -> Result<DiskInfo, ()> {
     }
 }
 
-/// The file system holding `target`, or the nearest folder above it that
-/// exists. Only it: listing every volume waits on each, as on a network share
-/// that does not answer.
+/// Query only the target filesystem: listing every volume can block on a
+/// network share that does not answer.
 #[cfg(target_os = "macos")]
 fn file_system_info(target: &std::path::Path) -> Result<DiskInfo, ()> {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
 
-    let target = target
-        .ancestors()
-        .find(|path| path.exists())
-        .unwrap_or(target);
     let path = CString::new(target.as_os_str().as_bytes())
         .map_err(|e| log::error!("Invalid path for disk info: {e}"))?;
     let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
@@ -758,6 +781,39 @@ mod disk_info_tests {
     #[cfg(target_os = "macos")]
     use std::os::unix::ffi::OsStrExt;
 
+    #[test]
+    fn output_writes_must_leave_one_gib_free() {
+        let gib = 1024 * 1024 * 1024;
+        let mut info = DiskInfo {
+            disk: "output".into(),
+            total: 2 * gib,
+            free: gib - 1,
+        };
+        assert!(!info.can_fit_write(0));
+        info.free = gib;
+        assert!(info.can_fit_write(0));
+        assert!(!info.can_fit_write(1));
+        info.free += 42;
+        assert!(info.can_fit_write(42));
+        assert!(!info.can_fit_write(43));
+        assert!(!info.can_fit_write(u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn output_disk_probe_uses_the_nearest_existing_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("export").join("project");
+        assert_eq!(output_probe_path(&missing).await.unwrap(), directory.path());
+        assert_eq!(
+            output_probe_path(Path::new(".")).await.unwrap(),
+            std::env::current_dir().unwrap()
+        );
+        let parent = output_disk_info(directory.path()).await.unwrap().unwrap();
+        let child = output_disk_info(&missing).await.unwrap().unwrap();
+        assert_eq!(child.disk, parent.disk);
+        assert!(!missing.exists());
+    }
+
     #[tokio::test]
     async fn host_disk_info_requires_no_storage_configuration() {
         let disks = get_disk_info().await.unwrap();
@@ -796,7 +852,7 @@ mod disk_info_tests {
         let stats = unsafe { stats.assume_init() };
         let mount_point = unsafe { CStr::from_ptr(stats.f_mntonname.as_ptr()) };
 
-        let info = get_disk_info_inner(target.clone()).await.unwrap();
+        let info = output_disk_info(&target).await.unwrap().unwrap();
         assert!(
             !target.exists(),
             "querying disk info must not create the path"

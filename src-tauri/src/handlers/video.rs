@@ -3,7 +3,7 @@ use crate::database::upload::UploadRow;
 use crate::database::video::VideoRow;
 use crate::ffmpeg;
 use crate::ffmpeg::runner::TempArtifact;
-use crate::handlers::utils::{decode_data_url, get_disk_info_inner};
+use crate::handlers::utils::{decode_data_url, output_disk_info};
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
 use crate::recorder_manager::{ClipRangeParams, DanmuCache};
 use crate::subtitle_generator::{
@@ -379,19 +379,9 @@ pub(crate) async fn clip_range_with_cache(
     params: ClipRangeParams,
     danmu_cache: Option<DanmuCache>,
 ) -> Result<VideoRow, String> {
-    // check storage space, preserve 1GB for other usage
-    let output = state.config.read().await.output.clone();
-    let mut output = PathBuf::from(&output);
-    if output.is_relative() {
-        // get current working directory
-        let cwd =
-            std::env::current_dir().map_err(|e| format!("Failed to get current directory: {e}"))?;
-        output = cwd.join(output);
-    }
-
-    if let Ok(disk_info) = get_disk_info_inner(output).await {
-        // if free space is less than 1GB, return error
-        if disk_info.free < 1024 * 1024 * 1024 {
+    let output = PathBuf::from(&state.config.read().await.output);
+    if let Some(disk_info) = output_disk_info(&output).await? {
+        if !disk_info.can_fit_write(0) {
             let free_gb = disk_info.free as f64 / (1024.0 * 1024.0 * 1024.0);
             return Err(format!(
                 "磁盘剩余空间不足（{} 剩余 {free_gb:.2} GB，切片至少需要 1 GB），已取消。请清理磁盘空间或在设置中更换输出目录后重试",
