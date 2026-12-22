@@ -13,6 +13,7 @@
     VolumeX,
   } from "lucide-svelte";
   import type { AccountOption } from "../account-options";
+  import { isRangeActive } from "../archive-ranges";
   import type { Marker, Range, RecorderInfo } from "../interface";
   import { PLAYBACK_RATES } from "../playback-rates";
   import { formatPlaybackTime as formatTime } from "../time-format";
@@ -563,7 +564,7 @@
             type="button"
             class="range-block"
             class:selected={selectedRangeIndex === index}
-            class:inactive={range.activated === false}
+            class:inactive={!isRangeActive(range)}
             style:left={`${clampPercent(range.start)}%`}
             style:width={`${Math.max(0.8, clampPercent(range.end) - clampPercent(range.start))}%`}
             title={`选区 ${index + 1}：${formatTime(range.start)} → ${formatTime(range.end)}`}

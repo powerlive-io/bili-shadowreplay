@@ -19,6 +19,7 @@
   import { PLAYBACK_RATES } from "../playback-rates";
   import { saveRecordingScreenshot } from "../recording-screenshot";
   import { estimateFrameDuration, frameStepSeconds, tsFrameDuration } from "../archive-frame-step";
+  import { isRangeActive } from "../archive-ranges";
   import { createFloatingOverlay, observeResize } from "../floating-overlay";
   import { createDanmakuFeed, startDanmakuRendering } from "../danmaku-feed";
   import {
@@ -394,6 +395,12 @@
     );
   }
 
+  function toggleRangeActivation(range: Range) {
+    range.activated = !isRangeActive(range);
+    ranges = [...ranges];
+    saveRanges();
+  }
+
   // 从 localStorage 加载区间数组
   // 注意：加载时保留所有区间，但只显示在当前 focus 范围内的区间
   function loadRanges() {
@@ -426,7 +433,7 @@
         ranges = savedRanges.map((r) => ({
           start: r.start,
           end: r.end,
-          activated: r.activated !== false, // 默认为 true
+          activated: isRangeActive(r),
         }));
 
         // 不在这里过滤区间，因为区间可能不在当前 focus 范围内
@@ -1458,20 +1465,11 @@ ${mediaPlaylistUrl}`;
           saveRanges();
           console.log("All ranges cleared");
           break;
-        case "a": // Add 'a' key for toggling activated status
+        case "a":
           e.preventDefault();
           {
             const current = getCurrentRange();
-            if (current) {
-              current.activated = !current.activated;
-              ranges = [...ranges]; // Trigger Svelte reactivity for array update
-              saveRanges();
-              console.log(
-                `Range ${selected_range_index} activated status toggled to: ${current.activated}`
-              );
-            } else {
-              console.log("No current range selected to toggle activation.");
-            }
+            if (current) toggleRangeActivation(current);
           }
           break;
       }
@@ -1490,11 +1488,7 @@ ${mediaPlaylistUrl}`;
 
       for (const range of ranges) {
         if (clickTime >= range.start && clickTime <= range.end) {
-          range.activated = !range.activated;
-          // reassign ranges to trigger Svelte reactivity after mutation
-          ranges = [...ranges];
-          // save and redraw will be handled by the animation frame
-          saveRanges();
+          toggleRangeActivation(range);
           break; // only toggle the first one found
         }
       }
@@ -1678,10 +1672,7 @@ ${mediaPlaylistUrl}`;
                 );
               }
 
-              const rangeColor =
-                range.activated !== false
-                  ? "rgb(0, 200, 0)"
-                  : "rgb(80, 80, 80)";
+              const rangeColor = isRangeActive(range) ? "rgb(0, 200, 0)" : "rgb(80, 80, 80)";
               gradientStops.push(`${rangeColor} ${rangeStart * 100}%`);
               gradientStops.push(`${rangeColor} ${rangeEnd * 100}%`);
 

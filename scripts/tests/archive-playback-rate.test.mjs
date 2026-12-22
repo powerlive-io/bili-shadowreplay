@@ -122,6 +122,29 @@ test("player offsets stay precise during playback and restore by live ID in whol
   assert.equal(readDanmuOffset(localStorage, "other"), 0);
 });
 
+test("the first A press disables an implicitly active merged range and the second restores it", async () => {
+  const { isRangeActive } = await loadLibModule("archive-ranges");
+  const helpers = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
+    ["mergeRanges", "getCurrentRange", "toggleRangeActivation", "saveRanges"].includes(node.name?.text));
+  const saved = new Map();
+  const state = vm.createContext({
+    isRangeActive, live_id: "live", selected_range_index: 0,
+    localStorage: { setItem: (key, value) => saved.set(key, value) },
+  });
+  vm.runInContext(ts.transpileModule(helpers.map(node => node.getText(parsed)).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText, state);
+  const merged = state.mergeRanges({ start: 1, end: 4 }, { start: 3, end: 8 });
+  state.ranges = [merged];
+  assert.equal(isRangeActive(merged), true);
+  const keydown = playerKeydown(state);
+  for (const active of [false, true]) {
+    await keydown({ key: "a", target: { tagName: "DIV", closest: () => null }, preventDefault() {} });
+    assert.equal(isRangeActive(merged), active);
+    assert.deepEqual(JSON.parse(saved.get("live_ranges")), [{ start: 1, end: 8, activated: active }]);
+  }
+});
+
 function playerKeydown(bindings = {}) {
   let handler;
   function visit(node) {

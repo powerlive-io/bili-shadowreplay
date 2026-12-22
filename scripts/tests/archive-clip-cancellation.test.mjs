@@ -7,6 +7,7 @@ import { recordingStorage } from "./recording-storage-fixture.mjs";
 import { loadLibModule } from "./ts-module-fixture.mjs";
 
 const danmuOffset = await loadLibModule("danmu-offset");
+const archiveRanges = await loadLibModule("archive-ranges");
 
 function deferred() {
   let resolve, reject;
@@ -14,7 +15,8 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-async function fixture({ variant = "primary", withCallback = true, localOffset, savedOffset = null } = {}) {
+async function fixture({ variant = "primary", withCallback = true, localOffset, savedOffset = null,
+  ranges = [{ start: 0, end: 10 }] } = {}) {
   const alerts = [], failures = [], generated = [], requests = [];
   const announced = [], settled = [], opened = [];
   const cancelled = new Set();
@@ -25,7 +27,7 @@ async function fixture({ variant = "primary", withCallback = true, localOffset, 
     $bindable: (value) => value,
     $props: () => ({
       archive: { title: "Archive", room_id: "1", live_id: "2", platform: "bilibili" },
-      ranges: [{ start: 0, end: 10 }],
+      ranges,
       variant,
       localOffset,
       ...(withCallback ? { onGenerated: (video) => generated.push(video) } : {}),
@@ -35,6 +37,7 @@ async function fixture({ variant = "primary", withCallback = true, localOffset, 
     alert: (message) => alerts.push(message),
   });
   const dependencies = {
+    "../archive-ranges": archiveRanges,
     "../danmu-offset": danmuOffset,
     "../recording-storage": recordingStorage,
     svelte: { onMount() {}, onDestroy() {} },
@@ -94,6 +97,19 @@ async function startClip(f) {
   assert.equal(f.requests.length, count + 1);
   return { completion, request: f.requests.at(-1) };
 }
+
+test("clipping includes ranges without an activation flag and skips explicitly inactive ranges", async () => {
+  const ranges = [
+    { start: 0, end: 10 },
+    { start: 10, end: 20, activated: false },
+    { start: 20, end: 30, activated: true },
+  ];
+  const f = await fixture({ ranges });
+  const { completion, request } = await startClip(f);
+  assert.deepEqual(request.params.ranges, [ranges[0], ranges[2]]);
+  request.resolve({ id: 1 });
+  await completion;
+});
 
 test("manual clips restore whole offset seconds unless explicitly overridden, including zero", async () => {
   for (const [savedOffset, localOffset, expected] of [
