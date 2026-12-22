@@ -12,6 +12,7 @@
     Volume2,
     VolumeX,
   } from "lucide-svelte";
+  import type { AccountOption } from "../account-options";
   import type { Marker, Range, RecorderInfo } from "../interface";
   import { PLAYBACK_RATES } from "../playback-rates";
   import { formatPlaybackTime as formatTime } from "../time-format";
@@ -51,7 +52,7 @@
     danmuEnabled?: boolean;
     danmuOffset?: number;
     canSendDanmaku?: boolean;
-    danmuAccounts?: { uid: string; name: string }[];
+    danmuAccounts?: AccountOption[];
     danmuAccountUid?: string;
     onTogglePlayback?: () => void;
     onSaveScreenshot?: () => void;

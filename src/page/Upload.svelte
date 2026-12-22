@@ -20,6 +20,7 @@
   import UploadEditor from "../lib/components/upload/UploadEditor.svelte";
   import UploadSourceDialog from "../lib/components/upload/UploadSourceDialog.svelte";
   import { get_static_url, invoke } from "../lib/invoker";
+  import { loadBilibiliAccountOptions, type AccountOption } from "../lib/account-options";
   import type { ProjectItem, UploadItem, UploadStatus, VideoItem } from "../lib/interface";
   import { registerCommands } from "../lib/stores/commands";
   import { activeTasks } from "../lib/stores/tasks";
@@ -29,7 +30,6 @@
     isUploadActive,
     isUploadEditable,
     sourceLabels,
-    uploadAccounts,
     uploadRequest,
     uploadStatusLabel,
     uploadTitle,
@@ -64,7 +64,7 @@
   };
 
   let uploads: UploadRow[] = $state([]);
-  let accounts: { uid: string; name: string }[] = $state([]);
+  let accounts = $state<AccountOption[]>([]);
   let loading = $state(true);
   let filter: Filter = $state("all");
   let search = $state("");
@@ -118,7 +118,7 @@
       loading = false;
     }
     try {
-      accounts = await uploadAccounts();
+      accounts = await loadBilibiliAccountOptions();
     } catch (error) {
       console.error("Failed to load accounts:", error);
     }

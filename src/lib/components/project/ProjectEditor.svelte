@@ -151,7 +151,8 @@
   import TaskCenterButton from "../TaskCenterButton.svelte";
   import TitleBar from "../TitleBar.svelte";
   import UploadEditor from "../upload/UploadEditor.svelte";
-  import { draftUpload, uploadAccounts } from "../../uploads";
+  import { loadBilibiliAccountOptions, type AccountOption } from "../../account-options";
+  import { draftUpload } from "../../uploads";
   import AudioPanel, { type AudioEntry } from "./AudioPanel.svelte";
   import PowerLiveHotwords from "../PowerLiveHotwords.svelte";
   import PowerLiveSentenceLength from "../PowerLiveSentenceLength.svelte";
@@ -256,7 +257,7 @@
   let openingUpload = $state(false);
   /** The draft open in the upload dialog. */
   let uploadDraft: UploadItem | null = $state(null);
-  let uploadAccountList: { uid: string; name: string }[] = $state([]);
+  let uploadAccountList = $state<AccountOption[]>([]);
   let saveState: "saved" | "pending" | "saving" | "error" = $state("saved");
   let saveError = $state("");
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1961,7 +1962,7 @@
       const [item, uploads, accounts] = await Promise.all([
         invoke<ProjectItem>("get_project", { id: projectId }),
         invoke<UploadItem[]>("get_uploads"),
-        uploadAccounts(),
+        loadBilibiliAccountOptions(),
       ]);
       uploadAccountList = accounts;
       uploadDraft = await draftUpload({ source: "project", item }, uploads);

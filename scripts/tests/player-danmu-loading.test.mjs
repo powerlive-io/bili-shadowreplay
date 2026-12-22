@@ -168,7 +168,7 @@ test("player initialization does not await history or sending accounts before cr
   }
   visit(init);
   assert.ok(awaits.length > 0);
-  assert.ok(!awaits.some(text => /get_danmu_record|get_accounts/.test(text)));
+  assert.ok(!awaits.some(text => /get_danmu_record|get_accounts|loadBilibiliAccountOptions/.test(text)));
   const text = init.getText(parsed);
   assert.ok(text.indexOf("startDanmuUpdates(") > text.indexOf("floatingOverlay = {"));
   assert.match(source, /danmuHistoryState === "loading"/);

@@ -5,7 +5,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { invoke, TAURI_ENV, ENDPOINT, listen, log } from "../invoker";
-  import type { AccountInfo } from "../db";
+  import { loadBilibiliAccountOptions, type AccountOption } from "../account-options";
   import type {
     DanmuEntry,
     Marker,
@@ -103,7 +103,7 @@
     duration?: number;
     is_live?: boolean;
     can_send_danmaku?: boolean;
-    danmu_accounts?: AccountInfo["accounts"];
+    danmu_accounts?: AccountOption[];
     danmu_account_uid?: string;
     recorders?: RecorderInfo[];
     selected_range_index?: number;
@@ -811,18 +811,12 @@ ${mediaPlaylistUrl}`;
           accountSelect.style.padding = "0 10px";
           accountSelect.style.boxSizing = "border-box";
           accountSelect.style.fontSize = "1em";
-          // get accounts from tauri
-          const account_info = (await invoke("get_accounts")) as AccountInfo;
+          const accounts = await loadBilibiliAccountOptions();
           if (destroyed) return;
-          danmu_accounts = account_info.accounts.filter(
-            (account) => account.platform === "bilibili",
-          );
-          danmu_accounts.forEach((account) => {
-            if (account.platform !== "bilibili") {
-              return;
-            }
+          danmu_accounts = accounts;
+          accounts.forEach((account) => {
             const option = document.createElement("option");
-            option.value = account.uid.toString();
+            option.value = account.uid;
             option.text = account.name;
             accountSelect.appendChild(option);
           });
