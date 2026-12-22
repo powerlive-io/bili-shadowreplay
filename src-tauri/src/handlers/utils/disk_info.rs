@@ -18,6 +18,17 @@ struct MountedDisk {
     free: u64,
 }
 
+impl From<&sysinfo::Disk> for MountedDisk {
+    fn from(disk: &sysinfo::Disk) -> Self {
+        Self {
+            mount: disk.mount_point().to_string_lossy().into_owned(),
+            name: disk.name().to_string_lossy().into_owned(),
+            total: disk.total_space(),
+            free: disk.available_space(),
+        }
+    }
+}
+
 struct PoolIdentity {
     id: String,
     name: String,
@@ -27,16 +38,25 @@ struct PoolIdentity {
 
 pub async fn local_storage_pools() -> Result<Vec<StoragePoolInfo>, ()> {
     // sysinfo excludes network drives and most pseudo filesystems by default.
-    let disks = tokio::task::spawn_blocking(|| {
-        sysinfo::Disks::new_with_refreshed_list()
-            .iter()
-            .map(|disk| MountedDisk {
-                mount: disk.mount_point().to_string_lossy().into_owned(),
-                name: disk.name().to_string_lossy().into_owned(),
-                total: disk.total_space(),
-                free: disk.available_space(),
-            })
-            .collect::<Vec<_>>()
+    let resolved = tokio::task::spawn_blocking(|| {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        #[cfg(target_os = "linux")]
+        {
+            linux::resolve(
+                disks.iter().map(|disk| {
+                    (
+                        MountedDisk::from(disk),
+                        disk.file_system(),
+                        disk.is_read_only(),
+                    )
+                }),
+                std::path::Path::new("/.dockerenv").exists(),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            disks.iter().map(MountedDisk::from).collect::<Vec<_>>()
+        }
     })
     .await
     .map_err(|error| log::error!("Failed to enumerate local disks: {error}"))?;
@@ -46,7 +66,7 @@ pub async fn local_storage_pools() -> Result<Vec<StoragePoolInfo>, ()> {
         use futures::{stream, StreamExt};
         // Bound both the number and lifetime of diskutil processes. Failure to
         // identify one mount must not prevent reporting other local capacity.
-        stream::iter(disks)
+        stream::iter(resolved)
             .map(|disk| async move {
                 let identity = macos::pool_identity(&disk.mount).await;
                 (disk, identity)
@@ -55,10 +75,9 @@ pub async fn local_storage_pools() -> Result<Vec<StoragePoolInfo>, ()> {
             .collect()
             .await
     };
-    // Other platforms retain independent filesystems until a reliable pool
-    // provider is available. In particular, Windows volume labels are not IDs.
-    #[cfg(not(target_os = "macos"))]
-    let resolved = disks.into_iter().map(|disk| (disk, None)).collect();
+    // Windows volume labels are not IDs.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let resolved = resolved.into_iter().map(|disk| (disk, None)).collect();
     Ok(group_pools(resolved))
 }
 
@@ -101,6 +120,48 @@ fn group_pools(mut disks: Vec<(MountedDisk, Option<PoolIdentity>)>) -> Vec<Stora
     let mut pools: Vec<_> = pools.into_values().collect();
     pools.sort_by(|left, right| left.mount_points[0].cmp(&right.mount_points[0]));
     pools
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{MountedDisk, PoolIdentity};
+    use std::os::unix::fs::MetadataExt;
+
+    pub(super) fn resolve<'a>(
+        disks: impl IntoIterator<Item = (MountedDisk, &'a std::ffi::OsStr, bool)>,
+        docker: bool,
+    ) -> Vec<(MountedDisk, Option<PoolIdentity>)> {
+        let mut mounts = Vec::new();
+        let mut overlay = None;
+        let mut has_writable_directory = false;
+        for (mount, filesystem, read_only) in disks {
+            if docker && mount.mount == "/" && filesystem == "overlay" {
+                overlay = Some(mount);
+                continue;
+            }
+            let metadata = std::fs::metadata(&mount.mount).ok();
+            // Docker also bind-mounts individual files such as /etc/hosts.
+            if metadata.as_ref().is_some_and(|m| !m.is_dir()) {
+                continue;
+            }
+            has_writable_directory |= metadata.is_some() && !read_only && mount.total > 0;
+            let identity = metadata.map(|m| PoolIdentity {
+                id: format!("linux:{}", m.dev()),
+                name: mount.name.clone(),
+                total: mount.total,
+                free: mount.free,
+            });
+            mounts.push((mount, identity));
+        }
+        // The writable container layer is not a separate host disk. Keep it
+        // as a fallback when there are no writable directory mounts.
+        if !has_writable_directory {
+            if let Some(root) = overlay {
+                mounts.push((root, None));
+            }
+        }
+        mounts
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -198,6 +259,50 @@ mod tests {
             total: 100,
             free: 20,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn docker_groups_directory_mounts_and_omits_files_and_overlay() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let cache = root.path().join("cache");
+        let hosts = root.path().join("hosts");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(&hosts, "").unwrap();
+        let data = data.to_str().unwrap();
+        let cache = cache.to_str().unwrap();
+        let pools = group_pools(linux::resolve(
+            [
+                (disk("/"), "overlay".as_ref(), false),
+                (disk(data), "ext4".as_ref(), false),
+                (disk(cache), "ext4".as_ref(), false),
+                (disk(hosts.to_str().unwrap()), "ext4".as_ref(), false),
+            ],
+            true,
+        ));
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].mount_points, [cache, data]);
+        assert_eq!((pools[0].total, pools[0].free), (100, 20));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn docker_keeps_overlay_without_a_known_writable_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        let pools = group_pools(linux::resolve(
+            [
+                (disk("/"), "overlay".as_ref(), false),
+                (disk(root.path().to_str().unwrap()), "ext4".as_ref(), true),
+                (disk(missing.to_str().unwrap()), "ext4".as_ref(), false),
+            ],
+            true,
+        ));
+        assert_eq!(pools.len(), 3);
+        assert_eq!(pools[0].mount_points, ["/"]);
+        assert!(pools[2].id.starts_with("mount:"));
     }
 
     fn apfs(id: &str, name: &str, free: u64) -> Option<PoolIdentity> {
