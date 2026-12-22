@@ -437,97 +437,80 @@ pub fn set_window_title(window: tauri::WebviewWindow, title: String) -> Result<(
 }
 
 #[cfg(feature = "gui")]
-#[tauri::command]
-pub async fn open_live(
-    state: state_type!(),
-    platform: String,
-    room_id: String,
-    live_id: String,
-) -> Result<(), String> {
-    log::info!("Open player window: {room_id} {live_id}");
-    // trim @ from room_id
-    let clean_room_id = room_id.trim_start_matches('@');
-    #[cfg(feature = "gui")]
-    {
-        use std::str::FromStr;
-
-        let platform = PlatformType::from_str(&platform)?;
-        let label = format!("Live:{clean_room_id}:{live_id}");
-
-        // 窗口已存在时 build 会直接失败，这里改为聚焦到已有窗口，
-        // 否则用户点击后没有任何反应。
-        if let Some(window) = state.app_handle.get_webview_window(&label) {
-            log::info!("Live window already exists, focusing: {label}");
-            let _ = window.unminimize();
-            let _ = window.show();
-            return window
-                .set_focus()
-                .map_err(|e| format!("聚焦已有直播窗口失败：{e}"));
-        }
-
-        let builder = tauri::WebviewWindowBuilder::new(
-            &state.app_handle,
-            label.clone(),
-            tauri::WebviewUrl::App(
-                format!(
-                    "index_live.html?platform={}&room_id={}&live_id={}",
-                    platform.as_str(),
-                    room_id,
-                    live_id
-                )
-                .into(),
-            ),
-        )
-        .title(format!("Live[{}] {}", room_id, live_id))
-        .inner_size(1200.0, 800.0)
-        .effects(WindowEffectsConfig {
-            effects: vec![
-                tauri_utils::WindowEffect::Tabbed,
-                tauri_utils::WindowEffect::Mica,
-            ],
-            state: None,
-            radius: None,
-            color: None,
-        });
-
-        if let Err(e) = with_custom_titlebar(builder).build() {
-            log::error!("live window build failed: {e}");
-            return Err(format!("打开直播窗口失败：{e}"));
-        }
-    }
-
-    Ok(())
-}
-
-/// Focus the window `label`, or open `url` in a new one.
-#[cfg(feature = "gui")]
-fn open_or_focus_window(
-    state: &State,
+struct PreviewWindow {
     label: String,
     url: String,
     title: String,
     size: (f64, f64),
     min_size: Option<(f64, f64)>,
     html5_drag_drop: bool,
-) -> Result<(), String> {
+    error_name: &'static str,
+}
+
+#[cfg(feature = "gui")]
+impl PreviewWindow {
+    fn live(platform: PlatformType, room_id: &str, live_id: &str) -> Self {
+        // Only the Tauri label strips @. The player needs the original room ID.
+        Self {
+            label: format!("Live:{}:{live_id}", room_id.trim_start_matches('@')),
+            url: format!(
+                "index_live.html?platform={}&room_id={room_id}&live_id={live_id}",
+                platform.as_str()
+            ),
+            title: format!("Live[{room_id}] {live_id}"),
+            size: (1200.0, 800.0),
+            min_size: None,
+            html5_drag_drop: false,
+            error_name: "直播窗口",
+        }
+    }
+
+    fn material(video_id: i64) -> Self {
+        Self {
+            label: format!("Clip:{video_id}"),
+            url: format!("index_clip.html?material={video_id}"),
+            title: format!("Material window:{video_id}"),
+            size: (1000.0, 680.0),
+            min_size: None,
+            html5_drag_drop: false,
+            error_name: "窗口",
+        }
+    }
+
+    fn project(project_id: i64) -> Self {
+        Self {
+            label: format!("Project:{project_id}"),
+            url: format!("index_clip.html?project={project_id}"),
+            title: format!("Project window:{project_id}"),
+            size: (1360.0, 860.0),
+            // Material library, preview and side panel stay side by side.
+            min_size: Some((1100.0, 680.0)),
+            html5_drag_drop: true,
+            error_name: "窗口",
+        }
+    }
+}
+
+#[cfg(feature = "gui")]
+fn open_or_focus_window(state: &State, preview: PreviewWindow) -> Result<(), String> {
     // 窗口已存在时 build 会直接失败，这里改为聚焦到已有窗口，
     // 否则用户重复点击时没有任何反应。
-    if let Some(window) = state.app_handle.get_webview_window(&label) {
-        log::info!("Window already exists, focusing: {label}");
+    if let Some(window) = state.app_handle.get_webview_window(&preview.label) {
+        log::info!("Window already exists, focusing: {}", preview.label);
         let _ = window.unminimize();
         let _ = window.show();
         return window
             .set_focus()
-            .map_err(|e| format!("聚焦已有窗口失败：{e}"));
+            .map_err(|e| format!("聚焦已有{}失败：{e}", preview.error_name));
     }
 
     let mut builder = tauri::WebviewWindowBuilder::new(
         &state.app_handle,
-        label,
-        tauri::WebviewUrl::App(url.into()),
+        preview.label,
+        tauri::WebviewUrl::App(preview.url.into()),
     )
-    .title(title)
-    .inner_size(size.0, size.1)
+    .title(preview.title)
+    .inner_size(preview.size.0, preview.size.1)
     .effects(WindowEffectsConfig {
         effects: vec![
             tauri_utils::WindowEffect::Tabbed,
@@ -537,10 +520,10 @@ fn open_or_focus_window(
         radius: None,
         color: None,
     });
-    if let Some((width, height)) = min_size {
+    if let Some((width, height)) = preview.min_size {
         builder = builder.min_inner_size(width, height);
     }
-    if html5_drag_drop {
+    if preview.html5_drag_drop {
         // Windows' native file-drop handler otherwise intercepts material-bin
         // drags before the editor's HTML5 drop targets receive them.
         builder = builder.disable_drag_drop_handler();
@@ -548,9 +531,22 @@ fn open_or_focus_window(
 
     if let Err(e) = with_custom_titlebar(builder).build() {
         log::error!("window build failed: {e}");
-        return Err(format!("打开窗口失败：{e}"));
+        return Err(format!("打开{}失败：{e}", preview.error_name));
     }
     Ok(())
+}
+
+#[cfg(feature = "gui")]
+#[tauri::command]
+pub async fn open_live(
+    state: state_type!(),
+    platform: String,
+    room_id: String,
+    live_id: String,
+) -> Result<(), String> {
+    log::info!("Open player window: {room_id} {live_id}");
+    let preview = PreviewWindow::live(platform.parse()?, &room_id, &live_id);
+    open_or_focus_window(&state, preview)
 }
 
 /// Preview a material.
@@ -558,15 +554,7 @@ fn open_or_focus_window(
 #[tauri::command]
 pub async fn open_clip(state: state_type!(), video_id: i64) -> Result<(), String> {
     log::info!("Open material window: {video_id}");
-    open_or_focus_window(
-        &state,
-        format!("Clip:{video_id}"),
-        format!("index_clip.html?material={video_id}"),
-        format!("Material window:{video_id}"),
-        (1000.0, 680.0),
-        None,
-        false,
-    )
+    open_or_focus_window(&state, PreviewWindow::material(video_id))
 }
 
 /// Edit a project.
@@ -574,16 +562,7 @@ pub async fn open_clip(state: state_type!(), video_id: i64) -> Result<(), String
 #[tauri::command]
 pub async fn open_project(state: state_type!(), project_id: i64) -> Result<(), String> {
     log::info!("Open project window: {project_id}");
-    open_or_focus_window(
-        &state,
-        format!("Project:{project_id}"),
-        format!("index_clip.html?project={project_id}"),
-        format!("Project window:{project_id}"),
-        (1360.0, 860.0),
-        // Material library, preview and side panel stay side by side.
-        Some((1100.0, 680.0)),
-        true,
-    )
+    open_or_focus_window(&state, PreviewWindow::project(project_id))
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
@@ -669,6 +648,43 @@ pub fn sanitize_filename_advanced(name: &str, max_length: Option<usize>) -> Stri
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "gui")]
+    #[test]
+    fn live_window_only_strips_at_signs_from_the_label() {
+        use super::{PlatformType, PreviewWindow};
+
+        let live = PreviewWindow::live(PlatformType::TikTok, "@creator", "42");
+        assert_eq!(live.label, "Live:creator:42");
+        assert_eq!(
+            live.url,
+            "index_live.html?platform=tiktok&room_id=@creator&live_id=42"
+        );
+        assert_eq!(live.title, "Live[@creator] 42");
+        assert_eq!(live.size, (1200.0, 800.0));
+        assert_eq!(live.min_size, None);
+        assert!(!live.html5_drag_drop);
+        assert_eq!(live.error_name, "直播窗口");
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn material_and_project_windows_keep_distinct_routes_and_drag_handling() {
+        use super::PreviewWindow;
+
+        let material = PreviewWindow::material(7);
+        let project = PreviewWindow::project(7);
+        assert_eq!(material.label, "Clip:7");
+        assert_eq!(material.url, "index_clip.html?material=7");
+        assert_eq!(material.size, (1000.0, 680.0));
+        assert_eq!(material.min_size, None);
+        assert!(!material.html5_drag_drop);
+        assert_eq!(project.label, "Project:7");
+        assert_eq!(project.url, "index_clip.html?project=7");
+        assert_eq!(project.size, (1360.0, 860.0));
+        assert_eq!(project.min_size, Some((1100.0, 680.0)));
+        assert!(project.html5_drag_drop);
+    }
+
     #[test]
     fn decode_data_url_reads_base64_payloads_only() {
         use super::decode_data_url;
