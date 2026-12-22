@@ -583,6 +583,7 @@ pub async fn get_room_info_with_base(
             "{api_base}/room/v1/Room/get_info?room_id={room_id}"
         ))
         .headers(headers)
+        .timeout(Duration::from_secs(10))
         .send()
         .await?;
 

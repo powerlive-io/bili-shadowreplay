@@ -22,6 +22,9 @@ pub trait RecorderBasicTrait {
     fn room_id(&self) -> String;
     fn account(&self) -> &Account;
     fn client(&self) -> &reqwest::Client;
+    fn refresh_http_clients(&mut self) -> Result<(), reqwest::Error> {
+        Ok(())
+    }
     fn set_stream_ipv4_preference(&mut self, _preference: Arc<atomic::AtomicBool>) {}
     fn prepare_stream_client(&mut self) -> Result<(), reqwest::Error> {
         Ok(())

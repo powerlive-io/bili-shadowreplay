@@ -324,6 +324,14 @@ impl<T: Send + Sync> traits::RecorderBasicTrait for Recorder<T> {
         &self.client
     }
 
+    fn refresh_http_clients(&mut self) -> Result<(), reqwest::Error> {
+        // Both clients snapshot the system proxy at construction. Reapply the
+        // IPv4 preference lazily when the next pull starts.
+        self.client = reqwest::Client::builder().build()?;
+        self.ipv4_stream_client = None;
+        Ok(())
+    }
+
     fn set_stream_ipv4_preference(&mut self, preference: Arc<atomic::AtomicBool>) {
         self.stream_ipv4_preference = preference;
     }
