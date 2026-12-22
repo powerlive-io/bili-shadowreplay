@@ -62,6 +62,7 @@
     forgetSticker,
     loadCanvasImage,
     loadSticker,
+    loadStickerAspect,
     measure,
     prepareBackground,
     redrawWhenLoaded,
@@ -451,15 +452,15 @@
   }
 
   async function addSticker(src: string, size?: number) {
-    let image: HTMLImageElement;
+    let aspect: number;
     try {
-      image = await loadSticker(src);
+      aspect = await loadStickerAspect(src);
     } catch {
       alert("贴纸加载失败，可能已被删除");
       return;
     }
     const element = {
-      ...newSticker(elements, ELEMENT_MIDDLE, src, image.naturalWidth / image.naturalHeight || 1, size),
+      ...newSticker(elements, ELEMENT_MIDDLE, src, aspect, size),
       id: newId(),
     };
     add(element);

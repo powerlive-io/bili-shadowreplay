@@ -72,6 +72,13 @@ export function loadSticker(src: string): Promise<HTMLImageElement> {
   return entry.request;
 }
 
+/** SVGs can lack intrinsic dimensions. Saved stickers need a finite, positive ratio. */
+export async function loadStickerAspect(src: string): Promise<number> {
+  const { naturalWidth, naturalHeight } = await loadSticker(src);
+  const aspect = naturalWidth / naturalHeight;
+  return Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+}
+
 /** Runs `draw` once per animation frame however often it is scheduled, until `cancel` stops it for good. */
 export function frameScheduler(draw: () => void): { schedule: () => void; cancel: () => void } {
   let request: number | null = null;

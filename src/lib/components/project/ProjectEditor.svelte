@@ -142,7 +142,7 @@
   import NativeSubtitlePreview from "../NativeSubtitlePreview.svelte";
   import { stickerRefUrl } from "../cover/custom-stickers";
   import ElementToolbar from "../cover/ElementToolbar.svelte";
-  import { loadSticker, STICKER_GROUPS } from "../cover/render";
+  import { loadStickerAspect, STICKER_GROUPS } from "../cover/render";
   import StickerPanel from "../cover/StickerPanel.svelte";
   import TextPanel from "../cover/TextPanel.svelte";
   import InspectorPanel from "../InspectorPanel.svelte";
@@ -1183,16 +1183,16 @@
 
   async function addSticker(sticker: { src: string; ref: string }, size?: number) {
     if (!canAddOverlay()) return;
-    let image: HTMLImageElement;
+    let aspect: number;
     try {
-      image = await loadSticker(sticker.src);
+      aspect = await loadStickerAspect(sticker.src);
     } catch {
       alert("贴纸加载失败，可能已被删除");
       return;
     }
     stickerUrls = new Map(stickerUrls).set(sticker.ref, sticker.src);
     const start = overlayStart();
-    const element = newSticker(elementsAt(start), ELEMENT_MIDDLE, sticker.ref, image.naturalWidth / image.naturalHeight || 1, size);
+    const element = newSticker(elementsAt(start), ELEMENT_MIDDLE, sticker.ref, aspect, size);
     insertOverlay({ kind: "sticker", element }, start, OVERLAY_DURATION);
   }
 
