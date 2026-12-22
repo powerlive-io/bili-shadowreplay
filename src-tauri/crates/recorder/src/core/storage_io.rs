@@ -16,7 +16,7 @@ use crate::startup::RecordingTrace;
 use ffmpeg_utils::HlsObjectStore;
 use recording_storage::RecordingStorage;
 
-pub(super) const NATIVE_HLS_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+pub const NATIVE_HLS_OBJECT_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) struct NativeHlsStorage {
     storage: RecordingStorage,
@@ -83,7 +83,14 @@ impl NativeHlsStorage {
                 if first.is_none() {
                     // Preserve the error kind without retaining secret-bearing
                     // URLs or provider-specific messages across the native API.
-                    *first = Some(io::Error::new(error.kind(), "recording backend I/O failed"));
+                    *first = Some(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "recording backend I/O failed: kind={:?} os_error={:?}",
+                            error.kind(),
+                            error.raw_os_error()
+                        ),
+                    ));
                 }
             }
         }

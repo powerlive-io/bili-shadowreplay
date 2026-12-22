@@ -9,6 +9,8 @@ use crate::progress::progress_reporter::ProgressReporterTrait;
 
 use super::{ClipTiming, Range};
 
+pub(crate) mod clock_repair;
+
 /// Cut `ranges` from a playlist and join them into `output_path`, returning the
 /// recording ranges the output covers.
 ///

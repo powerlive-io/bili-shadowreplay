@@ -136,6 +136,71 @@ async fn finite_live_input_records_video_audio_and_appends_without_a_cli() {
     }
 }
 
+async fn record_with_timestamps(directory: &Path, mut timestamp: impl FnMut(u8, u32) -> u32) {
+    let mut data = fs::read(fixture()).unwrap();
+    let mut offset = u32::from_be_bytes(data[5..9].try_into().unwrap()) as usize + 4;
+    while offset + 11 <= data.len() {
+        let size =
+            u32::from_be_bytes([0, data[offset + 1], data[offset + 2], data[offset + 3]]) as usize;
+        let kind = data[offset];
+        if matches!(kind, 8 | 9) && data[offset + 12] == 1 {
+            let time = u32::from_be_bytes([
+                data[offset + 7],
+                data[offset + 4],
+                data[offset + 5],
+                data[offset + 6],
+            ]);
+            let bytes = timestamp(kind, time).to_be_bytes();
+            data[offset + 4..offset + 7].copy_from_slice(&bytes[1..]);
+            data[offset + 7] = bytes[0];
+        }
+        offset += 11 + size + 4;
+    }
+    let source = directory.join("modified.flv");
+    fs::write(&source, data).unwrap();
+    record_to_hls(
+        source.to_str().unwrap(),
+        &directory.join("playlist.m3u8"),
+        &directory.join("%d.ts"),
+        HlsRecordingOptions::default(),
+        Arc::new(AtomicBool::new(true)),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn flv_clock_restart_keeps_hls_and_both_tracks_on_the_media_timeline() {
+    // A restart near zero after a long broadcast is demuxed as a forward
+    // 32-bit millisecond wrap. A shorter broadcast instead regresses directly.
+    for origin in [4_320_000, 5_000] {
+        let directory = tempfile::tempdir().unwrap();
+        record_with_timestamps(directory.path(), |_, time| {
+            if time < 3000 {
+                origin + time
+            } else {
+                time - 3000
+            }
+        })
+        .await;
+        let (_, segments, durations) = playlist(directory.path());
+        assert!(
+            (durations.iter().sum::<f64>() - 6.0).abs() < 0.1,
+            "{durations:?}"
+        );
+        let recorded: Vec<_> = segments.iter().flat_map(|path| packets(path)).collect();
+        for codec in [codec::Id::H264, codec::Id::AAC] {
+            let times: Vec<_> = recorded
+                .iter()
+                .filter(|p| p.codec == codec)
+                .map(|p| p.dts.unwrap())
+                .collect();
+            assert!((times.last().unwrap() - times[0] - 6 * 90_000).abs() < 9000);
+            assert!(times.windows(2).all(|w| (1..9000).contains(&(w[1] - w[0]))));
+        }
+    }
+}
+
 #[tokio::test]
 async fn regressing_and_duplicate_video_dts_keep_all_packets_and_publish_the_tail() {
     let reference = tempfile::tempdir().unwrap();
@@ -146,39 +211,17 @@ async fn regressing_and_duplicate_video_dts_keep_all_packets_and_publish_the_tai
     // and composition offset intact. No CLI is needed to create this fixture.
     for timestamp in [4800_u32, 4920, 4960] {
         let directory = tempfile::tempdir().unwrap();
-        let mut data = fs::read(fixture()).unwrap();
-        let mut offset = u32::from_be_bytes(data[5..9].try_into().unwrap()) as usize + 4;
         let mut changed = false;
-        while offset + 11 <= data.len() {
-            let size = u32::from_be_bytes([0, data[offset + 1], data[offset + 2], data[offset + 3]])
-                as usize;
-            let time = u32::from_be_bytes([
-                data[offset + 7],
-                data[offset + 4],
-                data[offset + 5],
-                data[offset + 6],
-            ]);
-            if data[offset] == 9 && time == 5000 && data[offset + 12] == 1 {
-                let bytes = timestamp.to_be_bytes();
-                data[offset + 4..offset + 7].copy_from_slice(&bytes[1..]);
-                data[offset + 7] = bytes[0];
+        record_with_timestamps(directory.path(), |kind, time| {
+            if kind == 9 && time == 5000 {
                 changed = true;
-                break;
+                timestamp
+            } else {
+                time
             }
-            offset += 11 + size + 4;
-        }
+        })
+        .await;
         assert!(changed, "fixture must contain the 5000 ms AVC frame");
-        let source = directory.path().join("jitter.flv");
-        fs::write(&source, data).unwrap();
-        record_to_hls(
-            source.to_str().unwrap(),
-            &directory.path().join("playlist.m3u8"),
-            &directory.path().join("%d.ts"),
-            HlsRecordingOptions::default(),
-            Arc::new(AtomicBool::new(true)),
-        )
-        .await
-        .unwrap();
         let (_, actual_segments, actual_durations) = playlist(directory.path());
         assert_eq!(
             actual_durations, durations,

@@ -77,12 +77,19 @@ pub(crate) async fn materialize_with_progress<R: ProgressReporterTrait>(
     if let Some(reporter) = reporter {
         reporter.update(&format!("{stage}：读取播放列表")).await;
     }
-    let bytes = storage.read("playlist.m3u8").await?;
-    let (_, playlist) = m3u8_rs::parse_media_playlist(&bytes).map_err(|_| {
+    let mut bytes = storage.read("playlist.m3u8").await?;
+    let (_, mut playlist) = m3u8_rs::parse_media_playlist(&bytes).map_err(|_| {
         RecorderManagerError::M3u8ParseFailed {
             content: String::from_utf8_lossy(&bytes).into_owned(),
         }
     })?;
+    if !crate::ffmpeg::playlist::clock_repair::repair(storage, &mut playlist, ranges)
+        .await?
+        .is_empty()
+    {
+        bytes.clear();
+        playlist.write_to(&mut bytes)?;
+    }
     let keys = dependency_keys(&playlist, ranges)?;
     let mut last_update: Option<Instant> = None;
     let assets = storage
@@ -264,6 +271,34 @@ mod tests {
         let text = PLAYLIST.replace("init.mp4", "https://example.com/init.mp4");
         let (_, playlist) = m3u8_rs::parse_media_playlist(text.as_bytes()).unwrap();
         assert!(dependency_keys(&playlist, &[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_export_does_not_repair_missing_segments_after_the_last_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = RecordingStorage::local(dir.path());
+        let manifest = b"#EXTM3U\n#EXTINF:4,\n0.ts\n#EXTINF:4290647.296,\n1.ts\n#EXT-X-ENDLIST\n";
+        storage.write("playlist.m3u8", manifest).await.unwrap();
+        storage.write("0.ts", b"selected").await.unwrap();
+        let ranges = [
+            Range {
+                start: 1.0,
+                end: 2.0,
+            },
+            Range {
+                start: 0.0,
+                end: 0.5,
+            },
+        ];
+        let assets = materialize(&storage, &ranges).await.unwrap();
+        assert_eq!(assets.read("0.ts").await.unwrap(), b"selected");
+        assert_eq!(assets.read("playlist.m3u8").await.unwrap(), manifest);
+
+        // A touching boundary is inclusive, even if a later range ends earlier.
+        let mut touching = ranges;
+        touching[0].end = 4.0;
+        assert!(materialize(&storage, &touching).await.is_err());
+        assert!(materialize(&storage, &[]).await.is_err());
     }
 
     #[tokio::test]

@@ -16,6 +16,7 @@ use ffmpeg_next::{self as ffmpeg, codec, ffi, format, media, Dictionary, Packet,
 
 use crate::{
     audio::remux::AudioPacketClock,
+    discontinuity::{Clock, InputClock},
     metadata::{initialize, run_media},
     output::NativeOutput,
     path_str,
@@ -272,6 +273,7 @@ fn record_sync(
             input_base,
             parameters,
             offset,
+            clock: Clock::default(),
             last_dts: None,
             audio_clock: (stream.parameters().medium() == media::Type::Audio)
                 .then(AudioPacketClock::new),
@@ -288,6 +290,7 @@ fn record_sync(
     mux_options.set("hls_segment_filename", segment_pattern);
     output.write_header(mux_options)?;
     let mux_flags = unsafe { (*output.output.format().as_ptr()).flags };
+    let mut input_clock = InputClock::default();
     let read_result = loop {
         if cancelled.load(Ordering::Acquire) {
             return Err("录制已取消".into());
@@ -321,6 +324,11 @@ fn record_sync(
                 }
             }
         }
+        // FLV clock resets can also appear as a forward 2^32 ms wrap. Rebase
+        // both tracks before audio rescaling and HLS keyframe duration checks.
+        route
+            .clock
+            .correct(&mut packet, route.input_base, &mut input_clock)?;
         let output_base = output
             .output
             .stream(route.output_index)
@@ -372,6 +380,7 @@ struct Route {
     input_base: Rational,
     parameters: codec::Parameters,
     offset: i64,
+    clock: Clock,
     last_dts: Option<i64>,
     audio_clock: Option<AudioPacketClock>,
 }

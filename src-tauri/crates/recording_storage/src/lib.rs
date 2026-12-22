@@ -599,6 +599,28 @@ fn atomic_write_sync(path: PathBuf, bytes: &[u8]) -> io::Result<()> {
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
+    // Windows can reject MoveFileEx while a reader or scanner briefly holds
+    // either file without delete sharing. Retry only the atomic rename, never
+    // remove the previous manifest or repeat a partially completed write.
+    #[cfg(windows)]
+    for delay_ms in [10, 25, 50, 100, 200] {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+        };
+        match staged.persist(&path) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.error.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                ) =>
+            {
+                staged = error.file;
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(error) => return Err(error.error),
+        }
+    }
     staged.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
