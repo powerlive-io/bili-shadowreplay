@@ -44,6 +44,7 @@
     danmuPeaks?: DanmuPeak[];
     peakThreshold?: number;
     danmuKeywords?: string[];
+    hasKeywordMatches: boolean;
     videos?: GeneratedVideo[];
     selectedVideo?: GeneratedVideo | null;
     selectedRangeIndex?: number;
@@ -69,6 +70,7 @@
     danmuPeaks = [],
     peakThreshold = 80,
     danmuKeywords = [],
+    hasKeywordMatches,
     videos = [],
     selectedVideo = null,
     selectedRangeIndex = $bindable(-1),
@@ -176,15 +178,6 @@
           entry.content.toLowerCase().includes(danmuSearch.trim().toLowerCase()),
         )
       : typeFilteredDanmu,
-  );
-  let keywordMatchedCount = $derived(
-    danmuKeywords.length === 0
-      ? danmuRecords.length
-      : danmuRecords.filter((entry) =>
-          danmuKeywords.some((keyword) =>
-            entry.content.toLowerCase().includes(keyword.toLowerCase()),
-          ),
-        ).length,
   );
   let danmuWindow = $derived(
     virtualListWindow(
@@ -472,7 +465,7 @@
           <p class="empty-copy">
             {#if danmuRecords.length === 0}
               暂无弹幕数据
-            {:else if danmuKeywords.length > 0 && keywordMatchedCount === 0}
+            {:else if danmuKeywords.length > 0 && !hasKeywordMatches}
               当前关键词下无匹配弹幕
             {:else}
               当前阈值下未发现峰值
