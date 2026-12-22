@@ -41,6 +41,22 @@ export function isActiveTaskStatus(status: string): boolean {
   return ACTIVE_STATUSES.has(status.toLowerCase());
 }
 
+/** Display aliases group history rows, but do not make a task active. */
+export function taskStatusGroup(status: string) {
+  switch (status.toLowerCase()) {
+    case "completed":
+    case "success": return "completed";
+    case "failed":
+    case "error": return "failed";
+    case "running":
+    case "processing": return "running";
+    case "pending":
+    case "waiting": return "waiting";
+    case "unconfirmed": return "unconfirmed";
+    default: return "unknown";
+  }
+}
+
 export interface ActiveTask extends TaskRow {
   /** Latest live progress, or null until the task reports any. */
   update: ProgressUpdate | null;
