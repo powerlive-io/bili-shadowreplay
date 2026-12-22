@@ -3,18 +3,13 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import { materialTaskFixture } from "./material-task-fixture.mjs";
 import { recordingStorage } from "./recording-storage-fixture.mjs";
 import { loadLibModule } from "./ts-module-fixture.mjs";
 
 const llm = await loadLibModule("llm");
 const danmuOffset = await loadLibModule("danmu-offset");
 const archiveSummary = await loadLibModule("archive-summary");
-
-function deferred() {
-  let resolve, reject;
-  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-  return { promise, resolve, reject };
-}
 
 // One macrotask tick drains every pending microtask, so the run is parked on
 // the next unresolved promise (a generateMaterials request) once this settles.
@@ -35,11 +30,8 @@ function summary(overrides = {}) {
 }
 
 async function fixture({ commands = {}, getItem = () => null } = {}) {
-  const alerts = [], announced = [], opened = [], settled = [];
-  const added = [], removed = [];
-  const requests = [], calls = [];
-  const cancelled = new Set();
-  let nextId = 0;
+  const alerts = [], added = [], removed = [], calls = [];
+  const { api, ...tasks } = await materialTaskFixture();
   const archive = { title: "Archive", room_id: "1", live_id: "2", platform: "bilibili", length: 3600 };
   const context = vm.createContext({
     localStorage: { getItem },
@@ -64,14 +56,7 @@ async function fixture({ commands = {}, getItem = () => null } = {}) {
     "../danmu-offset": danmuOffset,
     "../llm": llm,
     "../recording-storage": recordingStorage,
-    "../interface": {
-      generateEventId: () => `llm-clip-${++nextId}`,
-      generateMaterials: (eventId, params) => {
-        const result = deferred();
-        requests.push({ eventId, params, ...result });
-        return result.promise;
-      },
-    },
+    "../material-task": api,
     "../invoker": {
       invoke: (command, args) => {
         calls.push({ command, args });
@@ -83,12 +68,6 @@ async function fixture({ commands = {}, getItem = () => null } = {}) {
           return Promise.reject(error);
         }
       },
-    },
-    "../stores/tasks": {
-      announceTask: (task) => announced.push(task),
-      openTaskCenter: (highlight) => opened.push(highlight),
-      settleTask: (id) => settled.push(id),
-      wasCancelled: (id) => cancelled.has(id),
     },
   };
   const source = await readFile(new URL("../../src/lib/components/ArchiveLlmClipButton.svelte", import.meta.url), "utf8");
@@ -113,8 +92,7 @@ async function fixture({ commands = {}, getItem = () => null } = {}) {
   return {
     handlers: { generateLlmClips: (options = { danmu: true, renderSettings: { codec: "hevc" }, namePrefix: "" }) =>
       module.namespace.generateLlmClips(archive, options) },
-    alerts, announced, opened, settled, requests, calls,
-    cancelled, added, removed,
+    alerts, calls, added, removed, ...tasks,
     // Registered when a run starts; the same module-level handler is reused.
     unloadHandler: () => added.at(-1)?.[1],
     commandsCalled: (command) => calls.filter((call) => call.command === command),
@@ -222,9 +200,11 @@ test("reuses a successful summary and one saved danmu offset for every highlight
   assert.equal(first.params.output_stem, undefined);
   assert.equal(first.params.local_offset, -2);
   assert.equal(first.params.cover, "");
+  assert.equal(first.createProject, false);
+  assert.equal(first.merge, false);
   assert.equal(JSON.parse(f.announced[0].metadata).create_project, false);
   assert.equal(JSON.parse(f.announced[0].metadata).merge, false);
-  // Only the first clip pulls focus into the task center.
+  // The second task is not announced until the first one settles.
   assert.deepEqual(f.opened, [first.eventId]);
 
   saved = "5";

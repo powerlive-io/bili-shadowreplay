@@ -4,11 +4,11 @@
   import { parseSummaryHighlights } from "../archive-summary";
   import { readDanmuOffset } from "../danmu-offset";
   import type { RecordItem, RecordSummary } from "../db";
-  import { generateEventId, generateMaterials, type ClipRangeParams, type LlmConfig, type RenderSettings } from "../interface";
+  import type { ClipRangeParams, LlmConfig, RenderSettings } from "../interface";
   import { invoke } from "../invoker";
   import { llmMissingApiKey } from "../llm";
+  import { runMaterialTask } from "../material-task";
   import { archiveFilesAvailable } from "../recording-storage";
-  import { announceTask, openTaskCenter, settleTask, wasCancelled } from "../stores/tasks";
 
   type LlmClipPhase = "summary" | "clipping" | "done" | "failed";
   interface LlmClipState {
@@ -75,7 +75,7 @@
    * 一键智能切片：
    * 1. 复用 Summary 链路，没有可用 Summary 时先自动生成；
    * 2. 读取 Summary 中的高光时间段；
-   * 3. 逐个调用 generateMaterials，按确认的输出设置生成独立素材。
+   * 3. 按确认的输出设置逐个生成独立素材。
    */
   export async function generateLlmClips(target: RecordItem, options: LlmClipOptions) {
     if (llmClipRunning(target) || !archiveFilesAvailable(target) || target.length <= 0) return;
@@ -175,7 +175,6 @@
           phase: "clipping",
           message: `正在生成 ${index + 1}/${highlights.length}：${highlight.title}`,
         });
-        const eventId = generateEventId();
         const params: ClipRangeParams = {
           title: target.title,
           note: highlight.title,
@@ -194,30 +193,13 @@
           local_offset: localOffset,
           fix_encoding: !!options.renderSettings,
         };
-        announceTask({
-          id: eventId,
-          task_type: "generate_materials",
-          metadata: JSON.stringify({
-            params: { ...params, cover: "" },
-            create_project: false,
-            merge: false,
-          }),
+        await runMaterialTask(params, {
+          createProject: false,
+          merge: false,
+          onGenerated: () => { succeeded++; },
+          onCancelled: () => { cancelled++; },
+          onFailed: (message) => failures.push(`${highlight.title}：${message}`),
         });
-        openTaskCenter(eventId);
-        try {
-          await generateMaterials(eventId, params, false, false);
-          succeeded++;
-        } catch (error) {
-          const message = String(error);
-          // 从任务中心取消，或任务页等其他入口取消（invoke 包装层会给后端错误加前缀）。
-          if (wasCancelled(eventId) || message.endsWith("任务已取消")) {
-            cancelled++;
-          } else {
-            failures.push(`${highlight.title}：${message}`);
-          }
-        } finally {
-          settleTask(eventId);
-        }
       }
 
       if (succeeded === 0 && failures.length === 0) {

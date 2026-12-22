@@ -5,14 +5,8 @@
   import { isRangeActive } from "../archive-ranges";
   import { readDanmuOffset } from "../danmu-offset";
   import { archiveFilesAvailable } from "../recording-storage";
-  import {
-    generateEventId,
-    generateMaterials,
-    type ClipRangeParams,
-    type GeneratedMaterials,
-    type Range,
-  } from "../interface";
-  import { announceTask, openTaskCenter, settleTask, wasCancelled } from "../stores/tasks";
+  import type { ClipRangeParams, GeneratedMaterials, Range } from "../interface";
+  import { runMaterialTask } from "../material-task";
   import { defaultRenderSettings } from "../project-timeline";
   import { formatClipDuration, formatClipTime } from "../time-format";
   import RenderSettingsFields from "./RenderSettingsFields.svelte";
@@ -69,9 +63,7 @@
   async function generateClip() {
     if (!archive || !archiveFilesAvailable(archive) || disabled || activeRanges.length === 0) return;
     showConfirm = false;
-    const merge = merged;
     const shouldReencode = embedDanmu || reencode;
-    const eventId = generateEventId();
     const params: ClipRangeParams = {
       title: archive.title,
       note: clipNote,
@@ -86,32 +78,19 @@
       local_offset: localOffset ?? readDanmuOffset(localStorage, archive.live_id),
       fix_encoding: shouldReencode,
     };
-    announceTask({
-      id: eventId,
-      task_type: "generate_materials",
-      metadata: JSON.stringify({
-        params: { ...params, cover: "" },
-        create_project: createProject,
-        merge,
-      }),
-    });
-    openTaskCenter(eventId);
-
     inFlight += 1;
     try {
-      const result = await generateMaterials(eventId, params, createProject, merge);
-      onGenerated?.(result);
-    } catch (error) {
-      const message = String(error);
-      // Cancelled from the task center, or elsewhere such as the task page.
-      // Desktop and web invoke wrappers prepend context to the backend error.
-      if (!wasCancelled(eventId) && !message.endsWith("任务已取消")) {
-        alert("素材生成失败：" + message);
-        onFailed?.(message);
-      }
+      await runMaterialTask(params, {
+        createProject,
+        merge: merged,
+        onGenerated: (result) => onGenerated?.(result),
+        onFailed: (message) => {
+          alert("素材生成失败：" + message);
+          onFailed?.(message);
+        },
+      });
     } finally {
       inFlight -= 1;
-      settleTask(eventId);
     }
   }
 
