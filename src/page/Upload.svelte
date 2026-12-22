@@ -22,6 +22,7 @@
   import { get_static_url, invoke } from "../lib/invoker";
   import type { ProjectItem, UploadItem, UploadStatus, VideoItem } from "../lib/interface";
   import { registerCommands } from "../lib/stores/commands";
+  import { activeTasks } from "../lib/stores/tasks";
   import { createStateRefresh, watchStateChanges } from "../lib/state-refresh";
   import {
     draftUpload,
@@ -30,6 +31,7 @@
     sourceLabels,
     uploadAccounts,
     uploadRequest,
+    uploadStatusLabel,
     uploadTitle,
     type UploadPick,
     type UploadRequest,
@@ -51,14 +53,14 @@
     { value: "failed", label: "失败", match: (upload) => upload.status === "failed" },
   ];
 
-  const statusBadges: Record<UploadStatus, { label: string; tone: string }> = {
-    draft: { label: "草稿", tone: "" },
-    exporting: { label: "生成视频中", tone: "ui-badge-accent" },
-    posting: { label: "上传中", tone: "ui-badge-accent" },
-    submitting: { label: "提交中", tone: "ui-badge-accent" },
-    unconfirmed: { label: "待确认", tone: "ui-badge-warning" },
-    posted: { label: "已投稿", tone: "ui-badge-success" },
-    failed: { label: "失败", tone: "ui-badge-danger" },
+  const statusTones: Record<UploadStatus, string> = {
+    draft: "",
+    exporting: "ui-badge-accent",
+    posting: "ui-badge-accent",
+    submitting: "ui-badge-accent",
+    unconfirmed: "ui-badge-warning",
+    posted: "ui-badge-success",
+    failed: "ui-badge-danger",
   };
 
   let uploads: UploadRow[] = $state([]);
@@ -360,11 +362,11 @@
                   </td>
                   <td class="px-4 py-2.5">
                     <div class="flex flex-col items-start gap-1 text-[11px]">
-                      <span class="ui-badge {statusBadges[upload.status].tone}">
+                      <span class="ui-badge {statusTones[upload.status]}">
                         {#if isUploadActive(upload)}
                           <Loader2 class="h-3 w-3 animate-spin" />
                         {/if}
-                        {statusBadges[upload.status].label}
+                        {uploadStatusLabel(upload, $activeTasks)}
                       </span>
                       {#if upload.bvid}
                         <a

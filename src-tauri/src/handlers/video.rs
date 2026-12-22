@@ -855,7 +855,7 @@ pub async fn upload_procedure(
         id: event_id,
         task_type: "upload_procedure".to_string(),
         status: "pending".to_string(),
-        message: String::new(),
+        message: "正在准备投稿".to_string(),
         metadata: json!({
             "upload_id": upload.id,
             "uid": upload.uid,
@@ -955,10 +955,11 @@ pub(crate) async fn upload_video_file(
     let client = upload_client()?;
     let creator = bilibili::api::creator::Creator::new(&client, &account);
     if !profile.is_append() {
+        reporter.update("正在上传封面").await;
         let cover_base64 = cover_data_url(cover_path).await?;
         profile.cover = bilibili::api::upload_cover(&client, &account, &cover_base64)
             .await
-            .map_err(|e| format!("封面上传失败: {e}"))?;
+            .map_err(|e| format!("封面上传失败：{e}"))?;
         // Without it Bilibili crops the 16:9 cover, so a failure is not fatal.
         if let Some(path) = cover43_path {
             profile.cover43 = match cover_data_url(path).await {
@@ -971,16 +972,23 @@ pub(crate) async fn upload_video_file(
         }
     }
 
-    reporter.update("投稿预处理中").await;
-
+    // prepare_video transfers the entire file, including all upload chunks.
+    reporter.update("正在上传视频").await;
     let video = bilibili::api::prepare_video(&client, &account, file)
         .await
-        .map_err(|e| format!("视频上传失败: {e}"))?;
-    let request = creator.prepare_submission(&profile, &video).await?;
+        .map_err(|e| format!("视频上传失败：{e}"))?;
     let editing = match &profile.target {
-        Some(UploadTarget::Append { archive }) => archive.as_ref(),
-        _ => None,
+        Some(UploadTarget::Append { archive }) => {
+            reporter.update("正在核对原稿件").await;
+            archive.as_ref()
+        }
+        Some(UploadTarget::Season { .. }) => {
+            reporter.update("正在核对合集分组").await;
+            None
+        }
+        None => None,
     };
+    let request = creator.prepare_submission(&profile, &video).await?;
     if !state
         .db
         .begin_submission(upload.id, &Local::now().to_rfc3339())
@@ -989,6 +997,13 @@ pub(crate) async fn upload_video_file(
     {
         return Err("投稿状态已改变，未提交".to_string().into());
     }
+    reporter
+        .update(if editing.is_some() {
+            "正在追加分 P"
+        } else {
+            "正在提交新稿件"
+        })
+        .await;
     match bilibili::api::submit_video(&client, request, editing).await {
         Ok(ret) => {
             // The video is already posted. A placement failure must never
