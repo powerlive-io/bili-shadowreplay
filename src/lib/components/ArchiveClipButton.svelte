@@ -12,6 +12,7 @@
   } from "../interface";
   import { announceTask, openTaskCenter, settleTask, wasCancelled } from "../stores/tasks";
   import { defaultRenderSettings } from "../project-timeline";
+  import { formatClipDuration, formatClipTime } from "../time-format";
   import RenderSettingsFields from "./RenderSettingsFields.svelte";
 
   // Progress is shown by <TaskCenter />, which the host window must mount.
@@ -61,28 +62,6 @@
 
   function closeConfirm() {
     showConfirm = false;
-  }
-
-  function formatTime(seconds: number) {
-    const total = Math.max(0, Math.round(seconds));
-    const hours = Math.floor(total / 3600);
-    const minutes = Math.floor((total % 3600) / 60);
-    const secs = total % 60;
-    return [hours, minutes, secs]
-      .map((part) => part.toString().padStart(2, "0"))
-      .join(":");
-  }
-
-  function formatDuration(seconds: number) {
-    const total = Math.max(0, Math.round(seconds));
-    const hours = Math.floor(total / 3600);
-    const minutes = Math.floor((total % 3600) / 60);
-    const secs = total % 60;
-    const parts: string[] = [];
-    if (hours > 0) parts.push(`${hours} 小时`);
-    if (minutes > 0) parts.push(`${minutes} 分`);
-    parts.push(`${secs} 秒`);
-    return parts.join(" ");
   }
 
   async function generateClip() {
@@ -206,10 +185,10 @@
                       </div>
                       <div class="flex flex-col space-y-0.5">
                         <div class="text-[12px] tabular-nums text-fg">
-                          {formatTime(range.start)} → {formatTime(range.end)}
+                          {formatClipTime(range.start)} → {formatClipTime(range.end)}
                         </div>
                         <div class="text-[11px] text-fg-muted">
-                          选区时长: {formatDuration(range.end - range.start)}
+                          选区时长: {formatClipDuration(range.end - range.start)}
                         </div>
                       </div>
                     </div>
@@ -221,7 +200,7 @@
                 {/each}
               </div>
               <div class="border-t border-line pt-2.5 text-[14px] font-semibold text-fg">
-                选区总时长: {formatDuration(
+                选区总时长: {formatClipDuration(
                   activeRanges.reduce(
                     (total, range) => total + range.end - range.start,
                     0,
