@@ -7,6 +7,7 @@ import { recordingStorage } from "./recording-storage-fixture.mjs";
 import { loadLibModule } from "./ts-module-fixture.mjs";
 
 const llm = await loadLibModule("llm");
+const danmuOffset = await loadLibModule("danmu-offset");
 
 function deferred() {
   let resolve, reject;
@@ -32,7 +33,7 @@ function summary(overrides = {}) {
   };
 }
 
-async function fixture({ commands = {} } = {}) {
+async function fixture({ commands = {}, getItem = () => null } = {}) {
   const alerts = [], announced = [], opened = [], settled = [];
   const added = [], removed = [];
   const requests = [], calls = [];
@@ -40,7 +41,7 @@ async function fixture({ commands = {} } = {}) {
   let nextId = 0;
   const archive = { title: "Archive", room_id: "1", live_id: "2", platform: "bilibili", length: 3600 };
   const context = vm.createContext({
-    localStorage: { getItem: () => null },
+    localStorage: { getItem },
     alert: (message) => alerts.push(message),
     // Poll delays resolve immediately so the bounded loop finishes instantly.
     setTimeout: (fn) => { fn(); return 0; },
@@ -58,6 +59,7 @@ async function fixture({ commands = {} } = {}) {
       },
     },
     "../archives": { archiveKey: (a) => `${a.platform}:${a.room_id}:${a.live_id}` },
+    "../danmu-offset": danmuOffset,
     "../llm": llm,
     "../recording-storage": recordingStorage,
     "../interface": {
@@ -169,8 +171,12 @@ test("opening and dismissing the confirmation does not start a run", async () =>
   ]);
 });
 
-test("reuses a successful summary and clips each highlight with danmu", async () => {
-  const f = await fixture({ commands: { get_archive_summary: () => summary() } });
+test("reuses a successful summary and one saved danmu offset for every highlight", async () => {
+  let saved = "-2.75";
+  const f = await fixture({
+    commands: { get_archive_summary: () => summary() },
+    getItem: key => key === "local_offset:2" ? saved : null,
+  });
   const completion = f.handlers.generateLlmClips();
   await tick();
   assert.equal(f.requests.length, 1);
@@ -185,16 +191,18 @@ test("reuses a successful summary and clips each highlight with danmu", async ()
   assert.equal(first.params.danmu, true);
   assert.equal(first.params.fix_encoding, true);
   assert.equal(first.params.output_stem, undefined);
-  assert.equal(first.params.local_offset, 0);
+  assert.equal(first.params.local_offset, -2);
   assert.equal(first.params.cover, "");
   assert.equal(JSON.parse(f.announced[0].metadata).create_project, false);
   assert.equal(JSON.parse(f.announced[0].metadata).merge, false);
   // Only the first clip pulls focus into the task center.
   assert.deepEqual(f.opened, [first.eventId]);
 
+  saved = "5";
   first.resolve({ id: 1 });
   await tick();
   const second = f.requests[1];
+  assert.equal(second.params.local_offset, -2);
   assert.equal(second.params.note, "连麦");
   assert.deepEqual(JSON.parse(JSON.stringify(second.params.ranges)), [{ start: 100, end: 160 }]);
   assert.deepEqual(f.opened, [first.eventId, second.eventId]);

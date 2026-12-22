@@ -1,6 +1,7 @@
 <script module lang="ts">
   import { SvelteMap } from "svelte/reactivity";
   import { archiveKey } from "../archives";
+  import { readDanmuOffset } from "../danmu-offset";
   import type { RecordItem, RecordSummary, SummaryHighlight } from "../db";
   import { generateEventId, generateMaterials, type ClipRangeParams, type LlmConfig, type RenderSettings } from "../interface";
   import { invoke } from "../invoker";
@@ -176,11 +177,7 @@
         return;
       }
 
-      const localOffset =
-        parseInt(
-          localStorage.getItem(`local_offset:${target.live_id}`) || "0",
-          10,
-        ) || 0;
+      const localOffset = readDanmuOffset(localStorage, target.live_id);
       let succeeded = 0;
       let cancelled = 0;
       const failures: string[] = [];
