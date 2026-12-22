@@ -31,6 +31,19 @@ impl InputClock {
             .map_or(0, |(value, from)| value.rescale(from, base))
     }
 
+    /// Sparse cues follow the current A/V timeline. Their gaps and durations
+    /// cannot establish a new clock or extend the span of a fragment.
+    pub(crate) fn shift_subtitle(&self, packet: &mut Packet, base: Rational) -> Result<(), String> {
+        let offset = self.ticks(base);
+        if let Some(pts) = packet.pts() {
+            packet.set_pts(Some(pts.checked_add(offset).ok_or("字幕PTS溢出")?));
+        }
+        if let Some(dts) = packet.dts() {
+            packet.set_dts(Some(dts.checked_add(offset).ok_or("字幕DTS溢出")?));
+        }
+        Ok(())
+    }
+
     fn restart(
         &mut self,
         track: &Clock,

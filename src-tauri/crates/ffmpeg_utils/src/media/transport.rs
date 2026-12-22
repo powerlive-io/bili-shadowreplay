@@ -13,10 +13,39 @@ pub(super) struct TransportTimeline {
     clock: InputClock,
 }
 
-struct Track {
-    history: History,
-    clock: Option<Clock>,
-    base: Rational,
+enum Track {
+    Media {
+        history: History,
+        clock: Option<Clock>,
+        base: Rational,
+    },
+    Subtitle(Rational),
+}
+
+impl Track {
+    fn new(
+        index: usize,
+        medium: media::Type,
+        base: Rational,
+        copy_timestamps: bool,
+    ) -> Option<Self> {
+        if base.numerator() <= 0 || base.denominator() <= 0 {
+            return None;
+        }
+        match medium {
+            media::Type::Subtitle if !copy_timestamps => return Some(Self::Subtitle(base)),
+            media::Type::Video if !copy_timestamps => {}
+            media::Type::Audio => {}
+            _ => return None,
+        }
+        let window =
+            unsafe { ffi::av_rescale_q(WINDOW_SECONDS, Rational(1, 1).into(), base.into()) };
+        Some(Self::Media {
+            history: History::new(index, window),
+            clock: (!copy_timestamps).then(Clock::default),
+            base,
+        })
+    }
 }
 
 impl TransportTimeline {
@@ -27,32 +56,21 @@ impl TransportTimeline {
             unsafe { (*input.format().as_ptr()).flags & ffi::AVFMT_TS_DISCONT != 0 };
         Self {
             clock: InputClock::default(),
-            streams: input
-                .streams()
-                .map(|stream| {
-                    let base = stream.time_base();
-                    let medium = stream.parameters().medium();
-                    (discontinuous
-                        && (medium == media::Type::Audio
-                            || (!copy_timestamps && medium == media::Type::Video))
-                        && base.numerator() > 0
-                        && base.denominator() > 0)
-                        .then(|| {
-                            let window = unsafe {
-                                ffi::av_rescale_q(
-                                    WINDOW_SECONDS,
-                                    Rational(1, 1).into(),
-                                    base.into(),
-                                )
-                            };
-                            Track {
-                                history: History::new(stream.index(), window),
-                                clock: (!copy_timestamps).then(Clock::default),
-                                base,
-                            }
-                        })
-                })
-                .collect(),
+            streams: if discontinuous {
+                input
+                    .streams()
+                    .map(|stream| {
+                        Track::new(
+                            stream.index(),
+                            stream.parameters().medium(),
+                            stream.time_base(),
+                            copy_timestamps,
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -60,11 +78,20 @@ impl TransportTimeline {
         let Some(Some(track)) = self.streams.get_mut(packet.stream()) else {
             return Ok(true);
         };
-        if track.history.is_replay(packet) {
-            return Ok(false);
-        }
-        if let Some(clock) = &mut track.clock {
-            clock.correct(packet, track.base, &mut self.clock)?;
+        match track {
+            Track::Subtitle(base) => self.clock.shift_subtitle(packet, *base)?,
+            Track::Media {
+                history,
+                clock,
+                base,
+            } => {
+                if history.is_replay(packet) {
+                    return Ok(false);
+                }
+                if let Some(clock) = clock {
+                    clock.correct(packet, *base, &mut self.clock)?;
+                }
+            }
         }
         Ok(true)
     }
@@ -170,16 +197,45 @@ mod tests {
     }
 
     #[test]
-    fn repeated_resets_preserve_av_sync_across_time_bases_and_packet_order() {
-        let track = |rate| {
-            Some(Track {
-                history: History::new(0, rate * WINDOW_SECONDS),
-                clock: Some(Clock::default()),
-                base: Rational(1, rate as i32),
-            })
-        };
+    fn sparse_subtitles_follow_av_resets_without_advancing_the_input_clock() {
+        assert!(Track::new(1, media::Type::Subtitle, Rational(1, 1000), true).is_none());
         let mut timeline = TransportTimeline {
-            streams: vec![track(90_000), track(48_000)],
+            streams: vec![
+                Track::new(0, media::Type::Video, Rational(1, 90_000), false),
+                Track::new(1, media::Type::Subtitle, Rational(1, 1000), false),
+            ],
+            clock: InputClock::default(),
+        };
+        let mut send = |stream, pts, dts, duration| {
+            let mut item = packet(pts, b"cue");
+            item.set_stream(stream);
+            item.set_dts(dts);
+            item.set_duration(duration);
+            assert!(timeline.accept(&mut item).unwrap());
+            assert_eq!(item.duration(), duration);
+            (item.pts().unwrap(), item.dts())
+        };
+        send(0, 0, Some(0), 90_000);
+        assert_eq!(send(1, 200, None, 500), (200, None));
+        // The source jumps from the expected 1 s to 21 s.
+        assert_eq!(
+            send(0, 1_890_000, Some(1_890_000), 90_000),
+            (90_000, Some(90_000))
+        );
+        assert_eq!(send(1, 21_500, Some(21_400), 500), (1500, Some(1400)));
+        assert_eq!(send(1, 51_500, Some(51_500), 500), (31_500, Some(31_500)));
+        // Sparse cues must not stretch the next reset or create one themselves.
+        assert_eq!(send(0, 9000, Some(9000), 90_000), (180_000, Some(180_000)));
+        assert_eq!(send(1, 350, None, 500), (2250, None));
+    }
+
+    #[test]
+    fn repeated_resets_preserve_av_sync_across_time_bases_and_packet_order() {
+        let mut timeline = TransportTimeline {
+            streams: vec![
+                Track::new(0, media::Type::Video, Rational(1, 90_000), false),
+                Track::new(1, media::Type::Audio, Rational(1, 48_000), false),
+            ],
             clock: InputClock::default(),
         };
         // Each two-second picture is accompanied by 95 AAC packets, i.e.
@@ -253,13 +309,7 @@ mod tests {
 
     #[test]
     fn missing_timestamps_and_separate_streams_do_not_deduplicate() {
-        let track = |index| {
-            Some(Track {
-                history: History::new(index, 100),
-                clock: None,
-                base: Rational(1, 48_000),
-            })
-        };
+        let track = |index| Track::new(index, media::Type::Audio, Rational(1, 48_000), true);
         let mut replay = TransportTimeline {
             streams: vec![track(0), track(1)],
             clock: InputClock::default(),
