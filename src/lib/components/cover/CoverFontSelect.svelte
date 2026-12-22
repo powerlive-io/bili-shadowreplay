@@ -2,7 +2,7 @@
   import { tick } from "svelte";
   import { Check, ChevronDown } from "lucide-svelte";
   import { fontFamily } from "../../cover-elements";
-  import { loadSubtitleFontFamilies, type SubtitleFontFamily } from "../../subtitle-fonts";
+  import { chineseFontsFirst, filterFontFamilies, loadSubtitleFontFamilies, type SubtitleFontFamily } from "../../subtitle-fonts";
   import { fontAvailable } from "./render";
 
   interface Props {
@@ -36,11 +36,7 @@
           // Checking draws text; let the list open meanwhile.
           if (index % 40 === 39) await new Promise((resolve) => setTimeout(resolve));
         }
-        families = [
-          DEFAULT,
-          ...usable.filter((font) => font.chinese),
-          ...usable.filter((font) => !font.chinese),
-        ];
+        families = [DEFAULT, ...chineseFontsFirst(usable)];
       } catch (error) {
         loadError = error instanceof Error ? error.message : String(error);
         loading = null;
@@ -48,14 +44,7 @@
     })();
   }
 
-  let filtered = $derived.by(() => {
-    const term = query.trim().toLowerCase();
-    const all = families ?? [DEFAULT];
-    if (!term) return all;
-    return all.filter(
-      (font) => font.family.toLowerCase().includes(term) || font.localized?.toLowerCase().includes(term),
-    );
-  });
+  let filtered = $derived(filterFontFamilies(families ?? [DEFAULT], query));
   let label = $derived(
     value ? (families?.find((font) => font.family === value)?.localized ?? value) : DEFAULT.localized,
   );
