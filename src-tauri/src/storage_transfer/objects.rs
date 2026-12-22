@@ -306,19 +306,9 @@ impl ArchiveStorage {
                         count
                     ))
                     .await;
-                let barrier = Arc::new(
-                    tokio::time::timeout(
-                        READER_DRAIN_TIMEOUT,
-                        self.reader_barrier(&key).write_owned(),
-                    )
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "等待录播读取结束超时（30 秒），请结束播放后重试",
-                        )
-                    })?,
-                );
+                let barrier = self
+                    .drain_recording_readers(&key, "请结束播放后重试")
+                    .await?;
                 route.check_roots().await?;
                 let transfer = Arc::new(route.archive(&key)?);
                 let (journal, manifest) = if let Some(journal) = existing {
@@ -439,7 +429,7 @@ impl ArchiveStorage {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{add, fixture};
+    use super::super::tests::{add, drive_until_reader_wait, fixture};
     use super::*;
 
     #[test]
@@ -530,6 +520,7 @@ mod tests {
             .is_empty());
         drop(writer);
         let reader = storage.recording("bilibili", "123", "live").await.unwrap();
+        let barrier = storage.reader_barrier("bilibili/123/live");
         let execution = storage.execute_object_transfer(
             "a",
             "b",
@@ -537,11 +528,11 @@ mod tests {
             &reporter,
         );
         tokio::pin!(execution);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), &mut execution)
-                .await
-                .is_err()
-        );
+        drive_until_reader_wait(&mut execution, &barrier).await;
+        assert!(matches!(
+            storage.recording("bilibili", "123", "live").await,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
         assert!(storage
             .db
             .storage_transfer_journals()

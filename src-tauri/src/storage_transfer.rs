@@ -7,7 +7,7 @@ use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait
 use recording_storage::{is_cross_device_error, LocalTransfer, RenameManifest, TransferManifest};
 use serde::Serialize;
 use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
-use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard};
+use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 
 const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -128,6 +128,27 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl ArchiveStorage {
+    /// Queue a fair writer before creating a journal or mutating paths. Keep
+    /// the guard through cleanup so no reader can retain the old root.
+    async fn drain_recording_readers(
+        &self,
+        key: &str,
+        timeout_hint: &str,
+    ) -> io::Result<Arc<OwnedRwLockWriteGuard<()>>> {
+        tokio::time::timeout(READER_DRAIN_TIMEOUT, self.reader_barrier(key).write_owned())
+            .await
+            .map(Arc::new)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "等待录播读取结束超时（{} 秒），{timeout_hint}",
+                        READER_DRAIN_TIMEOUT.as_secs()
+                    ),
+                )
+            })
+    }
+
     fn copy_capacity(&self, transfer: &LocalTransfer, namespace: &str) -> io::Result<u64> {
         let available = transfer.copy_available_bytes(namespace)?;
         #[cfg(test)]
@@ -624,25 +645,13 @@ impl ArchiveStorage {
             let key = journal.key();
             let estimated = plan.estimated_sizes.get(&key).copied().unwrap_or(0);
             let operation: io::Result<()> = async {
-                // Only the archive currently moving is unavailable to readers.
-                // Hold through cleanup so a reader can never retain the old root.
                 reporter
                     .update(&format!("转移 {}/{}：等待录播读取结束 {key}", index + 1, count))
                     .await;
-                // Tokio's fair writer queue prevents fresh list/cover/HLS reads
-                // from stealing the barrier while existing read leases drain.
-                // Do not create a journal or mutate paths until it is acquired.
-                let barrier = Arc::new(
-                    tokio::time::timeout(
-                        READER_DRAIN_TIMEOUT,
-                        self.reader_barrier(&key).write_owned(),
-                    )
-                    .await
-                    .map_err(|_| io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "等待录播读取结束超时（30 秒），本次未更改当前录播的文件和存储绑定；请结束播放或读取任务后重试",
-                    ))?,
-                );
+                let barrier = self.drain_recording_readers(
+                    &key,
+                    "本次未更改当前录播的文件和存储绑定；请结束播放或读取任务后重试",
+                ).await?;
                 if !existing {
                     self.begin_transfer_journal(&journal).await?;
                 }
@@ -912,7 +921,7 @@ mod tests {
     /// Drive the real transfer with its normal wakeups until its writer is
     /// queued. The caller holds a reader, so this cannot observe an acquired
     /// write guard. No timer, polling loop, or scheduler ordering is needed.
-    async fn drive_until_reader_wait(
+    pub(super) async fn drive_until_reader_wait(
         transfer: &mut std::pin::Pin<&mut impl std::future::Future<Output = StorageTransferResult>>,
         barrier: &Arc<RwLock<()>>,
     ) {
