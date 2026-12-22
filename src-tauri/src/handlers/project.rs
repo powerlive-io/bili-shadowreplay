@@ -26,7 +26,7 @@ use crate::ffmpeg::project::{
 use crate::ffmpeg::runner::TempArtifact;
 use crate::handlers::subtitle_fonts::prepare_subtitle_font_directory;
 use crate::handlers::utils::{
-    decode_data_url, get_disk_info_inner, output_subdir, remove_regular_file,
+    decode_data_url, output_disk_info, output_subdir, remove_regular_file, DiskInfo,
 };
 use crate::handlers::video::{
     ass_primary_font_name, auto_subtitle_material, create_material, ensure_material_duration,
@@ -867,8 +867,6 @@ pub async fn get_material_danmu(state: state_type!(), id: i64) -> Result<Vec<Dan
     Ok(crate::material::load_danmus(&path).await)
 }
 
-/// Kept free on every disk written to, for other use.
-const FREE_SPACE_RESERVE: u64 = 1024 * 1024 * 1024;
 /// Baseline space budget for video and encoded sound. Higher selected bitrates
 /// add their headroom to both output and segment budgets.
 const EXPORT_BYTES_PER_SECOND: u64 = 12_000_000 / 8 + 192_000 / 8;
@@ -906,53 +904,36 @@ fn segment_writes(seconds: u64, cached: u64, extra_video_bytes: u64) -> u64 {
     (seconds * SEGMENT_BYTES_PER_SECOND + extra_video_bytes).saturating_sub(cached)
 }
 
-/// Refuse to start writing `writes`, bytes to each directory, unless every
-/// disk keeps [`FREE_SPACE_RESERVE`] free after all that goes to it.
+/// Apply the free-space reserve once per disk, including all writes to it.
 async fn check_free_space(writes: &[(PathBuf, u64)]) -> Result<(), String> {
-    let mut disks: Vec<(String, u64, u64)> = Vec::new();
+    let mut disks: Vec<(DiskInfo, u64)> = Vec::new();
     for (directory, bytes) in writes {
-        let mut directory = directory.clone();
-        if directory.is_relative() {
-            let cwd = std::env::current_dir()
-                .map_err(|e| format!("Failed to get current directory: {e}"))?;
-            directory = cwd.join(directory);
-        }
-        // An export creates its folder; `df` needs one that exists.
-        let directory = existing_ancestor(&directory).await.to_path_buf();
-        let Ok(info) = get_disk_info_inner(directory).await else {
+        let Some(info) = output_disk_info(directory).await? else {
             continue;
         };
-        match disks.iter_mut().find(|(disk, _, _)| *disk == info.disk) {
-            Some((_, _, needed)) => *needed += bytes,
-            None => disks.push((info.disk, info.free, *bytes)),
+        match disks
+            .iter_mut()
+            .find(|(current, _)| current.disk == info.disk)
+        {
+            Some((_, needed)) => *needed = needed.saturating_add(*bytes),
+            None => disks.push((info, *bytes)),
         }
     }
-    for (disk, free, needed) in disks {
-        if free < needed + FREE_SPACE_RESERVE {
+    for (info, needed) in disks {
+        if !info.can_fit_write(needed) {
+            let disk = info.disk;
             return Err(if needed == 0 {
                 format!("存储空间不足（{disk} 少于 1GB），已取消")
             } else {
                 format!(
                     "存储空间不足：需要约 {}，{disk} 剩余 {}（另需保留 1GB），已取消",
                     readable_size(needed),
-                    readable_size(free),
+                    readable_size(info.free),
                 )
             });
         }
     }
     Ok(())
-}
-
-/// `path`, or the nearest folder above it that exists.
-async fn existing_ancestor(path: &Path) -> &Path {
-    let mut existing = path;
-    while !tokio::fs::try_exists(existing).await.unwrap_or(false) {
-        match existing.parent() {
-            Some(parent) => existing = parent,
-            None => break,
-        }
-    }
-    existing
 }
 
 /// Cut each range of a recording into its own material, or with `merge` join
@@ -2119,8 +2100,9 @@ mod tests {
     async fn exports_need_the_space_they_write_on_each_disk() {
         let directory = tempfile::tempdir().unwrap();
         let target = directory.path().join("export");
-        let free = get_disk_info_inner(directory.path().to_path_buf())
+        let free = output_disk_info(directory.path())
             .await
+            .unwrap()
             .unwrap()
             .free;
         let writes = |bytes: u64| {
@@ -2133,15 +2115,10 @@ mod tests {
         // On one disk, the two together are what counts.
         let error = check_free_space(&writes(free)).await.unwrap_err();
         assert!(error.contains("需要约"), "{error}");
+        let huge = [(target.clone(), u64::MAX), (target.join("segments"), 1)];
+        assert!(check_free_space(&huge).await.is_err());
     }
 
-    #[tokio::test]
-    async fn free_space_is_checked_on_the_nearest_folder_that_exists() {
-        let directory = tempfile::tempdir().unwrap();
-        let missing = directory.path().join("export").join("project");
-        assert_eq!(existing_ancestor(&missing).await, directory.path());
-        assert_eq!(existing_ancestor(directory.path()).await, directory.path());
-    }
     use crate::database::credentials::CredentialCipher;
     use base64::Engine;
 
