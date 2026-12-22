@@ -17,6 +17,7 @@
   import {
     downsampleHeatPoints,
     layoutHeatBars,
+    timelinePercent,
   } from "../live-preview-perf";
 
   type HeatPoint = {
@@ -165,11 +166,7 @@
   });
 
   function clampPercent(seconds: number) {
-    if (timelineDuration <= 0) return 0;
-    return Math.min(
-      100,
-      Math.max(0, ((seconds - timelineStart) / timelineDuration) * 100),
-    );
+    return timelinePercent(seconds, timelineStart, timelineDuration);
   }
 
   let thresholdPosition = $derived(

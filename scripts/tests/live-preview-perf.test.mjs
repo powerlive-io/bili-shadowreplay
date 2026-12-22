@@ -73,6 +73,15 @@ test("throttled runner coalesces a burst into one immediate call and one trailin
   assert.deepEqual(calls, [1000, 2000]);
 });
 
+test("timeline positions use the visible window and clamp to its edges", async () => {
+  const { timelinePercent } = await loadModule();
+  assert.equal(timelinePercent(110, 100, 40), 25);
+  assert.equal(timelinePercent(90, 100, 40), 0);
+  assert.equal(timelinePercent(150, 100, 40), 100);
+  assert.equal(timelinePercent(110, 100, 0), 0);
+  assert.equal(timelinePercent(90, 100, -40), 0);
+});
+
 test("heat bar layout uses neighbor times instead of scanning the whole array", async () => {
   const api = await loadModule();
   const points = Array.from({ length: 4000 }, (_, i) => ({
