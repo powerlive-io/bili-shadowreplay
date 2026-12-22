@@ -14,7 +14,7 @@ use crate::task::{Task, TaskManager, TaskPriority};
 use crate::webhook::events::{self, Payload};
 use crate::webhook::poster::WebhookPoster;
 use chrono::DateTime;
-use m3u8_rs::{MediaPlaylist, MediaPlaylistType};
+use m3u8_rs::MediaPlaylist;
 use recorder::account::Account;
 use recorder::core::playlist::normalize_archive_playlist;
 use recorder::danmu::{DanmuEntry, DanmuStorage};
@@ -1293,43 +1293,32 @@ impl RecorderManager {
         platform: PlatformType,
         room_id: &str,
         live_id: &str,
+        range: Option<Range>,
     ) -> Result<MediaPlaylist, RecorderManagerError> {
         let storage = self.recording_storage(platform, room_id, live_id).await?;
         let mut pl = Self::read_playlist(&storage).await?;
         if self.is_outdated_playlist(platform, room_id, live_id).await {
             pl.end_list = true;
         }
-        for index in clock_repair::repair(&storage, &mut pl).await? {
+        for index in clock_repair::repair(&storage, &mut pl, range.as_slice()).await? {
             pl.segments[index].uri.push('?');
             pl.segments[index].uri.push_str(clock_repair::REBASE_QUERY);
+        }
+        if let Some(range) = range {
+            let mut duration = 0.0;
+            pl.segments.retain(|segment| {
+                let start = duration;
+                duration += f64::from(segment.duration);
+                range.intersects_segment(start, duration)
+            });
+            pl.end_list = true;
+            // A skipped segment must not inflate the bounded response header.
+            pl.target_duration = 0;
         }
         // Old on-disk archives may lack EVENT and a usable TARGETDURATION.
         // Repair the response too, without rewriting an actively recorded file.
         normalize_archive_playlist(&mut pl);
         Ok(pl)
-    }
-
-    async fn playlist_range(
-        &self,
-        playlist: &MediaPlaylist,
-        range: Option<Range>,
-    ) -> Result<MediaPlaylist, RecorderManagerError> {
-        let mut playlist = playlist.clone();
-        if let Some(range) = range {
-            let mut duration = 0.0f64;
-            let mut segments = Vec::new();
-            for s in playlist.segments {
-                if range.intersects_segment(duration, duration + s.duration as f64) {
-                    segments.push(s.clone());
-                }
-                duration += s.duration as f64;
-            }
-            playlist.segments = segments;
-            playlist.end_list = true;
-            playlist.playlist_type = Some(MediaPlaylistType::Vod);
-        }
-
-        Ok(playlist)
     }
 
     pub(crate) async fn first_segment_timestamp(
@@ -1745,7 +1734,7 @@ impl RecorderManager {
         let Ok(mut playlist) = Self::read_playlist(&storage).await else {
             return;
         };
-        if clock_repair::repair(&storage, &mut playlist)
+        if clock_repair::repair(&storage, &mut playlist, &[])
             .await
             .is_ok_and(|indices| !indices.is_empty())
         {
@@ -2118,8 +2107,9 @@ impl RecorderManager {
         let remaining_path = path_segs[3..].join("/");
 
         if remaining_path == "playlist.m3u8" {
-            let playlist = self.load_playlist(platform, room_id, live_id).await?;
-            let playlist = self.playlist_range(&playlist, range).await?;
+            let playlist = self
+                .load_playlist(platform, room_id, live_id, range)
+                .await?;
             let mut bytes: Vec<u8> = Vec::new();
             playlist.write_to(&mut bytes)?;
             Ok(bytes)
@@ -3146,6 +3136,24 @@ mod archive_storage_tests {
             .unwrap();
         storage.write("segment.ts", live.as_bytes()).await.unwrap();
         storage
+    }
+
+    #[tokio::test]
+    async fn bounded_preview_ignores_a_missing_wrapped_tail_and_its_target_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let storage = archive(&manager, PlatformType::BiliBili, "old", "default").await;
+        let manifest = b"#EXTM3U\n#EXT-X-TARGETDURATION:4290647\n#EXTINF:4,\n0.ts\n#EXTINF:4290647.296,\n1.ts\n#EXT-X-ENDLIST\n";
+        storage.write("playlist.m3u8", manifest).await.unwrap();
+        let response = manager
+            .handle_hls_request("bilibili/room/old/playlist.m3u8?start=0&end=2")
+            .await
+            .unwrap();
+        let (_, playlist) = m3u8_rs::parse_media_playlist(&response).unwrap();
+        assert_eq!(playlist.target_duration, 4);
+        assert_eq!(playlist.segments.len(), 1);
+        assert_eq!(playlist.segments[0].uri, "0.ts");
+        assert!(playlist.end_list);
     }
 
     #[tokio::test]
