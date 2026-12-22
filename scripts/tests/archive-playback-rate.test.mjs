@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
+import { JSDOM } from "jsdom";
 import ts from "typescript";
 import { loadLibModule } from "./ts-module-fixture.mjs";
 
@@ -11,10 +12,10 @@ const presets = await readFile(new URL("../../src/lib/playback-rates.ts", import
 const player = await readFile(new URL("../../src/lib/components/Player.svelte", import.meta.url), "utf8");
 const script = player.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const parsed = ts.createSourceFile("Player.ts", script, ts.ScriptTarget.Latest, true);
-const setters = parsed.statements.filter(node =>
-  ts.isFunctionDeclaration(node) && ["setPlaybackRate", "setDanmuOffset"].includes(node.name?.text));
-// Exercise the actual exported player methods with stand-ins for media and storage.
-const code = ts.transpileModule(`${presets}\n${setters.map(node => node.getText(parsed)).join("\n")}`, {
+const methods = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
+  ["setPlaybackRate", "setDanmuOffset", "initVolume", "syncVolume", "setVolume", "toggleMute"].includes(node.name?.text));
+// Exercise the actual player methods with stand-ins for media and storage.
+const code = ts.transpileModule(`${presets}\n${methods.map(node => node.getText(parsed)).join("\n")}`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 }).outputText.replace(/^export /gm, "");
 
@@ -58,6 +59,53 @@ test("speed changes before the video is ready are harmless", () => {
   const f = fixture(null);
   f.set(2);
   assert.equal(f.context.playback_rate, 1);
+});
+
+function volumeFixture(t, saved) {
+  const { window } = new JSDOM("<video muted></video>", { url: "https://app.test" });
+  t.after(() => window.close());
+  const video = window.document.querySelector("video");
+  video.volume = 0.6;
+  video.muted = true;
+  if (saved !== null) window.localStorage.setItem("volume:42", saved);
+  const state = vm.createContext({
+    video, room_id: "42", localStorage: window.localStorage,
+    volume: video.volume, muted: video.muted, last_nonzero_volume: 0.6,
+  });
+  vm.runInContext(code, state);
+  state.initVolume();
+  return { state, video, window };
+}
+
+test("invalid room volume cannot interrupt initialization or unmute the player", t => {
+  for (const saved of [null, "", "broken", "Infinity", "-Infinity"]) {
+    const { state, video } = volumeFixture(t, saved);
+    state.setVolume(NaN);
+    assert.equal(video.volume, 0.6);
+    assert.equal(state.volume, 0.6);
+    assert.equal(video.muted, true);
+    assert.equal(state.muted, true);
+    assert.equal(state.last_nonzero_volume, 0.6);
+  }
+});
+
+test("restored, slider and native volume changes share clamping and mute recovery", t => {
+  const { state, video, window } = volumeFixture(t, "1.2");
+  assert.equal(state.volume, 1);
+  assert.equal(video.muted, false);
+  video.volume = 0.35;
+  video.dispatchEvent(new window.Event("volumechange"));
+  assert.equal(window.localStorage.getItem("volume:42"), "0.35");
+  state.setVolume(-1);
+  assert.equal(video.volume, 0);
+  state.toggleMute();
+  assert.equal(state.volume, 0.35);
+  assert.equal(video.volume, 0.35);
+  state.toggleMute();
+  assert.equal(state.muted, true);
+  state.setVolume(0.25);
+  assert.equal(video.muted, false);
+  assert.equal(state.volume, 0.25);
 });
 
 test("player offsets stay precise during playback and restore by live ID in whole seconds", async () => {
