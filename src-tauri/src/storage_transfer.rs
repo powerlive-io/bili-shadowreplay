@@ -7,7 +7,7 @@ use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait
 use recording_storage::{is_cross_device_error, LocalTransfer, RenameManifest, TransferManifest};
 use serde::Serialize;
 use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
-use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard};
+use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 
 const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -128,6 +128,27 @@ async fn blocking<T: Send + 'static>(
 }
 
 impl ArchiveStorage {
+    /// Queue a fair writer before creating a journal or mutating paths. Keep
+    /// the guard through cleanup so no reader can retain the old root.
+    async fn drain_recording_readers(
+        &self,
+        key: &str,
+        timeout_hint: &str,
+    ) -> io::Result<Arc<OwnedRwLockWriteGuard<()>>> {
+        tokio::time::timeout(READER_DRAIN_TIMEOUT, self.reader_barrier(key).write_owned())
+            .await
+            .map(Arc::new)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "等待录播读取结束超时（{} 秒），{timeout_hint}",
+                        READER_DRAIN_TIMEOUT.as_secs()
+                    ),
+                )
+            })
+    }
+
     fn copy_capacity(&self, transfer: &LocalTransfer, namespace: &str) -> io::Result<u64> {
         let available = transfer.copy_available_bytes(namespace)?;
         #[cfg(test)]
@@ -356,6 +377,47 @@ impl ArchiveStorage {
         Ok((gate, Arc::new(transfer)))
     }
 
+    /// Under the exclusive transfer reservation a retry can reconcile a task
+    /// dropped at a database acknowledgement boundary in this same process.
+    async fn reconcile_transfer_journals(&self) -> io::Result<Vec<TransferJournal>> {
+        let journals = self
+            .db
+            .storage_transfer_journals()
+            .await
+            .map_err(database_error)?;
+        *self
+            .pending_transfers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) =
+            journals.iter().map(TransferJournal::key).collect();
+        Ok(journals)
+    }
+
+    async fn begin_transfer_journal(&self, journal: &TransferJournal) -> io::Result<()> {
+        // Reserve before awaiting the durable write. A lost acknowledgement
+        // must not let a writer mutate a source that may already be journaled.
+        self.pending_transfers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(journal.key());
+        if let Err(error) = self.db.begin_storage_transfer(journal).await {
+            let key = journal.key();
+            if self
+                .db
+                .storage_transfer_journals()
+                .await
+                .is_ok_and(|journals| !journals.iter().any(|entry| entry.key() == key))
+            {
+                self.pending_transfers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&key);
+            }
+            return Err(database_error(error));
+        }
+        Ok(())
+    }
+
     async fn plan_transfer(
         &self,
         source: &str,
@@ -371,18 +433,7 @@ impl ArchiveStorage {
             && !self
                 .transfer_force_copy
                 .load(std::sync::atomic::Ordering::Relaxed);
-        let journals = self
-            .db
-            .storage_transfer_journals()
-            .await
-            .map_err(database_error)?;
-        // The exclusive transfer reservation also lets a retry reconcile a
-        // task dropped at a DB acknowledgement boundary in this same process.
-        *self
-            .pending_transfers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) =
-            journals.iter().map(TransferJournal::key).collect();
+        let journals = self.reconcile_transfer_journals().await?;
         let records = self
             .db
             .storage_transfer_recordings(source)
@@ -594,47 +645,15 @@ impl ArchiveStorage {
             let key = journal.key();
             let estimated = plan.estimated_sizes.get(&key).copied().unwrap_or(0);
             let operation: io::Result<()> = async {
-                // Only the archive currently moving is unavailable to readers.
-                // Hold through cleanup so a reader can never retain the old root.
                 reporter
                     .update(&format!("转移 {}/{}：等待录播读取结束 {key}", index + 1, count))
                     .await;
-                // Tokio's fair writer queue prevents fresh list/cover/HLS reads
-                // from stealing the barrier while existing read leases drain.
-                // Do not create a journal or mutate paths until it is acquired.
-                let barrier = Arc::new(
-                    tokio::time::timeout(
-                        READER_DRAIN_TIMEOUT,
-                        self.reader_barrier(&key).write_owned(),
-                    )
-                    .await
-                    .map_err(|_| io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "等待录播读取结束超时（30 秒），本次未更改当前录播的文件和存储绑定；请结束播放或读取任务后重试",
-                    ))?,
-                );
+                let barrier = self.drain_recording_readers(
+                    &key,
+                    "本次未更改当前录播的文件和存储绑定；请结束播放或读取任务后重试",
+                ).await?;
                 if !existing {
-                    self.pending_transfers
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(key.clone());
-                    // Reserve before awaiting the durable write: dropping the
-                    // task at the commit acknowledgement boundary must not
-                    // permit a writer to mutate a journaled source.
-                    if let Err(error) = self.db.begin_storage_transfer(&journal).await {
-                        if self
-                            .db
-                            .storage_transfer_journals()
-                            .await
-                            .is_ok_and(|journals| !journals.iter().any(|entry| entry.key() == key))
-                        {
-                            self.pending_transfers
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .remove(&key);
-                        }
-                        return Err(database_error(error));
-                    }
+                    self.begin_transfer_journal(&journal).await?;
                 }
                 if journal.phase == "copying" {
                     let copy_available = if !existing && matches!(manifest, TransferPlan::Copy(_)) {
@@ -902,7 +921,7 @@ mod tests {
     /// Drive the real transfer with its normal wakeups until its writer is
     /// queued. The caller holds a reader, so this cannot observe an acquired
     /// write guard. No timer, polling loop, or scheduler ordering is needed.
-    async fn drive_until_reader_wait(
+    pub(super) async fn drive_until_reader_wait(
         transfer: &mut std::pin::Pin<&mut impl std::future::Future<Output = StorageTransferResult>>,
         barrier: &Arc<RwLock<()>>,
     ) {
@@ -1846,6 +1865,36 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("a")
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_journal_insert_releases_only_confirmed_absent_recordings() {
+        let (dir, storage, pool, _) = fixture().await;
+        add(&storage, &pool, dir.path(), "live").await;
+        let plan = storage
+            .plan_transfer("a", "b", storage.reserve_transfer().unwrap())
+            .await
+            .unwrap();
+        let journal = &plan.entries[0].0;
+        let mut invalid = journal.clone();
+        invalid.target_id = "missing".into();
+        assert!(storage.begin_transfer_journal(&invalid).await.is_err());
+        assert!(!storage
+            .pending_transfers
+            .lock()
+            .unwrap()
+            .contains(&journal.key()));
+
+        storage.db.begin_storage_transfer(journal).await.unwrap();
+        assert!(storage.begin_transfer_journal(journal).await.is_err());
+        drop(plan);
+        assert_eq!(
+            storage
+                .try_lock_recording("bilibili", "123", "live")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
         );
     }
 

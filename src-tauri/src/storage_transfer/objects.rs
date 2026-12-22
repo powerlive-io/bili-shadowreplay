@@ -68,18 +68,7 @@ fn reject_overlap(
         }
     }
     if let (Some(source), Some(target)) = (&source.s3, &target.s3) {
-        let contains = |parent: &str, child: &str| {
-            parent.is_empty()
-                || parent == child
-                || child
-                    .strip_prefix(parent)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        };
-        if source.service_endpoint()? == target.service_endpoint()?
-            && source.bucket == target.bucket
-            && (contains(&source.prefix, &target.prefix)
-                || contains(&target.prefix, &source.prefix))
-        {
+        if source.overlaps(target)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "S3 来源与目标命名空间相同或前缀重叠",
@@ -249,16 +238,7 @@ impl ArchiveStorage {
         let mut result = StorageTransferResult::default();
         let operation: io::Result<()> = async {
             let (gate, route) = self.object_route(source, target).await?;
-            let journals = self
-                .db
-                .storage_transfer_journals()
-                .await
-                .map_err(database_error)?;
-            *self
-                .pending_transfers
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) =
-                journals.iter().map(TransferJournal::key).collect();
+            let journals = self.reconcile_transfer_journals().await?;
             let mut work = BTreeMap::new();
             for (platform, room, live) in self
                 .db
@@ -326,19 +306,9 @@ impl ArchiveStorage {
                         count
                     ))
                     .await;
-                let barrier = Arc::new(
-                    tokio::time::timeout(
-                        READER_DRAIN_TIMEOUT,
-                        self.reader_barrier(&key).write_owned(),
-                    )
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "等待录播读取结束超时（30 秒），请结束播放后重试",
-                        )
-                    })?,
-                );
+                let barrier = self
+                    .drain_recording_readers(&key, "请结束播放后重试")
+                    .await?;
                 route.check_roots().await?;
                 let transfer = Arc::new(route.archive(&key)?);
                 let (journal, manifest) = if let Some(journal) = existing {
@@ -378,24 +348,7 @@ impl ArchiveStorage {
                         phase: "copying".into(),
                         mode: "object".into(),
                     };
-                    self.pending_transfers
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(key.clone());
-                    if let Err(error) = self.db.begin_storage_transfer(&journal).await {
-                        if self
-                            .db
-                            .storage_transfer_journals()
-                            .await
-                            .is_ok_and(|journals| !journals.iter().any(|entry| entry.key() == key))
-                        {
-                            self.pending_transfers
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .remove(&key);
-                        }
-                        return Err(database_error(error));
-                    }
+                    self.begin_transfer_journal(&journal).await?;
                     (journal, manifest)
                 };
                 if journal.phase == "copying" {
@@ -476,7 +429,7 @@ impl ArchiveStorage {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{add, fixture};
+    use super::super::tests::{add, drive_until_reader_wait, fixture};
     use super::*;
 
     #[test]
@@ -567,6 +520,7 @@ mod tests {
             .is_empty());
         drop(writer);
         let reader = storage.recording("bilibili", "123", "live").await.unwrap();
+        let barrier = storage.reader_barrier("bilibili/123/live");
         let execution = storage.execute_object_transfer(
             "a",
             "b",
@@ -574,11 +528,11 @@ mod tests {
             &reporter,
         );
         tokio::pin!(execution);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), &mut execution)
-                .await
-                .is_err()
-        );
+        drive_until_reader_wait(&mut execution, &barrier).await;
+        assert!(matches!(
+            storage.recording("bilibili", "123", "live").await,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
         assert!(storage
             .db
             .storage_transfer_journals()

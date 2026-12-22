@@ -170,6 +170,14 @@ impl S3Config {
         Ok(endpoint.as_str().trim_end_matches('/').to_owned())
     }
 
+    /// Two mounts overlap if either owns the other's subtree in the same bucket.
+    pub fn overlaps(&self, other: &Self) -> io::Result<bool> {
+        Ok(self.service_endpoint()? == other.service_endpoint()?
+            && self.bucket == other.bucket
+            && (crate::in_subtree(&self.prefix, &other.prefix)
+                || crate::in_subtree(&other.prefix, &self.prefix)))
+    }
+
     pub fn normalized(mut self) -> io::Result<Self> {
         self.validate()?;
         if !self.endpoint.is_empty() {
@@ -574,6 +582,26 @@ mod protocol_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlap_uses_bucket_identity_and_whole_prefix_components() {
+        let mount = |bucket: &str, prefix: &str| S3Config {
+            endpoint: String::new(),
+            bucket: bucket.into(),
+            region: "us-east-1".into(),
+            prefix: prefix.into(),
+            path_style: true,
+        };
+        let base = mount("recordings", "room");
+        for prefix in ["", "room", "room/live"] {
+            let other = mount("recordings", prefix);
+            assert!(base.overlaps(&other).unwrap());
+            assert!(other.overlaps(&base).unwrap());
+        }
+        assert!(!base.overlaps(&mount("recordings", "room2")).unwrap());
+        assert!(!base.overlaps(&mount("other", "room")).unwrap());
+        assert!(base.overlaps(&mount("other", "room/")).is_err());
+    }
 
     #[test]
     fn configuration_rejects_ambiguous_namespaces_and_embedded_secrets() {
