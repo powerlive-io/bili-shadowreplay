@@ -91,6 +91,54 @@ impl Database {
         )
     }
 
+    pub(crate) async fn missing_project_materials(&self, ids: &[i64]) -> Vec<i64> {
+        self.missing_project_ids(
+            ids,
+            "SELECT value FROM json_each(?) WHERE value NOT IN (SELECT id FROM videos) ORDER BY key",
+            |id| self.get_video(id),
+        )
+        .await
+    }
+
+    pub(crate) async fn missing_project_audio_files(&self, ids: &[i64]) -> Vec<i64> {
+        self.missing_project_ids(
+            ids,
+            "SELECT value FROM json_each(?) WHERE value NOT IN (SELECT id FROM audio_files) ORDER BY key",
+            |id| self.get_audio_file(id),
+        )
+        .await
+    }
+
+    // Replay deletions in timeline order: removing a clip can reanchor audio.
+    // Only absence authorizes removal, not a failed query or unreadable metadata.
+    async fn missing_project_ids<T, F>(
+        &self,
+        ids: &[i64],
+        query: &str,
+        lookup: impl Fn(i64) -> F,
+    ) -> Vec<i64>
+    where
+        F: std::future::Future<Output = Result<T, DatabaseError>>,
+    {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        if let Ok(missing) = sqlx::query_scalar(query)
+            .bind(Json(ids))
+            .fetch_all(&self.pool)
+            .await
+        {
+            return missing;
+        }
+        let mut missing = Vec::new();
+        for &id in ids {
+            if let Err(DatabaseError::DB(sqlx::Error::RowNotFound)) = lookup(id).await {
+                missing.push(id);
+            }
+        }
+        missing
+    }
+
     /// Paged discovery for the assistant; upload profiles and edit timelines never enter model context.
     pub async fn project_index(
         &self,
@@ -359,6 +407,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(create().await, [2, 2]);
+    }
+
+    #[tokio::test]
+    async fn editor_checks_report_only_absent_ids_in_request_order() {
+        let db = database().await;
+        seed_assets(&db).await;
+        sqlx::raw_sql(
+            "UPDATE videos SET length = 'invalid' WHERE id = 1;
+             UPDATE audio_files SET size = 'invalid' WHERE id = 1;",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let large = 9_007_199_254_740_993;
+        let ids = [17, 1, large, 2, 4];
+        assert_eq!(db.missing_project_materials(&ids).await, [17, large, 4]);
+        assert_eq!(db.missing_project_audio_files(&ids).await, [17, 2, 4]);
+
+        db.pool.close().await;
+        assert!(db.missing_project_materials(&ids).await.is_empty());
+        assert!(db.missing_project_audio_files(&ids).await.is_empty());
     }
 
     #[tokio::test]
