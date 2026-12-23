@@ -58,11 +58,11 @@
   );
   let pick: UploadPick | null = $derived.by(() => {
     if (tab === "material") {
-      const item = materials.find((material) => material.id === selectedMaterial);
+      const item = shownMaterials.find((material) => material.id === selectedMaterial);
       return item ? { source: "material", item } : null;
     }
     if (tab === "project") {
-      const item = projects.find((project) => project.id === selectedProject);
+      const item = shownProjects.find((project) => project.id === selectedProject);
       return item ? { source: "project", item } : null;
     }
     // Keep the last good file for retry, but never submit it mid-replacement.
