@@ -31,7 +31,8 @@ before(async () => {
         if (id === `\0${entry}`) return `
           import { mount } from "svelte";
           import Material from "/src/page/Material.svelte";
-          mount(Material, { target: document.body });
+          import Clip from "/src/page/Clip.svelte";
+          mount(window.projects ? Clip : Material, { target: document.body });
         `;
       },
     }],
@@ -40,23 +41,95 @@ before(async () => {
   code = bundle.output.find(file => file.type === "chunk").code;
 });
 
-async function materialPage(t, snapshot = videos => videos) {
+async function materialPage(t, snapshot = videos => videos, projects = false) {
   const { window } = new JSDOM("<!doctype html><body></body>", {
     url: "https://bsr.example", runScripts: "outside-only", pretendToBeVisual: true,
   });
   t.after(() => window.close());
+  window.projects = projects;
   window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   const videos = ["", "shared #1.jpg", "shared #1.jpg"].map((cover, id) => Object.freeze({
     id, cover, room_id: id === 1 ? "1" : "2", file: `${id}.mp4`, title: `clip ${id}`,
     platform: "imported", length: 5, size: 100, created_at: `2026-01-0${id + 1}`,
   }));
   window.fetch = async url => {
-    assert.equal(url, "/api/get_all_videos");
+    assert.equal(url, projects ? "/api/get_projects" : "/api/get_all_videos");
     return { ok: true, json: async () => ({ code: 0, data: snapshot(videos) }) };
   };
   window.eval(code);
   await settle();
   return window;
+}
+
+for (const projects of [false, true]) {
+  test(`${projects ? "project" : "material"} note saves cannot dismiss a later draft`, async t => {
+    const window = await materialPage(t, videos => videos.map(v => ({
+      ...v, note: "", updated_at: v.created_at, display_cover: "", duration: 5, clip_count: 1,
+    })), projects);
+    const { document } = window;
+    const load = window.fetch;
+    const saves = [];
+    window.fetch = (url, options) => {
+      if (!url.startsWith("/api/update_")) return load(url);
+      return new Promise(resolve => saves.push({
+        url, args: JSON.parse(options.body),
+        finish: () => resolve({ ok: true, json: async () => ({ code: 0, data: null }) }),
+      }));
+    };
+    const edit = index => document.querySelectorAll('button[title="编辑备注"]')[index].click();
+    const button = label => [...document.querySelectorAll('[role="dialog"] button')]
+      .find(node => node.textContent.trim() === label);
+    const field = () => document.querySelector('[role="dialog"] textarea');
+    const type = text => {
+      field().value = text;
+      field().dispatchEvent(new window.Event("input", { bubbles: true }));
+    };
+    edit(0);
+    await settle();
+    type(" old ");
+    button("保存").click();
+    await settle();
+    button("取消").click();
+    await settle();
+    edit(1);
+    await settle();
+    type("new draft");
+    saves[0].finish();
+    await settle();
+    assert.equal(field()?.value, "new draft");
+    assert.equal(saves[0].url, projects ? "/api/update_project_info" : "/api/update_video_note");
+    assert.deepEqual(saves[0].args, { id: 2, note: projects ? "old" : " old " });
+
+    button("保存").click();
+    const shortcut = new window.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true });
+    field().dispatchEvent(shortcut);
+    assert.equal(shortcut.defaultPrevented, true);
+    type("newer draft");
+    await settle();
+    assert.equal(saves.length, 2);
+    assert.deepEqual(saves[1].args, { id: 1, note: "new draft" });
+    saves[1].finish();
+    await settle();
+    assert.equal(field()?.value, "newer draft");
+    button("保存").click();
+    await settle();
+    assert.deepEqual(saves[2].args, { id: 1, note: "newer draft" });
+    button("取消").click();
+    await settle();
+    edit(1);
+    await settle();
+    type("newer draft");
+    assert.equal(button("保存").disabled, true);
+    saves[2].finish();
+    await settle();
+    assert.equal(field()?.value, "newer draft", "same row and text, different editing session");
+    assert.equal(button("保存").disabled, false);
+    field().dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true }));
+    await settle();
+    saves[3].finish();
+    await settle();
+    assert.equal(field(), null);
+  });
 }
 
 test("import completion stays loading through a queued refresh without hiding rows on background sync", async t => {

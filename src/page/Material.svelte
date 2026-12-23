@@ -3,6 +3,7 @@
   import { formatSize } from "../lib/size-format";
   import { liveRoomUrl, platformLabel } from "../lib/platform";
   import { createStateRefresh, watchStateChanges } from "../lib/state-refresh";
+  import { createNoteEditor } from "../lib/note-editor.svelte";
   import { invoke, TAURI_ENV, get_static_url, withOutputCovers } from "../lib/invoker";
   import type { VideoItem } from "../lib/interface";
   import ImportVideoDialog from "../lib/components/ImportVideoDialog.svelte";
@@ -78,11 +79,6 @@
   let showImportDialog = $state(false);
   let showScreenshots = $state(false);
   const pageVisible = pageVisibility();
-
-  // 编辑备注相关状态
-  let showEditNoteDialog = $state(false);
-  let videoToEditNote: VideoItem | null = $state(null);
-  let editingNote = $state("");
 
   const stateRefresh = createStateRefresh(async () => {
     const list = await invoke<VideoItem[]>("get_all_videos");
@@ -268,50 +264,10 @@
     a.click();
   }
 
-  // 编辑备注相关函数
-  function openEditNoteDialog(video: VideoItem) {
-    videoToEditNote = video;
-    editingNote = video.note || "";
-    showEditNoteDialog = true;
-  }
-
-  function closeEditNoteDialog() {
-    showEditNoteDialog = false;
-    videoToEditNote = null;
-    editingNote = "";
-  }
-
-  async function saveNote() {
-    if (!videoToEditNote) return;
-
-    try {
-      await invoke("update_video_note", {
-        id: videoToEditNote.id,
-        note: editingNote,
-      });
-
-      // 更新本地数据
-      videoToEditNote.note = editingNote;
-
-      // 更新筛选后的视频列表
-      const index = filteredVideos.findIndex(
-        (v) => v.id === videoToEditNote.id
-      );
-      if (index !== -1) {
-        filteredVideos[index].note = editingNote;
-      }
-
-      // 更新所有视频列表
-      const allIndex = videos.findIndex((v) => v.id === videoToEditNote.id);
-      if (allIndex !== -1) {
-        videos[allIndex].note = editingNote;
-      }
-
-      closeEditNoteDialog();
-    } catch (error) {
-      console.error("Failed to update video note:", error);
-    }
-  }
+  const notes = createNoteEditor(async (id, note) => {
+    await invoke("update_video_note", { id, note });
+    void stateRefresh.run();
+  }, (error) => console.error("Failed to update video note:", error));
 
   async function openMaterialFolder() {
     try {
@@ -323,9 +279,7 @@
 
   // 键盘事件处理
   function handleKeydown(event: KeyboardEvent) {
-    if (showEditNoteDialog && event.key === "Escape") {
-      closeEditNoteDialog();
-    }
+    if (event.key === "Escape") notes.close();
   }
 </script>
 
@@ -727,7 +681,7 @@
                       <button
                         class="action-button hover:bg-success-soft"
                         title="编辑备注"
-                        onclick={() => openEditNoteDialog(video)}
+                        onclick={() => notes.open(video.id, video.title || video.file, video.note || "")}
                       >
                         <Edit class="h-3.5 w-3.5 text-success-fg" />
                       </button>
@@ -797,10 +751,10 @@
 {/if}
 
 <!-- Edit Note Dialog -->
-{#if showEditNoteDialog && videoToEditNote}
+{#if notes.draft}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="ui-modal-backdrop" onclick={closeEditNoteDialog}>
+  <div class="ui-modal-backdrop" onclick={notes.close}>
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
@@ -827,7 +781,7 @@
               id="edit-note-description"
               class="mt-0.5 truncate text-[12px] text-fg-muted"
             >
-              {videoToEditNote.title || videoToEditNote.file}
+              {notes.draft.title}
             </p>
           </div>
         </div>
@@ -842,15 +796,11 @@
           <div class="relative">
             <textarea
               id="edit-note-textarea"
-              bind:value={editingNote}
+              bind:value={notes.draft.text}
               placeholder="为这个素材添加备注信息，如高光时刻、重要内容等..."
               class="ui-input w-full resize-none"
               rows="5"
-              onkeydown={(e) => {
-                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                  saveNote();
-                }
-              }}
+              onkeydown={notes.onkeydown}
             ></textarea>
             <!-- Helper text -->
             <div class="ui-hint mt-1.5">
@@ -862,10 +812,10 @@
 
       <!-- Footer -->
       <div class="ui-modal-footer">
-        <button class="ui-btn w-20" onclick={closeEditNoteDialog}>
+        <button class="ui-btn w-20" onclick={notes.close}>
           取消
         </button>
-        <button class="ui-btn ui-btn-primary w-20" onclick={saveNote}>
+        <button class="ui-btn ui-btn-primary w-20" disabled={notes.busy} onclick={notes.save}>
           保存
         </button>
       </div>
