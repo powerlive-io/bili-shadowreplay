@@ -175,8 +175,9 @@ fn material_duration(video: &VideoRow) -> f64 {
     }
 }
 
-async fn materials_by_id(state: &State, ids: &[i64]) -> Result<HashMap<i64, VideoRow>, String> {
-    let videos = match state.db.project_videos(ids).await {
+/// Load the available rows without probing files or updating durations.
+pub(super) async fn load_materials(state: &State, ids: &[i64]) -> Vec<VideoRow> {
+    match state.db.project_videos(ids).await {
         Ok(videos) => videos,
         Err(_) => {
             // Keep best-effort lookup if a single legacy row cannot be decoded.
@@ -188,7 +189,11 @@ async fn materials_by_id(state: &State, ids: &[i64]) -> Result<HashMap<i64, Vide
             }
             videos
         }
-    };
+    }
+}
+
+async fn materials_by_id(state: &State, ids: &[i64]) -> Result<HashMap<i64, VideoRow>, String> {
+    let videos = load_materials(state, ids).await;
     let mut materials = HashMap::with_capacity(videos.len());
     for video in videos {
         materials.insert(video.id, ensure_material_duration(state, video).await);
