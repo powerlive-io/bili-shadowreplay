@@ -57,6 +57,13 @@
   let roomIds: string[] = $state([]);
 
   let selectedVideos = new SvelteSet<number>();
+  // Selections can span rooms, but the header represents only the filtered rows.
+  let allVisibleSelected = $derived(
+    filteredVideos.length > 0 && filteredVideos.every((video) => selectedVideos.has(video.id)),
+  );
+  let someVisibleSelected = $derived(
+    !allVisibleSelected && filteredVideos.some((video) => selectedVideos.has(video.id)),
+  );
   type ProjectUsage = { id: number; title: string };
   let deleteRequest = 0;
   let pendingDelete = $state<{
@@ -306,11 +313,10 @@
   }
 
   function selectAllVideos() {
-    const currentVideos = filteredVideos;
-    if (selectedVideos.size === currentVideos.length) {
-      selectedVideos.clear();
-    } else {
-      currentVideos.forEach((video) => selectedVideos.add(video.id));
+    const deselect = allVisibleSelected;
+    for (const video of filteredVideos) {
+      if (deselect) selectedVideos.delete(video.id);
+      else selectedVideos.add(video.id);
     }
   }
 
@@ -662,8 +668,9 @@
                 <th class="w-12 px-4 py-2.5 text-left">
                   <input
                     type="checkbox"
-                    checked={selectedVideos.size === filteredVideos.length &&
-                      filteredVideos.length > 0}
+                    checked={allVisibleSelected}
+                    indeterminate={someVisibleSelected}
+                    aria-label="全选当前筛选结果中的素材"
                     onchange={selectAllVideos}
                     class="ui-checkbox"
                   />
