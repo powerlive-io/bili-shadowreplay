@@ -152,7 +152,7 @@
   import TitleBar from "../TitleBar.svelte";
   import UploadEditor from "../upload/UploadEditor.svelte";
   import { loadBilibiliAccountOptions, type AccountOption } from "../../account-options";
-  import { draftUpload } from "../../uploads";
+  import { draftFromRequest } from "../../uploads";
   import AudioPanel, { type AudioEntry } from "./AudioPanel.svelte";
   import PowerLiveHotwords from "../PowerLiveHotwords.svelte";
   import PowerLiveSentenceLength from "../PowerLiveSentenceLength.svelte";
@@ -1959,13 +1959,12 @@
     try {
       // The draft takes its title and form from the saved project.
       await saveAll();
-      const [item, uploads, accounts] = await Promise.all([
-        invoke<ProjectItem>("get_project", { id: projectId }),
+      const [uploads, accounts] = await Promise.all([
         invoke<UploadItem[]>("get_uploads"),
         loadBilibiliAccountOptions(),
       ]);
       uploadAccountList = accounts;
-      uploadDraft = await draftUpload({ source: "project", item }, uploads);
+      uploadDraft = await draftFromRequest({ source: "project", id: projectId }, () => uploads);
     } catch (error) {
       alert("打开投稿失败：" + error);
     } finally {

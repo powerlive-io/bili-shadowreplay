@@ -21,12 +21,13 @@
   import UploadSourceDialog from "../lib/components/upload/UploadSourceDialog.svelte";
   import { invoke, withOutputCovers } from "../lib/invoker";
   import { loadBilibiliAccountOptions, type AccountOption } from "../lib/account-options";
-  import type { ProjectItem, UploadItem, UploadStatus, VideoItem } from "../lib/interface";
+  import type { UploadItem, UploadStatus } from "../lib/interface";
   import { registerCommands } from "../lib/stores/commands";
   import { activeTasks } from "../lib/stores/tasks";
   import { createStateRefresh, watchStateChanges } from "../lib/state-refresh";
   import {
     createUploadStatusLabel,
+    draftFromRequest,
     draftUpload,
     isUploadActive,
     isUploadEditable,
@@ -157,27 +158,20 @@
     uploadRequest.subscribe((request) => {
       if (!request) return;
       uploadRequest.set(null);
-      void openRequest(request);
+      void createDraft(request);
     }),
   );
 
-  async function openRequest(request: UploadRequest) {
-    try {
-      await stateRefresh.run();
-      const pick: UploadPick =
-        request.source === "material"
-          ? { source: "material", item: await invoke<VideoItem>("get_video", { id: request.id }) }
-          : { source: "project", item: await invoke<ProjectItem>("get_project", { id: request.id }) };
-      await createDraft(pick);
-    } catch (error) {
-      alert("新建投稿失败：" + error);
-    }
-  }
-
   /** Open the source's unposted draft, or start one. */
-  async function createDraft(pick: UploadPick) {
+  async function createDraft(pick: UploadPick | UploadRequest) {
     try {
-      const draft = await draftUpload(pick, uploads);
+      let draft: UploadItem;
+      if ("id" in pick) {
+        await stateRefresh.run();
+        draft = await draftFromRequest(pick, () => uploads);
+      } else {
+        draft = await draftUpload(pick, uploads);
+      }
       preview = draft.id === 0 ? draft : null;
       showSourceDialog = false;
       editingId = draft.id;

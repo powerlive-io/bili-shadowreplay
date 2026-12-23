@@ -37,18 +37,30 @@ function fileStem(path: string) {
   return (path.split(/[\\/]/).pop() ?? path).replace(/\.[^.]+$/, "");
 }
 
+function findDraft(uploads: UploadItem[], source: UploadRequest["source"], id: number) {
+  return uploads.find((upload) =>
+    upload.source === source && upload.source_id === id && isUploadEditable(upload),
+  );
+}
+
+/** Only fetch the source for a new preview or to verify a missing source. */
+export async function draftFromRequest({ source, id }: UploadRequest, getUploads: () => UploadItem[]) {
+  const draft = findDraft(getUploads(), source, id);
+  if (draft && draft.source_state !== "missing") return draft;
+  const pick: UploadPick = source === "material"
+    ? { source, item: await invoke<VideoItem>("get_video", { id }) }
+    : { source, item: await invoke<ProjectItem>("get_project", { id }) };
+  // A refresh may have brought in a draft while the source was loading.
+  return draftUpload(pick, getUploads());
+}
+
 /**
  * The source's unposted draft among `uploads`, or a new one; a posted or
  * running upload of it is left as it is.
  */
 export async function draftUpload(pick: UploadPick, uploads: UploadItem[]): Promise<UploadItem> {
   if (pick.source !== "file") {
-    const draft = uploads.find(
-      (upload) =>
-        upload.source === pick.source &&
-        upload.source_id === pick.item.id &&
-        isUploadEditable(upload),
-    );
+    const draft = findDraft(uploads, pick.source, pick.item.id);
     if (draft) return draft;
   }
   const source = { source: pick.source, sourceId: pick.source === "file" ? 0 : pick.item.id,
