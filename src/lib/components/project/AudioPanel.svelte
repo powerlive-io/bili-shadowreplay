@@ -15,7 +15,8 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import { Loader2, Music, Pause, Pencil, Play, Plus, Search, Trash2, Upload } from "lucide-svelte";
   import { onDestroy } from "svelte";
-  import { ENDPOINT, invoke, TAURI_ENV } from "../../invoker";
+  import { invoke, TAURI_ENV } from "../../invoker";
+  import { uploadFile } from "../../web-upload";
   import { formatTimecode } from "../../time-format";
   import { AUDIO_DRAG_TYPE } from "./ProjectTimeline.svelte";
 
@@ -62,39 +63,17 @@
     }
   }
 
-  /** Send `file` to the server, which keeps it until it is imported. */
-  function upload(file: File, progress: (percent: number) => void): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const form = new FormData();
-      form.append("file", file);
-      const request = new XMLHttpRequest();
-      request.upload.addEventListener("progress", (event) => {
-        if (event.lengthComputable) progress(Math.round((event.loaded / event.total) * 100));
-      });
-      request.addEventListener("load", () => {
-        try {
-          const response = JSON.parse(request.responseText);
-          if (request.status === 200 && response.code === 0 && response.data) resolve(response.data.filePath);
-          else reject(response.message || `HTTP ${request.status}`);
-        } catch {
-          reject(`HTTP ${request.status}`);
-        }
-      });
-      request.addEventListener("error", () => reject("网络错误"));
-      request.open("POST", `${ENDPOINT}/api/upload_file`);
-      request.send(form);
-    });
-  }
-
   async function importUploads(list: File[]) {
     for (const [index, file] of list.entries()) {
       const count = list.length > 1 ? ` ${index + 1}/${list.length}` : "";
       try {
-        const path = await upload(file, (percent) => (importing = `正在上传${count} ${percent}%`));
+        const path = await uploadFile(new XMLHttpRequest(), file, (percent) => {
+          importing = `正在上传${count} ${percent}%`;
+        });
         importing = `正在导入${count}`;
         await invoke("import_audio_file", { filePath: path, name: stem(file.name) });
       } catch (error) {
-        alert(`导入「${file.name}」失败：${error}`);
+        alert(`导入「${file.name}」失败：${error instanceof Error ? error.message : error}`);
       }
     }
   }
