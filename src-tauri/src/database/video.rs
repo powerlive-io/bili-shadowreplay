@@ -1,6 +1,7 @@
 use super::Database;
 use super::DatabaseError;
 use crate::events::DataChange;
+use recorder::platforms::bilibili::profile::Profile;
 
 /// A material (素材): one video file in the output directory, usually cut from
 /// a recording. Projects (切片) arrange materials; the upload columns remain for
@@ -77,18 +78,45 @@ impl Database {
         )
     }
 
-    pub async fn update_video(&self, video_row: &VideoRow) -> Result<(), DatabaseError> {
-        sqlx::query("UPDATE videos SET status = $1, bvid = $2, title = $3, desc = $4, tags = $5, area = $6, note = $7 WHERE id = $8")
-            .bind(video_row.status)
-            .bind(&video_row.bvid)
-            .bind(&video_row.title)
-            .bind(&video_row.desc)
-            .bind(&video_row.tags)
-            .bind(video_row.area)
-            .bind(&video_row.note)
-            .bind(video_row.id)
+    pub async fn update_video_note(&self, id: i64, note: &str) -> Result<(), DatabaseError> {
+        let result = sqlx::query("UPDATE videos SET note = ? WHERE id = ?")
+            .bind(note)
+            .bind(id)
             .execute(&self.pool)
             .await?;
+        self.finish_video_update(result)
+    }
+
+    /// Only legacy uploads copy the submitted profile back to the material.
+    /// Neither path owns the note, which may have changed during submission.
+    pub async fn mark_video_posted(
+        &self,
+        id: i64,
+        bvid: &str,
+        legacy: Option<&Profile>,
+    ) -> Result<(), DatabaseError> {
+        let update = match legacy {
+            Some(profile) => sqlx::query(
+                "UPDATE videos SET status = 1, title = ?, desc = ?, tags = ?, area = ?, bvid = ?
+                 WHERE id = ?",
+            )
+            .bind(&profile.title)
+            .bind(&profile.desc)
+            .bind(&profile.tag)
+            .bind(profile.tid as i64),
+            None => sqlx::query("UPDATE videos SET status = 1, bvid = ? WHERE id = ?"),
+        };
+        let result = update.bind(bvid).bind(id).execute(&self.pool).await?;
+        self.finish_video_update(result)
+    }
+
+    fn finish_video_update(
+        &self,
+        result: sqlx::sqlite::SqliteQueryResult,
+    ) -> Result<(), DatabaseError> {
+        if result.rows_affected() == 0 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
         self.notify_change(DataChange::Videos);
         Ok(())
     }
