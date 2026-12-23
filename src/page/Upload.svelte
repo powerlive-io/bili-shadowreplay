@@ -19,7 +19,7 @@
   import DeleteConfirmActions from "../lib/components/DeleteConfirmActions.svelte";
   import UploadEditor from "../lib/components/upload/UploadEditor.svelte";
   import UploadSourceDialog from "../lib/components/upload/UploadSourceDialog.svelte";
-  import { get_static_url, invoke } from "../lib/invoker";
+  import { invoke, withOutputCovers } from "../lib/invoker";
   import { loadBilibiliAccountOptions, type AccountOption } from "../lib/account-options";
   import type { ProjectItem, UploadItem, UploadStatus, VideoItem } from "../lib/interface";
   import { registerCommands } from "../lib/stores/commands";
@@ -104,17 +104,15 @@
     }
   });
 
-  async function toRow(upload: UploadItem): Promise<UploadRow> {
-    const coverUrl = upload.display_cover
-      ? `${await get_static_url("output", upload.display_cover)}?t=${encodeURIComponent(upload.updated_at)}`
-      : "";
-    return { ...upload, title: uploadTitle(upload), coverUrl };
-  }
-
   const stateRefresh = createStateRefresh(async () => {
     try {
       const list = await invoke<UploadItem[]>("get_uploads");
-      uploads = await Promise.all(list.map(toRow));
+      const rows = await withOutputCovers(list);
+      uploads = rows.map((row) => ({
+        ...row,
+        title: uploadTitle(row),
+        coverUrl: row.coverUrl ? `${row.coverUrl}?t=${encodeURIComponent(row.updated_at)}` : "",
+      }));
     } finally {
       loading = false;
     }

@@ -18,7 +18,7 @@ before(async () => {
         if (id === entry) return `\0${id}`;
         if (id === "./events" && importer?.endsWith("/invoker.ts")) return "\0events";
         if (id === "lucide-svelte" || id === "flowbite-svelte-icons") return "\0icons";
-        if (/\/(ImportVideoDialog|ScreenshotGallery)\.svelte$/.test(id)) return "\0dialog";
+        if (/\/(ImportVideoDialog|ScreenshotGallery|UploadEditor|UploadSourceDialog)\.svelte$/.test(id)) return "\0dialog";
       },
       load(id) {
         if (id === "\0events") return "export const createEventClient = () => ({ listen: async () => () => {} });";
@@ -32,7 +32,8 @@ before(async () => {
           import { mount } from "svelte";
           import Material from "/src/page/Material.svelte";
           import Clip from "/src/page/Clip.svelte";
-          mount(window.projects ? Clip : Material, { target: document.body });
+          import Upload from "/src/page/Upload.svelte";
+          mount({ material: Material, project: Clip, upload: Upload }[window.page], { target: document.body });
         `;
       },
     }],
@@ -41,20 +42,24 @@ before(async () => {
   code = bundle.output.find(file => file.type === "chunk").code;
 });
 
-async function materialPage(t, snapshot = videos => videos, projects = false) {
+async function materialPage(t, snapshot = videos => videos, page = "material") {
   const { window } = new JSDOM("<!doctype html><body></body>", {
     url: "https://bsr.example", runScripts: "outside-only", pretendToBeVisual: true,
   });
   t.after(() => window.close());
-  window.projects = projects;
+  window.page = page;
   window.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   const videos = ["", "shared #1.jpg", "shared #1.jpg"].map((cover, id) => Object.freeze({
     id, cover, room_id: id === 1 ? "1" : "2", file: `${id}.mp4`, title: `clip ${id}`,
     platform: "imported", length: 5, size: 100, created_at: `2026-01-0${id + 1}`,
   }));
+  const list = { material: "get_all_videos", project: "get_projects", upload: "get_uploads" }[page];
+  const response = data => ({ ok: true, json: async () => ({ code: 0, data }) });
   window.fetch = async url => {
-    assert.equal(url, projects ? "/api/get_projects" : "/api/get_all_videos");
-    return { ok: true, json: async () => ({ code: 0, data: snapshot(videos) }) };
+    if (page === "upload" && url === "/api/get_tasks") return response([]);
+    if (page === "upload" && url === "/api/get_accounts") return response({ accounts: [] });
+    assert.equal(url, `/api/${list}`);
+    return response(snapshot(videos));
   };
   window.eval(code);
   await settle();
@@ -65,7 +70,7 @@ for (const projects of [false, true]) {
   test(`${projects ? "project" : "material"} note saves cannot dismiss a later draft`, async t => {
     const window = await materialPage(t, videos => videos.map(v => ({
       ...v, note: "", updated_at: v.created_at, display_cover: "", duration: 5, clip_count: 1,
-    })), projects);
+    })), projects ? "project" : "material");
     const { document } = window;
     const load = window.fetch;
     const saves = [];
@@ -172,6 +177,29 @@ test("material covers skip empty paths and recover on the next list refresh", as
   window.dispatchEvent(new window.Event("online"));
   await settle();
   assert.deepEqual(covers(), [shared, shared, ""]);
+});
+
+test("upload covers share encoded paths but keep each draft's own version", async t => {
+  let revision = 0;
+  const window = await materialPage(t, videos => videos.map(({ id, cover }) => ({
+    id, source: "material", status: "draft", cover: "unused.jpg", display_cover: cover,
+    profile: JSON.stringify({ title: `draft ${id}` }), updated_at: `2026-01-0${id + 1}T00:00:0${revision}+08:00`,
+  })), "upload");
+  const covers = () => [...window.document.querySelectorAll("tbody tr")].map(row =>
+    row.querySelector('img[alt="封面"]')?.getAttribute("src") ?? "");
+  const url = (day, version) => `/output/shared%20%231.jpg?t=2026-01-0${day}T00%3A00%3A0${version}%2B08%3A00`;
+  assert.deepEqual(covers(), ["", url(2, 0), url(3, 0)]);
+
+  let encodings = 0;
+  window.encodeURIComponent = value => {
+    if (value === "shared #1.jpg") encodings++;
+    return encodeURIComponent(value);
+  };
+  revision++;
+  window.dispatchEvent(new window.Event("online"));
+  await settle();
+  assert.deepEqual(covers(), ["", url(2, 1), url(3, 1)]);
+  assert.equal(encodings, 1);
 });
 
 test("material sorting keeps snapshot order for equal keys in both directions", async t => {
