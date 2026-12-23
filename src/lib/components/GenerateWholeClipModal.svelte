@@ -26,12 +26,16 @@
   export const platform: string = "";
 
   // Keep the last snapshot mounted during a refresh; null means this group has none yet.
-  let wholeClipArchives: RecordItem[] | null = $state(null);
+  let wholeClipArchives: {
+    rows: RecordItem[];
+    available: ReadonlyMap<string, RecordItem>;
+  } | null = $state(null);
   let archiveLoadState = $state<"loading" | "ready" | "error">("loading");
   const initialLoading = $derived(wholeClipArchives === null && archiveLoadState === "loading");
   let encodeDanmu = $state(false);
   let reencode = $state(false);
   let selectedLiveIds: string[] = $state([]);
+  const selectionOrder = $derived(new Map(selectedLiveIds.map((id, index) => [id, index + 1])));
   let outputName = $state("");
   let showSelectionHelp = $state(false);
   let renderSettings = $state(defaultRenderSettings());
@@ -66,19 +70,23 @@
         );
       });
 
-      const availableIds = sameParentArchives.filter(archiveFilesAvailable).map((item) => item.live_id);
+      // Map iteration follows the sorted rows; manual selections keep their own order.
+      const available = new Map<string, RecordItem>();
+      for (const item of sameParentArchives) {
+        if (archiveFilesAvailable(item)) available.set(item.live_id, item);
+      }
       generationError = "";
       if (wholeClipArchives === null) {
-        selectedLiveIds = availableIds;
+        selectedLiveIds = [...available.keys()];
         outputName = buildDefaultOutputName();
       } else {
-        const remaining = selectedLiveIds.filter((id) => availableIds.includes(id));
+        const remaining = selectedLiveIds.filter((id) => available.has(id));
         if (remaining.length !== selectedLiveIds.length) {
           generationError = "部分已选片段的存储不可用或记录已不存在，已取消选择。请确认剩余片段后再合成。";
         }
         selectedLiveIds = remaining;
       }
-      wholeClipArchives = sameParentArchives;
+      wholeClipArchives = { rows: sameParentArchives, available };
       archiveLoadState = "ready";
     } catch (error) {
       console.error("Failed to load whole clip archives:", error);
@@ -91,8 +99,7 @@
 
   async function generateWholeClip() {
     if (!archive || archiveLoadState !== "ready" || isSubmitting || selectedLiveIds.length === 0) return;
-    if (!archiveFilesAvailable(archive) || selectedLiveIds.some((id) =>
-      !archiveFilesAvailable(wholeClipArchives?.find((item) => item.live_id === id)))) {
+    if (!archiveFilesAvailable(archive) || selectedLiveIds.some((id) => !wholeClipArchives?.available.has(id))) {
       generationError = "选中项包含存储不可用或已不存在的片段，请重新加载并选择可用片段。";
       return;
     }
@@ -147,7 +154,7 @@
   }
 
   function selectAll() {
-    selectedLiveIds = wholeClipArchives?.filter(archiveFilesAvailable).map((item) => item.live_id) ?? [];
+    selectedLiveIds = wholeClipArchives ? [...wholeClipArchives.available.keys()] : [];
   }
 
   function clearSelection() {
@@ -156,8 +163,8 @@
 
   function toggleArchiveSelection(liveId: string, checked: boolean) {
     if (checked) {
-      if (!archiveFilesAvailable(wholeClipArchives?.find((item) => item.live_id === liveId))) return;
-      if (!selectedLiveIds.includes(liveId)) {
+      if (!wholeClipArchives?.available.has(liveId)) return;
+      if (!selectionOrder.has(liveId)) {
         selectedLiveIds = [...selectedLiveIds, liveId];
       }
     } else {
@@ -219,7 +226,7 @@
     return () => { ++loadSeq; stop(); };
   });
   let selectedArchives = $derived(selectedLiveIds
-    .map((id) => wholeClipArchives?.find((item) => item.live_id === id))
+    .map((id) => wholeClipArchives?.available.get(id))
     .filter((item): item is RecordItem => Boolean(item)));
   let totalDuration = $derived(selectedArchives.reduce(
     (sum, item) => sum + item.length,
@@ -279,7 +286,7 @@
                   <span>加载中...</span>
                 </div>
               </div>
-            {:else if !wholeClipArchives?.length}
+            {:else if !wholeClipArchives?.rows.length}
               <div class="py-8 text-center text-[12px] text-fg-muted">
                 未找到相关片段
               </div>
@@ -323,11 +330,10 @@
                 </div>
               </div>
               <div class="space-y-2">
-                {#each wholeClipArchives as archiveItem, index (archiveItem.live_id)}
+                {#each wholeClipArchives.rows as archiveItem, index (archiveItem.live_id)}
+                  {@const order = selectionOrder.get(archiveItem.live_id)}
                   <div
-                    class="flex items-center gap-3 rounded-[10px] border bg-control p-3 transition-colors {selectedLiveIds.includes(
-                      archiveItem.live_id
-                    )
+                    class="flex items-center gap-3 rounded-[10px] border bg-control p-3 transition-colors {order
                       ? 'border-accent/50'
                       : 'border-transparent'}"
                   >
@@ -335,17 +341,17 @@
                       type="checkbox"
                       class="ui-checkbox shrink-0"
                       aria-label={`选择片段 ${index + 1}`}
-                      disabled={!archiveFilesAvailable(archiveItem)}
-                      checked={selectedLiveIds.includes(archiveItem.live_id)}
+                      disabled={!wholeClipArchives.available.has(archiveItem.live_id)}
+                      checked={order !== undefined}
                       onchange={(event) =>
                         handleSelectionChange(event, archiveItem.live_id)}
                     />
                     <div class="flex w-5 shrink-0 items-center justify-center">
-                      {#if selectedLiveIds.includes(archiveItem.live_id)}
+                      {#if order}
                         <div
                           class="flex h-5 w-5 items-center justify-center rounded-full bg-accent text-[10px] font-semibold tabular-nums text-white"
                         >
-                          {selectedLiveIds.indexOf(archiveItem.live_id) + 1}
+                          {order}
                         </div>
                       {:else}
                         <span class="text-[11px] font-medium tabular-nums text-fg-faint">
@@ -397,7 +403,7 @@
         </div>
 
         <!-- Bottom Summary -->
-        {#if wholeClipArchives?.length}
+        {#if wholeClipArchives?.rows.length}
           <label class="block space-y-1.5">
             <span class="flex flex-wrap items-center justify-between gap-2">
               <span class="flex items-center gap-2 text-[12px] font-semibold text-fg">
@@ -429,7 +435,7 @@
         </button>
         <button
           class="ui-btn ui-btn-primary"
-          disabled={archiveLoadState !== "ready" || isSubmitting || !archiveFilesAvailable(archive) || selectedArchives.length === 0 || selectedArchives.some((item) => !archiveFilesAvailable(item))}
+          disabled={archiveLoadState !== "ready" || isSubmitting || !archiveFilesAvailable(archive) || selectedArchives.length === 0 || selectedArchives.length !== selectedLiveIds.length}
           onclick={generateWholeClip}
         >
           {isSubmitting ? "正在提交…" : "开始合成"}

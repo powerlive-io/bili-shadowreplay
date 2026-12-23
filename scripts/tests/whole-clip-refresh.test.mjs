@@ -44,17 +44,31 @@ test("background archive refreshes keep the mounted list and focused form intact
   };
   w.archive = { platform: "bilibili", room_id: "1", parent_id: "group", live_id: "1",
     title: "First", created_at: "2026-01-01", length: 60, size: 1024 };
-  const second = { ...w.archive, live_id: "2", title: "Second", created_at: "2026-01-02" };
+  const second = { ...w.archive, live_id: "2", title: "Second", created_at: "2026-01-02", length: 90, size: 2048 };
   w.eval(bundle.output.find(file => file.type === "chunk").code);
   await settle();
   assert.match(doc.body.textContent, /加载中/);
-  request.resolve([w.archive, second]);
+  request.resolve([second, w.archive]);
   await settle();
 
   const row = doc.querySelector('[aria-label="选择片段 1"]');
   const name = doc.querySelector('[aria-label="输出文件名"]');
   const reencode = [...doc.querySelectorAll("label")].find(el => el.textContent.trim() === "重新编码").control;
   const submit = [...doc.querySelectorAll("button")].find(el => el.textContent.trim() === "开始合成");
+  const secondRow = doc.querySelector('[aria-label="选择片段 2"]');
+  const order = input => input.nextElementSibling.textContent.trim();
+  row.click();
+  await settle();
+  assert.equal(row.checked, false);
+  assert.equal(order(secondRow), "1");
+  assert.match(doc.body.textContent, /已选 1 个片段 · 总时长 00:01:30 · 总大小 2.00 KiB/);
+  row.click();
+  await settle();
+  row.dispatchEvent(new w.Event("change", { bubbles: true }));
+  await settle();
+  assert.equal(order(row), "2");
+  assert.equal(order(secondRow), "1");
+  assert.match(doc.body.textContent, /已选 2 个片段 · 总时长 00:02:30 · 总大小 3.00 KiB/);
   name.focus();
 
   request = Promise.withResolvers();
@@ -83,6 +97,9 @@ test("background archive refreshes keep the mounted list and focused form intact
   assert.equal(doc.activeElement, name);
   assert.equal(name.value, "custom.mp4");
   assert.equal(doc.querySelector('[aria-label="选择片段 2"]').checked, false);
+  assert.equal(secondRow.disabled, true);
+  assert.equal(order(row), "1");
+  assert.match(doc.body.textContent, /已选 1 个片段 · 总时长 00:01:00 · 总大小 1.00 KiB/);
   assert.match(doc.querySelector('[role="alert"]').textContent, /部分已选片段/);
   assert.equal(submit.disabled, false);
 });
