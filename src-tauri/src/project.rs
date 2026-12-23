@@ -19,7 +19,7 @@
 //! end: the project then lasts until the last of them ends, over black.
 
 use std::cell::LazyCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use recorder::danmu::DanmuEntry;
 use serde::{Deserialize, Serialize};
@@ -608,14 +608,14 @@ impl Timeline {
         // Replay the same deletions on the base. Any other structural change
         // belongs to another editor, not to the snapshot we're about to save.
         let mut expected = base.clone();
-        let remaining = saved.material_ids();
+        let remaining: HashSet<_> = saved.material_references().collect();
         for material_id in base.material_ids() {
             if !remaining.contains(&material_id) {
                 expected.remove_material(material_id);
                 self.remove_material(material_id);
             }
         }
-        let remaining = saved.audio_ids();
+        let remaining: HashSet<_> = saved.audio_references().collect();
         for audio_id in base.audio_ids() {
             if !remaining.contains(&audio_id) {
                 expected.remove_audio(audio_id);
@@ -663,6 +663,10 @@ impl Timeline {
     /// Distinct materials in timeline order: the main track's, then those of
     /// video overlays, then those heard on audio tracks.
     pub fn material_ids(&self) -> Vec<i64> {
+        distinct(self.material_references())
+    }
+
+    fn material_references(&self) -> impl Iterator<Item = i64> + '_ {
         let overlays = self
             .tracks
             .iter()
@@ -670,22 +674,24 @@ impl Timeline {
             .filter_map(Overlay::video)
             .map(|video| video.material_id);
         let sounds = self.audio_items().filter_map(AudioItem::material_id);
-        distinct(
-            self.clips
-                .iter()
-                .map(|clip| clip.material_id)
-                .chain(overlays)
-                .chain(sounds),
-        )
+        self.clips
+            .iter()
+            .map(|clip| clip.material_id)
+            .chain(overlays)
+            .chain(sounds)
     }
 
     /// Distinct files of the audio library heard, in timeline order.
     pub fn audio_ids(&self) -> Vec<i64> {
-        distinct(self.audio_items().filter_map(AudioItem::audio_id))
+        distinct(self.audio_references())
+    }
+
+    fn audio_references(&self) -> impl Iterator<Item = i64> + '_ {
+        self.audio_items().filter_map(AudioItem::audio_id)
     }
 
     pub fn uses_audio(&self, audio_id: i64) -> bool {
-        self.audio_ids().contains(&audio_id)
+        self.audio_references().any(|id| id == audio_id)
     }
 
     fn audio_items(&self) -> impl Iterator<Item = &AudioItem> {
@@ -693,7 +699,7 @@ impl Timeline {
     }
 
     pub fn uses_material(&self, material_id: i64) -> bool {
-        self.material_ids().contains(&material_id)
+        self.material_references().any(|id| id == material_id)
     }
 
     /// Drop the material's clips with the subtitles and overlays anchored to
@@ -962,11 +968,19 @@ fn is_volume(volume: f64) -> bool {
 }
 
 /// `ids` without repeats, in order.
-fn distinct(ids: impl Iterator<Item = i64>) -> Vec<i64> {
+fn distinct(mut ids: impl Iterator<Item = i64>) -> Vec<i64> {
+    // Most edits reuse a handful of sources. Only pay for a hash table once
+    // the distinct list grows, regardless of how many times a clip is split.
     let mut result = Vec::new();
-    for id in ids {
-        if !result.contains(&id) {
-            result.push(id);
+    for id in ids.by_ref() {
+        if result.contains(&id) {
+            continue;
+        }
+        result.push(id);
+        if result.len() == 32 {
+            let mut seen: HashSet<_> = result.iter().copied().collect();
+            result.extend(ids.filter(|&id| seen.insert(id)));
+            break;
         }
     }
     result
@@ -1793,6 +1807,39 @@ mod tests {
         let mut last = with_audio(vec![vec![music("x", "b", 1.0, 2.0)]]);
         assert!(last.remove_material(2));
         assert!(last.audio_tracks.is_empty());
+    }
+
+    #[test]
+    fn long_reference_lists_keep_first_occurrences_across_the_index_boundary() {
+        let ids = (0..64).rev().flat_map(|id| [id, 63, id]).chain(0..64);
+        assert_eq!(distinct(ids), (0..64).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn references_keep_first_use_order_across_tracks_and_separate_audio_ids() {
+        let mut timeline = with_tracks(vec![vec![
+            video_overlay("repeat", "a", 11.0, 2),
+            video_overlay("video", "b", 0.0, 7),
+        ]]);
+        timeline.clips.push(clip("c", 1, 0.0, 1.0));
+        timeline.audio_tracks = with_audio(vec![
+            vec![
+                music("first", "a", 11.0, 1.0),
+                sound("v", "b", 0.0, 1.0, AudioSource::Material { material_id: 7 }),
+            ],
+            vec![
+                sound("file", "a", 10.0, 1.0, AudioSource::File { audio_id: 2 }),
+                music("repeat-file", "a", 12.0, 1.0),
+                sound("s", "b", 2.0, 1.0, AudioSource::Material { material_id: 3 }),
+            ],
+        ])
+        .audio_tracks;
+
+        assert_eq!(timeline.material_ids(), [1, 2, 7, 3]);
+        assert_eq!(timeline.audio_ids(), [9, 2]);
+        assert!(timeline.uses_material(3) && !timeline.uses_audio(3));
+        assert!(timeline.uses_audio(9) && !timeline.uses_material(9));
+        assert!(timeline.uses_material(2) && timeline.uses_audio(2));
     }
 
     #[test]
