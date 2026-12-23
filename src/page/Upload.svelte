@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { trapFocus } from "../lib/focus-trap";
   import {
@@ -72,6 +72,7 @@
   let showSourceDialog = $state(false);
   let editingId: number | null = $state(null);
   let preview: UploadItem | null = $state(null);
+  let draftRequest = 0;
   const selectedUploads = new SvelteSet<number>();
   let uploadsToDelete: UploadRow[] | null = $state(null);
 
@@ -144,7 +145,7 @@
         icon: Plus,
         keywords: ["new upload", "post", "bilibili"],
         page: "投稿",
-        run: () => (showSourceDialog = true),
+        run: () => setSourceDialog(true),
       },
       {
         id: "upload:refresh",
@@ -168,6 +169,20 @@
     }),
   );
 
+  // A preview can outlive its picker, even when the same file is picked again.
+  onDestroy(() => { draftRequest++; });
+
+  function setSourceDialog(open: boolean) {
+    draftRequest++;
+    showSourceDialog = open;
+  }
+
+  function editUpload(upload: UploadItem | null) {
+    draftRequest++;
+    preview = upload?.id === 0 ? upload : null;
+    editingId = upload?.id ?? null;
+  }
+
   function draftCandidates() {
     if (!listReady) throw new Error("读取投稿列表失败，请重试");
     return uploads;
@@ -175,22 +190,20 @@
 
   /** Open the source's unposted draft, or start one. */
   async function createDraft(pick: UploadPick | UploadRequest) {
+    const request = ++draftRequest;
     try {
-      let draft: UploadItem;
-      if ("id" in pick) {
+      if ("id" in pick || (pick.source !== "file" && !listReady)) {
         await stateRefresh.run();
-        draft = await draftFromRequest(pick, draftCandidates);
-      } else if (pick.source === "file") {
-        draft = await draftUpload(pick, []);
-      } else {
-        if (!listReady) await stateRefresh.run();
-        draft = await draftUpload(pick, draftCandidates());
+        if (request !== draftRequest) return;
       }
-      preview = draft.id === 0 ? draft : null;
+      const draft = "id" in pick
+        ? await draftFromRequest(pick, draftCandidates)
+        : await draftUpload(pick, pick.source === "file" ? [] : draftCandidates());
+      if (request !== draftRequest) return;
       showSourceDialog = false;
-      editingId = draft.id;
+      editUpload(draft);
     } catch (error) {
-      alert("新建投稿失败：" + error);
+      if (request === draftRequest) alert("新建投稿失败：" + error);
     }
   }
 
@@ -251,7 +264,7 @@
   </button>
   <button
     class="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-[7px] bg-accent px-2.5 text-[12px] font-medium text-white transition-colors hover:bg-accent/90"
-    onclick={() => (showSourceDialog = true)}
+    onclick={() => setSourceDialog(true)}
   >
     <Plus class="h-3.5 w-3.5" />
     新建投稿
@@ -347,7 +360,7 @@
                     <button
                       class="flex w-full items-center gap-3 text-left"
                       title={editable ? "编辑投稿" : "查看投稿"}
-                      onclick={() => (editingId = upload.id)}
+                      onclick={() => editUpload(upload)}
                     >
                       <div class="flex h-10 w-16 flex-shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-line bg-sunken">
                         {#if upload.coverUrl}
@@ -414,7 +427,7 @@
                       <button
                         class="action-button hover:bg-accent-soft"
                         title={editable ? "编辑" : "查看"}
-                        onclick={() => (editingId = upload.id)}
+                        onclick={() => editUpload(upload)}
                       >
                         {#if editable}
                           <Pencil class="h-3.5 w-3.5 text-accent-fg" />
@@ -454,7 +467,7 @@
 </BatchActionLayout>
 
 {#if showSourceDialog}
-  <UploadSourceDialog onPick={createDraft} onClose={() => (showSourceDialog = false)} />
+  <UploadSourceDialog onPick={createDraft} onClose={() => setSourceDialog(false)} />
 {/if}
 
 {#if editing}
@@ -463,7 +476,7 @@
       upload={editing}
       {accounts}
       onChanged={() => stateRefresh.run()}
-      onClose={() => { preview = null; editingId = null; }}
+      onClose={() => editUpload(null)}
     />
   {/key}
 {/if}

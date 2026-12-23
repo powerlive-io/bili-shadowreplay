@@ -25,7 +25,10 @@ before(async () => {
         if (id === "\0dialog") return `
           export default function Dialog(_, props) {
             if (props.onImported) window.finishImport = props.onImported;
-            if (props.onPick) window.pickUpload = props.onPick;
+            if (props.onPick) {
+              window.pickUpload = props.onPick;
+              window.cancelPick = props.onClose;
+            }
             if (props.upload) window.openedDraft = props.upload.id;
           }
         `;
@@ -263,6 +266,64 @@ test("file previews do not need a successful upload list refresh", async t => {
   await settle();
   assert.equal(window.openedDraft, 0);
   assert.deepEqual(calls, ["/api/get_uploads", "/api/preview_upload"]);
+});
+
+test("cancelled upload previews cannot reopen the editor or report stale failures", async t => {
+  const window = await materialPage(t, () => [], "upload");
+  const alerts = [];
+  const requests = [];
+  window.alert = message => alerts.push(message);
+  window.fetch = url => new Promise((resolve, reject) => {
+    assert.equal(url, "/api/preview_upload");
+    requests.push({ finish: () => resolve({ ok: true, json: async () => ({ code: 0, data: { id: 0 } }) }), reject });
+  });
+  async function openPicker() {
+    window.newUpload();
+    await settle();
+  }
+  const pick = () => window.pickUpload({ source: "file", file: "recording.mp4" });
+  await openPicker();
+  const first = pick();
+  window.cancelPick();
+  await settle();
+  await openPicker();
+  const second = pick();
+  requests[0].finish();
+  await first;
+  await settle();
+  assert.equal(window.openedDraft, undefined);
+  window.cancelPick();
+  requests[1].reject(new Error("cancelled preview"));
+  await second;
+  await settle();
+  assert.deepEqual(alerts, []);
+
+  await openPicker();
+  const retry = pick();
+  requests[2].finish();
+  await retry;
+  await settle();
+  assert.equal(window.openedDraft, 0);
+});
+
+test("opening a saved upload supersedes a pending cross-page draft request", async t => {
+  const window = await materialPage(t, () => [1, 2].map(id => ({
+    id, source: "material", source_id: id, status: "draft", source_state: "material",
+    display_cover: "", profile: JSON.stringify({ title: `draft ${id}` }),
+  })), "upload");
+  const load = window.fetch;
+  let finish;
+  window.fetch = url => url === "/api/get_uploads"
+    ? new Promise(resolve => { finish = () => resolve(load(url)); })
+    : load(url);
+  window.requestUpload("material", 1);
+  await settle();
+  window.document.querySelectorAll('button[title="编辑投稿"]')[1].click();
+  await settle();
+  assert.equal(window.openedDraft, 2);
+  finish();
+  await settle();
+  assert.equal(window.openedDraft, 2);
 });
 
 test("material sorting keeps snapshot order for equal keys in both directions", async t => {
