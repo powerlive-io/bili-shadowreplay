@@ -1,6 +1,7 @@
 //! Commands for uploads (投稿): Bilibili submissions of a material, a project
 //! or any video file.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
@@ -12,10 +13,11 @@ use tokio::sync::oneshot;
 
 use crate::database::task::TaskRow;
 use crate::database::upload::{UploadRow, UNCONFIRMED};
+use crate::database::video::VideoRow;
 use crate::handlers::project::{
-    material_danmu_video, material_title, project_cover_file, project_upload_video, project_view,
-    project_view_assets, remove_upload_renders, set_project_danmu, set_project_render_settings,
-    write_cover, OverlayImage,
+    load_materials, material_danmu_video, material_title, project_cover_file, project_upload_video,
+    project_view, project_view_assets, remove_upload_renders, set_project_danmu,
+    set_project_render_settings, write_cover, OverlayImage,
 };
 use crate::handlers::utils::{output_subdir, remove_regular_file};
 use crate::handlers::video::{notify_posted, upload_video_file, PostedVideo, UploadError};
@@ -130,6 +132,19 @@ async fn static_file(state: &State, path: &Path) -> Option<StaticFile> {
 }
 
 async fn upload_view(state: &State, upload: UploadRow) -> UploadView {
+    let material = if upload.source == "material" {
+        state.db.get_video(upload.source_id).await.ok()
+    } else {
+        None
+    };
+    upload_view_with_material(state, upload, material.as_ref()).await
+}
+
+async fn upload_view_with_material(
+    state: &State,
+    upload: UploadRow,
+    material: Option<&VideoRow>,
+) -> UploadView {
     let mut view = UploadView {
         source_title: String::new(),
         source_state: "missing",
@@ -143,8 +158,8 @@ async fn upload_view(state: &State, upload: UploadRow) -> UploadView {
     };
     match view.upload.source.as_str() {
         "material" => {
-            if let Ok(material) = state.db.get_video(view.upload.source_id).await {
-                view.source_title = material_title(&material);
+            if let Some(material) = material {
+                view.source_title = material_title(material);
                 let file = output_dir(state).await.join(&material.file);
                 view.danmu_available = crate::material::danmu_path(&file).is_file();
                 view.danmu_embedded = material.danmu_embedded;
@@ -162,7 +177,7 @@ async fn upload_view(state: &State, upload: UploadRow) -> UploadView {
                 }
                 view.video = Some(StaticFile {
                     base: "output",
-                    path: material.file,
+                    path: material.file.clone(),
                 });
             }
         }
@@ -295,9 +310,20 @@ pub async fn get_upload_seasons(state: state_type!(), uid: String) -> Result<Vec
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn get_uploads(state: state_type!()) -> Result<Vec<UploadView>, String> {
     let uploads = state.db.get_uploads().await?;
+    let ids: Vec<_> = uploads
+        .iter()
+        .filter(|upload| upload.source == "material")
+        .map(|upload| upload.source_id)
+        .collect();
+    let materials: HashMap<_, _> = load_materials(&state, &ids)
+        .await
+        .into_iter()
+        .map(|video| (video.id, video))
+        .collect();
     let mut views = Vec::with_capacity(uploads.len());
     for upload in uploads {
-        views.push(upload_view(&state, upload).await);
+        let material = materials.get(&upload.source_id);
+        views.push(upload_view_with_material(&state, upload, material).await);
     }
     Ok(views)
 }

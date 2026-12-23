@@ -529,6 +529,58 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "headless")]
+    #[tokio::test]
+    async fn upload_list_matches_single_views_with_shared_and_unreadable_materials() {
+        use crate::handlers::upload::{get_upload, get_uploads};
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(root.path()).await;
+        let db = &state.db;
+        sqlx::raw_sql(
+            "INSERT INTO videos (id, room_id, cover, file, note, length, size, status, bvid, title, desc, tags, area, created_at, platform)
+             VALUES (1, '1', 'a.jpg', 'a.mp4', '', 10, 1, 0, '', 'A', '', '', 0, '', 'bilibili'),
+                    (2, '1', 'b.jpg', 'b.mp4', '', 20, 1, 0, '', '', '', '', 0, '', 'bilibili');",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        for (updated, source, source_id, cover) in [
+            ("1", "material", 2, ""),
+            ("2", "material", 404, ""),
+            ("3", "project", 1, ""),
+            ("4", "material", 1, ""),
+            ("5", "material", 2, "custom.jpg"),
+        ] {
+            db.add_upload(&UploadRow {
+                source: source.into(),
+                source_id,
+                cover: cover.into(),
+                updated_at: updated.into(),
+                ..draft("draft")
+            })
+            .await
+            .unwrap();
+        }
+        let mut expected = Vec::new();
+        for row in db.get_uploads().await.unwrap() {
+            expected.push(get_upload(state.clone(), row.id).await.unwrap());
+        }
+        let views = get_uploads(state.clone()).await.unwrap();
+        assert_eq!(serde_json::json!(views), serde_json::json!(expected));
+        assert_eq!(views[0].display_cover, "custom.jpg");
+        assert_eq!(views[4].display_cover, "b.jpg");
+
+        sqlx::query("UPDATE videos SET length = 'invalid' WHERE id = 1")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let views = get_uploads(state).await.unwrap();
+        assert_eq!(views[1].source_state, "missing");
+        assert_eq!(views[0].source_title, "b");
+        assert_eq!(views[4].source_title, "b");
+    }
+
     #[tokio::test]
     async fn posted_projects_keep_their_submission_as_an_upload() {
         let (db, after) = database_before_uploads().await;
