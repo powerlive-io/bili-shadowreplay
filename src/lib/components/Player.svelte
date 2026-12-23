@@ -509,11 +509,16 @@
     };
   }
 
-  function createMasterPlaylist(mediaPlaylistUrl: string) {
-    return `#EXTM3U
+  function createMasterPlaylistUrl(mediaPlaylistUrl: string) {
+    const playlist = `#EXTM3U
 #EXT-X-VERSION:3
 #EXT-X-STREAM-INF:BANDWIDTH=10000000,CODECS="avc1.64002a,mp4a.40.2"
 ${mediaPlaylistUrl}`;
+    const blob = new Blob([playlist], { type: "application/vnd.apple.mpegurl" });
+    const url = URL.createObjectURL(blob);
+    // Keep the manifest available for the entire playback session.
+    lifetime.signal.addEventListener("abort", () => URL.revokeObjectURL(url), { once: true });
+    return url;
   }
 
   function tauriNetworkPlugin(uri, requestType, progressUpdated) {
@@ -693,24 +698,14 @@ ${mediaPlaylistUrl}`;
     });
 
     try {
-      let direct_url = `${ENDPOINT ? ENDPOINT : window.location.origin}/hls/${platform}/${room_id}/${live_id}/playlist.m3u8`;
+      let playlistUrl = `${ENDPOINT ? ENDPOINT : window.location.origin}/hls/${platform}/${room_id}/${live_id}/playlist.m3u8`;
       if (!TAURI_ENV) {
-        const { offset, is_fmp4 } = await load_metadata(direct_url);
+        const { offset, is_fmp4 } = await load_metadata(playlistUrl);
         if (lifetime.signal.aborted) return;
         global_offset = offset;
-        if (is_fmp4) {
-          let master_url = createMasterPlaylist(direct_url);
-          let blob = new Blob([master_url], {
-            type: "application/vnd.apple.mpegurl",
-          });
-          master_url = URL.createObjectURL(blob);
-          await player.load(master_url);
-        } else {
-          await player.load(direct_url);
-        }
-      } else {
-        await player.load(direct_url);
+        if (is_fmp4) playlistUrl = createMasterPlaylistUrl(playlistUrl);
       }
+      await player.load(playlistUrl);
 
       // This runs if the asynchronous load is successful.
       console.log("The video has now been loaded!");

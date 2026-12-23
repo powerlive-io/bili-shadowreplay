@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { resolveObjectURL } from "node:buffer";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
@@ -15,6 +16,7 @@ const hook = name => parsed.statements.find(node =>
 const code = ts.transpileModule(`
   ${fn("mountPlayer").getText(parsed)}
   ${fn("load_metadata").getText(parsed)}
+  ${fn("createMasterPlaylistUrl").getText(parsed)}
   ${fn("update_stream_list").getText(parsed)}
   ${fn("scheduleReload").getText(parsed)}
   globalThis.mount = ${hook("onMount")};
@@ -48,6 +50,7 @@ function fixture(attach = async () => {}) {
   }
   const state = {
     lifetime: new AbortController(), shaka_player: undefined, shaka_ui: undefined, video,
+    Blob, URL,
     intervals: [1, 2],
     shaka: { Player, ui: { Overlay }, polyfill: { installAll: () => calls.push("polyfill") } },
     init: async () => calls.push("init"),
@@ -106,6 +109,23 @@ test("unmount aborts playlist loading and discards late recorder lists", async (
   await assert.rejects(metadata, { name: "AbortError" });
   await refresh;
   assert.equal(state.recorders, current);
+});
+
+test("unmount revokes only the owning player's fMP4 master playlist URL", async () => {
+  const first = fixture().state;
+  const next = fixture().state;
+  const media = "https://example.test/hls/playlist.m3u8?live=1";
+  const url = first.createMasterPlaylistUrl(media);
+  const replacement = next.createMasterPlaylistUrl(media);
+  const manifest = resolveObjectURL(url);
+  assert.equal(manifest.type, "application/vnd.apple.mpegurl");
+  assert.equal((await manifest.text()).split("\n").at(-1), media);
+
+  first.dispose();
+  assert.equal(resolveObjectURL(url), undefined);
+  assert.ok(resolveObjectURL(replacement));
+  next.dispose();
+  assert.equal(resolveObjectURL(replacement), undefined);
 });
 
 test("outside clicks stop closing the old playback menu after unmount", () => {
