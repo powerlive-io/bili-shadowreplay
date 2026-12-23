@@ -392,17 +392,12 @@ pub(crate) async fn clip_range_with_cache(
     let reporter = ProgressReporter::new(state.db.clone(), &state.events, &event_id).await?;
     let mut params_without_cover = params.clone();
     params_without_cover.cover = String::new();
-    let task = TaskRow {
-        id: event_id.clone(),
-        task_type: "clip_range".to_string(),
-        status: "pending".to_string(),
-        message: String::new(),
-        metadata: json!({
-            "params": params_without_cover,
-        })
-        .to_string(),
-        created_at: Utc::now().to_rfc3339(),
-    };
+    let task = TaskRow::pending(
+        &event_id,
+        "clip_range",
+        "",
+        json!({ "params": params_without_cover }).to_string(),
+    );
 
     state.db.add_task(&task).await?;
     log::info!("Create task: {} {}", task.id, task.task_type);
@@ -827,12 +822,11 @@ pub async fn upload_procedure(
         })
         .await?;
     drop(operation);
-    let task = TaskRow {
-        id: event_id,
-        task_type: "upload_procedure".to_string(),
-        status: "pending".to_string(),
-        message: "正在准备投稿".to_string(),
-        metadata: json!({
+    let task = TaskRow::pending(
+        event_id,
+        "upload_procedure",
+        "正在准备投稿",
+        json!({
             "upload_id": upload.id,
             "uid": upload.uid,
             "room_id": upload.room_id,
@@ -840,8 +834,7 @@ pub async fn upload_procedure(
             "profile": profile,
         })
         .to_string(),
-        created_at: Utc::now().to_rfc3339(),
-    };
+    );
     if let Err(e) = state.db.add_task(&task).await {
         state
             .db
@@ -1271,17 +1264,12 @@ async fn generate_video_subtitle_inner(
     let file = Path::new(&filepath);
 
     let reporter = ProgressReporter::new(state.db.clone(), &state.events, &event_id).await?;
-    let task = TaskRow {
-        id: event_id.clone(),
-        task_type: "generate_video_subtitle".to_string(),
-        status: "pending".to_string(),
-        message: String::new(),
-        metadata: json!({
-            "video_id": id,
-        })
-        .to_string(),
-        created_at: Utc::now().to_rfc3339(),
-    };
+    let task = TaskRow::pending(
+        event_id,
+        "generate_video_subtitle",
+        "",
+        json!({ "video_id": id }).to_string(),
+    );
     state.db.add_task(&task).await?;
     log::info!("Create task: {task:?}");
 
@@ -1418,20 +1406,18 @@ pub async fn encode_video_subtitle(
     // Freeze SRT at submission time so later edits cannot change a queued job.
     let subtitle = prepare_subtitle_encoding_input(&filepath, srt_style.clone())?;
     let reporter = ProgressReporter::new(state.db.clone(), &state.events, &event_id).await?;
-    let task = TaskRow {
-        id: event_id.clone(),
-        task_type: "encode_video_subtitle".to_string(),
-        status: "pending".to_string(),
-        message: "等待字幕压制".to_string(),
-        metadata: json!({
+    let task = TaskRow::pending(
+        &event_id,
+        "encode_video_subtitle",
+        "等待字幕压制",
+        json!({
             "video_id": id,
             "srt_style": srt_style,
             "subtitle_format": "srt",
             "render_settings": render_settings,
         })
         .to_string(),
-        created_at: Utc::now().to_rfc3339(),
-    };
+    );
     state.db.add_task(&task).await?;
     log::info!("Create task: {task:?}");
     #[cfg(feature = "gui")]

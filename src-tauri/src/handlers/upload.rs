@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{Local, Utc};
+use chrono::Local;
 use recorder::platforms::bilibili::api::creator::{ArchivePage, Creator, Season};
 use recorder::platforms::bilibili::profile::Profile;
 use serde::Serialize;
@@ -587,14 +587,12 @@ pub async fn post_upload(
             return Err(e);
         }
     };
-    let task = TaskRow {
-        id: event_id.clone(),
-        task_type: "upload".to_string(),
-        status: "pending".to_string(),
-        message: "正在准备投稿".to_string(),
-        metadata: json!({ "upload_id": id, "title": profile.title }).to_string(),
-        created_at: Utc::now().to_rfc3339(),
-    };
+    let task = TaskRow::pending(
+        &event_id,
+        "upload",
+        "正在准备投稿",
+        json!({ "upload_id": id, "title": profile.title }).to_string(),
+    );
     let reporter = match state.db.add_task(&task).await {
         Ok(()) => ProgressReporter::new(state.db.clone(), &state.events, &event_id).await,
         Err(e) => Err(e.to_string()),

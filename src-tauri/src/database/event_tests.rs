@@ -152,15 +152,15 @@ async fn video_notifications_follow_committed_mutations() {
 async fn tasks_notify_on_creation_progress_completion_and_deletion() {
     let db = database().await;
     let mut changes = db.events.subscribe();
-    let task = TaskRow {
-        id: "test".into(),
-        task_type: "clip_range".into(),
-        status: "pending".into(),
-        message: "".into(),
-        metadata: "{}".into(),
-        created_at: "2026-10-11".into(),
-    };
+    let task = TaskRow::pending("test", "clip_range", "waiting", r#"{"ranges":[]}"#);
     db.add_task(&task).await.unwrap();
+    let stored = db.get_task("test").await.unwrap();
+    assert_eq!(stored.task_type, "clip_range");
+    assert_eq!(stored.status, "pending");
+    assert_eq!(stored.message, "waiting");
+    assert_eq!(stored.metadata, r#"{"ranges":[]}"#);
+    let created = chrono::DateTime::parse_from_rfc3339(&stored.created_at).unwrap();
+    assert_eq!(created.offset().local_minus_utc(), 0);
     assert_eq!(
         changes.recv().await.unwrap().client_event().name,
         "tasks-changed"

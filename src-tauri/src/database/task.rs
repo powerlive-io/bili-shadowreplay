@@ -13,6 +13,26 @@ pub struct TaskRow {
     pub created_at: String,
 }
 
+impl TaskRow {
+    /// Use the caller's event ID so progress, cancellation and durable history
+    /// refer to the same task, whether the ID came from the client or server.
+    pub(crate) fn pending(
+        id: impl Into<String>,
+        task_type: &str,
+        message: &str,
+        metadata: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            task_type: task_type.to_owned(),
+            status: "pending".into(),
+            message: message.to_owned(),
+            metadata: metadata.into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+}
+
 impl Database {
     pub async fn generate_task(
         &self,
@@ -21,14 +41,7 @@ impl Database {
         metadata: &str,
     ) -> Result<TaskRow, DatabaseError> {
         let task_id = uuid::Uuid::new_v4().to_string();
-        let task = TaskRow {
-            id: task_id,
-            task_type: task_type.to_string(),
-            status: "pending".to_string(),
-            message: message.to_string(),
-            metadata: metadata.to_string(),
-            created_at: chrono::Utc::now().to_rfc3339(),
-        };
+        let task = TaskRow::pending(task_id, task_type, message, metadata);
 
         self.add_task(&task).await?;
 

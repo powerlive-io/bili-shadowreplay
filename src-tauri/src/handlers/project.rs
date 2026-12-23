@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use chrono::{Local, Utc};
+use chrono::Local;
 use recorder::danmu::DanmuEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -999,20 +999,18 @@ pub(crate) async fn generate_materials_with_options(
     params_without_cover.cover = String::new();
     state
         .db
-        .add_task(&TaskRow {
-            id: event_id.clone(),
-            task_type: "generate_materials".to_string(),
-            status: "pending".to_string(),
-            message: String::new(),
-            metadata: json!({
+        .add_task(&TaskRow::pending(
+            &event_id,
+            "generate_materials",
+            "",
+            json!({
                 "params": params_without_cover,
                 "create_project": options.create_project,
                 "merge": options.merge,
                 "align_project": options.align_project,
             })
             .to_string(),
-            created_at: Utc::now().to_rfc3339(),
-        })
+        ))
         .await?;
 
     let state_clone = state.clone();
@@ -1670,14 +1668,7 @@ async fn queue_export(
         segment_cache,
         target,
     };
-    let task = TaskRow {
-        id: event_id.to_string(),
-        task_type: task_type.to_string(),
-        status: "pending".to_string(),
-        message: "等待导出".to_string(),
-        metadata: metadata.to_string(),
-        created_at: Utc::now().to_rfc3339(),
-    };
+    let task = TaskRow::pending(event_id, task_type, "等待导出", metadata.to_string());
     state.db.add_task(&task).await?;
     let reporter = ProgressReporter::new(state.db.clone(), &state.events, event_id).await?;
 
