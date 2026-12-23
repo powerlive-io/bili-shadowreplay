@@ -493,15 +493,17 @@ fn selected_parts(
     if !(1..=MAX_PARTS).contains(&ids.len()) {
         return Err(format!("Select between 1 and {MAX_PARTS} recording parts"));
     }
-    let mut seen = HashSet::new();
-    for id in &ids {
-        if !seen.insert(id)
-            || !archives
-                .iter()
-                .any(|a| a.live_id == *id && a.storage_available)
-        {
-            return Err("Each live ID must be unique and available under this parent".into());
+    // Index the bounded request, not the potentially much larger archive group.
+    let mut remaining: HashSet<_> = ids.iter().collect();
+    let unique = remaining.len() == ids.len();
+    for archive in archives.iter().filter(|a| a.storage_available) {
+        remaining.remove(&archive.live_id);
+        if remaining.is_empty() {
+            break;
         }
+    }
+    if !unique || !remaining.is_empty() {
+        return Err("Each live ID must be unique and available under this parent".into());
     }
     Ok(ids)
 }
@@ -1150,6 +1152,11 @@ mod headless_tests {
         }
         rows[0].storage_available = false;
         assert!(selected_parts(&rows, None).is_err());
+        assert!(selected_parts(&rows, Some(vec!["1".into()])).is_err());
+        assert_eq!(
+            selected_parts(&rows, Some(vec!["2".into()])).unwrap(),
+            ["2"]
+        );
 
         let args = json!({"platform":"bilibili","room_id":"123","live_id":"1"});
         state
