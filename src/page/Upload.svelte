@@ -105,6 +105,8 @@
     }
   });
 
+  // Keep old rows visible on failure, but never use them to decide draft reuse.
+  let listReady = false;
   const stateRefresh = createStateRefresh(async () => {
     try {
       const list = await invoke<UploadItem[]>("get_uploads");
@@ -114,6 +116,10 @@
         title: uploadTitle(row),
         coverUrl: row.coverUrl ? `${row.coverUrl}?t=${encodeURIComponent(row.updated_at)}` : "",
       }));
+      listReady = true;
+    } catch (error) {
+      listReady = false;
+      throw error;
     } finally {
       loading = false;
     }
@@ -162,15 +168,23 @@
     }),
   );
 
+  function draftCandidates() {
+    if (!listReady) throw new Error("读取投稿列表失败，请重试");
+    return uploads;
+  }
+
   /** Open the source's unposted draft, or start one. */
   async function createDraft(pick: UploadPick | UploadRequest) {
     try {
       let draft: UploadItem;
       if ("id" in pick) {
         await stateRefresh.run();
-        draft = await draftFromRequest(pick, () => uploads);
+        draft = await draftFromRequest(pick, draftCandidates);
+      } else if (pick.source === "file") {
+        draft = await draftUpload(pick, []);
       } else {
-        draft = await draftUpload(pick, uploads);
+        if (!listReady) await stateRefresh.run();
+        draft = await draftUpload(pick, draftCandidates());
       }
       preview = draft.id === 0 ? draft : null;
       showSourceDialog = false;
