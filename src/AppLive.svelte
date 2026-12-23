@@ -8,6 +8,7 @@
     TAURI_ENV,
   } from "./lib/invoker";
   import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { watchWindowResize } from "./lib/window-chrome";
   import Player from "./lib/components/Player.svelte";
   import type { AccountOption } from "./lib/account-options";
   import type { RecordItem } from "./lib/db";
@@ -409,21 +410,9 @@
   // Load DB metadata before mounting components that request recording files.
   onMount(() => {
     const stop = watchStateChanges(archiveRefresh, ["records-changed"]);
-    let stopWindow = () => {};
-    if (TAURI_ENV) {
-      const window = getCurrentWindow();
-      let disposed = false;
-      let unlisten: (() => void) | undefined;
-      void window.onResized(() => void syncNativeFullscreen()).then((stop) => {
-        if (disposed) stop();
-        else unlisten = stop;
-      });
-      void syncNativeFullscreen();
-      stopWindow = () => {
-        disposed = true;
-        unlisten?.();
-      };
-    }
+    const stopWindow = watchWindowResize(syncNativeFullscreen, (error) => {
+      log.error("监听直播预览全屏状态失败", String(error));
+    });
     return () => { disposed = true; stop(); stopWindow(); };
   });
 
@@ -523,9 +512,10 @@
 
   async function syncNativeFullscreen() {
     try {
-      is_fullscreen = await getCurrentWindow().isFullscreen();
+      const value = await getCurrentWindow().isFullscreen();
+      if (!disposed) is_fullscreen = value;
     } catch (error) {
-      log.error("读取直播预览全屏状态失败", String(error));
+      if (!disposed) log.error("读取直播预览全屏状态失败", String(error));
     }
   }
 

@@ -3,6 +3,7 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { onMount } from "svelte";
   import { TAURI_ENV } from "../invoker";
+  import { watchWindowResize } from "../window-chrome";
   import { PLAYBACK_RATES } from "../playback-rates";
   import { formatTimecode } from "../time-format";
 
@@ -162,15 +163,12 @@
   onMount(() => {
     canFullscreen = TAURI_ENV || document.fullscreenEnabled;
     if (!TAURI_ENV) return;
-    let unlisten: (() => void) | undefined;
-    void getCurrentWindow().onResized(() => void syncNativeFullscreen()).then((stop) => {
-      if (disposed) stop();
-      else unlisten = stop;
-    }).catch(() => { actionError = "无法监听全屏状态变化。"; });
-    void syncNativeFullscreen();
+    const stop = watchWindowResize(syncNativeFullscreen, () => {
+      actionError = "无法监听全屏状态变化。";
+    });
     return () => {
       disposed = true;
-      unlisten?.();
+      stop();
       fullscreen = false;
       void restoreNativeFullscreen();
     };
