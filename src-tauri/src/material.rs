@@ -34,12 +34,13 @@ pub fn danmu_path(video: &Path) -> PathBuf {
 
 /// Check the video and its conventional sidecars before reusing a stem.
 /// A dangling link still occupies the name, even if its target is gone.
+pub(crate) fn output_name_occupied(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+        || all_sidecar_paths(path).any(|sidecar| sidecar.symlink_metadata().is_ok())
+}
+
 pub(crate) fn unused_output_path(path: PathBuf) -> PathBuf {
-    let occupied = |path: &Path| {
-        path.symlink_metadata().is_ok()
-            || all_sidecar_paths(path).any(|sidecar| sidecar.symlink_metadata().is_ok())
-    };
-    if !occupied(&path) {
+    if !output_name_occupied(&path) {
         return path;
     }
     let stem = path
@@ -52,7 +53,7 @@ pub(crate) fn unused_output_path(path: PathBuf) -> PathBuf {
         .unwrap_or("mp4");
     (1..)
         .map(|index| path.with_file_name(format!("{stem}_{index}.{extension}")))
-        .find(|candidate| !occupied(candidate))
+        .find(|candidate| !output_name_occupied(candidate))
         .unwrap_or(path)
 }
 

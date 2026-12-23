@@ -64,28 +64,7 @@ pub async fn encode_video_subtitle_with_settings<R: ProgressReporterTrait>(
         Err(error) => return Err(format!("字幕文件不可用：{} ({error})", subtitle.display())),
     }
 
-    // Keep the source name readable and append a short ID before the extension.
-    let source_name = Path::new(file_name_str(file)?);
-    let stem = source_name
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .ok_or_else(|| format!("Invalid file name: {}", file.display()))?;
-    let extension = source_name
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| format!(".{extension}"))
-        .unwrap_or_default();
-    let output_filename = loop {
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let name = format!(
-            "{}{stem}_{}{extension}",
-            constants::PREFIX_SUBTITLE,
-            &id[..8]
-        );
-        if !file.with_file_name(&name).exists() {
-            break name;
-        }
-    };
+    let output_filename = subtitle_output_name(file, uuid::Uuid::new_v4)?;
     let output_path = file.with_file_name(&output_filename);
     let output_guard = super::runner::TempArtifact::new(&output_path);
     encode_native_srt_with_resources(
@@ -101,6 +80,34 @@ pub async fn encode_video_subtitle_with_settings<R: ProgressReporterTrait>(
     output_guard.keep();
     log::info!("Encode video subtitle task end: {}", output_path.display());
     Ok(output_filename)
+}
+
+// Keep the source name readable and append a short ID before the extension.
+fn subtitle_output_name(
+    file: &Path,
+    mut next_id: impl FnMut() -> uuid::Uuid,
+) -> Result<String, String> {
+    let source_name = Path::new(file_name_str(file)?);
+    let stem = source_name
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| format!("Invalid file name: {}", file.display()))?;
+    let extension = source_name
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| format!(".{extension}"))
+        .unwrap_or_default();
+    loop {
+        let id = next_id().simple().to_string();
+        let name = format!(
+            "{}{stem}_{}{extension}",
+            constants::PREFIX_SUBTITLE,
+            &id[..8]
+        );
+        if !crate::material::output_name_occupied(&file.with_file_name(&name)) {
+            return Ok(name);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -698,6 +705,25 @@ mod subtitle_tests {
 #[cfg(test)]
 mod native_srt_tests {
     use super::*;
+
+    #[test]
+    fn subtitle_names_retry_ids_taken_by_videos_or_sidecars() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let source = root.join("直播.01.mp4");
+        for name in [
+            "[subtitle]直播.01_00000001.mp4",
+            "[subtitle]直播.01_00000002.jpg",
+            "[subtitle]直播.01_00000003.srt",
+            "[subtitle]直播.01_00000004.peaks.json",
+            "[subtitle]直播.01_00000005.tmp",
+        ] {
+            std::fs::write(root.join(name), b"keep").unwrap();
+        }
+        let mut ids = (1_u128..=5).map(|n| uuid::Uuid::from_u128(n << 96));
+        let name = subtitle_output_name(&source, || ids.next().unwrap()).unwrap();
+        assert_eq!(name, "[subtitle]直播.01_00000005.mp4");
+    }
 
     #[derive(Clone)]
     struct Reporter;
