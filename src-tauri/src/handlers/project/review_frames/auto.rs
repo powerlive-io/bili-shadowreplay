@@ -80,13 +80,11 @@ pub(super) fn select(
         event.overlay_until = event.overlay_until.max(end);
     }
     if overlays > 0 {
-        for cue in &timeline.subtitles {
-            if let Some((start, end)) = timeline.subtitle_span(cue) {
-                let (at, end) = (frame_at(start, fps), frame_at(end, fps));
-                if at < end && !cue.text.trim().is_empty() {
-                    let event = events.entry(at).or_default();
-                    event.subtitle_until = event.subtitle_until.max(end);
-                }
+        for (start, end, _) in timeline.visible_subtitles() {
+            let (at, end) = (frame_at(start, fps), frame_at(end, fps));
+            if at < end {
+                let event = events.entry(at).or_default();
+                event.subtitle_until = event.subtitle_until.max(end);
             }
         }
     }
