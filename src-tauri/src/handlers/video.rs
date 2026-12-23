@@ -579,28 +579,13 @@ pub(crate) async fn create_material(
     // when danmaku was requested but no drawable entries could be loaded.
     let final_encode = params.needs_final_encode(danmu_embedded);
     if final_encode {
-        let parent = file.parent().ok_or("Material path has no parent")?;
-        let temporary = tempfile::Builder::new()
-            .prefix(".bili-encode-")
-            .suffix(".mp4")
-            .tempfile_in(parent)
-            .map_err(|error| error.to_string())?
-            .into_temp_path();
-        ffmpeg::clip::transcode_with_settings(
+        ffmpeg::playlist::reencode_material(
             Some(reporter),
             &file,
-            &temporary,
-            false,
             params.video_bitrate(),
             params.render_settings.as_ref(),
         )
         .await?;
-        tokio::fs::remove_file(&file)
-            .await
-            .map_err(|error| error.to_string())?;
-        tokio::fs::rename(&temporary, &file)
-            .await
-            .map_err(|error| error.to_string())?;
     }
     // Burning re-encodes the material; the ranges above still describe the cut.
     let duration = if danmu_embedded || final_encode {
