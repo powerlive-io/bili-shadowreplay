@@ -72,6 +72,40 @@ function fixture(loadHistory) {
   };
 }
 
+test("web and desktop anchor danmu to the first playlist timestamp or the live ID", async () => {
+  const player = ["playlistOffsetSeconds", "load_metadata", "tauriNetworkPlugin"]
+    .map(name => functions(name).getText(parsed)).join("\n");
+  let playlist = `#EXTM3U
+#EXT-X-MAP:URI="init.mp4"
+#EXT-X-PROGRAM-DATE-TIME:2026-01-01T08:00:00.125+08:00
+#EXT-X-PROGRAM-DATE-TIME:2026-01-01T00:00:02Z`;
+  class AbortableOperation {
+    constructor(promise) { this.promise = promise; }
+  }
+  const state = {
+    live_id: "1700000000456", global_offset: 0, AbortController, TextDecoder,
+    fetch: async () => ({ text: async () => playlist }),
+    invoke: async () => new TextEncoder().encode(playlist),
+    shaka: { util: { AbortableOperation } },
+  };
+  vm.runInNewContext(ts.transpileModule(player, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText, state);
+  const uri = "playlist.m3u8?live=1";
+  const desktop = () => state.tauriNetworkPlugin(uri).promise;
+  assert.deepEqual(plain(await state.load_metadata(uri)), { offset: 1767225600.125, is_fmp4: true });
+  await desktop();
+  assert.equal(state.global_offset, 1767225600.125);
+
+  playlist = "#EXTM3U\n#EXTINF:2,\nsegment.ts";
+  assert.deepEqual(plain(await state.load_metadata(uri)), { offset: 1700000000.456, is_fmp4: false });
+  await desktop();
+  assert.equal(state.global_offset, 1767225600.125, "refresh must not shift the clock");
+  state.global_offset = 0;
+  await desktop();
+  assert.equal(state.global_offset, 1700000000.456);
+});
+
 test("live reception starts before history and does not wait for a missing initial offset", async () => {
   const pending = deferred();
   const f = fixture(() => pending.promise);
