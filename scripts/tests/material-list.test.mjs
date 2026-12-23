@@ -25,6 +25,8 @@ before(async () => {
         if (id === "\0dialog") return `
           export default function Dialog(_, props) {
             if (props.onImported) window.finishImport = props.onImported;
+            if (props.onPick) window.pickUpload = props.onPick;
+            if (props.upload) window.openedDraft = props.upload.id;
           }
         `;
         if (id === "\0icons") return { code: "export default new Proxy({}, { get: () => () => {} });", syntheticNamedExports: true };
@@ -33,6 +35,11 @@ before(async () => {
           import Material from "/src/page/Material.svelte";
           import Clip from "/src/page/Clip.svelte";
           import Upload from "/src/page/Upload.svelte";
+          import { requestUpload } from "/src/lib/uploads";
+          import { get } from "svelte/store";
+          import { commands } from "/src/lib/stores/commands";
+          window.requestUpload = requestUpload;
+          window.newUpload = () => get(commands).find(command => command.id === "upload:new").run();
           mount({ material: Material, project: Clip, upload: Upload }[window.page], { target: document.body });
         `;
       },
@@ -200,6 +207,62 @@ test("upload covers share encoded paths but keep each draft's own version", asyn
   await settle();
   assert.deepEqual(covers(), ["", url(2, 1), url(3, 1)]);
   assert.equal(encodings, 1);
+});
+
+test("failed upload refreshes keep rows visible but cannot authorize stale drafts or previews", async t => {
+  let id = 5;
+  const window = await materialPage(t, () => [{
+    id, source: "material", source_id: 3, status: "draft", source_state: "material",
+    display_cover: "", profile: JSON.stringify({ title: `draft ${id}` }),
+  }], "upload");
+  const load = window.fetch;
+  const alerts = [];
+  const calls = [];
+  window.alert = message => alerts.push(message);
+  window.console.error = () => {};
+  window.fetch = async url => {
+    calls.push(url);
+    if (url === "/api/get_uploads") throw new Error("offline");
+    return load(url);
+  };
+  window.requestUpload("material", 3);
+  await settle();
+  assert.equal(window.openedDraft, undefined);
+  assert.match(window.document.body.textContent, /draft 5/);
+  assert.match(alerts[0], /新建投稿失败/);
+
+  window.newUpload();
+  await settle();
+  await window.pickUpload({ source: "project", item: { id: 7, title: "project" } });
+  assert.equal(alerts.length, 2);
+  assert.deepEqual(calls, ["/api/get_uploads", "/api/get_uploads"]);
+
+  id = 6;
+  window.fetch = load;
+  await window.pickUpload({ source: "material", item: { id: 3 } });
+  await settle();
+  assert.equal(window.openedDraft, 6);
+});
+
+test("file previews do not need a successful upload list refresh", async t => {
+  const window = await materialPage(t, () => [], "upload");
+  const load = window.fetch;
+  const calls = [];
+  window.console.error = () => {};
+  window.fetch = async url => {
+    if (url === "/api/get_tasks") return load(url);
+    calls.push(url);
+    if (url === "/api/get_uploads") throw new Error("offline");
+    return { ok: true, json: async () => ({ code: 0, data: { id: 0 } }) };
+  };
+  window.dispatchEvent(new window.Event("online"));
+  await settle();
+  window.newUpload();
+  await settle();
+  await window.pickUpload({ source: "file", file: "recording.mp4" });
+  await settle();
+  assert.equal(window.openedDraft, 0);
+  assert.deepEqual(calls, ["/api/get_uploads", "/api/preview_upload"]);
 });
 
 test("material sorting keeps snapshot order for equal keys in both directions", async t => {
