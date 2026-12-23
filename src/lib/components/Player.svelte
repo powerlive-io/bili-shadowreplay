@@ -635,6 +635,18 @@ ${mediaPlaylistUrl}`;
     void history.reload();
   }
 
+  function scheduleReload(delayMs: number) {
+    const { signal } = lifetime;
+    if (signal.aborted) return;
+    // A replacement player can mount in the same page before this delay ends.
+    const cancel = () => clearTimeout(timer);
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", cancel);
+      location.reload();
+    }, delayMs);
+    signal.addEventListener("abort", cancel, { once: true });
+  }
+
   async function init() {
     if (lifetime.signal.aborted || initialized) return;
     initialized = true;
@@ -675,10 +687,7 @@ ${mediaPlaylistUrl}`;
       },
     });
 
-    player.addEventListener("ended", async () => {
-      // prevent endless reload
-      setTimeout(location.reload, 3 * 1000);
-    });
+    player.addEventListener("ended", () => scheduleReload(3_000));
     player.addEventListener("manifestloaded", (event) => {
       console.log("Manifest loaded:", event);
     });
@@ -709,10 +718,7 @@ ${mediaPlaylistUrl}`;
       if (lifetime.signal.aborted) return;
       log.error("Error code", error.code, "object", error);
       if (error.code == 3000) {
-        // reload
-        setTimeout(() => {
-          location.reload();
-        }, 1 * 1000);
+        scheduleReload(1_000);
       } else {
         alert(
           "加载失败，请尝试刷新页面\n" +
