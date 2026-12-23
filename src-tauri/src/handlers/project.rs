@@ -228,32 +228,31 @@ fn project_view(
     timeline: &Timeline,
     materials: &HashMap<i64, VideoRow>,
 ) -> ProjectView {
-    let first = timeline
+    let first_cover = timeline
         .clips
         .first()
-        .and_then(|clip| materials.get(&clip.material_id));
-    project_summary(project, timeline, first)
+        .and_then(|clip| materials.get(&clip.material_id))
+        .map(|material| material.cover.as_str());
+    project_summary(project, timeline, first_cover)
 }
 
 fn project_summary(
     project: ProjectRow,
     timeline: &Timeline,
-    first: Option<&VideoRow>,
+    first_cover: Option<&str>,
 ) -> ProjectView {
     ProjectView {
         needs_render: true,
         duration: timeline.duration(),
         clip_count: timeline.clips.len(),
-        display_cover: project_cover(&project, first),
+        display_cover: project_cover(&project, first_cover),
         project,
     }
 }
 
-fn project_cover(project: &ProjectRow, first: Option<&VideoRow>) -> String {
+fn project_cover(project: &ProjectRow, first_cover: Option<&str>) -> String {
     if project.cover.is_empty() {
-        first
-            .map(|material| material.cover.clone())
-            .unwrap_or_default()
+        first_cover.unwrap_or_default().to_owned()
     } else {
         project.cover.clone()
     }
@@ -310,9 +309,9 @@ pub async fn get_media_list_item(
         MediaKind::Project => {
             let row = state.db.get_project(id).await?;
             let timeline = Timeline::parse(&row.timeline).unwrap_or_default();
-            let first = match timeline.clips.first() {
+            let first_cover = match timeline.clips.first() {
                 Some(clip) if row.cover.is_empty() => {
-                    state.db.get_video(clip.material_id).await.ok()
+                    state.db.get_video_cover(clip.material_id).await.ok()
                 }
                 _ => None,
             };
@@ -320,7 +319,7 @@ pub async fn get_media_list_item(
                 id,
                 duration: timeline.duration(),
                 clip_count: timeline.clips.len(),
-                cover: project_cover(&row, first.as_ref()),
+                cover: project_cover(&row, first_cover.as_deref()),
                 title: row.title,
                 updated_at: row.updated_at,
             })
