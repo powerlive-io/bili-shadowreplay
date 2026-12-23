@@ -31,10 +31,14 @@ pub fn danmu_path(video: &Path) -> PathBuf {
     video.with_extension("danmu.json")
 }
 
-/// Pick an unused material name so a new video can't inherit another's danmaku.
+/// Check the video and its conventional sidecars before reusing a stem.
+/// A dangling link still occupies the name, even if its target is gone.
 pub(crate) fn unused_output_path(path: PathBuf) -> PathBuf {
-    let unused = |path: &Path| !path.exists() && !danmu_path(path).exists();
-    if unused(&path) {
+    let occupied = |path: &Path| {
+        path.symlink_metadata().is_ok()
+            || all_sidecar_paths(path).any(|sidecar| sidecar.symlink_metadata().is_ok())
+    };
+    if !occupied(&path) {
         return path;
     }
     let stem = path
@@ -47,7 +51,7 @@ pub(crate) fn unused_output_path(path: PathBuf) -> PathBuf {
         .unwrap_or("mp4");
     (1..)
         .map(|index| path.with_file_name(format!("{stem}_{index}.{extension}")))
-        .find(|candidate| unused(candidate))
+        .find(|candidate| !occupied(candidate))
         .unwrap_or(path)
 }
 
@@ -67,9 +71,9 @@ pub fn sidecar_paths(video: &Path) -> Vec<PathBuf> {
     ]
 }
 
-/// Preserve conventional covers and legacy ASS exports on relocation. Deletion
-/// uses the recorded cover path and must not assume ownership of these files.
-pub fn migration_sidecar_paths(video: &Path) -> impl Iterator<Item = PathBuf> {
+/// Naming and relocation also account for conventional covers and legacy ASS
+/// exports. Deletion uses the recorded cover and must not assume ownership.
+pub fn all_sidecar_paths(video: &Path) -> impl Iterator<Item = PathBuf> {
     sidecar_paths(video)
         .into_iter()
         .chain([video.with_extension("jpg"), video.with_extension("ass")])
@@ -181,6 +185,43 @@ async fn compute_peaks(video: &Path) -> Result<Peaks, String> {
 mod tests {
     use super::*;
     use ffmpeg_utils::ffmpeg_command;
+
+    #[test]
+    fn material_names_skip_existing_videos_and_orphan_sidecars() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let requested = root.join("直播.01.mp4");
+        for name in ["直播.01.tmp.mp4", "直播.01.json", "直播.02.srt"] {
+            std::fs::write(root.join(name), b"unrelated").unwrap();
+        }
+        assert_eq!(unused_output_path(requested.clone()), requested);
+        for name in [
+            "直播.01.jpg",
+            "直播.01_1.srt",
+            "直播.01_2.peaks.json",
+            "直播.01_3.danmu.json",
+            "直播.01_4.wav",
+            "直播.01_5.mp3",
+            "直播.01_6.opus",
+            "直播.01_7.ass",
+            "直播.01_8.mp4",
+        ] {
+            std::fs::write(root.join(name), b"keep").unwrap();
+        }
+        assert_eq!(unused_output_path(requested), root.join("直播.01_9.mp4"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_cover_link_still_occupies_the_material_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.mp4");
+        std::os::unix::fs::symlink("missing.jpg", path.with_extension("jpg")).unwrap();
+        assert_eq!(
+            unused_output_path(path),
+            directory.path().join("clip_1.mp4")
+        );
+    }
 
     #[tokio::test]
     async fn native_peaks_keep_full_scale_partial_windows_and_cached_results() {

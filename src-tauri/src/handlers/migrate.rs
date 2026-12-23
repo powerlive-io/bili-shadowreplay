@@ -31,7 +31,7 @@ impl OutputManifest {
         if !file.is_empty() {
             self.add(file)?;
             self.sidecars
-                .extend(crate::material::migration_sidecar_paths(Path::new(file)));
+                .extend(crate::material::all_sidecar_paths(Path::new(file)));
         }
         Ok(())
     }
