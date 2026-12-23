@@ -292,6 +292,13 @@ mod copy_tests {
         async fn finish(&self, _: bool, _: &str) {}
     }
 
+    #[test]
+    fn import_filename_limits_the_title_to_fifty_characters() {
+        let title = format!("{}🎬/ignored.mp4", "录".repeat(48));
+        assert_eq!(sanitize_filename(&title), format!("{}🎬_", "录".repeat(48)));
+        assert_eq!(sanitize_filename("a:b?c.mp4"), "a_b_c.mp4");
+    }
+
     #[tokio::test]
     async fn same_second_imports_reserve_distinct_videos_and_covers_before_copying() {
         let dir = tempfile::tempdir().unwrap();
@@ -1846,13 +1853,11 @@ pub async fn get_file_size(file_path: String) -> Result<u64, String> {
 // 辅助函数：清理文件名
 fn sanitize_filename(name: &str) -> String {
     name.chars()
+        .take(50)
         .map(|c| match c {
             '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             _ => c,
         })
-        .collect::<String>()
-        .chars()
-        .take(50) // 限制长度
         .collect()
 }
 
