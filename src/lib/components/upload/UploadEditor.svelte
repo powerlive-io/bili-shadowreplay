@@ -35,6 +35,7 @@
   import { defaultRenderSettings, frameRateQuery, parseTimeline } from "../../project-timeline";
   import { activeTasks, announceTask, openTaskCenter, settleTask } from "../../stores/tasks";
   import {
+    createUploadStatusLabel,
     isUploadActive,
     isUploadEditable,
     parseProfile,
@@ -43,7 +44,6 @@
     sourceDescription,
     sourceLabels,
     targetBlocker,
-    uploadStatusLabel,
   } from "../../uploads";
   import type { AccountOption } from "../../account-options";
   import type { CoverProject } from "../../cover-elements";
@@ -101,6 +101,7 @@
     editable && !busy && (upload.danmu_available || danmu),
   );
   let active = $derived(isUploadActive(upload));
+  let uploadStatusLabel = $derived(createUploadStatusLabel($activeTasks));
   let append = $derived(profile.target?.kind === "append");
   let seasonReady = $state(false);
   let destination = $derived.by(() => {
@@ -399,7 +400,7 @@
         <div class="flex items-center gap-2.5 rounded-[10px] border border-accent/40 bg-accent-soft px-3.5 py-2.5 text-[12px] text-accent-fg">
           <Loader2 class="h-4 w-4 shrink-0 animate-spin" />
           <span class="min-w-0 flex-1">
-            {uploadStatusLabel(upload, $activeTasks)}。关闭此窗口不会中断投稿。
+            {uploadStatusLabel(upload)}。关闭此窗口不会中断投稿。
           </span>
           <button type="button" class="ui-btn ui-btn-sm" onclick={() => openTaskCenter()}>
             <ListChecks class="h-3.5 w-3.5" />
