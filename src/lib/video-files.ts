@@ -18,3 +18,8 @@ const videoExtension = new RegExp(`\\.(${VIDEO_EXTENSIONS.join("|")})$`, "i");
 export function isVideoFile(file: Pick<File, "name" | "type">): boolean {
   return formats.some(({ mime }) => mime === file.type) || videoExtension.test(file.name);
 }
+
+/** The batch endpoint checks Path::extension, not MIME. A lone ".mp4" has no extension. */
+export function hasBatchVideoExtension(name: string): boolean {
+  return name.lastIndexOf(".") > 0 && videoExtension.test(name);
+}

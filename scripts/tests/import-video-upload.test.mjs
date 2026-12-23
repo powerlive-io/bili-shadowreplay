@@ -175,6 +175,32 @@ test("single-file staging rejects missing paths, invalid responses and timeouts"
   assert.equal(d.run("uploading"), false);
 });
 
+test("batch import checks every extension before uploading, even for video MIME types", async () => {
+  for (const name of ["no-extension", ".mp4", "clip.mp4.txt"]) {
+    const d = dialog();
+    const valid = new File(["video"], "first.MP4");
+    const invalid = new File(["video"], name, { type: "video/mp4" });
+    const { xhr, done } = d.select(valid, invalid);
+    assert.equal(xhr, undefined, `must not send a batch containing ${name}`);
+    await done;
+    assert.ok(d.alerts[0].includes(name));
+    assert.equal(d.run("batchImporting || importing || uploading"), false);
+    const retry = d.select(valid, new File(["video"], "show.part.WebM"));
+    retry.xhr.finish(200, { code: 0, data: {} });
+    await retry.done;
+    assert.equal(d.imports, 1);
+  }
+});
+
+test("a single extensionless video can still be staged for media probing", async () => {
+  const d = dialog();
+  const { xhr, done } = d.select(new File(["video"], "recording", { type: "video/quicktime" }));
+  assert.equal(xhr.url, "/api/upload_file");
+  xhr.finish(200, { code: 0, data: { filePath: "/uploads/recording" } });
+  await done;
+  assert.equal(d.run("selectedFilePath"), "/uploads/recording");
+});
+
 test("batch errors leave the dialog ready to retry, and only success starts an import", async () => {
   const d = dialog();
   const files = ["a.mp4", "b.mp4"].map(name => new File(["video"], name));
