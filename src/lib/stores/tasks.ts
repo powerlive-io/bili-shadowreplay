@@ -1,5 +1,6 @@
 import { readable, writable } from "svelte/store";
 import type { TaskRow } from "../db";
+import { keepEventSubscription } from "../event-subscription";
 import type { ProgressUpdate } from "../interface";
 import { invoke, listen } from "../invoker";
 import { createStateRefresh, watchStateChanges } from "../state-refresh";
@@ -29,7 +30,8 @@ export const activeTasks = readable<ActiveTask[]>([], (set) => {
   let pending: TaskRow[] = [];
   let active: TaskRow[] = [];
   const updates = new Map<string, ProgressUpdate>();
-  const unlisteners = new Map<string, Promise<() => void>>();
+  const feed = new AbortController();
+  const stopProgress = new Map<string, () => void>();
 
   function publish() {
     set(active.map((task) => ({ ...task, update: updates.get(task.id) ?? null })));
@@ -39,21 +41,24 @@ export const activeTasks = readable<ActiveTask[]>([], (set) => {
   function syncActiveTasks() {
     active = mergeActiveTasks(rows, pending);
     const ids = new Set(active.map((task) => task.id));
-    for (const [id, unlisten] of unlisteners) {
+    for (const [id, stop] of stopProgress) {
       if (ids.has(id)) continue;
-      void unlisten.then((stop) => stop());
-      unlisteners.delete(id);
+      stop();
+      stopProgress.delete(id);
       updates.delete(id);
     }
     for (const id of ids) {
-      if (unlisteners.has(id)) continue;
-      unlisteners.set(
-        id,
-        listen(`progress-update:${id}`, (event) => {
+      if (stopProgress.has(id)) continue;
+      const stop = keepEventSubscription(
+        (signal) => listen(`progress-update:${id}`, (event) => {
+          if (signal.aborted) return;
           updates.set(id, event.payload);
           publish();
-        }),
+        }, undefined, signal),
+        feed.signal,
+        (error) => console.error(`订阅任务 ${id} 进度失败:`, error),
       );
+      stopProgress.set(id, stop);
     }
     publish();
   }
@@ -61,6 +66,8 @@ export const activeTasks = readable<ActiveTask[]>([], (set) => {
   const refresh = createStateRefresh(async () => {
     const started = ++snapshotsStarted;
     const all = await invoke<TaskRow[]>("get_tasks");
+    // The last subscriber may have left and a new feed started during the RPC.
+    if (feed.signal.aborted) return;
     rows = all;
     const listed = new Set(all.map((task) => task.id));
     // Only a snapshot that began after settling can tell whether the backend
@@ -82,10 +89,10 @@ export const activeTasks = readable<ActiveTask[]>([], (set) => {
 
   return () => {
     snapshot = null;
+    feed.abort();
     stopWatching();
     stopAnnounced();
-    for (const unlisten of unlisteners.values()) void unlisten.then((stop) => stop());
-    unlisteners.clear();
+    stopProgress.clear();
   };
 });
 
