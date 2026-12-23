@@ -3,6 +3,7 @@ import { fetch as tauri_fetch } from "@tauri-apps/plugin-http";
 import { open as tauri_open } from "@tauri-apps/plugin-shell";
 import { onOpenUrl as tauri_onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { createEventClient } from "./events";
+import type { ProjectItem, VideoItem } from "./interface";
 import { ENDPOINT, TAURI_ENV } from "./web-endpoint";
 
 const log = {
@@ -133,9 +134,33 @@ async function static_origin() {
   return ENDPOINT;
 }
 
-async function get_static_url(base: string, path: string) {
+function staticUrl(origin: string, base: string, path: string) {
   const encodedPath = path.split('/').map(encodeURIComponent).join('/');
-  return `${await static_origin()}/${base}/${encodedPath}`;
+  return `${origin}/${base}/${encodedPath}`;
+}
+
+async function get_static_url(base: string, path: string) {
+  return staticUrl(await static_origin(), base, path);
+}
+
+/** Share resolved thumbnails within a list refresh, including projects using a material's cover. */
+export async function withOutputCovers<T extends ProjectItem | VideoItem>(
+  items: readonly T[],
+  urls = new Map<string, string>(),
+) {
+  const rows: (T & { coverUrl: string })[] = [];
+  let origin: string | undefined;
+  for (const item of items) {
+    const path = "display_cover" in item ? item.display_cover : item.cover;
+    let coverUrl = path ? urls.get(path) : "";
+    if (coverUrl === undefined) {
+      origin ??= await static_origin();
+      coverUrl = staticUrl(origin, "output", path);
+      urls.set(path, coverUrl);
+    }
+    rows.push({ ...item, coverUrl });
+  }
+  return rows;
 }
 
 /** Chunk `chunk` of the sound of `file`, relative to the output directory, for the project preview. */

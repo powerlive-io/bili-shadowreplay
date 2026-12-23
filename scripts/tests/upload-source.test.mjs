@@ -20,7 +20,7 @@ test("a web upload draft can only use a completed file selection", async t => {
           export { icon as Clapperboard, icon as FileVideo, icon as Film, icon as FolderOpen,
             icon as Loader2, icon as RefreshCw, icon as Search, icon as X };
         `;
-        if (id === "\0../../invoker") return "export const TAURI_ENV = false, invoke = async () => [], get_static_url = () => '';";
+        if (id === "\0../../invoker") return "export const TAURI_ENV = false, invoke = async () => [], withOutputCovers = async rows => rows;";
         if (id === `\0${entry}`) return `
           import { mount, unmount } from "svelte";
           import Dialog from "/src/lib/components/upload/UploadSourceDialog.svelte";

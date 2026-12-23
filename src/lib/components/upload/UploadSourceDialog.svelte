@@ -3,7 +3,7 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import { Clapperboard, FileVideo, Film, FolderOpen, Loader2, RefreshCw, Search, X } from "lucide-svelte";
   import { onDestroy, onMount } from "svelte";
-  import { get_static_url, invoke, TAURI_ENV } from "../../invoker";
+  import { invoke, TAURI_ENV, withOutputCovers } from "../../invoker";
   import { uploadFile } from "../../web-upload";
   import type { ProjectItem, UploadSource, VideoItem } from "../../interface";
   import type { UploadPick } from "../../uploads";
@@ -73,20 +73,10 @@
         invoke<VideoItem[]>("get_all_videos"),
         invoke<ProjectItem[]>("get_projects"),
       ]);
-      materials = await Promise.all(
-        videoList
-          .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
-          .map(async (material) => ({
-            ...material,
-            coverUrl: material.cover ? await get_static_url("output", material.cover) : "",
-          })),
-      );
-      projects = await Promise.all(
-        projectList.map(async (project) => ({
-          ...project,
-          coverUrl: project.display_cover ? await get_static_url("output", project.display_cover) : "",
-        })),
-      );
+      const covers = new Map<string, string>();
+      videoList.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+      materials = await withOutputCovers(videoList, covers);
+      projects = await withOutputCovers(projectList, covers);
     } catch (error) {
       alert("读取素材和切片失败：" + error);
     } finally {
