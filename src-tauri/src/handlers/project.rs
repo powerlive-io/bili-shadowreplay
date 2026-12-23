@@ -223,18 +223,28 @@ fn validate_timeline(
     )
 }
 
-fn project_view(project: ProjectRow, materials: &HashMap<i64, VideoRow>) -> ProjectView {
-    let timeline = Timeline::parse(&project.timeline).unwrap_or_default();
+fn project_view(
+    project: ProjectRow,
+    timeline: &Timeline,
+    materials: &HashMap<i64, VideoRow>,
+) -> ProjectView {
     let first = timeline
         .clips
         .first()
         .and_then(|clip| materials.get(&clip.material_id));
-    let display_cover = project_cover(&project, first);
+    project_summary(project, timeline, first)
+}
+
+fn project_summary(
+    project: ProjectRow,
+    timeline: &Timeline,
+    first: Option<&VideoRow>,
+) -> ProjectView {
     ProjectView {
         needs_render: true,
         duration: timeline.duration(),
         clip_count: timeline.clips.len(),
-        display_cover,
+        display_cover: project_cover(&project, first),
         project,
     }
 }
@@ -324,24 +334,30 @@ pub(crate) async fn single_project_view(
 ) -> Result<ProjectView, String> {
     let timeline = Timeline::parse(&project.timeline).unwrap_or_default();
     let materials = materials_by_id(state, &timeline.material_ids()).await?;
-    Ok(project_view(project, &materials))
+    Ok(project_view(project, &timeline, &materials))
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn get_projects(state: state_type!()) -> Result<Vec<ProjectView>, String> {
     let projects = state.db.get_projects().await?;
-    // Avoid probing every material for the list; durations are filled when
-    // materials are created or opened.
-    let materials: HashMap<i64, VideoRow> = state
-        .db
-        .get_all_videos()
-        .await?
-        .into_iter()
-        .map(|video| (video.id, video))
-        .collect();
+    // Keep only the list positions needing each thumbnail, not all decoded
+    // timelines or every video in the library.
+    let mut pending = HashMap::<i64, Vec<usize>>::new();
     let mut views = Vec::with_capacity(projects.len());
-    for project in projects {
-        views.push(project_view(project, &materials));
+    for (index, project) in projects.into_iter().enumerate() {
+        let timeline = Timeline::parse(&project.timeline).unwrap_or_default();
+        if project.cover.is_empty() {
+            if let Some(first) = timeline.clips.first() {
+                pending.entry(first.material_id).or_default().push(index);
+            }
+        }
+        views.push(project_summary(project, &timeline, None));
+    }
+    let ids: Vec<_> = pending.keys().copied().collect();
+    for (id, cover) in state.db.project_material_covers(&ids).await? {
+        for &index in &pending[&id] {
+            views[index].display_cover.clone_from(&cover);
+        }
     }
     Ok(views)
 }
@@ -468,7 +484,7 @@ async fn create_project_inner(state: &State, new: NewProject<'_>) -> Result<Proj
             Err(e) => log::warn!("Failed to save project cover: {e}"),
         }
     }
-    Ok(project_view(project, &materials))
+    Ok(project_view(project, &timeline, &materials))
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]

@@ -91,6 +91,21 @@ impl Database {
         )
     }
 
+    pub(crate) async fn project_material_covers(
+        &self,
+        ids: &[i64],
+    ) -> Result<Vec<(i64, String)>, DatabaseError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_as(
+            "SELECT id, cover FROM videos WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(Json(ids))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub(crate) async fn missing_project_materials(&self, ids: &[i64]) -> Vec<i64> {
         self.missing_project_ids(
             ids,
@@ -375,6 +390,61 @@ mod tests {
         let audio = db.project_audio_files(&ids).await.unwrap();
         assert_eq!(audio.len(), 1);
         assert_eq!(audio[0].file, "audio/b.wav");
+    }
+
+    #[cfg(feature = "headless")]
+    #[tokio::test]
+    async fn project_list_uses_only_first_clip_covers_and_preserves_list_order() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(root.path()).await;
+        let db = &state.db;
+        seed_assets(db).await;
+        sqlx::raw_sql(
+            "UPDATE videos SET cover = 'first.jpg' WHERE id = 1;
+             UPDATE videos SET cover = 'other.jpg', length = 'invalid' WHERE id = 2;",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let clips = |id| crate::project::Timeline::from_materials(&[(id, 2.0), (2, 3.0)]).to_json();
+        for (updated, cover, timeline) in [
+            ("1", "", clips(1)),
+            ("2", "", clips(404)),
+            ("3", "custom.jpg", clips(2)),
+            ("4", "", "invalid".into()),
+            ("5", "", clips(1)),
+        ] {
+            db.add_project(&ProjectRow {
+                updated_at: updated.into(),
+                cover: cover.into(),
+                timeline,
+                ..project()
+            })
+            .await
+            .unwrap();
+        }
+        let views = crate::handlers::project::get_projects(state).await.unwrap();
+        let summaries: Vec<_> = views
+            .iter()
+            .map(|v| {
+                (
+                    v.project.updated_at.as_str(),
+                    v.display_cover.as_str(),
+                    v.clip_count,
+                    v.duration,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summaries,
+            [
+                ("5", "first.jpg", 2, 5.0),
+                ("4", "", 0, 0.0),
+                ("3", "custom.jpg", 2, 5.0),
+                ("2", "", 2, 5.0),
+                ("1", "first.jpg", 2, 5.0),
+            ]
+        );
     }
 
     #[cfg(feature = "headless")]
