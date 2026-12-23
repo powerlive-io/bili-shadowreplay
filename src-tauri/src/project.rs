@@ -18,6 +18,9 @@
 //! Overlays and audio items start over the main track but may run on past its
 //! end: the project then lasts until the last of them ends, over black.
 
+use std::cell::LazyCell;
+use std::collections::HashMap;
+
 use recorder::danmu::DanmuEntry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -444,16 +447,10 @@ pub struct PlacedAudio<'a> {
     pub skip: f64,
 }
 
-/// The visible part of something anchored at `start` of clip `clip_id` and
+/// The visible part of something anchored at `start` of a clip and
 /// running `duration` on, maybe past the main track, as `(start, end, skip)`
 /// in project time like a [`PlacedOverlay`]; `None` when none of it is.
-fn anchored_span(
-    placed: &[PlacedClip],
-    clip_id: &str,
-    start: f64,
-    duration: f64,
-) -> Option<(f64, f64, f64)> {
-    let clip = placed.iter().find(|p| p.clip.id == clip_id)?;
+fn anchored_span(clip: &PlacedClip<'_>, start: f64, duration: f64) -> Option<(f64, f64, f64)> {
     // Anchored past the out point, it was trimmed away with its clip.
     if start >= clip.clip.end {
         return None;
@@ -511,6 +508,15 @@ impl Timeline {
         })
     }
 
+    fn clip_anchors(&self) -> HashMap<&str, PlacedClip<'_>> {
+        let mut anchors = HashMap::with_capacity(self.clips.len());
+        for placed in self.placements() {
+            // Preserve the first match even for timelines with duplicate clip IDs.
+            anchors.entry(placed.clip.id.as_str()).or_insert(placed);
+        }
+        anchors
+    }
+
     /// How long the clips of the main track last together.
     pub fn main_duration(&self) -> f64 {
         self.clips.iter().map(TimelineClip::duration).sum()
@@ -532,14 +538,7 @@ impl Timeline {
 
     /// Nonblank cues in saved order, trimmed to their anchors in project time.
     pub(crate) fn visible_subtitles(&self) -> impl Iterator<Item = (f64, f64, &TimelineSubtitle)> {
-        let mut anchors = std::collections::HashMap::new();
-        if !self.subtitles.is_empty() {
-            anchors.reserve(self.clips.len());
-            for placed in self.placements() {
-                // Match subtitle_span's first match even for duplicate clip IDs.
-                anchors.entry(placed.clip.id.as_str()).or_insert(placed);
-            }
-        }
+        let anchors = LazyCell::new(|| self.clip_anchors());
         self.subtitles.iter().filter_map(move |cue| {
             let (start, end) = cue.span_in(anchors.get(cue.clip_id.as_str())?)?;
             (!cue.text.trim().is_empty()).then_some((start, end, cue))
@@ -553,13 +552,13 @@ impl Timeline {
     /// Visible overlays, the bottom track first and each track's items in
     /// order, which is the order they are drawn in.
     pub fn placed_overlays(&self) -> Vec<PlacedOverlay<'_>> {
-        let placed = self.placed();
+        let anchors = LazyCell::new(|| self.clip_anchors());
         self.tracks
             .iter()
             .flat_map(|track| &track.items)
             .filter_map(|overlay| {
-                let (start, end, skip) =
-                    anchored_span(&placed, &overlay.clip_id, overlay.start, overlay.duration)?;
+                let clip = anchors.get(overlay.clip_id.as_str())?;
+                let (start, end, skip) = anchored_span(clip, overlay.start, overlay.duration)?;
                 Some(PlacedOverlay {
                     overlay,
                     start,
@@ -573,13 +572,11 @@ impl Timeline {
     /// The audio items heard, the top track first and each track's items in
     /// order.
     pub fn placed_audio(&self) -> Vec<PlacedAudio<'_>> {
-        let placed = self.placed();
-        self.audio_tracks
-            .iter()
-            .flat_map(|track| &track.items)
+        let anchors = LazyCell::new(|| self.clip_anchors());
+        self.audio_items()
             .filter_map(|item| {
-                let (start, end, skip) =
-                    anchored_span(&placed, &item.clip_id, item.start, item.duration)?;
+                let clip = anchors.get(item.clip_id.as_str())?;
+                let (start, end, skip) = anchored_span(clip, item.start, item.duration)?;
                 Some(PlacedAudio {
                     item,
                     start,
@@ -1730,6 +1727,22 @@ mod tests {
             ]
         );
         assert_eq!(timeline.duration(), 23.0);
+    }
+
+    #[test]
+    fn audio_and_overlays_use_the_first_anchor_and_follow_timeline_edits() {
+        let mut timeline = with_audio(vec![vec![
+            music("missing", "gone", 0.0, 1.0),
+            music("sound", "a", 9.0, 3.0),
+        ]]);
+        timeline.tracks = with_tracks(vec![vec![text_overlay("title", "a", 9.0, 3.0)]]).tracks;
+        timeline.clips.push(clip("a", 3, 0.0, 5.0));
+
+        assert_eq!(heard(&timeline), [("sound".into(), 0.0, 2.0, 1.0)]);
+        assert_eq!(spans(&timeline), [("title".into(), 0.0, 2.0, 1.0)]);
+        timeline.clips.swap(0, 1);
+        assert_eq!(heard(&timeline), [("sound".into(), 5.0, 7.0, 1.0)]);
+        assert_eq!(spans(&timeline), [("title".into(), 5.0, 7.0, 1.0)]);
     }
 
     #[test]
