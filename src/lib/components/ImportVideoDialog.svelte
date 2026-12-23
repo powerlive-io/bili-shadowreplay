@@ -2,7 +2,7 @@
   import { invoke, TAURI_ENV, listen } from "../invoker";
   import { generateEventId } from "../interface";
   import { uploadAndImportFiles, uploadFile } from "../web-upload";
-  import { isVideoFile, VIDEO_ACCEPT, VIDEO_EXTENSIONS, VIDEO_FORMAT_LABELS } from "../video-files";
+  import { hasBatchVideoExtension, isVideoFile, VIDEO_ACCEPT, VIDEO_EXTENSIONS, VIDEO_FORMAT_LABELS } from "../video-files";
   import { Upload, X, CheckCircle } from "lucide-svelte";
   import { onDestroy } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
@@ -137,6 +137,13 @@
   async function uploadFiles(files: File[]) {
     if (uploading || importing) return;
     const batch = files.length > 1;
+    if (batch) {
+      const invalid = files.find((file) => !hasBatchVideoExtension(file.name));
+      if (invalid) {
+        alert(`上传失败：不支持的文件格式: ${invalid.name}`);
+        return;
+      }
+    }
     const xhr = new XMLHttpRequest();
     selectedFilePath = null;
     activeUpload = xhr;
@@ -159,8 +166,6 @@
         }
       }
       if (batch) {
-        const invalid = files.find((file) => !isVideoFile(file));
-        if (invalid) throw new Error(`不支持的文件格式: ${invalid.name}`);
         await uploadAndImportFiles(xhr, files, room, progress);
         if (xhr !== activeUpload) return;
         showDialog = false;
