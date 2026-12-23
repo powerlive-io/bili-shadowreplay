@@ -1,5 +1,6 @@
 <script lang="ts">
   import { invoke, TAURI_ENV, listen } from "../invoker";
+  import { generateEventId } from "../interface";
   import { uploadAndImportFiles, uploadFile } from "../web-upload";
   import { isVideoFile, VIDEO_ACCEPT, VIDEO_EXTENSIONS, VIDEO_FORMAT_LABELS } from "../video-files";
   import { Upload, X, CheckCircle } from "lucide-svelte";
@@ -210,7 +211,7 @@
   // that event, a rejection or teardown. Closing does not cancel backend work.
   async function runImport(source: { filePath: string; title: string } | { filePaths: string[] }) {
     const batch = "filePaths" in source;
-    const eventId = (batch ? "batch_import_" : "import_") + Date.now();
+    const eventId = (batch ? "batch_import_" : "import_") + generateEventId();
     stopImportListeners();
     importListeners = new AbortController();
     const { signal } = importListeners;

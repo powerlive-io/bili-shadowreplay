@@ -6,6 +6,7 @@ import ts from "typescript";
 import { loadLibModule } from "./ts-module-fixture.mjs";
 
 const videoFiles = await loadLibModule("video-files");
+const { generateEventId } = await loadLibModule("interface", [], { "../lib/invoker": { invoke: assert.fail } });
 const webUpload = await loadLibModule("web-upload", [], { "./web-endpoint": { ENDPOINT: "" } });
 const source = await readFile(new URL("../../src/lib/components/ImportVideoDialog.svelte", import.meta.url), "utf8");
 const script = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
@@ -21,7 +22,7 @@ function dialog({ listen, invoke } = {}) {
   let destroy;
   let imports = 0;
   const context = vm.createContext({
-    listen, invoke, AbortController,
+    listen, invoke, AbortController, generateEventId,
     $props: () => ({ showDialog: true, onImported: () => imports++ }),
     $state: value => value, $derived: value => value, onDestroy(fn) { destroy = fn; },
     ...webUpload, Error, alert: message => alerts.push(message),
@@ -218,6 +219,23 @@ test("late callbacks from a closed import cannot finish a new attempt", async ()
   assert.equal(d.listeners.size, 2);
   d.destroy();
   assert.equal(d.listeners.size, 0);
+});
+
+test("imports started in the same millisecond listen on different progress channels", async () => {
+  for (const start of [single, batch]) {
+    const ids = [];
+    const d = await importDialog(async (_, { eventId }) => ids.push(eventId));
+    d.run("Date.now = () => 1700000000000");
+    await d.run(start);
+    d.run("closeDialog(); showDialog = true");
+    await d.run(start);
+    assert.equal(ids.length, 2);
+    assert.match(ids[1], start === single ? /^import_/ : /^batch_import_/);
+    assert.notEqual(ids[0], ids[1]);
+    assert.equal(d.listeners.has(`progress-finished:${ids[0]}`), false);
+    assert.ok(d.listeners.has(`progress-finished:${ids[1]}`));
+    d.destroy();
+  }
 });
 
 test("a finish event wins over a later RPC error", async () => {
