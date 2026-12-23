@@ -131,7 +131,7 @@ test("whole-clip groups retain missing rows but select and submit only available
     },
   });
   await state.loadWholeClipArchives("bilibili", "room", "parent");
-  assert.equal(state.wholeClipArchives.length, 3);
+  assert.equal(state.wholeClipArchives.rows.length, 3);
   assert.deepEqual(plain(state.selectedLiveIds), ["one", "three"]);
   state.selectAll();
   assert.deepEqual(plain(state.selectedLiveIds), ["one", "three"]);
@@ -141,6 +141,9 @@ test("whole-clip groups retain missing rows but select and submit only available
   await state.generateWholeClip();
   assert.equal(requests.length, 0);
   assert.match(state.generationError, /存储不可用/);
+  state.selectedLiveIds = ["three", "removed"];
+  await state.generateWholeClip();
+  assert.equal(requests.length, 0);
   state.selectAll();
   await state.generateWholeClip();
   assert.deepEqual(requests[0].args.selectedLiveIds, ["one", "three"]);
