@@ -526,14 +526,7 @@ pub(crate) fn project_subtitle_ass(
     timeline: &crate::project::Timeline,
     fps: f64,
 ) -> Result<Option<String>, String> {
-    let mut visible: Vec<_> = timeline
-        .subtitles
-        .iter()
-        .filter_map(|cue| {
-            let (start, end) = timeline.subtitle_span(cue)?;
-            (!cue.text.trim().is_empty()).then_some((start, end, cue))
-        })
-        .collect();
+    let mut visible: Vec<_> = timeline.visible_subtitles().collect();
     if visible.is_empty() {
         return Ok(None);
     }

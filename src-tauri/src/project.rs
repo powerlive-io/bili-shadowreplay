@@ -240,6 +240,15 @@ pub struct TimelineSubtitle {
 }
 
 impl TimelineSubtitle {
+    fn span_in(&self, placed: &PlacedClip<'_>) -> Option<(f64, f64)> {
+        let start = self.start.max(placed.clip.start);
+        let end = self.end.min(placed.clip.end);
+        (end - start > 0.0).then_some((
+            placed.offset + start - placed.clip.start,
+            placed.offset + end - placed.clip.start,
+        ))
+    }
+
     /// A continuous-time cue may cross a frame-aligned boundary slightly.
     /// Do not count the rounding difference as a missing word.
     pub(crate) fn truncated_by(&self, clip: &TimelineClip, fps: f64) -> bool {
@@ -490,15 +499,16 @@ impl Timeline {
     }
 
     pub fn placed(&self) -> Vec<PlacedClip<'_>> {
+        self.placements().collect()
+    }
+
+    fn placements(&self) -> impl Iterator<Item = PlacedClip<'_>> {
         let mut offset = 0.0;
-        self.clips
-            .iter()
-            .map(|clip| {
-                let placed = PlacedClip { clip, offset };
-                offset += clip.duration();
-                placed
-            })
-            .collect()
+        self.clips.iter().map(move |clip| {
+            let placed = PlacedClip { clip, offset };
+            offset += clip.duration();
+            placed
+        })
     }
 
     /// How long the clips of the main track last together.
@@ -516,20 +526,28 @@ impl Timeline {
 
     /// Project-time span of a subtitle, or `None` when it is hidden.
     pub fn subtitle_span(&self, subtitle: &TimelineSubtitle) -> Option<(f64, f64)> {
-        let placed = self.placed();
-        let placed = placed.iter().find(|p| p.clip.id == subtitle.clip_id)?;
-        let start = subtitle.start.max(placed.clip.start);
-        let end = subtitle.end.min(placed.clip.end);
-        (end - start > 0.0).then_some((
-            placed.offset + start - placed.clip.start,
-            placed.offset + end - placed.clip.start,
-        ))
+        let placed = self.placements().find(|p| p.clip.id == subtitle.clip_id)?;
+        subtitle.span_in(&placed)
+    }
+
+    /// Nonblank cues in saved order, trimmed to their anchors in project time.
+    pub(crate) fn visible_subtitles(&self) -> impl Iterator<Item = (f64, f64, &TimelineSubtitle)> {
+        let mut anchors = std::collections::HashMap::new();
+        if !self.subtitles.is_empty() {
+            anchors.reserve(self.clips.len());
+            for placed in self.placements() {
+                // Match subtitle_span's first match even for duplicate clip IDs.
+                anchors.entry(placed.clip.id.as_str()).or_insert(placed);
+            }
+        }
+        self.subtitles.iter().filter_map(move |cue| {
+            let (start, end) = cue.span_in(anchors.get(cue.clip_id.as_str())?)?;
+            (!cue.text.trim().is_empty()).then_some((start, end, cue))
+        })
     }
 
     pub fn has_visible_subtitles(&self) -> bool {
-        self.subtitles.iter().any(|subtitle| {
-            !subtitle.text.trim().is_empty() && self.subtitle_span(subtitle).is_some()
-        })
+        self.visible_subtitles().next().is_some()
     }
 
     /// Visible overlays, the bottom track first and each track's items in
@@ -1292,6 +1310,35 @@ mod tests {
         );
         assert_eq!(timeline.subtitle_span(&subtitle("a", 1.0, 5.0)), None);
         assert_eq!(timeline.subtitle_span(&subtitle("missing", 1.0, 5.0)), None);
+    }
+
+    #[test]
+    fn visible_subtitles_keep_saved_order_and_the_first_matching_anchor() {
+        let mut timeline = timeline();
+        timeline.clips.push(clip("a", 3, 0.0, 8.0));
+        let mut blank = subtitle("b", 1.0, 2.0);
+        blank.text = " \n".into();
+        timeline.subtitles = vec![
+            blank,
+            subtitle("missing", 1.0, 2.0),
+            subtitle("a", 0.0, 8.0),
+            subtitle("a", 20.0, 21.0),
+        ];
+        assert!(!timeline.has_visible_subtitles());
+        timeline.subtitles.extend([
+            subtitle("b", 4.0, 6.0),
+            subtitle("a", 9.0, 12.0),
+            subtitle("a", 10.0, 11.0),
+        ]);
+        assert!(timeline.has_visible_subtitles());
+        assert_eq!(
+            timeline.visible_subtitles().collect::<Vec<_>>(),
+            [
+                (14.0, 15.0, &timeline.subtitles[4]),
+                (0.0, 2.0, &timeline.subtitles[5]),
+                (0.0, 1.0, &timeline.subtitles[6]),
+            ]
+        );
     }
 
     #[test]

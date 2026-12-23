@@ -638,20 +638,13 @@ impl Layout {
             - style["marginR"].as_f64().unwrap_or(20.);
         let columns = (usable * 5. / (size * 1.15)).max(1.) as usize;
         let mut edges = Vec::new();
-        for cue in c
-            .timeline
-            .subtitles
-            .iter()
-            .filter(|s| !s.text.trim().is_empty())
-        {
-            if let Some((start, end)) = c.timeline.subtitle_span(cue) {
-                let rows = cue
-                    .text
-                    .split('\n')
-                    .map(|s| s.chars().count().div_ceil(columns).max(1) as i64)
-                    .sum::<i64>();
-                edges.extend([(c.frame(start), rows), (c.frame(end), -rows)]);
-            }
+        for (start, end, cue) in c.timeline.visible_subtitles() {
+            let rows = cue
+                .text
+                .split('\n')
+                .map(|s| s.chars().count().div_ceil(columns).max(1) as i64)
+                .sum::<i64>();
+            edges.extend([(c.frame(start), rows), (c.frame(end), -rows)]);
         }
         edges.sort_unstable();
         let mut rows = 0;
