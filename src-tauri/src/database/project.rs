@@ -1,8 +1,11 @@
 use sqlx::query::Query;
 use sqlx::sqlite::SqliteArguments;
+use sqlx::types::Json;
 use sqlx::Sqlite;
 
+use super::audio::AudioRow;
 use super::upload::{insert_upload, UploadRow};
+use super::video::VideoRow;
 use super::Database;
 use super::DatabaseError;
 use crate::events::DataChange;
@@ -57,6 +60,37 @@ fn insert_project(project: &ProjectRow) -> Query<'_, Sqlite, SqliteArguments<'_>
 }
 
 impl Database {
+    // A single bound array keeps the statement stable and avoids SQLite's
+    // parameter limit. IN returns each existing asset once, not in clip order.
+    pub(crate) async fn project_videos(&self, ids: &[i64]) -> Result<Vec<VideoRow>, DatabaseError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(
+            sqlx::query_as("SELECT * FROM videos WHERE id IN (SELECT value FROM json_each(?))")
+                .bind(Json(ids))
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub(crate) async fn project_audio_files(
+        &self,
+        ids: &[i64],
+    ) -> Result<Vec<AudioRow>, DatabaseError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(
+            sqlx::query_as(
+                "SELECT * FROM audio_files WHERE id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(Json(ids))
+            .fetch_all(&self.pool)
+            .await?,
+        )
+    }
+
     /// Paged discovery for the assistant; upload profiles and edit timelines never enter model context.
     pub async fn project_index(
         &self,
@@ -263,6 +297,68 @@ mod tests {
             created_at: "2026-10-18".into(),
             updated_at: "2026-10-18".into(),
         }
+    }
+
+    async fn seed_assets(db: &Database) {
+        sqlx::raw_sql(
+            "INSERT INTO videos (id, room_id, cover, file, note, length, size, status, bvid, title, desc, tags, area, created_at, platform)
+             VALUES (1, '1', '', 'a.mp4', '', 10, 1, 0, '', '', '', '', 0, '', 'bilibili'),
+                    (2, '1', '', 'b.mp4', '', 20, 1, 0, '', '', '', '', 0, '', 'bilibili');
+             INSERT INTO audio_files (id, file, created_at)
+             VALUES (1, 'audio/a.wav', ''), (9007199254740993, 'audio/b.wav', '');",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn project_assets_are_filtered_and_deduplicated_without_a_bind_per_clip() {
+        let db = database().await;
+        seed_assets(&db).await;
+        assert!(db.project_videos(&[]).await.unwrap().is_empty());
+        assert!(db.project_audio_files(&[]).await.unwrap().is_empty());
+
+        let mut ids = vec![404; 33_000];
+        ids.extend([2, 2, 9_007_199_254_740_993, 9_007_199_254_740_993]);
+        let videos = db.project_videos(&ids).await.unwrap();
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].file, "b.mp4");
+        let audio = db.project_audio_files(&ids).await.unwrap();
+        assert_eq!(audio.len(), 1);
+        assert_eq!(audio[0].file, "audio/b.wav");
+    }
+
+    #[cfg(feature = "headless")]
+    #[tokio::test]
+    async fn project_creation_keeps_clip_order_repeats_and_readable_legacy_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(root.path()).await;
+        seed_assets(&state.db).await;
+        let create = async || {
+            let view = crate::handlers::project::create_project(
+                state.clone(),
+                "test".into(),
+                "1".into(),
+                "bilibili".into(),
+                vec![2, 404, 1, 2],
+            )
+            .await
+            .unwrap();
+            let timeline = crate::project::Timeline::parse(&view.project.timeline).unwrap();
+            assert_eq!(timeline.clips[0].end, 20.0);
+            timeline
+                .clips
+                .iter()
+                .map(|clip| clip.material_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(create().await, [2, 1, 2]);
+        sqlx::query("UPDATE videos SET length = 'invalid' WHERE id = 1")
+            .execute(&state.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(create().await, [2, 2]);
     }
 
     #[tokio::test]
