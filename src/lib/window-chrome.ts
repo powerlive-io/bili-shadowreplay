@@ -15,29 +15,50 @@ export const CUSTOM_WINDOW_CONTROLS = TAURI_ENV && !MAC_TRAFFIC_LIGHTS;
 /** Padding that clears the macOS traffic lights from the window's left edge. */
 export const TRAFFIC_LIGHTS_INSET = 88;
 
+/** Read native state now and on resize. Tauri may finish registering after unmount. */
+export function watchWindowResize(sync: () => void, onError: (error: unknown) => void) {
+  if (!TAURI_ENV) return () => {};
+  let disposed = false;
+  let unlisten: (() => void) | undefined;
+  void getCurrentWindow().onResized(() => {
+    if (!disposed) sync();
+  }).then((stop) => {
+    if (disposed) stop();
+    else unlisten = stop;
+  }).catch((error) => {
+    if (!disposed) onError(error);
+  });
+  sync();
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    unlisten?.();
+  };
+}
+
 /** Maximized / fullscreen state of the current window; static outside Tauri. */
 export const windowState = readable(
   { maximized: false, fullscreen: false },
   (set) => {
     if (!TAURI_ENV) return;
     const appWindow = getCurrentWindow();
+    let revision = 0;
     const sync = async () => {
-      const [maximized, fullscreen] = await Promise.all([
-        appWindow.isMaximized(),
-        appWindow.isFullscreen(),
-      ]);
-      set({ maximized, fullscreen });
+      const current = ++revision;
+      try {
+        const [maximized, fullscreen] = await Promise.all([
+          appWindow.isMaximized(),
+          appWindow.isFullscreen(),
+        ]);
+        if (current === revision) set({ maximized, fullscreen });
+      } catch (error) {
+        if (current === revision) console.error("读取窗口状态失败", error);
+      }
     };
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    void appWindow.onResized(() => void sync()).then((stop) => {
-      if (disposed) stop();
-      else unlisten = stop;
-    });
-    void sync();
+    const stop = watchWindowResize(sync, (error) => console.error("监听窗口大小变化失败", error));
     return () => {
-      disposed = true;
-      unlisten?.();
+      ++revision;
+      stop();
     };
   },
 );
