@@ -497,34 +497,19 @@
     }
   });
 
+  function playlistOffsetSeconds(playlist: string) {
+    const tag = "#EXT-X-PROGRAM-DATE-TIME:";
+    const first = playlist.split("\n").find((line) => line.startsWith(tag));
+    const startMs = first ? Date.parse(first.slice(tag.length)) : parseInt(live_id);
+    return startMs / 1000;
+  }
+
   async function load_metadata(url: string) {
-    let offset = 0;
-    let is_fmp4 = false;
     const response = await fetch(url);
     const m3u8Content = await response.text();
-
-    // extract offset from m3u8
-    const firstSegmentDatetime = m3u8Content
-      .split("\n")
-      .find((line) => line.startsWith("#EXT-X-PROGRAM-DATE-TIME:"));
-    if (firstSegmentDatetime) {
-      const date_str = firstSegmentDatetime.replace(
-        "#EXT-X-PROGRAM-DATE-TIME:",
-        ""
-      );
-      offset = new Date(date_str).getTime() / 1000;
-    } else {
-      offset = parseInt(live_id) / 1000;
-    }
-
-    // check if fmp4 live
-    if (m3u8Content.includes("#EXT-X-MAP:URI=")) {
-      is_fmp4 = true;
-    }
-
     return {
-      offset,
-      is_fmp4,
+      offset: playlistOffsetSeconds(m3u8Content),
+      is_fmp4: m3u8Content.includes("#EXT-X-MAP:URI="),
     };
   }
 
@@ -556,26 +541,8 @@ ${mediaPlaylistUrl}`;
 
           const is_m3u8 = uri.split("?")[0].endsWith(".m3u8");
 
-          if (is_m3u8) {
-            let m3u8Content = new TextDecoder().decode(uint8Array);
-            // get first segment DATETIME
-            // #EXT-X-PROGRAM-DATE-TIME:2025-09-20T20:04:39.000+08:00
-            const firstSegmentDatetime = m3u8Content
-              .split("\n")
-              .find((line) => line.startsWith("#EXT-X-PROGRAM-DATE-TIME:"));
-            if (firstSegmentDatetime) {
-              if (global_offset == 0) {
-                const date_str = firstSegmentDatetime.replace(
-                  "#EXT-X-PROGRAM-DATE-TIME:",
-                  ""
-                );
-                global_offset = new Date(date_str).getTime() / 1000;
-              }
-            } else {
-              if (global_offset == 0) {
-                global_offset = parseInt(live_id) / 1000;
-              }
-            }
+          if (is_m3u8 && global_offset === 0) {
+            global_offset = playlistOffsetSeconds(new TextDecoder().decode(uint8Array));
           }
 
           // Set content-type based on URI extension
