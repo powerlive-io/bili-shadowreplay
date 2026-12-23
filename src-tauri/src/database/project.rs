@@ -394,6 +394,63 @@ mod tests {
 
     #[cfg(feature = "headless")]
     #[tokio::test]
+    async fn project_upload_uses_first_clip_for_frames_but_all_materials_for_danmu() {
+        use crate::handlers::upload::{create_upload, get_uploads};
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(root.path()).await;
+        let db = &state.db;
+        seed_assets(db).await;
+        sqlx::raw_sql(
+            "UPDATE videos SET duration = length, cover = 'a.jpg';
+             UPDATE videos SET cover = 'b.jpg', danmu_embedded = 1 WHERE id = 2;",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let mut timeline =
+            crate::project::Timeline::from_materials(&[(2, 3.0), (1, 2.0), (2, 1.0)]);
+        timeline.danmu = true;
+        timeline.render_settings.bitrate_kbps = 5000;
+        let row = db
+            .add_project(&ProjectRow {
+                timeline: timeline.to_json(),
+                ..project()
+            })
+            .await
+            .unwrap();
+        let view = create_upload(
+            state.clone(),
+            "project".into(),
+            row.id,
+            String::new(),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.source_state, "render");
+        assert_eq!(view.render_settings, timeline.render_settings);
+        assert_eq!(view.display_cover, "b.jpg");
+        assert_eq!(view.video.unwrap().path, "b.mp4");
+        assert!(view.danmu && view.danmu_embedded && !view.danmu_available);
+
+        let output = root.path().join("output");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("a.danmu.json"), "[]").unwrap();
+        let view = get_uploads(state.clone()).await.unwrap().pop().unwrap();
+        assert!(view.danmu_available && !view.danmu_embedded);
+
+        sqlx::query("DELETE FROM videos WHERE id = 2")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let view = get_uploads(state).await.unwrap().pop().unwrap();
+        assert!(view.video.is_none() && view.display_cover.is_empty());
+        assert!(view.danmu_available);
+    }
+
+    #[cfg(feature = "headless")]
+    #[tokio::test]
     async fn project_list_uses_only_first_clip_covers_and_preserves_list_order() {
         use crate::handlers::project::{
             get_media_list_item, get_projects, MediaKind, MediaListItem,
