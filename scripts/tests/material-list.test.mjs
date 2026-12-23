@@ -22,7 +22,11 @@ before(async () => {
       },
       load(id) {
         if (id === "\0events") return "export const createEventClient = () => ({ listen: async () => () => {} });";
-        if (id === "\0dialog") return "export default function Dialog() {}";
+        if (id === "\0dialog") return `
+          export default function Dialog(_, props) {
+            if (props.onImported) window.finishImport = props.onImported;
+          }
+        `;
         if (id === "\0icons") return { code: "export default new Proxy({}, { get: () => () => {} });", syntheticNamedExports: true };
         if (id === `\0${entry}`) return `
           import { mount } from "svelte";
@@ -54,6 +58,31 @@ async function materialPage(t, snapshot = videos => videos) {
   await settle();
   return window;
 }
+
+test("import completion stays loading through a queued refresh without hiding rows on background sync", async t => {
+  const window = await materialPage(t);
+  const requests = [];
+  window.fetch = url => new Promise(resolve => {
+    assert.equal(url, "/api/get_all_videos");
+    requests.push(data => resolve({ ok: true, json: async () => ({ code: 0, data }) }));
+  });
+  window.dispatchEvent(new window.Event("online"));
+  await settle();
+  assert.equal(window.document.querySelectorAll("tbody tr").length, 3);
+  window.finishImport();
+  await settle();
+  assert.equal(requests.length, 1);
+  assert.match(window.document.body.textContent, /加载中/);
+
+  requests[0]([]);
+  await settle();
+  assert.equal(requests.length, 2);
+  assert.match(window.document.body.textContent, /加载中/);
+  requests[1]([{ id: 4, file: "imported.mp4", cover: "", room_id: "1", length: 5, size: 100 }]);
+  await settle();
+  assert.doesNotMatch(window.document.body.textContent, /加载中/);
+  assert.match(window.document.body.textContent, /imported\.mp4/);
+});
 
 test("material covers skip empty paths and recover on the next list refresh", async t => {
   const window = await materialPage(t);
