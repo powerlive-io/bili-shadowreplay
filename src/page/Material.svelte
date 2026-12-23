@@ -57,10 +57,16 @@
   let roomIds: string[] = $state([]);
 
   let selectedVideos = new SvelteSet<number>();
-  let showDeleteConfirm = $state(false);
-  let videoToDelete: VideoItem | null = $state(null);
-  /** Projects that lose clips when the pending deletion goes ahead. */
-  let affectedProjects: { id: number; title: string }[] = $state([]);
+  type ProjectUsage = { id: number; title: string };
+  let deleteRequest = 0;
+  let pendingDelete = $state<{
+    video: VideoItem | null;
+    targets: { id: number; projects: ProjectUsage[] }[];
+  } | null>(null);
+  let affectedProjects = $derived.by(() => {
+    const projects = pendingDelete?.targets.flatMap((target) => target.projects) ?? [];
+    return [...new Map(projects.map((project) => [project.id, project])).values()];
+  });
   let creatingProject = $state(false);
   let showImportDialog = $state(false);
   let showScreenshots = $state(false);
@@ -310,36 +316,38 @@
 
   /** Ask before deleting, naming the projects that use the materials. */
   async function confirmDelete(video: VideoItem | null) {
-    videoToDelete = video;
+    if (pendingDelete) return;
+    const request = ++deleteRequest;
     const ids = video ? [video.id] : [...selectedVideos];
-    const usage = await Promise.all(
-      ids.map((id) => invoke<{ id: number; title: string }[]>("get_material_usage", { id }).catch(() => [])),
-    );
-    affectedProjects = [...new Map(usage.flat().map((project) => [project.id, project])).values()];
-    showDeleteConfirm = true;
+    if (!ids.length) return;
+    const targets = await Promise.all(ids.map(async (id) => ({
+      id,
+      projects: await invoke<ProjectUsage[]>("get_material_usage", { id }).catch(() => []),
+    })));
+    // While usage loads, another click or a different selection can supersede this request.
+    if (request !== deleteRequest) return;
+    if (!video && (ids.length !== selectedVideos.size || ids.some((id) => !selectedVideos.has(id)))) return;
+    pendingDelete = { video, targets };
   }
 
-  function closeDeleteConfirm() {
-    showDeleteConfirm = false;
-    videoToDelete = null;
-    affectedProjects = [];
-  }
-
-  async function deleteVideo(video: VideoItem) {
-    await invoke("delete_video", { id: video.id });
-    selectedVideos.delete(video.id);
-    await loadVideos();
-    closeDeleteConfirm();
-  }
-
-  async function deleteSelectedVideos() {
-    const ids = [...selectedVideos];
-    for (const id of ids) {
-      await invoke("delete_video", { id });
-      selectedVideos.delete(id);
+  async function deleteConfirmedVideos() {
+    if (!pendingDelete) return;
+    const { targets } = pendingDelete;
+    let completed = 0;
+    try {
+      for (const { id } of targets) {
+        await invoke("delete_video", { id });
+        selectedVideos.delete(id);
+        completed++;
+      }
+    } catch (error) {
+      // Keep both the retry and its project warning scoped to unfinished targets.
+      pendingDelete.targets = targets.slice(completed);
+      throw error;
+    } finally {
+      if (completed) await loadVideos();
     }
-    await loadVideos();
-    closeDeleteConfirm();
+    pendingDelete = null;
   }
 
   async function playVideo(video: VideoItem) {
@@ -900,7 +908,7 @@
 </BatchActionLayout>
 
 <!-- Delete Confirmation Modal -->
-{#if showDeleteConfirm}
+{#if pendingDelete}
   <div class="ui-modal-backdrop">
     <div class="ui-modal w-[400px] max-w-full">
       <div class="space-y-4 p-6">
@@ -909,10 +917,10 @@
             确认删除
           </h3>
           <p class="text-[12px] text-fg-muted">
-            {#if videoToDelete}
-              确定要删除素材 "{videoToDelete.title || videoToDelete.file}" 吗？
+            {#if pendingDelete.video}
+              确定要删除素材 "{pendingDelete.video.title || pendingDelete.video.file}" 吗？
             {:else}
-              确定要删除选中的 {selectedVideos.size} 个素材吗？
+              确定要删除选中的 {pendingDelete.targets.length} 个素材吗？
             {/if}
           </p>
           {#if affectedProjects.length > 0}
@@ -928,8 +936,8 @@
           <p class="text-[11px] text-danger-fg">此操作无法撤销。</p>
         </div>
         <DeleteConfirmActions
-          oncancel={closeDeleteConfirm}
-          onconfirm={() => videoToDelete ? deleteVideo(videoToDelete) : deleteSelectedVideos()}
+          oncancel={() => (pendingDelete = null)}
+          onconfirm={deleteConfirmedVideos}
         />
       </div>
     </div>

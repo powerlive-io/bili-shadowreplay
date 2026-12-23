@@ -247,19 +247,66 @@ test("archive batch uses its initial targets even if a refresh replaces the enti
   assert.equal(context.showDeleteConfirm, false);
 });
 
-test("material batch retains only failed and unattempted IDs for retry", async () => {
+async function materialDeletion(invoke) {
   const text = await read("src/page/Material.svelte");
-  let closed = false;
   const context = vm.createContext({
+    deleteRequest: 0,
+    pendingDelete: null,
     selectedVideos: new Set([1, 2, 3]),
-    invoke: async (_command, { id }) => { if (id === 2) throw new Error("busy"); },
-    loadVideos: async () => {},
-    closeDeleteConfirm: () => { closed = true; },
+    invoke,
+    refreshes: 0,
+    loadVideos: async () => { context.refreshes++; },
   });
-  vm.runInContext(scriptCode(text, ["deleteSelectedVideos"]), context);
-  await assert.rejects(context.deleteSelectedVideos(), /busy/);
-  assert.deepEqual([...context.selectedVideos], [2, 3]);
-  assert.equal(closed, false);
+  vm.runInContext(scriptCode(text, ["confirmDelete", "deleteConfirmedVideos"]), context);
+  return context;
+}
+
+test("material confirmation ignores superseded usage results and same-size selection changes", async () => {
+  const first = deferred();
+  const calls = [];
+  const context = await materialDeletion(async (command, { id }) => {
+    if (command === "get_material_usage") return id === 1 ? first.promise : [{ id }];
+    calls.push(id);
+  });
+  const old = context.confirmDelete({ id: 1 });
+  await context.confirmDelete({ id: 2 });
+  first.resolve([{ id: 1 }]);
+  await old;
+  assert.equal(context.pendingDelete.video.id, 2);
+  assert.equal(context.pendingDelete.targets[0].projects[0].id, 2);
+  await context.deleteConfirmedVideos();
+  assert.deepEqual(calls, [2]);
+  assert.deepEqual([...context.selectedVideos], [1, 3]);
+
+  const batch = context.confirmDelete(null);
+  context.selectedVideos.delete(1);
+  context.selectedVideos.add(4);
+  await batch;
+  assert.equal(context.pendingDelete, null);
+  await context.deleteConfirmedVideos();
+  assert.deepEqual(calls, [2]);
+});
+
+test("material retry keeps only unfinished confirmed IDs and their project warnings", async () => {
+  const calls = [];
+  let fail = true;
+  const context = await materialDeletion(async (command, { id }) => {
+    if (command === "get_material_usage") return [{ id: id * 10 }];
+    calls.push(id);
+    if (fail && id === 2) throw new Error("busy");
+  });
+  await context.confirmDelete(null);
+  context.selectedVideos.add(4);
+  await assert.rejects(context.deleteConfirmedVideos(), /busy/);
+  assert.equal(context.refreshes, 1);
+  assert.deepEqual([...context.selectedVideos], [2, 3, 4]);
+  assert.deepEqual(Array.from(context.pendingDelete.targets, target => target.projects[0].id), [20, 30]);
+  fail = false;
+  await context.deleteConfirmedVideos();
+  assert.deepEqual(calls, [1, 2, 2, 3]);
+  assert.deepEqual([...context.selectedVideos], [4]);
+  assert.equal(context.refreshes, 2);
+  assert.equal(context.pendingDelete, null);
 });
 
 test("project batch deletes only confirmed targets even if selection and results change", async () => {
