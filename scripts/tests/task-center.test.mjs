@@ -20,13 +20,21 @@ const row = (id, status, created_at, metadata = "{}") =>
 
 async function fixture() {
   // With `manual`, each snapshot waits for the test to resolve it with rows.
-  const backend = { rows: [], cancel: null, cancelled: null, manual: false, calls: [] };
+  const backend = { rows: [], cancel: null, cancelled: null, manual: false, calls: [], listenError: null };
   const listeners = new Map();
+  const retries = new Set();
+  const errors = [];
   let refresh = null;
   let watching = false;
-  const context = vm.createContext({ Date, JSON, Map, Set, Promise });
+  const context = vm.createContext({
+    Date, JSON, Map, Set, Promise, AbortController,
+    console: { error: (...args) => errors.push(args) },
+    setTimeout(fn) { retries.add(fn); return fn; },
+    clearTimeout(fn) { retries.delete(fn); },
+  });
   const helpers = new vm.SourceTextModule(await transpile("task-progress.ts"), { context });
   await helpers.link(() => { throw new Error("task-progress must have no runtime dependencies"); });
+  const subscriptions = new vm.SourceTextModule(await transpile("event-subscription.ts"), { context });
   const dependencies = {
     "svelte/store": svelteStore,
     "../invoker": {
@@ -43,6 +51,7 @@ async function fixture() {
         backend.cancelled = args.eventId;
       },
       listen: async (name, callback) => {
+        if (backend.listenError) throw backend.listenError;
         listeners.set(name, callback);
         return () => listeners.delete(name);
       },
@@ -60,6 +69,7 @@ async function fixture() {
   const module = new vm.SourceTextModule(await transpile("stores/tasks.ts"), { context });
   await module.link((name) => {
     if (name === "../task-progress") return helpers;
+    if (name === "../event-subscription") return subscriptions;
     const exports = dependencies[name];
     return new vm.SyntheticModule(Object.keys(exports), function () {
       for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
@@ -73,10 +83,16 @@ async function fixture() {
   const settle = () => new Promise((resolve) => setImmediate(resolve));
   await settle();
   return {
-    store, backend, listeners, unsubscribe, settle,
+    store, backend, listeners, unsubscribe, settle, retries, errors,
     get tasks() { return current; },
     get watching() { return watching; },
     async refresh() { await refresh(); await settle(); },
+    async retry() {
+      const pending = [...retries];
+      retries.clear();
+      pending.forEach(fn => fn());
+      await settle();
+    },
     startRefresh: () => refresh(),
   };
 }
@@ -116,6 +132,51 @@ test("active statuses ignore case but display aliases do not create progress sub
   assert.equal(f.listeners.size, 0);
 });
 
+test("a late task snapshot cannot restart listeners or replace a new feed after unsubscribe", async () => {
+  const f = await fixture();
+  f.backend.manual = true;
+  const stale = f.startRefresh();
+  f.unsubscribe();
+  f.backend.manual = false;
+  f.backend.rows = [row("new", "processing", "2026-10-18T12:00:00Z")];
+  let current;
+  const stop = f.store.activeTasks.subscribe(tasks => { current = tasks; });
+  await f.settle();
+  f.backend.calls[0].resolve([row("old", "pending", "2026-10-18T10:00:00Z")]);
+  await stale;
+  await f.settle();
+  assert.deepEqual([...f.listeners.keys()], ["progress-update:new"]);
+  assert.deepEqual(plain(current.map(task => task.id)), ["new"]);
+  stop();
+});
+
+test("failed progress subscriptions retry only while the task and feed are active", async () => {
+  const f = await fixture();
+  f.backend.listenError = new Error("offline");
+  f.backend.rows = [row("job", "pending", "2026-10-18T12:00:00Z")];
+  await f.refresh();
+  await f.refresh();
+  assert.equal(f.errors.length, 1);
+  assert.equal(f.retries.size, 1);
+  f.backend.listenError = null;
+  await f.retry();
+  f.listeners.get("progress-update:job")({ payload: { content: "20%" } });
+  assert.equal(f.tasks[0].update.content, "20%");
+
+  f.backend.listenError = new Error("offline again");
+  f.backend.rows = [row("next", "pending", "2026-10-18T12:01:00Z")];
+  await f.refresh();
+  assert.equal(f.retries.size, 1);
+  f.backend.rows = [];
+  await f.refresh();
+  assert.equal(f.retries.size, 0);
+  f.backend.rows = [row("last", "pending", "2026-10-18T12:02:00Z")];
+  await f.refresh();
+  assert.equal(f.retries.size, 1);
+  f.unsubscribe();
+  assert.equal(f.retries.size, 0);
+});
+
 test("progress updates preserve order and stay with their task across snapshots", async () => {
   const f = await fixture();
   f.backend.rows = [
@@ -125,11 +186,17 @@ test("progress updates preserve order and stay with their task across snapshots"
   await f.refresh();
   const snapshot = () => plain(f.tasks.map(task => [task.id, task.update?.content ?? null]));
   f.listeners.get("progress-update:old")({ payload: { id: "old", content: "20%" } });
-  f.listeners.get("progress-update:new")({ payload: { id: "new", content: "10%" } });
+  const updateNew = f.listeners.get("progress-update:new");
+  updateNew({ payload: { id: "new", content: "10%" } });
   assert.deepEqual(snapshot(), [["new", "10%"], ["old", "20%"]]);
   f.backend.rows[1].status = "success";
   await f.refresh();
   assert.deepEqual(snapshot(), [["old", "20%"]]);
+  // A callback already queued by the transport must not repopulate cleared progress.
+  updateNew({ payload: { id: "new", content: "late" } });
+  f.backend.rows[1].status = "pending";
+  await f.refresh();
+  assert.deepEqual(snapshot(), [["new", null], ["old", "20%"]]);
   f.unsubscribe();
 });
 
