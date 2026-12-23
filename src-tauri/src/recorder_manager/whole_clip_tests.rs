@@ -29,6 +29,36 @@ async fn archive(state: &State, live_id: &str, segment: &[u8], danmu_log: &[u8])
 }
 
 #[tokio::test]
+async fn whole_clip_selection_skips_unrequested_storage_and_duplicate_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = test_state(directory.path()).await;
+    archive(&state, "100000", b"segment", b"").await;
+    // No playlist: trying to prepare this sibling would fail the request.
+    state
+        .db
+        .add_record(PLATFORM, PARENT, "200000", ROOM, "", None)
+        .await
+        .unwrap();
+    let manager = &state.recorder_manager;
+    let ids = ["missing".into(), "100000".into(), "100000".into()];
+    let selected = manager
+        .get_related_playlists(&PLATFORM, ROOM, PARENT, Some(&ids), None)
+        .await
+        .unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].live_id, "100000");
+    assert!(manager
+        .get_related_playlists(&PLATFORM, ROOM, PARENT, Some(&[]), None)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(manager
+        .get_related_playlists(&PLATFORM, ROOM, PARENT, None, None)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn whole_clip_saves_external_danmu_on_the_joined_playback_timeline() {
     let directory = tempfile::tempdir().unwrap();
     let state = test_state(directory.path()).await;
