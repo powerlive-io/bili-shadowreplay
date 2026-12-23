@@ -196,10 +196,9 @@ impl Database {
     }
 
     pub async fn get_video_cover(&self, id: i64) -> Result<String, DatabaseError> {
-        let video = sqlx::query_as::<_, VideoRow>("SELECT * FROM videos WHERE id = $1")
+        Ok(sqlx::query_scalar("SELECT cover FROM videos WHERE id = $1")
             .bind(id)
             .fetch_one(&self.pool)
-            .await?;
-        Ok(video.cover)
+            .await?)
     }
 }

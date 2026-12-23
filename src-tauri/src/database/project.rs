@@ -395,6 +395,10 @@ mod tests {
     #[cfg(feature = "headless")]
     #[tokio::test]
     async fn project_list_uses_only_first_clip_covers_and_preserves_list_order() {
+        use crate::handlers::project::{
+            get_media_list_item, get_projects, MediaKind, MediaListItem,
+        };
+
         let root = tempfile::tempdir().unwrap();
         let state = crate::state::test_state(root.path()).await;
         let db = &state.db;
@@ -413,6 +417,7 @@ mod tests {
             ("3", "custom.jpg", clips(2)),
             ("4", "", "invalid".into()),
             ("5", "", clips(1)),
+            ("6", "", clips(2)),
         ] {
             db.add_project(&ProjectRow {
                 updated_at: updated.into(),
@@ -423,7 +428,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let views = crate::handlers::project::get_projects(state).await.unwrap();
+        let views = get_projects(state.clone()).await.unwrap();
         let summaries: Vec<_> = views
             .iter()
             .map(|v| {
@@ -438,6 +443,7 @@ mod tests {
         assert_eq!(
             summaries,
             [
+                ("6", "other.jpg", 2, 5.0),
                 ("5", "first.jpg", 2, 5.0),
                 ("4", "", 0, 0.0),
                 ("3", "custom.jpg", 2, 5.0),
@@ -445,6 +451,21 @@ mod tests {
                 ("1", "first.jpg", 2, 5.0),
             ]
         );
+        // A malformed length must not hide an otherwise readable thumbnail.
+        for view in views {
+            let card = get_media_list_item(state.clone(), MediaKind::Project, view.project.id)
+                .await
+                .unwrap();
+            let MediaListItem::Project { cover, .. } = card else {
+                panic!("expected a project card");
+            };
+            assert_eq!(cover, view.display_cover);
+        }
+        assert_eq!(db.get_video_cover(2).await.unwrap(), "other.jpg");
+        assert!(matches!(
+            db.get_video_cover(404).await,
+            Err(DatabaseError::DB(sqlx::Error::RowNotFound))
+        ));
     }
 
     #[cfg(feature = "headless")]
