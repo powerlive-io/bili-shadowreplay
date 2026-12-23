@@ -2368,6 +2368,15 @@ struct UploadAndImportResponse {
     uploaded_files: Vec<UploadedFileInfo>,
 }
 
+impl UploadAndImportResponse {
+    fn new(uploaded_files: Vec<UploadedFileInfo>) -> Self {
+        Self {
+            event_id: format!("upload_import_{}", uuid::Uuid::new_v4()),
+            uploaded_files,
+        }
+    }
+}
+
 // 多文件上传处理器
 async fn handler_upload_files(
     state: axum::extract::State<State>,
@@ -2398,27 +2407,21 @@ async fn handler_upload_and_import_files(
     }
     let (uploaded_files, room_id) = batch.retain()?;
 
-    // 生成批量导入的事件ID
-    let event_id = format!("upload_import_{}", chrono::Utc::now().timestamp());
-
-    // 启动批量导入任务
     let file_paths: Vec<String> = uploaded_files.iter().map(|f| f.file_path.clone()).collect();
+    let response = UploadAndImportResponse::new(uploaded_files);
+    let event_id = response.event_id.clone();
 
     // 异步执行批量导入，不阻塞响应
     let state_clone = state.0.clone();
-    let event_id_clone = event_id.clone();
     tokio::spawn(async move {
         if let Err(e) =
-            batch_import_external_videos(state_clone, event_id_clone, file_paths, room_id).await
+            batch_import_external_videos(state_clone, event_id, file_paths, room_id).await
         {
             log::error!("批量导入上传文件失败: {}", e);
         }
     });
 
-    Ok(Json(ApiResponse::success(UploadAndImportResponse {
-        event_id,
-        uploaded_files,
-    })))
+    Ok(Json(ApiResponse::success(response)))
 }
 
 /// A complete request remains guarded until the handler accepts it. Dropping
@@ -2571,6 +2574,24 @@ mod batch_upload_tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn upload_import_batches_have_independent_progress_ids() {
+        let batch = || {
+            UploadAndImportResponse::new(vec![UploadedFileInfo {
+                file_path: "video.mp4".into(),
+                original_name: "video.mp4".into(),
+                size: 42,
+            }])
+        };
+        let first = batch();
+        let second = batch();
+        assert_ne!(first.event_id, second.event_id);
+        assert!(first.event_id.starts_with("upload_import_"));
+        let json = serde_json::to_value(&first).unwrap();
+        assert_eq!(json["eventId"], first.event_id);
+        assert_eq!(json["uploadedFiles"][0]["filePath"], "video.mp4");
     }
 
     #[tokio::test]
