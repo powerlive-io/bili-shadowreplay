@@ -19,6 +19,7 @@
   let selectedFilePath: string | null = $state(null);
   let selectedFileName: string = $state("");
   let selectedFileSize: number = $state(0);
+  let selectionRequest = 0;
   let videoTitle = $state("");
   let importing = $state(false);
   let uploading = $state(false);
@@ -64,28 +65,27 @@
 
   async function handleFileSelect() {
     if (TAURI_ENV) {
-      // Tauri模式：使用文件对话框，支持多选
+      // A picker or size lookup can outlive this dialog or a later selection.
+      const request = ++selectionRequest;
       try {
         const selected = await open({
           multiple: true,
           filters: [{ name: "视频文件", extensions: VIDEO_EXTENSIONS }],
         });
 
-        // 检查用户是否取消了选择
-        if (!selected) return;
-
-        if (Array.isArray(selected) && selected.length > 1) {
-          // 批量导入：多个文件
-          selectedFiles = selected;
+        if (request !== selectionRequest || !selected) return;
+        const paths = Array.isArray(selected) ? selected : [selected];
+        if (paths.length > 1) {
+          selectedFiles = paths;
           await startBatchImport();
-        } else if (Array.isArray(selected) && selected.length === 1) {
-          // 单文件导入：数组中的单个文件
-          await setSelectedFile(selected[0]);
-        } else if (typeof selected === "string") {
-          // 单文件导入：直接返回字符串路径
-          await setSelectedFile(selected);
+        } else if (paths.length === 1) {
+          const filePath = paths[0];
+          setSelectedFile(filePath, 0);
+          const size = await invoke<number>("get_file_size", { filePath }).catch(() => 0);
+          if (request === selectionRequest) selectedFileSize = size;
         }
       } catch (error) {
+        if (request !== selectionRequest) return;
         console.error("文件选择失败:", error);
         alert("文件选择失败: " + error);
       }
@@ -126,6 +126,7 @@
   }
 
   function stopDialogWork() {
+    clearSelectedFile();
     activeUpload?.abort();
     activeUpload = null;
     stopImportListeners();
@@ -167,7 +168,7 @@
       } else {
         const path = await uploadFile(xhr, files[0], progress, room);
         if (xhr !== activeUpload) return;
-        await setSelectedFile(path, files[0].size);
+        setSelectedFile(path, files[0].size);
       }
     } catch (error) {
       if (xhr === activeUpload) {
@@ -183,24 +184,15 @@
     }
   }
 
-  async function setSelectedFile(filePath: string, fileSize?: number) {
+  function setSelectedFile(filePath: string, fileSize: number) {
     selectedFilePath = filePath;
     selectedFileName = filePath.split(/[/\\]/).pop() || "";
+    selectedFileSize = fileSize;
     videoTitle = selectedFileName.replace(/\.[^/.]+$/, ""); // 去掉扩展名
-
-    if (fileSize !== undefined) {
-      selectedFileSize = fileSize;
-    } else {
-      // 获取文件大小 (Tauri模式)
-      try {
-        selectedFileSize = await invoke("get_file_size", { filePath });
-      } catch (e) {
-        selectedFileSize = 0;
-      }
-    }
   }
 
   function clearSelectedFile() {
+    selectionRequest++;
     selectedFilePath = null;
     selectedFileName = "";
     selectedFileSize = 0;
@@ -290,7 +282,6 @@
   function closeDialog() {
     stopDialogWork();
     showDialog = false;
-    clearSelectedFile();
     uploading = false;
     uploadProgress = 0;
     importing = false;

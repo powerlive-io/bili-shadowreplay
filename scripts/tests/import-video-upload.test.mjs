@@ -16,13 +16,13 @@ const code = ts.transpileModule(ast.statements.filter(node => !ts.isImportDeclar
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
 }).outputText;
 
-function dialog({ listen, invoke } = {}) {
+function dialog({ listen, invoke, open } = {}) {
   const alerts = [];
   let request;
   let destroy;
   let imports = 0;
   const context = vm.createContext({
-    listen, invoke, AbortController, generateEventId,
+    listen, invoke, open, TAURI_ENV: !!open, AbortController, generateEventId,
     $props: () => ({ showDialog: true, onImported: () => imports++ }),
     $state: value => value, $derived: value => value, onDestroy(fn) { destroy = fn; },
     ...webUpload, Error, alert: message => alerts.push(message),
@@ -59,6 +59,75 @@ test("native and web video filters agree with the importer and its format hint",
   assert.ok(isVideoFile({ name: "no-extension", type: "video/quicktime" }));
   assert.equal(isVideoFile({ name: "clip.mp4.txt", type: "video/unknown" }), false);
   assert.equal(isVideoFile({ name: "mp4", type: "" }), false);
+});
+
+for (const [kind, result] of [
+  ["file", ["a.mp4"]],
+  ["batch", ["a.mp4", "b.mp4"]],
+  ["error", new Error("picker failed")],
+]) {
+  test(`reopening the import dialog ignores a late native picker ${kind}`, async () => {
+    const picker = Promise.withResolvers();
+    const calls = [];
+    const d = dialog({
+      open: () => picker.promise,
+      listen: async name => calls.push(name),
+      invoke: async command => calls.push(command),
+    });
+    const pending = d.run("handleFileSelect()");
+    d.run("closeDialog(); showDialog = true");
+    if (result instanceof Error) picker.reject(result);
+    else picker.resolve(result);
+    await pending;
+    assert.deepEqual(calls, []);
+    assert.deepEqual(d.alerts, []);
+    assert.equal(d.run("!!selectedFilePath || importing || batchImporting"), false);
+  });
+}
+
+test("the current native picker still starts one batch in selection order", async () => {
+  const paths = ["b.mp4", "a.mp4"];
+  const calls = [];
+  const d = dialog({
+    open: async () => paths,
+    listen: async () => {},
+    invoke: async (command, args) => calls.push([command, args.filePaths]),
+  });
+  await d.run("handleFileSelect()");
+  assert.deepEqual(calls, [["batch_import_external_videos", paths]]);
+  assert.deepEqual(d.alerts, []);
+  d.destroy();
+});
+
+test("a stale native size response cannot change a reselected file or restore cleared metadata", async () => {
+  const sizes = [];
+  const choices = [["a.mp4"], "a.mp4", ["b.mp4"]];
+  const d = dialog({
+    open: async () => choices.shift(),
+    invoke: () => {
+      const pending = Promise.withResolvers();
+      sizes.push(pending);
+      return pending.promise;
+    },
+  });
+  const first = d.run("handleFileSelect()");
+  await new Promise(resolve => setImmediate(resolve));
+  const second = d.run("clearSelectedFile(); handleFileSelect()");
+  await new Promise(resolve => setImmediate(resolve));
+  sizes[1].resolve(2048);
+  await second;
+  sizes[0].reject(new Error("stale"));
+  await first;
+  assert.equal(d.run("selectedFileSize"), 2048);
+  assert.equal(d.run("videoTitle"), "a");
+
+  const third = d.run("clearSelectedFile(); handleFileSelect()");
+  await new Promise(resolve => setImmediate(resolve));
+  d.run("clearSelectedFile()");
+  sizes[2].resolve(4096);
+  await third;
+  assert.equal(d.run("selectedFileSize"), 0);
+  assert.equal(d.run("selectedFilePath"), null);
 });
 
 test("an API rejection at 64% clears progress and the same video can be retried", async () => {
