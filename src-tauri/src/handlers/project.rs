@@ -223,7 +223,7 @@ fn validate_timeline(
     )
 }
 
-fn project_view(
+pub(super) fn project_view(
     project: ProjectRow,
     timeline: &Timeline,
     materials: &HashMap<i64, VideoRow>,
@@ -327,12 +327,17 @@ pub async fn get_media_list_item(
     }
 }
 
-pub(crate) async fn single_project_view(
+pub(super) async fn project_view_assets(
     state: &State,
-    project: ProjectRow,
-) -> Result<ProjectView, String> {
+    project: &ProjectRow,
+) -> Result<(Timeline, HashMap<i64, VideoRow>), String> {
     let timeline = Timeline::parse(&project.timeline).unwrap_or_default();
     let materials = materials_by_id(state, &timeline.material_ids()).await?;
+    Ok((timeline, materials))
+}
+
+async fn single_project_view(state: &State, project: ProjectRow) -> Result<ProjectView, String> {
+    let (timeline, materials) = project_view_assets(state, &project).await?;
     Ok(project_view(project, &timeline, &materials))
 }
 

@@ -13,8 +13,8 @@ use tokio::sync::oneshot;
 use crate::database::task::TaskRow;
 use crate::database::upload::{UploadRow, UNCONFIRMED};
 use crate::handlers::project::{
-    material_danmu_video, material_title, project_cover_file, project_upload_video,
-    remove_upload_renders, set_project_danmu, set_project_render_settings, single_project_view,
+    material_danmu_video, material_title, project_cover_file, project_upload_video, project_view,
+    project_view_assets, remove_upload_renders, set_project_danmu, set_project_render_settings,
     write_cover, OverlayImage,
 };
 use crate::handlers::utils::{output_subdir, remove_regular_file};
@@ -170,45 +170,37 @@ async fn upload_view(state: &State, upload: UploadRow) -> UploadView {
             let Ok(project) = state.db.get_project(view.upload.source_id).await else {
                 return view;
             };
-            let Ok(project) = single_project_view(state, project).await else {
+            let Ok((timeline, materials)) = project_view_assets(state, &project).await else {
                 return view;
             };
-            view.source_title = project.project.title.clone();
+            let project = project_view(project, &timeline, &materials);
+            view.source_title = project.project.title;
             view.source_state = if project.needs_render {
                 "render"
             } else {
                 "material"
             };
             if view.display_cover.is_empty() {
-                view.display_cover = project.display_cover.clone();
+                view.display_cover = project.display_cover;
             }
-            let timeline = Timeline::parse(&project.project.timeline).unwrap_or_default();
             view.danmu = timeline.danmu;
-            view.render_settings = timeline.render_settings.clone();
+            view.render_settings = timeline.render_settings;
             let output = output_dir(state).await;
-            let mut any_embedded = false;
-            for id in timeline.material_ids() {
-                if let Ok(material) = state.db.get_video(id).await {
-                    any_embedded |= material.danmu_embedded;
-                    if crate::material::danmu_path(&output.join(&material.file)).is_file() {
-                        view.danmu_available = true;
-                    }
-                }
-            }
+            view.danmu_available = materials.values().any(|material| {
+                crate::material::danmu_path(&output.join(&material.file)).is_file()
+            });
             // Nothing left to burn, but the picture already shows danmaku.
-            view.danmu_embedded = any_embedded && !view.danmu_available;
+            view.danmu_embedded =
+                !view.danmu_available && materials.values().any(|material| material.danmu_embedded);
             // Cover frames come from the first clip's material.
-            if let Some(clip) = timeline.clips.first() {
-                view.video = state
-                    .db
-                    .get_video(clip.material_id)
-                    .await
-                    .ok()
-                    .map(|material| StaticFile {
-                        base: "output",
-                        path: material.file,
-                    });
-            }
+            view.video = timeline
+                .clips
+                .first()
+                .and_then(|clip| materials.get(&clip.material_id))
+                .map(|material| StaticFile {
+                    base: "output",
+                    path: material.file.clone(),
+                });
         }
         _ => {
             let path = PathBuf::from(&view.upload.file);
