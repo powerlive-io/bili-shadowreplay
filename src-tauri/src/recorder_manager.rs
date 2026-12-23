@@ -7,7 +7,7 @@ use crate::database::video::VideoRow;
 use crate::database::{Database, DatabaseError};
 use crate::events::{DataChange, EventBus};
 use crate::ffmpeg::playlist::clock_repair;
-use crate::ffmpeg::{transcode, ClipTiming, Range};
+use crate::ffmpeg::{ClipTiming, Range};
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
 use crate::subtitle_generator::{powerlive::PowerLiveOptions, SubtitleGeneratorType};
 use crate::task::TaskManager;
@@ -1506,27 +1506,15 @@ impl RecorderManager {
         // Explicit settings defer fixing until after the optional danmaku burn,
         // avoiding an extra encode when burning already normalizes the picture.
         if params.fix_encoding && params.render_settings.is_none() {
-            // transcode clip_file
-            let tmp_clip_file = clip_file.with_extension("tmp.mp4");
             let fixing = reporter.map(|reporter| reporter.stage("重新编码"));
-            if let Err(e) = transcode(
+            crate::ffmpeg::playlist::reencode_material(
                 fixing.as_ref(),
                 &clip_file,
-                &tmp_clip_file,
-                false,
                 params.video_bitrate(),
+                None,
             )
             .await
-            {
-                log::error!("Failed to transcode clip file: {e}");
-                return Err(RecorderManagerError::ClipError { err: e.to_string() });
-            }
-
-            // remove clip_file
-            let _ = tokio::fs::remove_file(&clip_file).await;
-
-            // rename tmp_clip_file to clip_file
-            let _ = tokio::fs::rename(tmp_clip_file, &clip_file).await;
+            .map_err(|err| RecorderManagerError::ClipError { err })?;
         }
 
         Ok((clip_file, covered))

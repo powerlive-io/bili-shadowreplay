@@ -189,7 +189,7 @@ async fn materialize_playlist_clip(
             negative_ts,
         )
         .await?;
-        replace_output(output_path, tmp_output_path).await?;
+        replace_output(output_path, tmp_output_path)?;
         result
             .copied_video_start
             .map(|start| range.start - start_offset + start)
@@ -304,7 +304,7 @@ pub(crate) async fn assemble_playlist_media(
     {
         let tmp_output_path = temporary_output_path(output_path)?;
         super::transcode(reporter, output_path, &tmp_output_path, true, None).await?;
-        replace_output(output_path, tmp_output_path).await?;
+        replace_output(output_path, tmp_output_path)?;
     }
 
     Ok(start_offset)
@@ -381,7 +381,7 @@ async fn add_black_picture(
         reporter,
     )
     .await?;
-    replace_output(path, tmp).await
+    replace_output(path, tmp)
 }
 
 fn parse_media_playlist(bytes: &[u8], playlist_path: &Path) -> Result<MediaPlaylist, String> {
@@ -463,32 +463,30 @@ fn temporary_output_path(output_path: &Path) -> Result<tempfile::TempPath, Strin
         .map_err(|e| format!("Failed to create temporary output: {e}"))
 }
 
-async fn replace_output(
-    output_path: &Path,
-    temporary_path: tempfile::TempPath,
+// Publish the sibling in one rename. Never unlink the original first: a
+// failed replacement must leave the previous clip available.
+fn replace_output(output_path: &Path, temporary_path: tempfile::TempPath) -> Result<(), String> {
+    temporary_path.persist(output_path).map_err(|e| {
+        format!(
+            "Failed to replace '{}' with temporary output: {}",
+            output_path.display(),
+            e.error
+        )
+    })
+}
+
+/// Re-encode a material without exposing an incomplete output or sharing a
+/// predictable temporary filename with another clip.
+pub(crate) async fn reencode_material(
+    reporter: Option<&impl ProgressReporterTrait>,
+    path: &Path,
+    bitrate: Option<NonZeroU32>,
+    settings: Option<&crate::project::RenderSettings>,
 ) -> Result<(), String> {
-    match tokio::fs::remove_file(output_path).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "Failed to remove original output '{}': {error}",
-                output_path.display()
-            ));
-        }
-    }
-    tokio::fs::rename(&*temporary_path, output_path)
-        .await
-        .map_err(|e| {
-            format!(
-                "Failed to replace '{}' with temporary output: {e}",
-                output_path.display()
-            )
-        })?;
-    // The file now lives at `output_path`. Disable TempPath cleanup so Drop
-    // does not try to unlink a path that was renamed away.
-    let _ = temporary_path.keep();
-    Ok(())
+    let temporary = temporary_output_path(path)?;
+    super::clip::transcode_with_settings(reporter, path, &temporary, false, bitrate, settings)
+        .await?;
+    replace_output(path, temporary)
 }
 
 #[derive(Debug)]
@@ -618,6 +616,51 @@ pub async fn concat_playlists_to_video(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_clip_replacement_keeps_the_original_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("clip.mp4");
+        std::fs::write(&output, b"original").unwrap();
+        let temporary = temporary_output_path(&output).unwrap();
+        std::fs::remove_file(&temporary).unwrap();
+        assert!(replace_output(&output, temporary).is_err());
+        assert_eq!(std::fs::read(output).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn material_reencode_replaces_only_the_clip_and_cleans_up_on_error() {
+        use crate::progress::progress_reporter::ProgressReporter;
+        use crate::project::{RenderSettings, VideoCodec};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.mp4");
+        let sibling = path.with_extension("tmp.mp4");
+        std::fs::write(&sibling, b"another clip").unwrap();
+        std::fs::write(&path, b"invalid input").unwrap();
+        let reporter = None::<&ProgressReporter>;
+        assert!(reencode_material(reporter, &path, None, None)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid input");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let source =
+            crate::ffmpeg::clip::encoding_tests::rotated_landscape_source(source_dir.path()).await;
+        std::fs::copy(source, &path).unwrap();
+        let settings = RenderSettings {
+            codec: VideoCodec::H264,
+            ..Default::default()
+        };
+        reencode_material(reporter, &path, None, Some(&settings))
+            .await
+            .unwrap();
+        let metadata = ffmpeg_utils::extract_video_metadata(&path).await.unwrap();
+        assert_eq!((metadata.width, metadata.height), (180, 320));
+        assert_eq!(std::fs::read(sibling).unwrap(), b"another clip");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn rejects_zero_filled_playlist_without_panicking() {
