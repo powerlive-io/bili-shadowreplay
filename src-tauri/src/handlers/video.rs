@@ -1400,9 +1400,7 @@ async fn save_subtitle(
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn update_video_note(state: state_type!(), id: i64, note: String) -> Result<(), String> {
     log::info!("Update video note: {id} -> {note}");
-    let mut video = state.db.get_video(id).await?;
-    video.note = note;
-    state.db.update_video(&video).await?;
+    state.db.update_video_note(id, &note).await?;
     Ok(())
 }
 

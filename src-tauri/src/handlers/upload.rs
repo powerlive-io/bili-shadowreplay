@@ -946,20 +946,12 @@ async fn mark_source_posted(
     legacy: Option<&Profile>,
 ) {
     let result = match upload.source.as_str() {
-        "material" => match state.db.get_video(upload.source_id).await {
-            Ok(mut material) => {
-                material.status = 1;
-                material.bvid = bvid.to_string();
-                if let Some(profile) = legacy {
-                    material.title.clone_from(&profile.title);
-                    material.desc.clone_from(&profile.desc);
-                    material.tags.clone_from(&profile.tag);
-                    material.area = profile.tid as i64;
-                }
-                state.db.update_video(&material).await
-            }
-            Err(e) => Err(e),
-        },
+        "material" => {
+            state
+                .db
+                .mark_video_posted(upload.source_id, bvid, legacy)
+                .await
+        }
         "project" => state.db.mark_project_posted(upload.source_id, bvid).await,
         _ => Ok(()),
     };

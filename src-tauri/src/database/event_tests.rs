@@ -75,34 +75,37 @@ async fn room_records_filter_platform_and_room_with_stable_pagination() {
     assert_eq!(group[0].live_id, "3000");
 }
 
+async fn add_video(db: &Database) -> VideoRow {
+    db.add_video(&VideoRow {
+        id: 0,
+        room_id: "1".into(),
+        cover: "cover.jpg".into(),
+        file: "clip.mp4".into(),
+        note: "".into(),
+        length: 10,
+        size: 100,
+        status: 0,
+        bvid: "".into(),
+        title: "clip".into(),
+        desc: "".into(),
+        tags: "".into(),
+        area: 0,
+        created_at: "2026-10-11".into(),
+        platform: "bilibili".into(),
+        live_id: "".into(),
+        source: "".into(),
+        duration: 10.0,
+        danmu_embedded: false,
+    })
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn video_notifications_follow_committed_mutations() {
     let db = database().await;
     let mut changes = db.events.subscribe();
-    let mut video = db
-        .add_video(&VideoRow {
-            id: 0,
-            room_id: "1".into(),
-            cover: "cover.jpg".into(),
-            file: "clip.mp4".into(),
-            note: "".into(),
-            length: 10,
-            size: 100,
-            status: 0,
-            bvid: "".into(),
-            title: "clip".into(),
-            desc: "".into(),
-            tags: "".into(),
-            area: 0,
-            created_at: "2026-10-11".into(),
-            platform: "bilibili".into(),
-            live_id: "".into(),
-            source: "".into(),
-            duration: 10.0,
-            danmu_embedded: false,
-        })
-        .await
-        .unwrap();
+    let video = add_video(&db).await;
     assert_eq!(
         changes.recv().await.unwrap().client_event().name,
         "videos-changed"
@@ -114,8 +117,7 @@ async fn video_notifications_follow_committed_mutations() {
         video.id
     );
 
-    video.note = "updated".into();
-    db.update_video(&video).await.unwrap();
+    db.update_video_note(video.id, "updated").await.unwrap();
     assert_eq!(
         changes.recv().await.unwrap().client_event().name,
         "videos-changed"
@@ -135,6 +137,14 @@ async fn video_notifications_follow_committed_mutations() {
         "videos-changed"
     );
     assert!(db.get_all_videos().await.unwrap().is_empty());
+    assert!(matches!(
+        db.update_video_note(video.id, "gone").await,
+        Err(DatabaseError::DB(sqlx::Error::RowNotFound))
+    ));
+    assert!(matches!(
+        db.mark_video_posted(video.id, "BVgone", None).await,
+        Err(DatabaseError::DB(sqlx::Error::RowNotFound))
+    ));
 
     sqlx::query("DROP TABLE videos")
         .execute(&db.pool)
@@ -146,6 +156,52 @@ async fn video_notifications_follow_committed_mutations() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn material_notes_and_posting_update_only_their_own_fields() {
+    use ::recorder::platforms::bilibili::profile::Profile;
+
+    let db = database().await;
+    let id = add_video(&db).await.id;
+    let mut changes = db.events.subscribe();
+    let profile = Profile {
+        title: "legacy title".into(),
+        desc: "description".into(),
+        tag: "tags".into(),
+        tid: 42,
+        ..Default::default()
+    };
+    let (note, posted) = tokio::join!(
+        db.update_video_note(id, " new note "),
+        db.mark_video_posted(id, "BVfirst", Some(&profile)),
+    );
+    note.unwrap();
+    posted.unwrap();
+    let first = db.get_video(id).await.unwrap();
+    assert_eq!(first.note, " new note ");
+    assert_eq!((first.status, first.bvid.as_str()), (1, "BVfirst"));
+    assert_eq!(first.title, profile.title);
+    assert_eq!(first.desc, profile.desc);
+    assert_eq!(first.tags, profile.tag);
+    assert_eq!(first.area, 42);
+
+    db.mark_video_posted(id, "BVsecond", None).await.unwrap();
+    db.update_video_note(id, "").await.unwrap();
+    let second = db.get_video(id).await.unwrap();
+    assert!(second.note.is_empty());
+    assert_eq!((second.status, second.bvid.as_str()), (1, "BVsecond"));
+    assert_eq!(second.title, first.title);
+    assert_eq!(second.desc, first.desc);
+    assert_eq!(second.tags, first.tags);
+    assert_eq!(second.area, first.area);
+    for _ in 0..4 {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), changes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.client_event().name, "videos-changed");
+    }
 }
 
 #[tokio::test]
