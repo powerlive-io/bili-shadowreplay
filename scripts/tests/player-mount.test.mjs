@@ -7,13 +7,15 @@ import ts from "typescript";
 const source = await readFile(new URL("../../src/lib/components/Player.svelte", import.meta.url), "utf8");
 const script = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const parsed = ts.createSourceFile("Player.ts", script, ts.ScriptTarget.Latest, true);
-const mount = parsed.statements.find(node =>
-  ts.isFunctionDeclaration(node) && node.name?.text === "mountPlayer");
+const fn = name => parsed.statements.find(node =>
+  ts.isFunctionDeclaration(node) && node.name?.text === name);
 const hook = name => parsed.statements.find(node =>
   ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) &&
   node.expression.expression.getText(parsed) === name).expression.arguments[0].getText(parsed);
 const code = ts.transpileModule(`
-  ${mount.getText(parsed)}
+  ${fn("mountPlayer").getText(parsed)}
+  ${fn("load_metadata").getText(parsed)}
+  ${fn("update_stream_list").getText(parsed)}
   globalThis.mount = ${hook("onMount")};
   globalThis.dispose = ${hook("onDestroy")};
 `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -44,14 +46,13 @@ function fixture(attach = async () => {}) {
     }
   }
   const state = {
-    destroyed: false, shaka_player: undefined, shaka_ui: undefined, video,
+    lifetime: new AbortController(), shaka_player: undefined, shaka_ui: undefined, video,
     intervals: [1, 2],
     shaka: { Player, ui: { Overlay }, polyfill: { installAll: () => calls.push("polyfill") } },
     init: async () => calls.push("init"),
     log: { error: (...args) => calls.push(["error", ...args]) },
     alert: message => calls.push(["alert", message]),
-    danmuStyle: { stop() {} }, danmuSubscription: { abort() {} },
-    stopDanmu: undefined, cancelDanmuBatch: undefined, floatingOverlay: undefined,
+    danmuStyle: { stop() {} }, cancelDanmuBatch: undefined, floatingOverlay: undefined,
     clearInterval: id => calls.push(["clear-interval", id]),
     // The global page-load event already fired; there is intentionally no event
     // source here. A late mount must initialize entirely from the component hook.
@@ -78,12 +79,52 @@ test("unmount during attach destroys the owned player and never initializes deta
   state.dispose();
   finish();
   await settle();
-  assert.equal(state.destroyed, true);
+  assert.equal(state.lifetime.signal.aborted, true);
   assert.equal(calls.includes("init"), false);
   assert.equal(calls.filter(call => call === "destroy-ui").length, 1);
   assert.equal(calls.filter(call => call === "destroy-player").length, 1);
   assert.ok(calls.some(call => Array.isArray(call) && call[0] === "clear-interval"));
   assert.equal(calls.some(call => Array.isArray(call) && call[0] === "alert"), false);
+});
+
+test("unmount aborts playlist loading and discards late recorder lists", async () => {
+  const { state } = fixture();
+  state.fetch = (_, { signal }) => new Promise((_, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  const other = { room_info: { status: true, room_id: "other" } };
+  state.invoke = async () => ({ recorders: [other, { room_info: { status: true, room_id: "current" } }] });
+  state.room_id = "current";
+  await state.update_stream_list();
+  assert.deepEqual(state.recorders, [other]);
+  const current = state.recorders;
+  state.invoke = async () => ({ recorders: [] });
+  const metadata = state.load_metadata("playlist.m3u8");
+  const refresh = state.update_stream_list();
+  state.dispose();
+  await assert.rejects(metadata, { name: "AbortError" });
+  await refresh;
+  assert.equal(state.recorders, current);
+});
+
+test("outside clicks stop closing the old playback menu after unmount", () => {
+  const { state } = fixture();
+  const click = fn("init").body.statements.find(node =>
+    ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) &&
+    node.expression.expression.getText(parsed) === "document.addEventListener" &&
+    node.expression.arguments[0].text === "click");
+  state.document = new EventTarget();
+  state.playbackRateButton = { contains: () => false };
+  state.SettingMenu = { contains: () => false, style: { display: "block" } };
+  vm.runInContext(ts.transpileModule(click.getText(parsed), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText, state);
+  state.document.dispatchEvent(new Event("click"));
+  assert.equal(state.SettingMenu.style.display, "none");
+  state.dispose();
+  state.SettingMenu.style.display = "block";
+  state.document.dispatchEvent(new Event("click"));
+  assert.equal(state.SettingMenu.style.display, "block");
 });
 
 test("availability remount creates a fresh player without another global Shaka event", async () => {

@@ -43,11 +43,10 @@
     DANMU_FLUSH_INTERVAL_MS,
   } from "../live-preview-perf";
   const DANMU_STATISTIC_GAP = 5;
-  let destroyed = false;
+  const lifetime = new AbortController();
   let initialized = false;
   let shaka_ui: any;
   const intervals: ReturnType<typeof setInterval>[] = [];
-  let stopDanmu: (() => void) | undefined;
   let cancelDanmuBatch: (() => void) | undefined;
   let danmuHistoryState = $state<DanmuHistoryState>("idle");
   let reloadDanmuHistory: (() => Promise<void>) | undefined;
@@ -68,14 +67,11 @@
     flown?: (start: number, over: boolean) => void;
     dropped?: () => void;
   };
-  const danmuSubscription = new AbortController();
   const danmuStyle = watchDanmakuStyle();
   onDestroy(() => {
     danmuStyle.stop();
-    destroyed = true;
-    danmuSubscription.abort();
+    lifetime.abort();
     intervals.forEach(clearInterval);
-    stopDanmu?.();
     cancelDanmuBatch?.();
     floatingOverlay?.destroy();
     // Overlay.destroy also destroys its player, including a pending attach/load.
@@ -205,7 +201,7 @@
     const samples: number[] = [];
     let previous: VideoFrameCallbackMetadata | undefined;
     const sample: VideoFrameRequestCallback = (_, frame) => {
-      if (destroyed) return;
+      if (lifetime.signal.aborted) return;
       const sampling = !video.paused && !video.seeking && video.playbackRate <= 1;
       if (sampling && previous && frame.presentedFrames === previous.presentedFrames + 1) {
         const delta = frame.mediaTime - previous.mediaTime;
@@ -505,7 +501,7 @@
   }
 
   async function load_metadata(url: string) {
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: lifetime.signal });
     const m3u8Content = await response.text();
     return {
       offset: playlistOffsetSeconds(m3u8Content),
@@ -593,9 +589,9 @@ ${mediaPlaylistUrl}`;
   }
 
   async function update_stream_list() {
-    recorders = (
-      (await invoke("get_recorder_list")) as RecorderList
-    ).recorders.filter(
+    const list = await invoke<RecorderList>("get_recorder_list");
+    if (lifetime.signal.aborted) return;
+    recorders = list.recorders.filter(
       (r) => r.room_info.status && r.room_info.room_id != room_id
     );
   }
@@ -605,20 +601,20 @@ ${mediaPlaylistUrl}`;
     onLive: (entry: DanmuEntry) => void,
     onHistory: () => void,
   ) {
-    if (destroyed) return;
+    if (lifetime.signal.aborted) return;
     const batcher = createDanmuBatcher<DanmuEntry>((batch) => {
-      if (!destroyed) danmu_records = danmu_records.concat(batch);
+      if (!lifetime.signal.aborted) danmu_records = danmu_records.concat(batch);
     }, DANMU_FLUSH_INTERVAL_MS);
     cancelDanmuBatch = () => batcher.cancel();
     // Register independently of history/accounts. isLive is checked on delivery
     // because an EVENT playlist can become live after the initial player load.
-    stopDanmu = keepEventSubscription((signal) => listen("danmu", (event) => {
-      if (destroyed || !isLive()) return;
+    keepEventSubscription((signal) => listen("danmu", (event) => {
+      if (lifetime.signal.aborted || !isLive()) return;
       const entry = event.payload as DanmuEntry;
       if (global_offset > 0 && entry.ts < global_offset * 1000) return;
       batcher.push(entry);
       onLive(entry);
-    }, { platform, room: room_id }, signal), danmuSubscription.signal, (error) => {
+    }, { platform, room: room_id }, signal), lifetime.signal, (error) => {
       log.error("弹幕订阅失败，将重试:", error);
     });
     const history = createDanmuHistoryLoader({
@@ -633,14 +629,14 @@ ${mediaPlaylistUrl}`;
       },
       state: (state) => { danmuHistoryState = state; },
       onError: (error) => log.error("历史弹幕加载失败，可重试:", error),
-      signal: danmuSubscription.signal,
+      signal: lifetime.signal,
     });
     reloadDanmuHistory = history.reload;
     void history.reload();
   }
 
   async function init() {
-    if (destroyed || initialized) return;
+    if (lifetime.signal.aborted || initialized) return;
     initialized = true;
     update_stream_list();
 
@@ -691,7 +687,7 @@ ${mediaPlaylistUrl}`;
       let direct_url = `${ENDPOINT ? ENDPOINT : window.location.origin}/hls/${platform}/${room_id}/${live_id}/playlist.m3u8`;
       if (!TAURI_ENV) {
         const { offset, is_fmp4 } = await load_metadata(direct_url);
-        if (destroyed) return;
+        if (lifetime.signal.aborted) return;
         global_offset = offset;
         if (is_fmp4) {
           let master_url = createMasterPlaylist(direct_url);
@@ -710,7 +706,7 @@ ${mediaPlaylistUrl}`;
       // This runs if the asynchronous load is successful.
       console.log("The video has now been loaded!");
     } catch (error) {
-      if (destroyed) return;
+      if (lifetime.signal.aborted) return;
       log.error("Error code", error.code, "object", error);
       if (error.code == 3000) {
         // reload
@@ -730,7 +726,7 @@ ${mediaPlaylistUrl}`;
       }
     }
 
-    if (destroyed) return;
+    if (lifetime.signal.aborted) return;
     sampleFrameDuration();
     initVolume();
     video.addEventListener("play", () => {
@@ -788,7 +784,7 @@ ${mediaPlaylistUrl}`;
           accountSelect.style.boxSizing = "border-box";
           accountSelect.style.fontSize = "1em";
           const accounts = await loadBilibiliAccountOptions();
-          if (destroyed) return;
+          if (lifetime.signal.aborted) return;
           danmu_accounts = accounts;
           accounts.forEach((account) => {
             const option = document.createElement("option");
@@ -826,7 +822,7 @@ ${mediaPlaylistUrl}`;
           shakaSpacer.appendChild(accountSelect);
           shakaSpacer.appendChild(danmakuInput);
         })().catch((error) => {
-          if (!destroyed) log.error("发送弹幕账号加载失败:", error);
+          if (!lifetime.signal.aborted) log.error("发送弹幕账号加载失败:", error);
         });
       }
     }
@@ -851,7 +847,7 @@ ${mediaPlaylistUrl}`;
     });
 
     // Initialization can resume after unmount while awaiting the video.
-    if (destroyed) return;
+    if (lifetime.signal.aborted) return;
     // An overlay over the player, which danmaku float across from right to
     // left, laid out as in Bilibili's live room (see lib/danmaku-layout.ts).
     const overlay = document.createElement("div");
@@ -969,7 +965,7 @@ ${mediaPlaylistUrl}`;
     }
 
     function drawFloatingEntry(entry: DanmuEntry, timing: Timing) {
-      if (destroyed || !danmu_enabled) return;
+      if (lifetime.signal.aborted || !danmu_enabled) return;
       const renderer = floatingRenderers[entry.type] ?? danmu_handler;
       renderer(entry, timing);
     }
@@ -1156,7 +1152,7 @@ ${mediaPlaylistUrl}`;
       ) {
         SettingMenu.style.display = "none";
       }
-    });
+    }, { signal: lifetime.signal });
 
     shakaSpacer.appendChild(playbackRateButton);
     shakaSpacer.appendChild(SettingMenu);
@@ -1440,7 +1436,7 @@ ${mediaPlaylistUrl}`;
           }
           break;
       }
-    }, { signal: danmuSubscription.signal });
+    }, { signal: lifetime.signal });
 
     const seekbarContainer = selfSeekbar.querySelector(
       ".shaka-seek-bar-container.self-defined"
@@ -1573,7 +1569,7 @@ ${mediaPlaylistUrl}`;
     });
 
     function updateSeekbar() {
-      if (destroyed) return;
+      if (lifetime.signal.aborted) return;
       const total = get_total();
       const live = isLive();
       if (is_live !== live) {
@@ -1707,9 +1703,9 @@ ${mediaPlaylistUrl}`;
       shaka_player = new shaka.Player();
       shaka_ui = new shaka.ui.Overlay(shaka_player, video.parentElement, video);
       await shaka_player.attach(video);
-      if (!destroyed) await init();
+      if (!lifetime.signal.aborted) await init();
     } catch (error) {
-      if (destroyed) return;
+      if (lifetime.signal.aborted) return;
       log.error("Player initialization failed", error);
       alert("播放器初始化失败，请尝试刷新页面\n" + String(error));
     }

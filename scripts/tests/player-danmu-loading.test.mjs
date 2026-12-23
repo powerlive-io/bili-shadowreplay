@@ -42,11 +42,10 @@ function fixture(loadHistory) {
     flush() { const fns = [...this.timers.values()]; this.timers.clear(); fns.forEach(fn => fn()); },
   };
   const state = {
-    destroyed: false, danmu_records: [], global_offset: 0,
+    lifetime: new AbortController(), danmu_records: [], global_offset: 0,
     platform: "bilibili", room_id: "room", live_id: "live",
     danmuHistoryState: "idle", reloadDanmuHistory: undefined,
-    stopDanmu: undefined, cancelDanmuBatch: undefined,
-    danmuSubscription: new AbortController(),
+    cancelDanmuBatch: undefined,
     ...historyApi, ...subscriptions,
     DANMU_FLUSH_INTERVAL_MS: 500,
     createDanmuBatcher: flush => batchApi.createDanmuBatcher(flush, 500, clock),
@@ -68,7 +67,7 @@ function fixture(loadHistory) {
     state, calls, drawn, requests, clock,
     emit: entry => callback({ payload: entry }),
     live: value => { live = value; },
-    dispose() { state.destroyed = true; state.danmuSubscription.abort(); state.cancelDanmuBatch?.(); },
+    dispose() { state.lifetime.abort(); state.cancelDanmuBatch?.(); },
   };
 }
 
@@ -83,6 +82,7 @@ test("web and desktop anchor danmu to the first playlist timestamp or the live I
     constructor(promise) { this.promise = promise; }
   }
   const state = {
+    lifetime: new AbortController(),
     live_id: "1700000000456", global_offset: 0, AbortController, TextDecoder,
     fetch: async () => ({ text: async () => playlist }),
     invoke: async () => new TextEncoder().encode(playlist),
