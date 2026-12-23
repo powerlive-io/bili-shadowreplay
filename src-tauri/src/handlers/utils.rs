@@ -613,9 +613,20 @@ pub async fn list_folder(_state: state_type!(), path: String) -> Result<Vec<Stri
 pub fn sanitize_filename_advanced(name: &str, max_length: Option<usize>) -> String {
     let max_len = max_length.unwrap_or(100);
 
-    // 先清理所有字符
-    let cleaned: String = name
-        .chars()
+    // 每个输入字符恰好映射为一个字符，且点号不变。先选取要保留的部分，
+    // 仅在扩展名含点号不超过 10 个字符且能留出主文件名空间时保留它。
+    let (stem, extension) = name
+        .char_indices()
+        .rev()
+        .take(10)
+        .find(|&(_, c)| c == '.')
+        .map(|(dot, _)| name.split_at(dot))
+        .filter(|(_, ext)| ext.chars().count() < max_len)
+        .unwrap_or((name, ""));
+
+    stem.chars()
+        .take(max_len - extension.chars().count())
+        .chain(extension.chars())
         .map(|c| match c {
             // 文件系统危险字符
             '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
@@ -641,32 +652,7 @@ pub fn sanitize_filename_advanced(name: &str, max_length: Option<usize>) -> Stri
             // 其他字符替换为下划线
             _ => '_',
         })
-        .collect();
-
-    // 如果清理后的长度在限制内，直接返回
-    if cleaned.chars().count() <= max_len {
-        return cleaned;
-    }
-
-    // 智能截断：保护文件扩展名
-    if let Some(dot_pos) = cleaned.rfind('.') {
-        let extension = &cleaned[dot_pos..];
-        let main_part = &cleaned[..dot_pos];
-
-        // 确保扩展名不会太长（最多10个字符，包括点号）
-        if extension.chars().count() <= 10 {
-            let ext_len = extension.chars().count();
-            let available_for_main = max_len.saturating_sub(ext_len);
-
-            if available_for_main > 0 {
-                let truncated_main: String = main_part.chars().take(available_for_main).collect();
-                return format!("{}{}", truncated_main, extension);
-            }
-        }
-    }
-
-    // 如果没有扩展名或扩展名太长，直接截断
-    cleaned.chars().take(max_len).collect()
+        .collect()
 }
 
 #[cfg(test)]
@@ -770,6 +756,23 @@ mod tests {
         let short_name = "test.mp4";
         let result = sanitize_filename_advanced(short_name, Some(50));
         assert_eq!(result, "test.mp4");
+    }
+
+    #[test]
+    #[cfg(feature = "headless")]
+    fn upload_filename_preserves_only_short_extensions_that_leave_stem_space() {
+        use super::sanitize_filename_advanced;
+
+        for (name, limit, expected) in [
+            ("片段.mp4", 0, ""),
+            ("片段.mp4", 4, "片段.m"),
+            ("片段.mp4", 5, "片.mp4"),
+            ("片段.旧.新?", 4, "片.新_"),
+            ("片段.123456789", 11, "片.123456789"),
+            ("片段.1234567890", 11, "片段.12345678"),
+        ] {
+            assert_eq!(sanitize_filename_advanced(name, Some(limit)), expected);
+        }
     }
 }
 
