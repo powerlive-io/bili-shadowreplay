@@ -44,7 +44,7 @@ async function picker(t, { openDialog, invoke = async () => [] } = {}) {
   });
   t.after(() => window.close());
   const picked = [], alerts = [];
-  window.pick = async pick => picked.push(pick.file);
+  window.pick = async pick => picked.push(pick.source === "file" ? pick.file : [pick.source, pick.item.id]);
   window.alert = message => alerts.push(message);
   window.openDialog = openDialog;
   window.invoke = invoke;
@@ -53,6 +53,38 @@ async function picker(t, { openDialog, invoke = async () => [] } = {}) {
   button("视频文件").click();
   await settle();
   return { window, button, picked, alerts };
+}
+
+for (const [tab, source] of [["素材", "material"], ["切片", "project"]]) {
+  test(`${source} picks must be visible in the current search results`, async t => {
+    const { window, button, picked } = await picker(t, {
+      invoke: async () => ["First", "Second"].map((title, id) => ({
+        id, title, file: `${title}.mp4`, note: "", duration: 5, clip_count: 1,
+      })),
+    });
+    button(tab).click();
+    await settle();
+    const input = window.document.querySelector('input[placeholder="搜索标题或备注"]');
+    const search = async value => {
+      input.value = value;
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+      await settle();
+    };
+    const first = () => window.document.querySelector('span[title="First"]').closest("button");
+    first().click();
+    await settle();
+    assert.equal(button("下一步").disabled, false);
+    for (const query of ["second", "no matches"]) {
+      await search(query);
+      assert.equal(button("下一步").disabled, true);
+      button("下一步").click();
+      assert.deepEqual(picked, []);
+    }
+    await search("");
+    assert.equal(first().getAttribute("aria-pressed"), "true");
+    button("下一步").click();
+    assert.deepEqual(picked, [[source, 0]]);
+  });
 }
 
 test("closing the picker silences pending source and desktop picker errors", async t => {
