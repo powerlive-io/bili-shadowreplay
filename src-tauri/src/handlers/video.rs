@@ -23,48 +23,49 @@ use std::path::{Path, PathBuf};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// 检测路径是否为网络协议路径（排除Windows盘符）
-fn is_network_protocol(path_str: &str) -> bool {
-    // 常见的网络协议
-    let network_protocols = [
-        "ftp://", "sftp://", "ftps://", "http://", "https://", "smb://", "cifs://", "nfs://",
-        "afp://", "ssh://", "scp://",
-    ];
-
-    // 检查是否以网络协议开头
-    for protocol in &network_protocols {
-        if path_str.to_lowercase().starts_with(protocol) {
-            return true;
-        }
-    }
-
-    // 排除Windows盘符格式 (如 C:/, D:/, E:/ 等)
-    if cfg!(windows) {
-        // 检查是否为Windows盘符格式：单字母 + : + /
-        if path_str.len() >= 3 {
-            let chars: Vec<char> = path_str.chars().collect();
-            if chars.len() >= 3
-                && chars[0].is_ascii_alphabetic()
-                && chars[1] == ':'
-                && (chars[2] == '/' || chars[2] == '\\')
-            {
-                return false; // 这是Windows盘符，不是网络路径
-            }
-        }
-    }
-
-    false
-}
-
-/// 判断是否需要转换视频格式
-/// FLV格式在现代浏览器中播放兼容性差，需要转换为MP4
-fn should_convert_video_format(extension: &str) -> bool {
-    // FLV格式在现代浏览器中播放兼容性差，需要转换为MP4
-    matches!(extension.to_lowercase().as_str(), "flv")
-}
-
 use crate::state::State;
 use crate::state_type;
+
+/// Reserve the output suffix and choose how to write it from the same decision.
+#[derive(Debug, PartialEq, Eq)]
+enum VideoImport<'a> {
+    Copy(&'a str),
+    ConvertFlv,
+    StageAndConvertFlv,
+}
+
+impl<'a> VideoImport<'a> {
+    fn for_source(source: &'a Path) -> Self {
+        let extension = source.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+        if !extension.eq_ignore_ascii_case("flv") {
+            return Self::Copy(extension);
+        }
+
+        // Only FLV conversion needs staging. Drive letters are not network schemes.
+        let path = source.to_string_lossy();
+        let protocols = [
+            "ftp://", "sftp://", "ftps://", "http://", "https://", "smb://", "cifs://", "nfs://",
+            "afp://", "ssh://", "scp://",
+        ];
+        if path.starts_with("\\\\")
+            || protocols.iter().any(|prefix| {
+                path.get(..prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            })
+        {
+            Self::StageAndConvertFlv
+        } else {
+            Self::ConvertFlv
+        }
+    }
+
+    fn extension(&self) -> &str {
+        match self {
+            Self::Copy(extension) => extension,
+            Self::ConvertFlv | Self::StageAndConvertFlv => "mp4",
+        }
+    }
+}
 
 enum ImportCopy {
     Direct,
@@ -178,22 +179,17 @@ async fn copy_and_convert_with_progress(
     source: &Path,
     dest: &Path,
     reserved: File,
-    need_conversion: bool,
+    mode: VideoImport<'_>,
     reporter: &ProgressReporter,
 ) -> Result<(), String> {
-    if !need_conversion {
-        // 非转换文件直接使用原有拷贝逻辑
+    if matches!(mode, VideoImport::Copy(_)) {
         return copy_file_with_progress(source, reserved, ImportCopy::Direct, reporter).await;
     }
+    reporter.update("准备转换视频格式 (FLV → MP4)...").await;
     // The converter publishes by path, not through the reserved handle.
     drop(reserved);
 
-    // 检查源文件是否在网络位置（启发式判断）
-    let source_str = source.to_string_lossy();
-    let is_network_source = source_str.starts_with("\\\\") ||  // UNC path (Windows网络共享)
-                           is_network_protocol(&source_str); // 网络协议但排除Windows盘符
-
-    if is_network_source {
+    if matches!(mode, VideoImport::StageAndConvertFlv) {
         // 网络文件：先复制到本地临时位置，再转换
         reporter
             .update("检测到网络文件，使用先复制后转换策略...")
@@ -256,6 +252,27 @@ mod copy_tests {
     }
 
     #[test]
+    fn video_import_route_and_extension_agree() {
+        use VideoImport::*;
+        for (path, mode, extension) in [
+            ("recording", Copy("mp4"), "mp4"),
+            ("clip.FLV.mp4", Copy("mp4"), "mp4"),
+            (r"\\server\share\clip.MKV", Copy("MKV"), "MKV"),
+            ("https://example.test/clip.webm", Copy("webm"), "webm"),
+            ("录播/片段.FlV", ConvertFlv, "mp4"),
+            (r"C:\videos\clip.flv", ConvertFlv, "mp4"),
+            ("D:/clip.flv", ConvertFlv, "mp4"),
+            ("file:///clip.flv", ConvertFlv, "mp4"),
+            (r"\\server\share\clip.FLV", StageAndConvertFlv, "mp4"),
+            ("SmB://server/clip.flv", StageAndConvertFlv, "mp4"),
+        ] {
+            let actual = VideoImport::for_source(Path::new(path));
+            assert_eq!(actual, mode, "{path}");
+            assert_eq!(actual.extension(), extension, "{path}");
+        }
+    }
+
+    #[test]
     fn import_filename_limits_the_title_to_fifty_characters() {
         let title = format!("{}🎬/ignored.mp4", "录".repeat(48));
         assert_eq!(sanitize_filename(&title), format!("{}🎬_", "录".repeat(48)));
@@ -266,8 +283,10 @@ mod copy_tests {
     async fn same_second_imports_reserve_distinct_videos_and_covers_before_copying() {
         let dir = tempfile::tempdir().unwrap();
         let timestamp = "20260401_123456";
-        let first = reserve_import(dir.path(), "same/title", timestamp, "mp4").unwrap();
-        let second = reserve_import(dir.path(), "same_title", timestamp, "FLV").unwrap();
+        let mp4 = VideoImport::for_source(Path::new("first.mp4"));
+        let flv = VideoImport::for_source(Path::new("second.FLV"));
+        let first = reserve_import(dir.path(), "same/title", timestamp, &mp4).unwrap();
+        let second = reserve_import(dir.path(), "same_title", timestamp, &flv).unwrap();
         assert_ne!(first.path, second.path);
         for target in [&first.path, &second.path] {
             assert_eq!(target.extension().unwrap(), "mp4");
@@ -1670,18 +1689,14 @@ fn reserve_import(
     output: &Path,
     title: &str,
     timestamp: &str,
-    extension: &str,
+    mode: &VideoImport<'_>,
 ) -> std::io::Result<ImportTarget> {
     let prefix = format!(
         "{}{}{timestamp}_",
         crate::constants::PREFIX_IMPORTED,
         sanitize_filename(title),
     );
-    let extension = if should_convert_video_format(extension) {
-        "mp4"
-    } else {
-        extension
-    };
+    let extension = mode.extension();
     let (file, path) = tempfile::Builder::new()
         .prefix(&prefix)
         .rand_bytes(12)
@@ -1725,34 +1740,21 @@ pub async fn import_external_video(
     }
 
     let timestamp = Utc::now().format("%Y%m%d_%H%M%S").to_string();
-    let extension = source_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("mp4");
+    let mode = VideoImport::for_source(source_path);
     let ImportTarget {
         path: final_target_full_path,
         file,
         video: video_guard,
         thumbnail,
-    } = reserve_import(output_dir, &title, &timestamp, extension)
+    } = reserve_import(output_dir, &title, &timestamp, &mode)
         .map_err(|e| format!("无法创建导入文件: {e}"))?;
     let target_filename = final_target_full_path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or("导入文件名无效")?
         .to_string();
-    let need_conversion = should_convert_video_format(extension);
-    if need_conversion {
-        reporter.update("准备转换视频格式 (FLV → MP4)...").await;
-    }
-    copy_and_convert_with_progress(
-        source_path,
-        &final_target_full_path,
-        file,
-        need_conversion,
-        &reporter,
-    )
-    .await?;
+    copy_and_convert_with_progress(source_path, &final_target_full_path, file, mode, &reporter)
+        .await?;
 
     // 步骤3: 生成缩略图
     reporter.update("正在生成视频缩略图...").await;
