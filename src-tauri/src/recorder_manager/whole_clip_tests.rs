@@ -104,6 +104,11 @@ async fn whole_clip_saves_external_danmu_on_the_joined_playback_timeline() {
     )
     .await;
 
+    // The second export must skip both the first video and an unrelated cover.
+    let output = directory.path().join("output");
+    std::fs::create_dir_all(&output).unwrap();
+    let existing_cover = output.join("full_1.jpg");
+    std::fs::write(&existing_cover, b"keep").unwrap();
     for (render_settings, file) in [
         (None, "full.mp4"),
         (
@@ -111,7 +116,7 @@ async fn whole_clip_saves_external_danmu_on_the_joined_playback_timeline() {
                 codec: VideoCodec::H264,
                 ..RenderSettings::default()
             }),
-            "full_1.mp4",
+            "full_2.mp4",
         ),
     ] {
         let old_videos = state.db.get_all_videos().await.unwrap();
@@ -138,6 +143,7 @@ async fn whole_clip_saves_external_danmu_on_the_joined_playback_timeline() {
         let videos = state.db.get_all_videos().await.unwrap();
         assert_eq!(videos.len(), old_videos.len() + 1);
         let video = videos.iter().find(|video| video.file == file).unwrap();
+        assert_eq!(std::fs::read(&existing_cover).unwrap(), b"keep");
         assert!(!video.danmu_embedded);
         let danmus = crate::handlers::project::get_material_danmu(state.clone(), video.id)
             .await
