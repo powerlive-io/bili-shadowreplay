@@ -101,6 +101,32 @@ test("material covers skip empty paths and recover on the next list refresh", as
   assert.deepEqual(covers(), [shared, shared, ""]);
 });
 
+test("material sorting keeps snapshot order for equal keys in both directions", async t => {
+  const { document } = await materialPage(t, ([a, b, c]) => [
+    { ...a, title: "Beta", created_at: "2026-01-03T00:00:00Z", duration: 2.5 },
+    { ...b, title: "alpha", created_at: "2026-01-01T00:00:00Z" },
+    { ...c, title: "BETA", created_at: "2026-01-03T08:00:00+08:00", duration: 2.5 },
+  ]);
+  const files = () => [...document.querySelectorAll("tbody tr")].map(row =>
+    row.querySelector('p[title$=".mp4"]').title);
+  async function sort(label) {
+    [...document.querySelectorAll("button")].find(button => button.textContent.trim() === label).click();
+    await settle();
+    return files();
+  }
+  const first = ["0.mp4", "2.mp4", "1.mp4"];
+  const last = ["1.mp4", "0.mp4", "2.mp4"];
+  assert.deepEqual(files(), first);
+  assert.deepEqual(await sort("创建时间"), last);
+  assert.deepEqual(await sort("文件名"), last);
+  assert.deepEqual(await sort("文件名"), first);
+  assert.deepEqual(await sort("时长"), first);
+  assert.deepEqual(await sort("时长"), last);
+  assert.deepEqual(await sort("大小"), ["0.mp4", "1.mp4", "2.mp4"]);
+  assert.deepEqual(await sort("备注"), ["0.mp4", "1.mp4", "2.mp4"]);
+  assert.deepEqual(await sort("直播间号"), last);
+});
+
 test("material select-all reflects and toggles only rows in the current room filter", async t => {
   const window = await materialPage(t);
   const room = window.document.querySelector("select");

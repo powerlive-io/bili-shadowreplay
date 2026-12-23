@@ -47,11 +47,12 @@
   import YouTubeIcon from "../lib/components/YouTubeIcon.svelte";
 
   type MaterialRow = VideoItem & { coverUrl: string };
+  type SortField = "title" | "note" | "length" | "size" | "created_at" | "room_id" | "platform";
   let videos: MaterialRow[] = [];
   let filteredVideos: MaterialRow[] = $state([]);
   let loading = $state(false);
-  let sortBy = $state("created_at");
-  let sortOrder = $state("desc");
+  let sortBy = $state<SortField>("created_at");
+  let sortOrder = $state<"asc" | "desc">("desc");
   let selectedRoomId = $state(null);
   let roomIds: string[] = $state([]);
 
@@ -135,67 +136,36 @@
     }
   }
 
-  function applyFilters() {
-    let filtered = [...videos];
-
-    // Apply room filter
-    if (selectedRoomId !== null) {
-      filtered = filtered.filter((video) => video.room_id === selectedRoomId);
+  function sortKey(video: VideoItem, field: SortField): string | number {
+    switch (field) {
+      case "title":
+      case "note":
+      case "platform":
+        return (video[field] ?? "").toLowerCase();
+      case "length":
+        return video.duration || video.length;
+      case "created_at":
+        return Date.parse(video.created_at) || 0;
+      default:
+        return video[field];
     }
+  }
 
-    // Apply sorting
-    filtered.sort((a, b) => {
-      let aValue: any, bValue: any;
-
-      switch (sortBy) {
-        case "title":
-          aValue = a.title.toLowerCase();
-          bValue = b.title.toLowerCase();
-          break;
-        case "note":
-          aValue = (a.note || "").toLowerCase();
-          bValue = (b.note || "").toLowerCase();
-          break;
-        case "length":
-          aValue = a.duration || a.length;
-          bValue = b.duration || b.length;
-          break;
-        case "size":
-          aValue = a.size;
-          bValue = b.size;
-          break;
-        case "created_at":
-          aValue = new Date(a.created_at);
-          bValue = new Date(b.created_at);
-          break;
-        case "room_id":
-          aValue = a.room_id;
-          bValue = b.room_id;
-          break;
-        case "platform":
-          aValue = (a.platform || "").toLowerCase();
-          bValue = (b.platform || "").toLowerCase();
-          break;
-        default:
-          aValue = a.created_at;
-          bValue = b.created_at;
-      }
-
-      if (sortOrder === "asc") {
-        return aValue > bValue ? 1 : -1;
-      } else {
-        return aValue < bValue ? 1 : -1;
-      }
-    });
-
-    filteredVideos = filtered;
+  function applyFilters() {
+    const direction = sortOrder === "asc" ? 1 : -1;
+    const rows = selectedRoomId === null ? videos : videos.filter((video) => video.room_id === selectedRoomId);
+    // Compute each key once and preserve the backend order for ties.
+    filteredVideos = rows
+      .map((video) => ({ video, key: sortKey(video, sortBy) }))
+      .sort((a, b) => a.key < b.key ? -direction : a.key > b.key ? direction : 0)
+      .map(({ video }) => video);
   }
 
   function formatDate(dateString: string) {
     return new Date(dateString).toLocaleString();
   }
 
-  function toggleSort(field: string) {
+  function toggleSort(field: SortField) {
     if (sortBy === field) {
       sortOrder = sortOrder === "asc" ? "desc" : "asc";
     } else {
