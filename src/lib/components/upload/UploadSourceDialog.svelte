@@ -2,7 +2,7 @@
   import { formatTimecode } from "../../time-format";
   import { open } from "@tauri-apps/plugin-dialog";
   import { Clapperboard, FileVideo, Film, FolderOpen, Loader2, RefreshCw, Search, X } from "lucide-svelte";
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { get_static_url, invoke, TAURI_ENV } from "../../invoker";
   import { uploadFile } from "../../web-upload";
   import type { ProjectItem, UploadSource, VideoItem } from "../../interface";
@@ -31,6 +31,7 @@
   let selectedProject: number | null = $state(null);
   let file = $state("");
   let fileSize = $state(0);
+  let activeUpload: XMLHttpRequest | null = null;
   let uploadProgress: number | null = $state(null);
   let fileInput: HTMLInputElement | undefined = $state();
   let creating = $state(false);
@@ -62,7 +63,8 @@
       const item = projects.find((project) => project.id === selectedProject);
       return item ? { source: "project", item } : null;
     }
-    return file ? { source: "file", file } : null;
+    // Keep the last good file for retry, but never submit it mid-replacement.
+    return file && uploadProgress === null ? { source: "file", file } : null;
   });
 
   onMount(async () => {
@@ -112,18 +114,33 @@
 
   /** The web client cannot read local paths, so the file goes to the server first. */
   async function sendFile(selected: File) {
+    if (activeUpload) return;
+    const request = new XMLHttpRequest();
+    activeUpload = request;
     uploadProgress = 0;
     try {
-      file = await uploadFile(new XMLHttpRequest(), selected, (percent) => {
-        uploadProgress = percent;
+      const path = await uploadFile(request, selected, (percent) => {
+        if (activeUpload === request) uploadProgress = percent;
       });
+      if (activeUpload !== request) return;
+      file = path;
       fileSize = selected.size;
     } catch (error) {
-      alert("上传文件失败：" + (error instanceof Error ? error.message : error));
+      if (activeUpload === request) {
+        alert("上传文件失败：" + (error instanceof Error ? error.message : error));
+      }
     } finally {
-      uploadProgress = null;
+      if (activeUpload === request) {
+        activeUpload = null;
+        uploadProgress = null;
+      }
     }
   }
+
+  onDestroy(() => {
+    activeUpload?.abort();
+    activeUpload = null;
+  });
 
   async function confirm() {
     if (!pick || creating) return;
