@@ -3,7 +3,7 @@ use crate::database::upload::UploadRow;
 use crate::database::video::VideoRow;
 use crate::ffmpeg;
 use crate::ffmpeg::runner::TempArtifact;
-use crate::handlers::utils::{decode_data_url, output_disk_info};
+use crate::handlers::utils::{decode_cover, output_disk_info};
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
 use crate::recorder_manager::{ClipRangeParams, DanmuCache};
 use crate::subtitle_generator::{
@@ -603,7 +603,7 @@ pub(crate) async fn create_material(
     let mut cover_generate_ffmpeg = true;
     let cover_file = file.with_extension("jpg");
     if !params.cover.is_empty() {
-        match decode_data_url(&params.cover) {
+        match decode_cover(&params.cover) {
             Ok(bytes) => {
                 tokio::fs::write(&cover_file, bytes).await.map_err(|e| {
                     log::error!("Write cover file error: {} {}", e, cover_file.display());
@@ -1228,10 +1228,7 @@ pub async fn update_video_cover(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("Invalid cover path: {}", cover_path.display()))?;
-    let bytes = decode_data_url(&cover)?;
-    if bytes.is_empty() {
-        return Err("封面图片不能为空".into());
-    }
+    let bytes = decode_cover(&cover)?;
     crate::material::write_sidecar(&cover_path, bytes)
         .await
         .map_err(|e| e.to_string())?;

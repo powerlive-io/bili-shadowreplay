@@ -30,6 +30,15 @@ pub(crate) fn decode_data_url(data: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Failed to decode image: {e}"))
 }
 
+/// An omitted cover can use a fallback; an explicitly supplied image needs bytes.
+pub(super) fn decode_cover(data: &str) -> Result<Vec<u8>, String> {
+    let bytes = decode_data_url(data)?;
+    if bytes.is_empty() {
+        return Err("封面图片不能为空".into());
+    }
+    Ok(bytes)
+}
+
 /// The configured root may itself be a link. Below it, never follow links
 /// through a shared projects/ or uploads/ tree to create or delete assets.
 pub(super) fn output_subdir(

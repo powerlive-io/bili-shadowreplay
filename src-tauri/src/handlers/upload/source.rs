@@ -408,6 +408,52 @@ mod tests {
 
     #[cfg(feature = "headless")]
     #[tokio::test]
+    async fn empty_cover_payloads_leave_the_saved_pair_and_draft_untouched() {
+        use super::super::{draft::save_upload_draft, update_upload_cover};
+
+        let (root, state, _) = test_app().await;
+        let row = state
+            .db
+            .add_upload(&draft(Path::new("movie.mp4")))
+            .await
+            .unwrap();
+        let valid = "data:image/jpeg;base64,YQ==";
+        let empty = "data:image/jpeg;base64,";
+        let saved = update_upload_cover(state.clone(), row.id, valid.into(), Some(valid.into()))
+            .await
+            .unwrap()
+            .upload;
+        for (wide, home) in [(empty, valid), (valid, empty)] {
+            assert!(
+                update_upload_cover(state.clone(), row.id, wide.into(), Some(home.into()))
+                    .await
+                    .is_err()
+            );
+            let edit = serde_json::json!({
+                "id": row.id, "expectedAt": saved.updated_at, "uid": "", "profile": {"title":"changed"},
+                "covers": {"cover": wide, "cover43": home}
+            });
+            assert!(
+                save_upload_draft(state.clone(), serde_json::from_value(edit).unwrap())
+                    .await
+                    .is_err()
+            );
+        }
+        let current = state.db.get_upload(row.id).await.unwrap();
+        assert_eq!(current.profile, saved.profile);
+        assert_eq!(current.updated_at, saved.updated_at);
+        assert_eq!(current.cover, saved.cover);
+        assert_eq!(current.cover43, saved.cover43);
+        let output = root.path().join("output");
+        for path in [saved.cover, saved.cover43] {
+            assert_eq!(std::fs::read(output.join(path)).unwrap(), b"a");
+        }
+        let dir = output.join(super::super::upload_dir(row.id));
+        assert_eq!(dir.read_dir().unwrap().count(), 2);
+    }
+
+    #[cfg(feature = "headless")]
+    #[tokio::test]
     async fn saved_web_upload_keeps_preview_cover_and_deletion_after_session_change() {
         use crate::config::Config;
         let (root, mut state, pool) = test_app().await;

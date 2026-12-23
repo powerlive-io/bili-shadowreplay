@@ -26,7 +26,7 @@ use crate::ffmpeg::project::{
 use crate::ffmpeg::runner::TempArtifact;
 use crate::handlers::subtitle_fonts::prepare_subtitle_font_directory;
 use crate::handlers::utils::{
-    decode_data_url, output_disk_info, output_subdir, remove_regular_file, DiskInfo,
+    decode_cover, decode_data_url, output_disk_info, output_subdir, remove_regular_file, DiskInfo,
 };
 use crate::handlers::video::{
     ass_primary_font_name, auto_subtitle_material, create_material, ensure_material_duration,
@@ -400,7 +400,7 @@ async fn import_material_subtitles(
 
 /// Claim a new cover, keeping rollback armed until the set is complete.
 pub(crate) async fn write_cover(path: &Path, cover: &str) -> Result<TempArtifact, String> {
-    let bytes = decode_data_url(cover)?;
+    let bytes = decode_cover(cover)?;
     crate::handlers::utils::write_new_asset(path, &bytes).await
 }
 
@@ -2183,6 +2183,21 @@ mod tests {
             .await
             .unwrap();
         (db, project)
+    }
+
+    #[tokio::test]
+    async fn an_empty_project_cover_does_not_claim_the_thumbnail_path() {
+        let output = tempfile::tempdir().unwrap();
+        assert!(
+            write_project_cover(output.path(), 1, "data:image/jpeg;base64,")
+                .await
+                .is_err()
+        );
+        assert!(!output
+            .path()
+            .join(project_dir(1))
+            .join("cover.jpg")
+            .exists());
     }
 
     #[tokio::test]
