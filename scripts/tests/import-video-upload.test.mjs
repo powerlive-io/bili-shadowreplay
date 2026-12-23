@@ -18,11 +18,12 @@ const code = ts.transpileModule(ast.statements.filter(node => !ts.isImportDeclar
 function dialog({ listen, invoke } = {}) {
   const alerts = [];
   let request;
+  let destroy;
   let imports = 0;
   const context = vm.createContext({
-    listen, invoke,
+    listen, invoke, AbortController,
     $props: () => ({ showDialog: true, onImported: () => imports++ }),
-    $state: value => value, $derived: value => value, onDestroy() {},
+    $state: value => value, $derived: value => value, onDestroy(fn) { destroy = fn; },
     ...webUpload, Error, alert: message => alerts.push(message),
     XMLHttpRequest: class {
       upload = { addEventListener: (_, listener) => { this.progress = listener; } };
@@ -36,7 +37,7 @@ function dialog({ listen, invoke } = {}) {
   vm.runInContext(code, context);
   const run = expression => vm.runInContext(expression, context);
   return {
-    run, alerts, get imports() { return imports; },
+    run, alerts, destroy, get imports() { return imports; },
     select(...files) {
       const target = { files, value: files[0].name };
       const done = context.handleFileInputChange({ target });
@@ -144,41 +145,107 @@ test("cancel aborts the transfer without disturbing the next upload", async () =
   assert.equal(d.run("uploading"), false);
 });
 
-test("a failed finish subscription releases the progress listener", async () => {
-  let stopped = false;
-  const d = dialog({
-    async listen(name) {
-      if (name.startsWith("progress-finished:")) throw new Error("offline");
-      return () => { stopped = true; };
-    },
+async function importDialog(invoke, beforeListen = () => {}) {
+  const listeners = new Map();
+  const { createEventClient } = await loadLibModule("events", [], {
+    "@tauri-apps/api/event": { async listen(name, callback) {
+      await beforeListen(name);
+      listeners.set(name, callback);
+      return () => listeners.delete(name);
+    } },
+    "@tauri-apps/api/core": { invoke: async () => {} },
+    "@tauri-apps/api/webviewWindow": { getCurrentWebviewWindow: assert.fail },
+    "socket.io-client": { io: assert.fail },
   });
-  await assert.rejects(d.run('listenForImport("test")'), /offline/);
-  assert.equal(stopped, true);
+  const { listen } = createEventClient({ tauri: true, endpoint: "" });
+  const d = dialog({ listen, invoke });
+  d.listeners = listeners;
+  return d;
+}
+
+const single = 'selectedFilePath = "a.mp4"; videoTitle = "title"; startImport()';
+const batch = 'selectedFiles = ["a.mp4", "b.mp4"]; startBatchImport()';
+
+test("a failed finish subscription releases the progress listener", async () => {
+  const d = await importDialog(assert.fail, name => {
+    if (name.startsWith("progress-finished:")) throw new Error("offline");
+  });
+  await d.run(single);
+  assert.match(d.alerts[0], /offline/);
+  assert.equal(d.listeners.size, 0);
+});
+
+test("RPC rejection releases both listeners and leaves single-file input reusable", async () => {
+  for (const start of [single, batch]) {
+    const d = await importDialog(async () => { throw new Error("missing file"); });
+    await d.run(start);
+    assert.match(d.alerts[0], /missing file/);
+    assert.equal(d.listeners.size, 0);
+    assert.equal(d.run("importing || batchImporting"), false);
+    if (start === single) assert.equal(d.run("selectedFilePath"), "a.mp4");
+  }
+});
+
+test("closing during registration discards late listeners without starting the command", async () => {
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  const d = await importDialog(() => calls++, name => {
+    if (name.startsWith("progress-finished:")) return pending;
+  });
+  const done = d.run(single);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(d.listeners.size, 1);
+  d.run("closeDialog()");
+  release();
+  await done;
+  assert.equal(d.listeners.size, 0);
+  assert.equal(calls, 0);
+  assert.deepEqual(d.alerts, []);
+});
+
+test("late callbacks from a closed import cannot finish a new attempt", async () => {
+  const d = await importDialog(async () => {});
+  await d.run(single);
+  const stale = [...d.listeners.values()];
+  d.run("closeDialog(); showDialog = true");
+  assert.equal(d.listeners.size, 0);
+  await d.run(batch);
+  stale[0]({ payload: { content: "正在导入第2个" } });
+  stale[1]({ payload: { success: true } });
+  assert.equal(d.run("showDialog && importing && currentFileIndex === 0"), true);
+  assert.equal(d.imports, 0);
+  assert.equal(d.listeners.size, 2);
+  d.destroy();
+  assert.equal(d.listeners.size, 0);
+});
+
+test("a finish event wins over a later RPC error", async () => {
+  const d = await importDialog(async (_, { eventId }) => {
+    d.listeners.get(`progress-finished:${eventId}`)({ payload: { success: true } });
+    throw new Error("notification failed after import");
+  });
+  await d.run(single);
+  assert.equal(d.imports, 1);
+  assert.deepEqual(d.alerts, []);
+  assert.equal(d.listeners.size, 0);
 });
 
 test("single and batch imports wait for the matching finish event and release listeners", async () => {
-  for (const batch of [false, true]) {
-    const listeners = new Map();
+  for (const start of [single, batch]) {
     let id;
-    const d = dialog({
-      async listen(name, callback) {
-        listeners.set(name, callback);
-        return () => listeners.delete(name);
-      },
-      async invoke(command, { eventId }) {
-        assert.equal(command, batch ? "batch_import_external_videos" : "import_external_video");
-        id = eventId;
-        listeners.get(`progress-update:${eventId}`)({ payload: { content: "正在导入第2个" } });
-      },
+    const d = await importDialog(async (command, { eventId }) => {
+      assert.equal(command, start === batch ? "batch_import_external_videos" : "import_external_video");
+      id = eventId;
+      d.listeners.get(`progress-update:${eventId}`)({ payload: { content: "正在导入第2个" } });
     });
-    await d.run(batch ? 'selectedFiles = ["a.mp4", "b.mp4"]; startBatchImport()'
-      : 'selectedFilePath = "a.mp4"; videoTitle = "title"; startImport()');
+    await d.run(start);
     assert.equal(d.run("currentFileIndex"), 2);
     assert.equal(d.run("importing"), true);
     assert.equal(d.imports, 0);
-    listeners.get(`progress-finished:${id}`)({ payload: { success: true } });
+    d.listeners.get(`progress-finished:${id}`)({ payload: { success: true } });
     assert.equal(d.imports, 1);
-    assert.equal(listeners.size, 0);
+    assert.equal(d.listeners.size, 0);
     assert.equal(d.run("showDialog || importing || batchImporting || !!selectedFilePath || !!videoTitle"), false);
   }
 });
