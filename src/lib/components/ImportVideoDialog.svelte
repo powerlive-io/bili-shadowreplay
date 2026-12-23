@@ -23,6 +23,7 @@
   let uploading = $state(false);
   let uploadProgress = $state(0);
   let activeUpload: XMLHttpRequest | null = null;
+  let importListeners: AbortController | undefined;
   let dragOver = $state(false);
   let fileInput: HTMLInputElement = $state();
   let importProgress = $state("");
@@ -118,12 +119,18 @@
     }
   }
 
-  function cancelUpload() {
-    activeUpload?.abort();
-    activeUpload = null;
+  function stopImportListeners() {
+    importListeners?.abort();
+    importListeners = undefined;
   }
 
-  onDestroy(cancelUpload);
+  function stopDialogWork() {
+    activeUpload?.abort();
+    activeUpload = null;
+    stopImportListeners();
+  }
+
+  onDestroy(stopDialogWork);
 
   async function uploadFiles(files: File[]) {
     if (uploading || importing) return;
@@ -199,29 +206,48 @@
     videoTitle = "";
   }
 
-  // Both commands report completion by event, independently of the RPC response.
-  async function listenForImport(eventId: string) {
-    const stopProgress = await listen(`progress-update:${eventId}`, ({ payload }) => {
-      importProgress = payload.content;
-      const match = importProgress.match(/正在导入第(\d+)个/);
-      if (match) currentFileIndex = parseInt(match[1], 10);
-    });
-    const stopFinished = await listen(`progress-finished:${eventId}`, ({ payload }) => {
-      stopProgress();
-      stopFinished();
-      if (payload.success) {
-        showDialog = false;
-        clearSelectedFile();
+  // A successful RPC can precede the finish event, so keep listening until
+  // that event, a rejection or teardown. Closing does not cancel backend work.
+  async function runImport(source: { filePath: string; title: string } | { filePaths: string[] }) {
+    const batch = "filePaths" in source;
+    const eventId = (batch ? "batch_import_" : "import_") + Date.now();
+    stopImportListeners();
+    importListeners = new AbortController();
+    const { signal } = importListeners;
+    try {
+      await listen(`progress-update:${eventId}`, ({ payload }) => {
+        if (signal.aborted) return;
+        importProgress = payload.content;
+        const match = importProgress.match(/正在导入第(\d+)个/);
+        if (match) currentFileIndex = parseInt(match[1], 10);
+      }, undefined, signal);
+      if (signal.aborted) return;
+      await listen(`progress-finished:${eventId}`, ({ payload }) => {
+        if (signal.aborted) return;
+        stopImportListeners();
         resetBatchImportState();
-        onImported?.();
-      } else {
-        alert("导入失败: " + payload.message);
-        resetBatchImportState();
-      }
-    }).catch((error) => {
-      stopProgress();
-      throw error;
-    });
+        if (payload.success) {
+          showDialog = false;
+          clearSelectedFile();
+          onImported?.();
+        } else {
+          alert("导入失败: " + payload.message);
+        }
+      }, undefined, signal);
+      if (signal.aborted) return;
+      await invoke(batch ? "batch_import_external_videos" : "import_external_video", {
+        eventId,
+        ...source,
+        roomId: roomId || IMPORTED_VIDEO_ROOM,
+      });
+    } catch (error) {
+      if (signal.aborted) return;
+      stopImportListeners();
+      const message = batch ? "批量导入失败:" : "导入失败:";
+      console.error(message, error);
+      alert(`${message} ${error}`);
+      resetBatchImportState();
+    }
   }
 
   async function startBatchImport() {
@@ -233,19 +259,7 @@
     currentFileIndex = 0;
     importProgress = `准备批量导入 ${totalFiles} 个文件...`;
 
-    try {
-      const eventId = "batch_import_" + Date.now();
-      await listenForImport(eventId);
-      await invoke("batch_import_external_videos", {
-        eventId: eventId,
-        filePaths: selectedFiles,
-        roomId: roomId || IMPORTED_VIDEO_ROOM,
-      });
-    } catch (error) {
-      console.error("批量导入失败:", error);
-      alert("批量导入失败: " + error);
-      resetBatchImportState();
-    }
+    await runImport({ filePaths: selectedFiles });
   }
 
   /**
@@ -266,28 +280,14 @@
     importing = true;
     importProgress = "准备导入...";
 
-    try {
-      const eventId = "import_" + Date.now();
-      await listenForImport(eventId);
-      await invoke("import_external_video", {
-        eventId: eventId,
-        filePath: selectedFilePath,
-        title: videoTitle,
-        roomId: roomId || IMPORTED_VIDEO_ROOM,
-      });
-    } catch (error) {
-      console.error("导入失败:", error);
-      alert("导入失败: " + error);
-      importing = false;
-      importProgress = "";
-    }
+    await runImport({ filePath: selectedFilePath, title: videoTitle });
   }
 
   /**
    * 关闭对话框并重置所有状态
    */
   function closeDialog() {
-    cancelUpload();
+    stopDialogWork();
     showDialog = false;
     clearSelectedFile();
     uploading = false;
