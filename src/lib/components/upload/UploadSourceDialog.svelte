@@ -3,7 +3,8 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import { Clapperboard, FileVideo, Film, FolderOpen, Loader2, RefreshCw, Search, X } from "lucide-svelte";
   import { onMount } from "svelte";
-  import { ENDPOINT, get_static_url, invoke, TAURI_ENV } from "../../invoker";
+  import { get_static_url, invoke, TAURI_ENV } from "../../invoker";
+  import { uploadFile } from "../../web-upload";
   import type { ProjectItem, UploadSource, VideoItem } from "../../interface";
   import type { UploadPick } from "../../uploads";
   import { VIDEO_ACCEPT, VIDEO_EXTENSIONS } from "../../video-files";
@@ -110,31 +111,18 @@
   }
 
   /** The web client cannot read local paths, so the file goes to the server first. */
-  function sendFile(selected: File) {
-    const data = new FormData();
-    data.append("file", selected);
-    const request = new XMLHttpRequest();
+  async function sendFile(selected: File) {
     uploadProgress = 0;
-    request.upload.addEventListener("progress", (event) => {
-      if (event.lengthComputable) uploadProgress = Math.round((event.loaded / event.total) * 100);
-    });
-    request.addEventListener("load", () => {
+    try {
+      file = await uploadFile(new XMLHttpRequest(), selected, (percent) => {
+        uploadProgress = percent;
+      });
+      fileSize = selected.size;
+    } catch (error) {
+      alert("上传文件失败：" + (error instanceof Error ? error.message : error));
+    } finally {
       uploadProgress = null;
-      try {
-        const response = JSON.parse(request.responseText);
-        if (request.status !== 200 || response.code !== 0) throw new Error(response.message || `HTTP ${request.status}`);
-        file = response.data.filePath;
-        fileSize = selected.size;
-      } catch (error) {
-        alert("上传文件失败：" + error);
-      }
-    });
-    request.addEventListener("error", () => {
-      uploadProgress = null;
-      alert("上传文件失败：网络错误");
-    });
-    request.open("POST", `${ENDPOINT}/api/upload_file`);
-    request.send(data);
+    }
   }
 
   async function confirm() {

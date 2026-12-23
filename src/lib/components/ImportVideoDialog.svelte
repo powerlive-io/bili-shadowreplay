@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { invoke, TAURI_ENV, ENDPOINT, listen } from "../invoker";
+  import { invoke, TAURI_ENV, listen } from "../invoker";
+  import { uploadAndImportFiles, uploadFile } from "../web-upload";
   import { isVideoFile, VIDEO_ACCEPT, VIDEO_EXTENSIONS, VIDEO_FORMAT_LABELS } from "../video-files";
   import { Upload, X, CheckCircle } from "lucide-svelte";
   import { onDestroy } from "svelte";
@@ -139,58 +140,25 @@
       importProgress = `准备批量上传和导入 ${files.length} 个文件...`;
     }
     try {
-      const formData = new FormData();
-      formData.append(
-        batch ? "room_id" : "roomId",
-        roomId || IMPORTED_VIDEO_ROOM,
-      );
-      for (const file of files) {
-        if (batch && !isVideoFile(file)) {
-          throw new Error(`不支持的文件格式: ${file.name}`);
-        }
-        formData.append(batch ? "files" : "file", file);
-      }
-
-      xhr.upload.addEventListener("progress", (e) => {
-        if (!e.lengthComputable || xhr !== activeUpload) return;
-        uploadProgress = Math.round((e.loaded / e.total) * 100);
+      const room = roomId || IMPORTED_VIDEO_ROOM;
+      function progress(percent: number, fraction: number) {
+        if (xhr !== activeUpload) return;
+        uploadProgress = percent;
         if (batch) {
           importProgress = `批量上传进度: ${uploadProgress}%`;
-          currentFileIndex = Math.min(
-            Math.floor((e.loaded / e.total) * files.length) + 1,
-            files.length,
-          );
+          currentFileIndex = Math.min(Math.floor(fraction * files.length) + 1, files.length);
         }
-      });
-
-      const endpoint = batch ? "upload_and_import_files" : "upload_file";
-      await new Promise<void>((resolve, reject) => {
-        xhr.onload = () => resolve();
-        xhr.onerror = () => reject(new Error("网络错误"));
-        xhr.ontimeout = () => reject(new Error("上传超时"));
-        xhr.onabort = () => reject(new Error("上传已取消"));
-        xhr.open("POST", `${ENDPOINT}/api/${endpoint}`);
-        xhr.responseType = "json";
-        xhr.send(formData);
-      });
-      if (xhr !== activeUpload) return;
-
-      const response = xhr.response;
-      if (xhr.status === 413) {
-        throw new Error("上传内容过大，请检查服务器或反向代理的上传大小限制");
-      }
-      if (xhr.status !== 200 || response?.code !== 0) {
-        const fallback = xhr.status === 200 ? "服务器响应无效" : `HTTP ${xhr.status}`;
-        throw new Error(response?.message || fallback);
       }
       if (batch) {
+        const invalid = files.find((file) => !isVideoFile(file));
+        if (invalid) throw new Error(`不支持的文件格式: ${invalid.name}`);
+        await uploadAndImportFiles(xhr, files, room, progress);
+        if (xhr !== activeUpload) return;
         showDialog = false;
         onImported?.();
       } else {
-        const path = response.data?.filePath;
-        if (typeof path !== "string" || !path) {
-          throw new Error("服务器未返回文件路径");
-        }
+        const path = await uploadFile(xhr, files[0], progress, room);
+        if (xhr !== activeUpload) return;
         await setSelectedFile(path, files[0].size);
       }
     } catch (error) {

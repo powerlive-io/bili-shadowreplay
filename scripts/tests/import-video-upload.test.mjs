@@ -6,6 +6,7 @@ import ts from "typescript";
 import { loadLibModule } from "./ts-module-fixture.mjs";
 
 const videoFiles = await loadLibModule("video-files");
+const webUpload = await loadLibModule("web-upload", [], { "./web-endpoint": { ENDPOINT: "" } });
 const source = await readFile(new URL("../../src/lib/components/ImportVideoDialog.svelte", import.meta.url), "utf8");
 const script = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile("dialog.ts", script, ts.ScriptTarget.Latest, true);
@@ -22,7 +23,7 @@ function dialog({ listen, invoke } = {}) {
     listen, invoke,
     $props: () => ({ showDialog: true, onImported: () => imports++ }),
     $state: value => value, $derived: value => value, onDestroy() {},
-    ENDPOINT: "", FormData, alert: message => alerts.push(message),
+    ...webUpload, Error, alert: message => alerts.push(message),
     XMLHttpRequest: class {
       upload = { addEventListener: (_, listener) => { this.progress = listener; } };
       open(_, url) { this.url = url; }
@@ -63,7 +64,11 @@ test("an API rejection at 64% clears progress and the same video can be retried"
   const video = new File(["video"], "video.mp4");
   const { xhr, done } = d.select(video);
   assert.equal(xhr.url, "/api/upload_file");
+  assert.equal(xhr.responseType, "json");
+  assert.equal(xhr.data.get("roomId"), "bsr:import");
   assert.equal(xhr.data.get("file").name, video.name);
+  xhr.progress({ lengthComputable: true, loaded: 0, total: 0 });
+  assert.equal(d.run("uploadProgress"), 0);
   xhr.progress({ lengthComputable: true, loaded: 10 * 2 ** 30, total: 15.625 * 2 ** 30 });
   assert.equal(d.run("uploadProgress"), 64);
   xhr.finish(200, { code: 1, message: "写入文件失败" });
@@ -78,13 +83,38 @@ test("an API rejection at 64% clears progress and the same video can be retried"
   assert.equal(d.run("uploading"), false);
 });
 
+test("single-file staging rejects missing paths, invalid responses and timeouts", async () => {
+  const d = dialog();
+  const video = new File(["video"], "video.mp4");
+  for (const path of [undefined, "", 42]) {
+    const { xhr, done } = d.select(video);
+    xhr.finish(200, { code: 0, data: { filePath: path } });
+    await done;
+    assert.match(d.alerts.pop(), /未返回文件路径/);
+    assert.equal(d.run("selectedFilePath"), null);
+  }
+  const invalid = d.select(video);
+  invalid.xhr.finish(200, null);
+  await invalid.done;
+  assert.match(d.alerts.pop(), /响应无效/);
+  const timeout = d.select(video);
+  timeout.xhr.ontimeout();
+  await timeout.done;
+  assert.match(d.alerts.pop(), /上传超时/);
+  assert.equal(d.run("uploading"), false);
+});
+
 test("batch errors leave the dialog ready to retry, and only success starts an import", async () => {
   const d = dialog();
   const files = ["a.mp4", "b.mp4"].map(name => new File(["video"], name));
   for (const [status, body, message] of [[413, null, /大小限制/], [200, null, /响应无效/]]) {
     const { xhr, done } = d.select(...files);
     assert.equal(xhr.url, "/api/upload_and_import_files");
+    assert.equal(xhr.data.get("room_id"), "bsr:import");
     assert.equal(xhr.data.getAll("files").length, 2);
+    xhr.progress({ lengthComputable: true, loaded: 499, total: 1000 });
+    assert.equal(d.run("uploadProgress"), 50);
+    assert.equal(d.run("currentFileIndex"), 1, "file index uses the unrounded fraction");
     xhr.finish(status, body);
     await done;
     assert.match(d.alerts.pop(), message);
