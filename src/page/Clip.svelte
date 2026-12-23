@@ -2,6 +2,7 @@
   import { formatTimecode } from "../lib/time-format";
   import { trapFocus } from "../lib/focus-trap";
   import { createStateRefresh, watchStateChanges } from "../lib/state-refresh";
+  import { createNoteEditor } from "../lib/note-editor.svelte";
   import { invoke, withOutputCovers } from "../lib/invoker";
   import type { ProjectItem } from "../lib/interface";
   import PageTitlebar from "../lib/components/PageTitlebar.svelte";
@@ -35,8 +36,6 @@
   let sortBy: "updated_at" | "created_at" | "title" | "duration" = $state("updated_at");
   const selectedProjects = new SvelteSet<number>();
   let projectsToDelete: ProjectRow[] | null = $state(null);
-  let projectToNote: ProjectRow | null = $state(null);
-  let editingNote = $state("");
   let creating = $state(false);
 
   let roomIds = $derived([...new Set(projects.map((project) => project.room_id))].filter(Boolean).sort());
@@ -167,22 +166,11 @@
     projectsToDelete = null;
   }
 
-  function openNoteDialog(project: ProjectRow) {
-    projectToNote = project;
-    editingNote = project.note;
-  }
-
-  async function saveNote() {
-    if (!projectToNote) return;
-    try {
-      // Only the note: the editor may have just renamed the project.
-      await invoke("update_project_info", { id: projectToNote.id, note: editingNote.trim() });
-      projectToNote = null;
-      await stateRefresh.run();
-    } catch (error) {
-      alert("保存备注失败：" + error);
-    }
-  }
+  const notes = createNoteEditor(async (id, note) => {
+    // Only the note: the editor may have just renamed the project.
+    await invoke("update_project_info", { id, note: note.trim() });
+    void stateRefresh.run();
+  }, (error) => alert("保存备注失败：" + error));
 </script>
 
 <PageTitlebar title="切片">
@@ -373,7 +361,7 @@
                       <button
                         class="action-button hover:bg-success-soft"
                         title="编辑备注"
-                        onclick={() => openNoteDialog(project)}
+                        onclick={() => notes.open(project.id, project.title || "未命名切片", project.note)}
                       >
                         <Edit class="h-3.5 w-3.5 text-success-fg" />
                       </button>
@@ -436,10 +424,10 @@
   </div>
 {/if}
 
-{#if projectToNote}
+{#if notes.draft}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="ui-modal-backdrop" onclick={() => (projectToNote = null)}>
+  <div class="ui-modal-backdrop" onclick={notes.close}>
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
@@ -454,23 +442,21 @@
       </div>
       <div class="ui-modal-body space-y-2">
         <label for="project-note-textarea" class="ui-label block">
-          「{projectToNote.title || "未命名切片"}」的备注
+          「{notes.draft.title}」的备注
         </label>
         <textarea
           id="project-note-textarea"
-          bind:value={editingNote}
+          bind:value={notes.draft.text}
           placeholder="为这个切片添加备注"
           class="ui-input w-full resize-none"
           rows="4"
-          onkeydown={(event) => {
-            if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) void saveNote();
-          }}
+          onkeydown={notes.onkeydown}
         ></textarea>
         <div class="ui-hint">按 ⌘+Enter 快速保存</div>
       </div>
       <div class="ui-modal-footer">
-        <button class="ui-btn w-20" onclick={() => (projectToNote = null)}>取消</button>
-        <button class="ui-btn ui-btn-primary w-20" onclick={saveNote}>保存</button>
+        <button class="ui-btn w-20" onclick={notes.close}>取消</button>
+        <button class="ui-btn ui-btn-primary w-20" disabled={notes.busy} onclick={notes.save}>保存</button>
       </div>
     </div>
   </div>
