@@ -176,17 +176,32 @@ fn material_duration(video: &VideoRow) -> f64 {
 }
 
 async fn materials_by_id(state: &State, ids: &[i64]) -> Result<HashMap<i64, VideoRow>, String> {
-    let mut materials = HashMap::new();
-    for &id in ids {
-        if let Ok(video) = state.db.get_video(id).await {
-            materials.insert(id, ensure_material_duration(state, video).await);
+    let videos = match state.db.project_videos(ids).await {
+        Ok(videos) => videos,
+        Err(_) => {
+            // Keep best-effort lookup if a single legacy row cannot be decoded.
+            let mut videos = Vec::new();
+            for &id in ids {
+                if let Ok(video) = state.db.get_video(id).await {
+                    videos.push(video);
+                }
+            }
+            videos
         }
+    };
+    let mut materials = HashMap::with_capacity(videos.len());
+    for video in videos {
+        materials.insert(video.id, ensure_material_duration(state, video).await);
     }
     Ok(materials)
 }
 
 /// The files of the audio library with `ids` that are still there.
 async fn audio_by_id(state: &State, ids: &[i64]) -> HashMap<i64, AudioRow> {
+    if let Ok(files) = state.db.project_audio_files(ids).await {
+        return files.into_iter().map(|file| (file.id, file)).collect();
+    }
+    // As for materials, one unreadable row must not hide the other files.
     let mut files = HashMap::new();
     for &id in ids {
         if let Ok(audio) = state.db.get_audio_file(id).await {
