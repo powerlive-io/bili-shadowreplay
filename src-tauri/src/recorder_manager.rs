@@ -1397,10 +1397,8 @@ impl RecorderManager {
         ))
     }
 
-    /// Get related playlists by parent id
-    ///
-    /// This will return a list of tuples, the first element is the title of the archive,
-    /// the second element is the path of the playlist
+    /// Prepare only selected recordings, in database order. The caller applies
+    /// the requested join order after materialization.
     async fn get_related_playlists(
         &self,
         platform: &PlatformType,
@@ -1409,16 +1407,16 @@ impl RecorderManager {
         selected_live_ids: Option<&[String]>,
         reporter: Option<&ProgressReporter>,
     ) -> Result<Vec<RelatedPlaylist>, RecorderManagerError> {
-        let archives = self
+        let mut archives = self
             .db
             .get_archives_by_parent_id(platform.as_str(), room_id, parent_id)
             .await?;
-        let archives: Vec<_> = archives
-            .into_iter()
-            .filter(|archive| selected_live_ids.is_none_or(|ids| ids.contains(&archive.live_id)))
-            .collect();
-        let mut playlists = Vec::new();
+        if let Some(ids) = selected_live_ids {
+            let selected: HashSet<_> = ids.iter().collect();
+            archives.retain(|archive| selected.contains(&archive.live_id));
+        }
         let total = archives.len();
+        let mut playlists = Vec::with_capacity(total);
         for (index, archive) in archives.into_iter().enumerate() {
             let stage = format!("准备录播 {}/{total}", index + 1);
             if let Some(reporter) = reporter {
