@@ -2,6 +2,7 @@
 //! its file stem: thumbnail, cached subtitles, the danmaku cut
 //! from its recording and waveform peaks.
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -79,11 +80,50 @@ pub fn all_sidecar_paths(video: &Path) -> impl Iterator<Item = PathBuf> {
         .chain([video.with_extension("jpg"), video.with_extension("ass")])
 }
 
+// Stage beside the destination so readers never see a partial JSON document.
+// Only the awaiting caller may publish, while it still holds the output lease.
+async fn write_sidecar(path: &Path, content: Vec<u8>) -> io::Result<()> {
+    let target = path.to_owned();
+    let pending = tokio::task::spawn_blocking(move || {
+        let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut pending = match target.symlink_metadata() {
+            Ok(meta) if !meta.is_file() || meta.permissions().readonly() => {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(meta) => {
+                let pending = tempfile::NamedTempFile::new_in(parent)?;
+                pending.as_file().set_permissions(meta.permissions())?;
+                pending
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Match ordinary file creation, including the process umask.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    tempfile::Builder::new()
+                        .permissions(std::fs::Permissions::from_mode(0o666))
+                        .tempfile_in(parent)?
+                }
+                #[cfg(not(unix))]
+                tempfile::NamedTempFile::new_in(parent)?
+            }
+            Err(e) => return Err(e),
+        };
+        pending.write_all(&content)?;
+        pending.as_file().sync_all()?;
+        Ok(pending)
+    })
+    .await
+    .map_err(io::Error::other)??;
+    pending.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 /// Save danmaku with `ts` in milliseconds from the start of the material.
 pub async fn save_danmus(video: &Path, danmus: &[DanmuEntry]) -> Result<(), String> {
     let path = danmu_path(video);
     let content = serde_json::to_vec(danmus).map_err(|e| e.to_string())?;
-    tokio::fs::write(&path, content)
+    write_sidecar(&path, content)
         .await
         .map_err(|e| format!("写入素材弹幕失败: {} ({e})", path.display()))
 }
@@ -120,7 +160,7 @@ pub async fn peaks(video: &Path) -> Result<Peaks, String> {
     }
     let peaks = compute_peaks(video).await?;
     if let Ok(content) = serde_json::to_vec(&peaks) {
-        if let Err(e) = tokio::fs::write(&cache, content).await {
+        if let Err(e) = write_sidecar(&cache, content).await {
             log::warn!("Failed to cache waveform peaks {}: {e}", cache.display());
         }
     }
@@ -260,7 +300,10 @@ mod tests {
         .unwrap();
         assert_eq!(range.sink.peaks, [127]);
         assert!(!peaks_path(&source).exists());
+        std::fs::write(peaks_path(&source), "stale").unwrap();
+        let previous = std::fs::File::open(peaks_path(&source)).unwrap();
         let computed = peaks(&source).await.unwrap();
+        assert_eq!(io::read_to_string(previous).unwrap(), "stale");
         assert_eq!(computed.rate, 50);
         assert_eq!(computed.peaks, [255, 127, 63]);
         assert!(peaks_path(&source).is_file());
@@ -338,6 +381,47 @@ mod tests {
         assert!(peaks(&silent).await.unwrap().peaks.is_empty());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sidecar_replacement_preserves_modes_and_leaves_links_alone() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let video = directory.path().join("clip.mp4");
+        let path = danmu_path(&video);
+        let other = directory.path().join("other.json");
+        std::fs::write(&other, "untouched").unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(save_danmus(&video, &[]).await.is_err());
+        assert!(path.is_symlink());
+        assert_eq!(std::fs::read(&other).unwrap(), b"untouched");
+
+        std::fs::remove_file(&path).unwrap();
+        save_danmus(&video, &[]).await.unwrap();
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), mode(&other));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        save_danmus(&video, &[]).await.unwrap();
+        assert_eq!(mode(&path), 0o660);
+    }
+
+    #[tokio::test]
+    async fn blocked_sidecars_fail_danmaku_saves_but_not_waveform_computation() {
+        let directory = tempfile::tempdir().unwrap();
+        let video = directory.path().join("clip.mp4");
+        let silent = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/video/test.mp4");
+        std::fs::copy(silent, &video).unwrap();
+        std::fs::create_dir(danmu_path(&video)).unwrap();
+        std::fs::create_dir(peaks_path(&video)).unwrap();
+
+        let error = save_danmus(&video, &[]).await.unwrap_err();
+        assert!(error.contains("clip.danmu.json"));
+        assert!(peaks(&video).await.unwrap().peaks.is_empty());
+        assert!(danmu_path(&video).is_dir());
+        assert!(peaks_path(&video).is_dir());
+        assert_eq!(directory.path().read_dir().unwrap().count(), 3);
+    }
+
     #[tokio::test]
     async fn danmaku_round_trips_and_missing_files_are_empty() {
         let directory = tempfile::tempdir().unwrap();
@@ -357,5 +441,14 @@ mod tests {
         let loaded = load_danmus(&video).await;
         assert_eq!(loaded.len(), 1);
         assert_eq!((loaded[0].ts, loaded[0].content.as_str()), (1500, "hi"));
+
+        let previous = std::fs::File::open(danmu_path(&video)).unwrap();
+        save_danmus(&video, &[]).await.unwrap();
+        assert_eq!(std::fs::read(danmu_path(&video)).unwrap(), b"[]");
+        assert_eq!(
+            io::read_to_string(previous).unwrap(),
+            serde_json::to_string(&danmus).unwrap()
+        );
+        assert_eq!(directory.path().read_dir().unwrap().count(), 1);
     }
 }
