@@ -31,10 +31,12 @@
   let selectedProject: number | null = $state(null);
   let file = $state("");
   let fileSize = $state(0);
+  let sizeRequest = 0;
   let activeUpload: XMLHttpRequest | null = null;
   let uploadProgress: number | null = $state(null);
   let fileInput: HTMLInputElement | undefined = $state();
   let creating = $state(false);
+  let disposed = false;
 
   let keyword = $derived(search.trim().toLowerCase());
   let shownMaterials = $derived(
@@ -73,14 +75,18 @@
         invoke<VideoItem[]>("get_all_videos"),
         invoke<ProjectItem[]>("get_projects"),
       ]);
+      if (disposed) return;
       const covers = new Map<string, string>();
       videoList.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
-      materials = await withOutputCovers(videoList, covers);
-      projects = await withOutputCovers(projectList, covers);
+      const videos = await withOutputCovers(videoList, covers);
+      if (disposed) return;
+      materials = videos;
+      const clips = await withOutputCovers(projectList, covers);
+      if (!disposed) projects = clips;
     } catch (error) {
-      alert("读取素材和切片失败：" + error);
+      if (!disposed) alert("读取素材和切片失败：" + error);
     } finally {
-      loading = false;
+      if (!disposed) loading = false;
     }
   });
 
@@ -94,11 +100,15 @@
         multiple: false,
         filters: [{ name: "视频文件", extensions: VIDEO_EXTENSIONS }],
       });
-      if (typeof selected !== "string") return;
+      if (disposed || typeof selected !== "string") return;
+      // The same path can be selected again after the file changes.
+      const request = ++sizeRequest;
       file = selected;
-      fileSize = await invoke<number>("get_file_size", { filePath: selected }).catch(() => 0);
+      fileSize = 0;
+      const size = await invoke<number>("get_file_size", { filePath: selected }).catch(() => 0);
+      if (!disposed && request === sizeRequest) fileSize = size;
     } catch (error) {
-      alert("选择文件失败：" + error);
+      if (!disposed) alert("选择文件失败：" + error);
     }
   }
 
@@ -128,6 +138,7 @@
   }
 
   onDestroy(() => {
+    disposed = true;
     activeUpload?.abort();
     activeUpload = null;
   });
@@ -138,7 +149,7 @@
     try {
       await onPick(pick);
     } finally {
-      creating = false;
+      if (!disposed) creating = false;
     }
   }
 
