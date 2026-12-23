@@ -17,7 +17,7 @@ use crate::database::project::ProjectRow;
 use crate::database::task::TaskRow;
 use crate::database::upload::UploadRow;
 use crate::database::video::VideoRow;
-use crate::database::{Database, DatabaseError};
+use crate::database::Database;
 use crate::ffmpeg::hwaccel;
 use crate::ffmpeg::project::{
     limit_segment_caches, project_frame_rate, render_project_with_resources, OverlayLayer,
@@ -695,19 +695,11 @@ async fn save_editor_timeline(
         timeline.merge_saved_edits(original, &current)?;
         // An editor that has not heard of a deletion yet must not restore its
         // clips; checked on each attempt, as a deletion edits the timeline.
-        for material_id in timeline.material_ids() {
-            if let Err(DatabaseError::DB(sqlx::Error::RowNotFound)) =
-                db.get_video(material_id).await
-            {
-                timeline.remove_material(material_id);
-            }
+        for material_id in db.missing_project_materials(&timeline.material_ids()).await {
+            timeline.remove_material(material_id);
         }
-        for audio_id in timeline.audio_ids() {
-            if let Err(DatabaseError::DB(sqlx::Error::RowNotFound)) =
-                db.get_audio_file(audio_id).await
-            {
-                timeline.remove_audio(audio_id);
-            }
+        for audio_id in db.missing_project_audio_files(&timeline.audio_ids()).await {
+            timeline.remove_audio(audio_id);
         }
         let now = Local::now().to_rfc3339();
         if db
