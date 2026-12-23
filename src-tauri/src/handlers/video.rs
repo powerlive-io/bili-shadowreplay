@@ -66,15 +66,52 @@ fn should_convert_video_format(extension: &str) -> bool {
 use crate::state::State;
 use crate::state_type;
 
-// 带进度的文件复制函数
+enum ImportCopy {
+    Direct,
+    NetworkStage,
+}
+
+// Only reads from a network source are retried. A successful read starts a
+// fresh retry budget for the next chunk; never replay a partially written chunk.
+async fn read_network_chunk(
+    source: &mut (impl tokio::io::AsyncRead + Unpin),
+    buffer: &mut [u8],
+    reporter: &impl ProgressReporterTrait,
+) -> Result<usize, String> {
+    const MAX_ATTEMPTS: u32 = 3;
+    let mut attempt = 0;
+    loop {
+        let error = match source.read(buffer).await {
+            Ok(n) => return Ok(n),
+            Err(error) => error,
+        };
+        attempt += 1;
+        log::warn!("网络读取错误 (尝试 {attempt}/{MAX_ATTEMPTS}): {error}");
+        if attempt == MAX_ATTEMPTS {
+            return Err(format!("网络文件读取失败，已重试{MAX_ATTEMPTS}次: {error}"));
+        }
+        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+        reporter
+            .update(&format!(
+                "网络连接中断，正在重试... ({attempt}/{MAX_ATTEMPTS})"
+            ))
+            .await;
+    }
+}
+
 async fn copy_file_with_progress(
     source: &Path,
     mut dest_file: File,
+    mode: ImportCopy,
     reporter: &impl ProgressReporterTrait,
 ) -> Result<(), String> {
+    let (source_label, dest_label) = match mode {
+        ImportCopy::Direct => ("源文件", "文件"),
+        ImportCopy::NetworkStage => ("网络源文件", "临时文件"),
+    };
     let mut source_file = File::open(source)
         .await
-        .map_err(|e| format!("无法打开源文件: {e}"))?;
+        .map_err(|e| format!("无法打开{source_label}: {e}"))?;
     let total_size = source_file
         .metadata()
         .await
@@ -82,18 +119,19 @@ async fn copy_file_with_progress(
         .len();
     let mut copied = 0u64;
 
-    // 使用固定的小缓冲区避免大文件时的内存占用
-    let buffer_size = 64 * 1024; // 64KB buffer for all files
-
-    let mut buffer = vec![0u8; buffer_size];
-
+    let mut buffer = vec![0u8; 64 * 1024];
     let mut last_reported_percent = 0;
 
     loop {
-        let bytes_read = source_file
-            .read(&mut buffer)
-            .await
-            .map_err(|e| format!("读取文件失败: {e}"))?;
+        let bytes_read = match mode {
+            ImportCopy::Direct => source_file
+                .read(&mut buffer)
+                .await
+                .map_err(|e| format!("读取文件失败: {e}"))?,
+            ImportCopy::NetworkStage => {
+                read_network_chunk(&mut source_file, &mut buffer, reporter).await?
+            }
+        };
         if bytes_read == 0 {
             break;
         }
@@ -101,7 +139,7 @@ async fn copy_file_with_progress(
         dest_file
             .write_all(&buffer[..bytes_read])
             .await
-            .map_err(|e| format!("写入文件失败: {e}"))?;
+            .map_err(|e| format!("写入{dest_label}失败: {e}"))?;
         copied += bytes_read as u64;
 
         // 计算进度百分比，只在变化时更新
@@ -111,13 +149,16 @@ async fn copy_file_with_progress(
             0
         };
 
-        // 使用固定的进度报告频率
-        let report_threshold = 1; // 每1%报告一次
-
-        if percent != last_reported_percent && (percent % report_threshold == 0 || percent == 100) {
-            reporter
-                .update(&format!("正在复制视频文件... {percent}%"))
-                .await;
+        if percent != last_reported_percent {
+            let message = match mode {
+                ImportCopy::Direct => format!("正在复制视频文件... {percent}%"),
+                ImportCopy::NetworkStage => format!(
+                    "正在从网络复制文件... {percent}% ({:.1}MB/{:.1}MB)",
+                    copied as f64 / (1024.0 * 1024.0),
+                    total_size as f64 / (1024.0 * 1024.0)
+                ),
+            };
+            reporter.update(&message).await;
             last_reported_percent = percent;
         }
     }
@@ -125,7 +166,10 @@ async fn copy_file_with_progress(
     dest_file
         .flush()
         .await
-        .map_err(|e| format!("刷新文件缓冲区失败: {e}"))?;
+        .map_err(|e| format!("刷新{dest_label}缓冲区失败: {e}"))?;
+    if matches!(mode, ImportCopy::NetworkStage) {
+        reporter.update("网络文件复制完成").await;
+    }
     Ok(())
 }
 
@@ -139,7 +183,7 @@ async fn copy_and_convert_with_progress(
 ) -> Result<(), String> {
     if !need_conversion {
         // 非转换文件直接使用原有拷贝逻辑
-        return copy_file_with_progress(source, reserved, reporter).await;
+        return copy_file_with_progress(source, reserved, ImportCopy::Direct, reporter).await;
     }
     // The converter publishes by path, not through the reserved handle.
     drop(reserved);
@@ -184,98 +228,17 @@ async fn copy_then_convert_strategy(
     reporter
         .update("第1步：从网络复制文件到本地临时位置...")
         .await;
-    copy_file_with_network_optimization(source, File::from_std(file), reporter).await?;
+    copy_file_with_progress(
+        source,
+        File::from_std(file),
+        ImportCopy::NetworkStage,
+        reporter,
+    )
+    .await?;
 
     // 第二步：从本地临时文件转换到目标位置
     reporter.update("第2步：从临时文件转换到目标格式...").await;
     ffmpeg::convert_video_format(&temp_path, dest, reporter).await
-}
-
-// 针对网络文件优化的复制函数
-async fn copy_file_with_network_optimization(
-    source: &Path,
-    mut dest_file: File,
-    reporter: &impl ProgressReporterTrait,
-) -> Result<(), String> {
-    let mut source_file = File::open(source)
-        .await
-        .map_err(|e| format!("无法打开网络源文件: {e}"))?;
-    let total_size = source_file
-        .metadata()
-        .await
-        .map_err(|e| format!("无法获取文件大小: {e}"))?
-        .len();
-    let mut copied = 0u64;
-
-    // 使用固定的小缓冲区，避免大文件时内存占用过多
-    let buffer_size = 64 * 1024; // 64KB buffer for network files
-
-    let mut buffer = vec![0u8; buffer_size];
-    let mut last_reported_percent = 0;
-    let mut consecutive_errors = 0;
-    const MAX_RETRIES: u32 = 3;
-
-    loop {
-        match source_file.read(&mut buffer).await {
-            Ok(bytes_read) => {
-                if bytes_read == 0 {
-                    break; // 文件读取完成
-                }
-
-                // 重置错误计数
-                consecutive_errors = 0;
-
-                dest_file
-                    .write_all(&buffer[..bytes_read])
-                    .await
-                    .map_err(|e| format!("写入临时文件失败: {e}"))?;
-                copied += bytes_read as u64;
-
-                // 计算并报告进度
-                let percent = if total_size > 0 {
-                    ((copied as f64 / total_size as f64) * 100.0) as u32
-                } else {
-                    0
-                };
-
-                // 网络文件更频繁地报告进度
-                if percent != last_reported_percent {
-                    reporter
-                        .update(&format!(
-                            "正在从网络复制文件... {}% ({:.1}MB/{:.1}MB)",
-                            percent,
-                            copied as f64 / (1024.0 * 1024.0),
-                            total_size as f64 / (1024.0 * 1024.0)
-                        ))
-                        .await;
-                    last_reported_percent = percent;
-                }
-            }
-            Err(e) => {
-                consecutive_errors += 1;
-                log::warn!("网络读取错误 (尝试 {consecutive_errors}/{MAX_RETRIES}): {e}");
-
-                if consecutive_errors >= MAX_RETRIES {
-                    return Err(format!("网络文件读取失败，已重试{MAX_RETRIES}次: {e}"));
-                }
-
-                // 等待一小段时间后重试
-                tokio::time::sleep(tokio::time::Duration::from_millis(1000)).await;
-                reporter
-                    .update(&format!(
-                        "网络连接中断，正在重试... ({consecutive_errors}/{MAX_RETRIES})"
-                    ))
-                    .await;
-            }
-        }
-    }
-
-    dest_file
-        .flush()
-        .await
-        .map_err(|e| format!("刷新临时文件缓冲区失败: {e}"))?;
-    reporter.update("网络文件复制完成").await;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -313,9 +276,14 @@ mod copy_tests {
         }
         let source = dir.path().join("input.mp4");
         std::fs::write(&source, b"first").unwrap();
-        copy_file_with_progress(&source, first.file, &Messages::default())
-            .await
-            .unwrap();
+        copy_file_with_progress(
+            &source,
+            first.file,
+            ImportCopy::Direct,
+            &Messages::default(),
+        )
+        .await
+        .unwrap();
         let failed = second.path.clone();
         drop(second);
         assert!(!failed.exists());
@@ -336,6 +304,45 @@ mod copy_tests {
         assert!(second.path().is_file());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn network_copy_retries_only_consecutive_read_failures() {
+        // Two errors, a successful byte, then a permanent failure.
+        struct Source(u32);
+        impl tokio::io::AsyncRead for Source {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                self.0 += 1;
+                if self.0 == 3 {
+                    buf.put_slice(b"x");
+                    std::task::Poll::Ready(Ok(()))
+                } else {
+                    std::task::Poll::Ready(Err(std::io::Error::other("offline")))
+                }
+            }
+        }
+
+        let mut source = Source(0);
+        let mut buffer = [0];
+        let messages = Messages::default();
+        let start = tokio::time::Instant::now();
+        let read = read_network_chunk(&mut source, &mut buffer, &messages);
+        assert_eq!(read.await.unwrap(), 1);
+        assert_eq!(&buffer, b"x");
+        let read = read_network_chunk(&mut source, &mut buffer, &messages);
+        assert_eq!(
+            read.await.unwrap_err(),
+            "网络文件读取失败，已重试3次: offline"
+        );
+        assert_eq!(source.0, 6);
+        assert_eq!(start.elapsed().as_secs(), 4);
+        let retries = messages.0.lock().unwrap();
+        assert_eq!(retries.len(), 4);
+        assert_eq!(retries[..2], retries[2..]);
+    }
+
     #[tokio::test]
     async fn both_copy_paths_flush_the_final_chunk_and_report_progress() {
         let dir = tempfile::tempdir().unwrap();
@@ -343,25 +350,23 @@ mod copy_tests {
         let dest = dir.path().join("copy.mp4");
         let bytes: Vec<_> = (0..200_003).map(|i| (i % 251) as u8).collect();
         tokio::fs::write(&source, &bytes).await.unwrap();
-        for network in [false, true] {
+        for mode in [ImportCopy::Direct, ImportCopy::NetworkStage] {
             let messages = Messages::default();
             let file = File::from_std(std::fs::File::create_new(&dest).unwrap());
-            if network {
-                copy_file_with_network_optimization(&source, file, &messages)
-                    .await
-                    .unwrap();
-            } else {
-                copy_file_with_progress(&source, file, &messages)
-                    .await
-                    .unwrap();
-            }
+            let network = matches!(mode, ImportCopy::NetworkStage);
+            copy_file_with_progress(&source, file, mode, &messages)
+                .await
+                .unwrap();
             assert_eq!(tokio::fs::read(&dest).await.unwrap(), bytes);
-            assert!(messages
-                .0
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|msg| msg.contains("100%")));
+            let updates = messages.0.lock().unwrap().clone();
+            if network {
+                assert!(updates.ends_with(&[
+                    "正在从网络复制文件... 100% (0.2MB/0.2MB)".into(),
+                    "网络文件复制完成".into(),
+                ]));
+            } else {
+                assert_eq!(updates.last().unwrap(), "正在复制视频文件... 100%");
+            }
             tokio::fs::remove_file(&dest).await.unwrap();
         }
     }
