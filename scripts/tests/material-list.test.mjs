@@ -36,7 +36,7 @@ before(async () => {
   code = bundle.output.find(file => file.type === "chunk").code;
 });
 
-async function materialPage(t) {
+async function materialPage(t, snapshot = videos => videos) {
   const { window } = new JSDOM("<!doctype html><body></body>", {
     url: "https://bsr.example", runScripts: "outside-only", pretendToBeVisual: true,
   });
@@ -48,7 +48,7 @@ async function materialPage(t) {
   }));
   window.fetch = async url => {
     assert.equal(url, "/api/get_all_videos");
-    return { ok: true, json: async () => ({ code: 0, data: videos }) };
+    return { ok: true, json: async () => ({ code: 0, data: snapshot(videos) }) };
   };
   window.eval(code);
   await settle();
@@ -106,4 +106,32 @@ test("material select-all reflects and toggles only rows in the current room fil
   await filter(0);
   assert.deepEqual(rows().map(row => row.checked), [false, true, false]);
   assert.equal(header().indeterminate, true);
+});
+
+test("a library refresh drops deleted selections without losing other rooms", async t => {
+  let removed = null;
+  const window = await materialPage(t, videos =>
+    videos.map(row => row.id === removed ? { ...row, id: row.id + 10 } : row));
+  const { document } = window;
+  const rows = () => [...document.querySelectorAll("tbody input[type=checkbox]")];
+  const bar = () => document.querySelector('[aria-label="素材批量操作"]');
+  rows()[0].click(); // ID 2, room 2
+  rows()[1].click(); // ID 1, room 1
+  const room = document.querySelector("select");
+  room.selectedIndex = 1;
+  room.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await settle();
+  assert.match(bar().textContent, /已选择 2 个素材/);
+
+  removed = 1;
+  window.dispatchEvent(new window.Event("online"));
+  await settle();
+  assert.deepEqual(rows().map(row => row.checked), [false]);
+  assert.match(bar().textContent, /已选择 1 个素材/);
+
+  removed = 2;
+  window.dispatchEvent(new window.Event("online"));
+  await settle();
+  assert.equal(bar(), null);
+  assert.equal(rows()[0].checked, false, "a returning ID must not restore a stale selection");
 });

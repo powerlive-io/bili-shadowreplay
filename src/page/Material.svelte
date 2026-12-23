@@ -221,7 +221,15 @@
     try {
       const list = await invoke<VideoItem[]>("get_all_videos");
       videos = await withOutputCovers(list);
-      roomIds = [...new Set(videos.map((video) => video.room_id))].sort();
+      // Reconcile against the full snapshot, not just the currently visible room.
+      const missing = new Set(selectedVideos);
+      const rooms = new Set<string>();
+      for (const video of videos) {
+        rooms.add(video.room_id);
+        missing.delete(video.id);
+      }
+      for (const id of missing) selectedVideos.delete(id);
+      roomIds = [...rooms].sort();
       applyFilters();
     } catch (error) {
       console.error("加载视频列表失败:", error);
