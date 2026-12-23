@@ -132,21 +132,22 @@ const statusLabels: Record<UploadStatus, string> = {
   failed: "投稿失败",
 };
 
-/** One upload status can span several steps. Use the same live or saved message as the task center. */
-export function uploadStatusLabel(upload: UploadItem, tasks: ActiveTask[]) {
-  if (isUploadActive(upload)) {
-    for (const task of tasks) {
-      if (task.task_type !== "upload" && task.task_type !== "upload_procedure") continue;
-      const stage = task.update?.content || task.message;
-      if (!stage) continue;
-      try {
-        if (JSON.parse(task.metadata)?.upload_id === upload.id) return stage;
-      } catch {
-        // Older tasks may not have JSON metadata.
-      }
+/** Index one newest-first snapshot, keeping the first usable message for each upload. */
+export function createUploadStatusLabel(tasks: readonly ActiveTask[]) {
+  const stages = new Map<number, string>();
+  for (const task of tasks) {
+    if (task.task_type !== "upload" && task.task_type !== "upload_procedure") continue;
+    const stage = task.update?.content || task.message;
+    if (!stage) continue;
+    try {
+      const id = JSON.parse(task.metadata)?.upload_id;
+      if (typeof id === "number" && !stages.has(id)) stages.set(id, stage);
+    } catch {
+      // Older tasks may not have JSON metadata.
     }
   }
-  return statusLabels[upload.status];
+  return (upload: UploadItem) =>
+    (isUploadActive(upload) && stages.get(upload.id)) || statusLabels[upload.status];
 }
 
 export const sourceLabels: Record<UploadItem["source"], string> = {

@@ -26,12 +26,12 @@
   import { activeTasks } from "../lib/stores/tasks";
   import { createStateRefresh, watchStateChanges } from "../lib/state-refresh";
   import {
+    createUploadStatusLabel,
     draftUpload,
     isUploadActive,
     isUploadEditable,
     sourceLabels,
     uploadRequest,
-    uploadStatusLabel,
     uploadTitle,
     type UploadPick,
     type UploadRequest,
@@ -75,6 +75,7 @@
   let uploadsToDelete: UploadRow[] | null = $state(null);
 
   let editing = $derived(preview ?? uploads.find((upload) => upload.id === editingId) ?? null);
+  let uploadStatusLabel = $derived(createUploadStatusLabel($activeTasks));
   let accountNames = $derived(new Map(accounts.map((account) => [account.uid, account.name])));
   let counts = $derived(
     Object.fromEntries(filters.map((item) => [item.value, uploads.filter(item.match).length])),
@@ -366,7 +367,7 @@
                         {#if isUploadActive(upload)}
                           <Loader2 class="h-3 w-3 animate-spin" />
                         {/if}
-                        {uploadStatusLabel(upload, $activeTasks)}
+                        {uploadStatusLabel(upload)}
                       </span>
                       {#if upload.bvid}
                         <a

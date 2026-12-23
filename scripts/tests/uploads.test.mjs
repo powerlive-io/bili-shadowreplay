@@ -122,7 +122,7 @@ test("posted uploads stay read-only even though they are no longer active", asyn
 });
 
 test("upload labels follow the matching task across transfer, submission and completion", async () => {
-  const { uploadStatusLabel } = await loadModule();
+  const { createUploadStatusLabel } = await loadModule();
   const upload = { id: 7, status: "posting" };
   const task = { task_type: "upload", metadata: '{"upload_id":7}', message: "正在上传视频" };
   const tasks = [
@@ -131,24 +131,47 @@ test("upload labels follow the matching task across transfer, submission and com
     { ...task, task_type: "export_project", message: "准备导出" },
     task,
   ];
-  assert.equal(uploadStatusLabel(upload, tasks), "正在上传视频");
+  const initial = createUploadStatusLabel(tasks);
+  assert.equal(initial(upload), "正在上传视频");
+  assert.equal(initial({ id: 8, status: "posting" }), "正在上传封面");
   task.update = { content: "正在核对原稿件" };
-  assert.equal(uploadStatusLabel(upload, tasks), "正在核对原稿件");
+  assert.equal(createUploadStatusLabel(tasks)(upload), "正在核对原稿件");
   upload.status = "submitting";
   task.update.content = "正在追加分 P";
-  assert.equal(uploadStatusLabel(upload, tasks), "正在追加分 P");
+  const latest = createUploadStatusLabel(tasks);
+  assert.equal(latest(upload), "正在追加分 P");
   upload.status = "posted";
-  assert.equal(uploadStatusLabel(upload, tasks), "已投稿");
+  assert.equal(latest(upload), "已投稿");
 });
 
 test("upload labels support legacy tasks and the interval before task discovery", async () => {
-  const { uploadStatusLabel } = await loadModule();
+  const { createUploadStatusLabel } = await loadModule();
   const upload = { id: 7, status: "exporting" };
-  assert.equal(uploadStatusLabel(upload, []), "正在生成视频");
+  const fallback = createUploadStatusLabel([]);
+  assert.equal(fallback(upload), "正在生成视频");
   upload.status = "submitting";
-  assert.equal(uploadStatusLabel(upload, []), "正在提交稿件");
+  assert.equal(fallback(upload), "正在提交稿件");
   const task = { task_type: "upload_procedure", metadata: '{"upload_id":7}', message: "正在加入合集" };
-  assert.equal(uploadStatusLabel(upload, [task]), "正在加入合集");
+  assert.equal(createUploadStatusLabel([task])(upload), "正在加入合集");
+});
+
+test("upload rows share one metadata pass and prefer the newest nonempty stage", async () => {
+  const { createUploadStatusLabel } = await loadModule();
+  let reads = 0;
+  const tasks = Array.from({ length: 100 }, (_, id) => ({
+    task_type: "upload", message: `stage ${id}`,
+    get metadata() { reads++; return JSON.stringify({ upload_id: id }); },
+  }));
+  const label = createUploadStatusLabel([
+    { task_type: "upload", metadata: '{"upload_id":7}', message: "" },
+    { task_type: "upload", metadata: '{"upload_id":"7"}', message: "wrong type" },
+    ...tasks,
+    { task_type: "upload_procedure", metadata: '{"upload_id":7}', message: "older" },
+  ]);
+  for (let id = 0; id < tasks.length; id++) {
+    assert.equal(label({ id, status: "posting" }), `stage ${id}`);
+  }
+  assert.equal(reads, tasks.length);
 });
 
 test("a source's unposted draft is reused, and a new one started once it is posted", async () => {
