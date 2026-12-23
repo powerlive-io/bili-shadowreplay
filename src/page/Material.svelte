@@ -3,7 +3,7 @@
   import { formatSize } from "../lib/size-format";
   import { liveRoomUrl, platformLabel } from "../lib/platform";
   import { createStateRefresh, watchStateChanges } from "../lib/state-refresh";
-  import { invoke, TAURI_ENV, get_static_url } from "../lib/invoker";
+  import { invoke, TAURI_ENV, get_static_url, withOutputCovers } from "../lib/invoker";
   import type { VideoItem } from "../lib/interface";
   import ImportVideoDialog from "../lib/components/ImportVideoDialog.svelte";
   import PageTitlebar from "../lib/components/PageTitlebar.svelte";
@@ -47,8 +47,9 @@
   import TwitchIcon from "../lib/components/TwitchIcon.svelte";
   import YouTubeIcon from "../lib/components/YouTubeIcon.svelte";
 
-  let videos: VideoItem[] = [];
-  let filteredVideos: VideoItem[] = $state([]);
+  type MaterialRow = VideoItem & { coverUrl: string };
+  let videos: MaterialRow[] = [];
+  let filteredVideos: MaterialRow[] = $state([]);
   let loading = $state(false);
   let sortBy = $state("created_at");
   let sortOrder = $state("desc");
@@ -205,23 +206,9 @@
 
   async function fetchVideoList() {
     try {
-      // 获取所有视频
-      const allVideos: VideoItem[] = [];
-      const roomIdsSet = new Set<string>();
-      const tempVideos = await invoke<VideoItem[]>("get_all_videos");
-
-      for (const video of tempVideos) {
-        video.cover = await get_static_url("output", video.cover);
-      }
-
-      for (const video of tempVideos) {
-        roomIdsSet.add(video.room_id);
-        allVideos.push(video);
-      }
-
-      videos = allVideos;
-      roomIds = Array.from(roomIdsSet).sort();
-
+      const list = await invoke<VideoItem[]>("get_all_videos");
+      videos = await withOutputCovers(list);
+      roomIds = [...new Set(videos.map((video) => video.room_id))].sort();
       applyFilters();
     } catch (error) {
       console.error("加载视频列表失败:", error);
@@ -389,16 +376,6 @@
   function handleVideoImported() {
     // 视频导入完成后刷新列表
     loadVideos();
-  }
-
-  function handleImageError(event: Event) {
-    // 如果图片加载失败，隐藏图片元素并显示默认图标
-    const target = event.target as HTMLImageElement;
-    target.style.display = "none";
-    if (target.parentElement) {
-      target.parentElement.innerHTML =
-        '<svg class="w-5 h-5 text-fg-faint" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"></path></svg>';
-    }
   }
 
   async function exportVideo(video: VideoItem) {
@@ -786,12 +763,12 @@
                       <div
                         class="flex h-8 w-12 flex-shrink-0 items-center justify-center overflow-hidden rounded-[6px] border border-line bg-sunken"
                       >
-                        {#if video.cover && video.cover.trim() !== ""}
+                        {#if video.coverUrl}
                           <img
-                            src={video.cover}
+                            src={video.coverUrl}
                             alt="封面"
                             class="w-full h-full object-cover"
-                            onerror={handleImageError}
+                            onerror={() => (video.coverUrl = "")}
                           />
                         {:else}
                           <!-- 默认视频图标 -->
