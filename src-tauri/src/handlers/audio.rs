@@ -157,16 +157,29 @@ pub async fn get_audio_usage(state: state_type!(), id: i64) -> Result<Vec<Projec
     projects_using(&state, id).await
 }
 
+// Both deletion policies must check the stored path before changing any timeline or row.
+fn audio_delete_path(output: &Path, file: &str) -> Result<PathBuf, String> {
+    if !file.split_once('/').is_some_and(|(dir, name)| {
+        dir == AUDIO_DIR && crate::archive_storage::validate_component(name).is_ok()
+    }) {
+        return Err("Invalid audio library filename".into());
+    }
+    super::migrate::check_directory(output, Path::new(AUDIO_DIR))
+        .map_err(|_| "Invalid audio library directory")?;
+    Ok(output.join(file))
+}
+
 /// Delete a file of the library, with the audio items playing it.
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn delete_audio_file(state: state_type!(), id: i64) -> Result<(), String> {
     let _operation = crate::material::output_operation().await;
     let audio = state.db.get_audio_file(id).await?;
+    let path = audio_delete_path(&output_dir(&state).await, &audio.file)?;
     for project in projects_using(&state, id).await? {
         edit_project_timeline(&state.db, project.id, |timeline| timeline.remove_audio(id)).await?;
     }
     state.db.delete_audio_file(id).await?;
-    remove_audio_assets(&output_dir(&state).await.join(&audio.file)).await;
+    remove_audio_assets(&path).await;
     Ok(())
 }
 
@@ -174,18 +187,9 @@ pub async fn delete_audio_file(state: state_type!(), id: i64) -> Result<(), Stri
 pub(crate) async fn delete_unused_audio_file(state: &State, id: i64) -> Result<(), String> {
     let _operation = crate::material::output_operation().await;
     let audio = state.db.get_audio_file(id).await?;
-    if !audio
-        .file
-        .strip_prefix("audio/")
-        .is_some_and(|name| crate::archive_storage::validate_component(name).is_ok())
-    {
-        return Err("Invalid audio library filename".into());
-    }
-    let output = output_dir(state).await;
-    super::migrate::check_directory(&output, Path::new(AUDIO_DIR))
-        .map_err(|_| "Invalid audio library directory")?;
+    let path = audio_delete_path(&output_dir(state).await, &audio.file)?;
     state.db.delete_unused_audio_file(&audio).await?;
-    remove_audio_assets(&output.join(audio.file)).await;
+    remove_audio_assets(&path).await;
     Ok(())
 }
 
@@ -239,6 +243,105 @@ mod tests {
         assert_eq!(display_name(Some(" BGM "), path), "BGM");
         assert_eq!(display_name(Some("  "), path), "片头曲");
         assert_eq!(display_name(None, path), "片头曲");
+    }
+
+    #[test]
+    fn deletion_accepts_only_a_single_library_filename_even_if_the_file_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let file = "audio/片头.01.wav";
+        assert_eq!(
+            audio_delete_path(root.path(), file).unwrap(),
+            root.path().join(file)
+        );
+        for invalid in [
+            "track.wav",
+            "other/track.wav",
+            "audio/",
+            "audio/../track.wav",
+            "audio/sub/track.wav",
+            "audio/..\\track.wav",
+            "/audio/track.wav",
+        ] {
+            assert!(
+                audio_delete_path(root.path(), invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[cfg(all(unix, feature = "headless"))]
+    #[tokio::test]
+    async fn editor_checks_the_library_before_removing_project_items_and_files() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(root.path()).await;
+        let output = output_dir(&state).await;
+        let library = output.join(AUDIO_DIR);
+        let other = root.path().join("other");
+        fs::create_dir_all(&output).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("music.wav"), "sound").unwrap();
+        fs::write(other.join("music.peaks.json"), "peaks").unwrap();
+        std::os::unix::fs::symlink(&other, &library).unwrap();
+        let audio = state
+            .db
+            .add_audio_file(&AudioRow {
+                id: 0,
+                name: "music".into(),
+                file: "audio/music.wav".into(),
+                duration: 1.0,
+                size: 5,
+                created_at: String::new(),
+            })
+            .await
+            .unwrap();
+        let timeline = serde_json::json!({"audio_tracks":[{"id":"t","items":[
+            {"id":"a","clip_id":"c","start":0,"duration":1,"kind":"file","audio_id":audio.id}
+        ]}]});
+        let project = state
+            .db
+            .add_project(&crate::database::project::ProjectRow {
+                id: 0,
+                room_id: "123".into(),
+                platform: "bilibili".into(),
+                title: "project".into(),
+                timeline: timeline.to_string(),
+                note: String::new(),
+                cover: String::new(),
+                profile: String::new(),
+                status: 0,
+                bvid: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(projects_using(&state, audio.id).await.unwrap().len(), 1);
+        assert_eq!(
+            delete_audio_file(state.clone(), audio.id)
+                .await
+                .unwrap_err(),
+            "Invalid audio library directory"
+        );
+        assert!(state.db.get_audio_file(audio.id).await.is_ok());
+        assert_eq!(
+            state.db.get_project(project.id).await.unwrap().timeline,
+            project.timeline
+        );
+        assert_eq!(fs::read(other.join("music.wav")).unwrap(), b"sound");
+        assert_eq!(fs::read(other.join("music.peaks.json")).unwrap(), b"peaks");
+
+        fs::remove_file(&library).unwrap();
+        fs::rename(other, &library).unwrap();
+        delete_audio_file(state.clone(), audio.id).await.unwrap();
+        assert!(state.db.get_audio_file(audio.id).await.is_err());
+        let saved = state.db.get_project(project.id).await.unwrap();
+        assert!(!Timeline::parse(&saved.timeline)
+            .unwrap()
+            .uses_audio(audio.id));
+        assert_eq!(library.read_dir().unwrap().count(), 0);
     }
 
     #[tokio::test]
