@@ -161,13 +161,12 @@ impl Database {
     }
 
     pub async fn update_video_cover(&self, id: i64, cover: &str) -> Result<(), DatabaseError> {
-        sqlx::query("UPDATE videos SET cover = $1 WHERE id = $2")
+        let result = sqlx::query("UPDATE videos SET cover = $1 WHERE id = $2")
             .bind(cover)
             .bind(id)
             .execute(&self.pool)
             .await?;
-        self.notify_change(DataChange::Videos);
-        Ok(())
+        self.finish_video_update(result)
     }
 
     pub async fn get_all_videos(&self) -> Result<Vec<VideoRow>, DatabaseError> {

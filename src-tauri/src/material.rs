@@ -81,9 +81,9 @@ pub fn all_sidecar_paths(video: &Path) -> impl Iterator<Item = PathBuf> {
         .chain([video.with_extension("jpg"), video.with_extension("ass")])
 }
 
-// Stage beside the destination so readers never see a partial JSON document.
-// Only the awaiting caller may publish, while it still holds the output lease.
-async fn write_sidecar(path: &Path, content: Vec<u8>) -> io::Result<()> {
+/// Stage beside the destination so readers never see a partial sidecar.
+/// Only the awaiting caller may publish, while it still holds the output lease.
+pub(crate) async fn write_sidecar(path: &Path, content: Vec<u8>) -> io::Result<()> {
     let target = path.to_owned();
     let pending = tokio::task::spawn_blocking(move || {
         let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;

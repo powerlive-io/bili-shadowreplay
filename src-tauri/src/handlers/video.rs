@@ -1224,14 +1224,17 @@ pub async fn update_video_cover(
     let video = state.db.get_video(id).await?;
     let output_path = Path::new(state.config.read().await.output.as_str()).join(&video.file);
     let cover_path = output_path.with_extension("jpg");
-    let bytes = decode_data_url(&cover)?;
-    tokio::fs::write(&cover_path, bytes)
-        .await
-        .map_err(|e| e.to_string())?;
     let cover_file_name = cover_path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| format!("Invalid cover path: {}", cover_path.display()))?;
+    let bytes = decode_data_url(&cover)?;
+    if bytes.is_empty() {
+        return Err("封面图片不能为空".into());
+    }
+    crate::material::write_sidecar(&cover_path, bytes)
+        .await
+        .map_err(|e| e.to_string())?;
     log::debug!("Update video cover: {id} {cover_file_name}");
     Ok(state.db.update_video_cover(id, cover_file_name).await?)
 }
