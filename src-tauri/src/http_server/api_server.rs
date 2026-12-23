@@ -2459,6 +2459,22 @@ impl PendingBatchUpload {
     }
 }
 
+/// Both upload paths add a UUID after sanitizing. Budget the whole component
+/// in UTF-8 bytes and keep the extension used to select the media importer.
+fn upload_filename(sanitized: &str) -> String {
+    const MAX_BYTES: usize = 255;
+    let mut name = format!("{}_", uuid::Uuid::new_v4());
+    let available = MAX_BYTES - name.len();
+    let (stem, extension) = sanitized
+        .rfind('.')
+        .map(|dot| sanitized.split_at(dot))
+        .filter(|(_, ext)| ext.len() <= available)
+        .unwrap_or((sanitized, ""));
+    name.push_str(&stem[..stem.floor_char_boundary(available - extension.len())]);
+    name.push_str(extension);
+    name
+}
+
 /// `file_field` preserves the endpoints' existing field selection: standalone
 /// uploads accept any file field, while upload-and-import accepts only `files`.
 async fn receive_batch_upload(
@@ -2513,11 +2529,7 @@ async fn receive_batch_upload(
                 supported_extensions.join(", ")
             )));
         }
-        let name = format!(
-            "{}_{}",
-            uuid::Uuid::new_v4(),
-            sanitize_filename_advanced(&original_name, None)
-        );
+        let name = upload_filename(&sanitize_filename_advanced(&original_name, None));
         // Creating a directory entry must finish before cancellation can drop
         // the batch guard. Tokio's blocking create task can otherwise outlive
         // this future and race TempDir's cleanup. Keep payload writes async.
@@ -2625,6 +2637,24 @@ mod batch_upload_tests {
             drop(lease);
             assert!(!std::path::Path::new(&files[0].file_path).exists());
         }
+    }
+
+    #[tokio::test]
+    async fn batch_upload_bounds_the_stored_name_but_keeps_the_original() {
+        let session = TempStorage::new().unwrap();
+        let original = format!("{}.webm", "录".repeat(80));
+        let body = format!("{}--batch--\r\n", file(&original, "video"));
+        let batch =
+            receive_batch_upload(&session, multipart(Body::from(body)).await, Some("files"))
+                .await
+                .unwrap();
+        let (files, _) = batch.retain().unwrap();
+        assert_eq!(files[0].original_name, original);
+        let path = std::path::Path::new(&files[0].file_path);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(name.len() <= 255);
+        assert!(name.ends_with("录.webm"));
+        assert_eq!(std::fs::read(path).unwrap(), b"video");
     }
 
     #[tokio::test]
@@ -2876,8 +2906,14 @@ async fn receive_upload(
                 if staged_file.is_some() {
                     return Err(ApiError("Only one file can be uploaded".to_string()));
                 }
-                let original = sanitize_filename::sanitize(field.file_name().unwrap_or("upload"));
-                file_name = format!("{}_{}", uuid::Uuid::new_v4(), original);
+                let sanitized = sanitize_filename::sanitize_with_options(
+                    field.file_name().unwrap_or("upload"),
+                    sanitize_filename::Options {
+                        truncate: false, // Budget the prefix and extension together below.
+                        ..Default::default()
+                    },
+                );
+                file_name = upload_filename(&sanitized);
                 let upload_dir = temp_storage.root().join("uploads");
                 tokio::fs::create_dir_all(&upload_dir)
                     .await
@@ -2985,6 +3021,30 @@ mod session_upload_tests {
         assert!(std::path::Path::new(&upload.file_path).is_file());
         drop(lease);
         assert!(!std::path::Path::new(&upload.file_path).exists());
+    }
+
+    #[tokio::test]
+    async fn single_upload_accounts_for_the_uuid_before_truncating_the_stem() {
+        let session = TempStorage::new().unwrap();
+        for original in [
+            format!("{}.mp4", "a".repeat(214)),
+            format!("{}.mp4", "a".repeat(215)),
+            format!("{}.MP4", "录".repeat(100)),
+        ] {
+            let body = format!("{}--test-boundary--\r\n", file_field(&original, "video"));
+            let upload = receive_upload(&session, multipart(body).await)
+                .await
+                .unwrap();
+            assert!(upload.file_name.len() <= 255);
+            let (id, stored) = upload.file_name.split_once('_').unwrap();
+            assert!(uuid::Uuid::parse_str(id).is_ok());
+            if original.ends_with(".MP4") {
+                assert_eq!(stored, format!("{}.MP4", "录".repeat(71)));
+            } else {
+                assert_eq!(stored, format!("{}.mp4", "a".repeat(214)));
+            }
+            assert_eq!(std::fs::read(upload.file_path).unwrap(), b"video");
+        }
     }
 
     #[tokio::test]
