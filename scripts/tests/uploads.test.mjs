@@ -210,6 +210,56 @@ test("a source's unposted draft is reused, and a new one started once it is post
   assert.equal(calls[0].args.profile.title, "录播");
 });
 
+test("requests reuse the first editable draft before fetching a material or project", async () => {
+  const api = await loadModule({}, async command => assert.fail(`unexpected ${command}`));
+  for (const source of ["material", "project"]) {
+    const request = { source, id: 3 };
+    const draft = { id: 1, source, source_id: 3, status: "failed", source_state: "render" };
+    const uploads = [
+      { ...draft, id: 2, status: "posted" },
+      { ...draft, id: 3, source: source === "material" ? "project" : "material" },
+      { ...draft, id: 4, source_id: 4 },
+      draft,
+      { ...draft, id: 5, status: "draft" },
+    ];
+    assert.equal(await api.draftFromRequest(request, () => uploads), draft);
+  }
+});
+
+test("requests with no editable draft preview the saved project after loading it", async () => {
+  const calls = [];
+  const api = await loadModule({}, async (command, args) => {
+    calls.push(command);
+    if (command === "get_project") {
+      assert.equal(args.id, 3);
+      return { id: 3, room_id: "", title: "project", profile: '{"title":"saved"}' };
+    }
+    assert.deepEqual(plain(args.source), { source: "project", sourceId: 3, file: "" });
+    assert.equal(args.profile.title, "saved");
+    return { id: 0 };
+  });
+  const posted = { id: 1, source: "project", source_id: 3, status: "posted" };
+  const preview = await api.draftFromRequest({ source: "project", id: 3 }, () => [posted]);
+  assert.equal(preview.id, 0);
+  assert.deepEqual(calls, ["get_project", "preview_upload"]);
+});
+
+test("requests recheck drafts after fetching a source and still report missing sources", async () => {
+  const calls = [];
+  const draft = { id: 5, source: "material", source_id: 3, status: "draft" };
+  let uploads = [];
+  const api = await loadModule({}, async (command, args) => {
+    calls.push([command, args.id]);
+    if (command === "get_project") throw new Error("project deleted");
+    uploads = [draft];
+    return { id: 3, title: "new", room_id: "" };
+  });
+  assert.equal(await api.draftFromRequest({ source: "material", id: 3 }, () => uploads), draft);
+  uploads = [{ ...draft, source: "project", source_state: "missing" }];
+  await assert.rejects(api.draftFromRequest({ source: "project", id: 3 }, () => uploads), /project deleted/);
+  assert.deepEqual(calls, [["get_video", 3], ["get_project", 3]]);
+});
+
 test("the source description says how the video is found", async () => {
   const api = await loadModule();
   assert.match(api.sourceDescription({ source: "material", source_state: "material" }), /素材的视频文件/);
