@@ -2,7 +2,7 @@
   import { formatTimecode } from "../lib/time-format";
   import { trapFocus } from "../lib/focus-trap";
   import { createStateRefresh, watchStateChanges } from "../lib/state-refresh";
-  import { invoke, get_static_url } from "../lib/invoker";
+  import { invoke, withOutputCovers } from "../lib/invoker";
   import type { ProjectItem } from "../lib/interface";
   import PageTitlebar from "../lib/components/PageTitlebar.svelte";
   import BatchActionLayout from "../lib/components/BatchActionLayout.svelte";
@@ -75,12 +75,7 @@
   const stateRefresh = createStateRefresh(async () => {
     try {
       const list = await invoke<ProjectItem[]>("get_projects");
-      projects = await Promise.all(
-        list.map(async (project) => ({
-          ...project,
-          coverUrl: project.display_cover ? await get_static_url("output", project.display_cover) : "",
-        })),
-      );
+      projects = await withOutputCovers(list);
     } finally {
       loading = false;
     }
