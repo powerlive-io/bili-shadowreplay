@@ -3,7 +3,6 @@ import { fetch as tauri_fetch } from "@tauri-apps/plugin-http";
 import { open as tauri_open } from "@tauri-apps/plugin-shell";
 import { onOpenUrl as tauri_onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { createEventClient } from "./events";
-import type { ProjectItem, VideoItem } from "./interface";
 import { ENDPOINT, TAURI_ENV } from "./web-endpoint";
 
 const log = {
@@ -143,8 +142,8 @@ async function get_static_url(base: string, path: string) {
   return staticUrl(await static_origin(), base, path);
 }
 
-/** Share resolved thumbnails within a list refresh, including projects using a material's cover. */
-export async function withOutputCovers<T extends ProjectItem | VideoItem>(
+/** Share unversioned thumbnail URLs by path within a list refresh. */
+export async function withOutputCovers<T extends { cover: string } | { display_cover: string }>(
   items: readonly T[],
   urls = new Map<string, string>(),
 ) {
