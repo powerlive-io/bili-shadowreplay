@@ -16,6 +16,7 @@ const code = ts.transpileModule(`
   ${fn("mountPlayer").getText(parsed)}
   ${fn("load_metadata").getText(parsed)}
   ${fn("update_stream_list").getText(parsed)}
+  ${fn("scheduleReload").getText(parsed)}
   globalThis.mount = ${hook("onMount")};
   globalThis.dispose = ${hook("onDestroy")};
 `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -125,6 +126,29 @@ test("outside clicks stop closing the old playback menu after unmount", () => {
   state.SettingMenu.style.display = "block";
   state.document.dispatchEvent(new Event("click"));
   assert.equal(state.SettingMenu.style.display, "block");
+});
+
+test("delayed reloads belong to the player that scheduled them", () => {
+  const timers = new Map();
+  let reloads = 0;
+  const page = {
+    location: { reload() { assert.equal(this, page.location); reloads++; } },
+    setTimeout(callback, delay) { timers.set(callback, delay); return callback; },
+    clearTimeout(timer) { timers.delete(timer); },
+  };
+  const first = Object.assign(fixture().state, page);
+  first.scheduleReload(3_000);
+  first.scheduleReload(1_000);
+  assert.deepEqual([...timers.values()], [3_000, 1_000]);
+  first.dispose();
+  assert.equal(timers.size, 0);
+
+  const next = Object.assign(fixture().state, page);
+  first.scheduleReload(3_000); // A late ended event from the old player.
+  next.scheduleReload(1_000);
+  assert.deepEqual([...timers.values()], [1_000]);
+  for (const callback of timers.keys()) callback();
+  assert.equal(reloads, 1);
 });
 
 test("availability remount creates a fresh player without another global Shaka event", async () => {
