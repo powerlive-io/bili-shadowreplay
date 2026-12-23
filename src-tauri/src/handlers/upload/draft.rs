@@ -2,7 +2,7 @@
 use super::{ensure_editable, new_upload, output_dir, source, upload_dir, upload_view, UploadView};
 use crate::{
     events::DataChange,
-    handlers::utils::{output_subdir, write_new_asset},
+    handlers::utils::{decode_cover, output_subdir, write_new_asset},
     project::{RenderSettings, Timeline},
     state::State,
     state_type,
@@ -129,14 +129,11 @@ async fn save(state: &State, edit: DraftEdit) -> Result<UploadView, String> {
             .await
             .map_err(|e| e.to_string())??,
         ),
-        (None, Some(covers)) => {
-            use crate::handlers::utils::decode_data_url;
-            Some((
-                decode_data_url(&covers.cover)?,
-                covers.cover43.as_deref().map(decode_data_url).transpose()?,
-                None,
-            ))
-        }
+        (None, Some(covers)) => Some((
+            decode_cover(&covers.cover)?,
+            covers.cover43.as_deref().map(decode_cover).transpose()?,
+            None,
+        )),
         (None, None) => None,
     };
     let _operation = source::source_operation().await;
