@@ -42,10 +42,10 @@
 
 {#snippet field(label: string, prop: "frame" | "dx" | "dy" | "scale" | "opacity", min: number, max: number, factor = 1)}
   {@const value = Math.round((key[prop] ?? (factor === 1 ? 0 : 1)) * factor)}
-  <label class="flex items-center gap-1">
+  <label class="flex min-w-0 items-center justify-between gap-1 whitespace-nowrap">
     {label}
     <input
-      type="number" class="ui-input w-[62px] px-1 py-1 text-[11px]" {min} {max} {value}
+      type="number" class="ui-input min-w-0 flex-1 px-1 py-1 text-right text-[11px]" {min} {max} {value}
       onchange={(event) => {
         const input = event.currentTarget;
         if (input.value && input.validity.valid) patch({ [prop]: input.valueAsNumber / factor });
@@ -56,7 +56,7 @@
   </label>
 {/snippet}
 
-<div class="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-1.5 text-[11px] tabular-nums text-fg-muted">
+<div class="grid grid-cols-2 items-center gap-2 border-t border-line pt-3 text-[11px] tabular-nums text-fg-muted">
   <select class="ui-input w-auto py-1 text-[11px]" aria-label="选择关键帧" value={index} onchange={(event) => select(+event.currentTarget.value)}>
     {#each keys as k, i}
       <option value={i}>关键帧 {i + 1} · +{k.frame}</option>
@@ -67,11 +67,14 @@
   {@render field("Y", "dy", -1080, 1080)}
   {@render field("缩放 %", "scale", 25, 200, 100)}
   {@render field("不透明度 %", "opacity", 0, 100, 100)}
-  <select class="ui-input w-auto py-1 text-[11px]" aria-label="到下一帧的插值" disabled={index === keys.length - 1}
-    value={key.easing ?? "linear"} onchange={(event) => patch({ easing: event.currentTarget.value as ArtworkKeyframe["easing"] })}>
-    <option value="linear">线性</option>
-    <option value="ease">缓动</option>
-  </select>
+  <label class="col-span-2 flex items-center justify-between gap-2">
+    到下一帧的插值
+    <select class="ui-input w-auto py-1 text-[11px]" aria-label="到下一帧的插值" disabled={index === keys.length - 1}
+      value={key.easing ?? "linear"} onchange={(event) => patch({ easing: event.currentTarget.value as ArtworkKeyframe["easing"] })}>
+      <option value="linear">线性</option>
+      <option value="ease">缓动</option>
+    </select>
+  </label>
   <button type="button" class="tool-button" disabled={!canAdd} onclick={add}>在播放头添加</button>
   <button type="button" class="tool-button" disabled={keys.length <= 2}
     onclick={() => onChange(removeArtworkKeyframe(keys, index))}>删除关键帧</button>

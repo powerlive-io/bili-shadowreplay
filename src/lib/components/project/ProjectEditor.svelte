@@ -43,12 +43,9 @@
     ELEMENT_SPACE,
     isMotionSticker,
     isShapeSticker,
-    MOTIONS,
-    motionPreset,
     newSticker,
     newText,
     SHAPES,
-    shapePreset,
     shapeSize,
     styleOf,
     TEXT_STYLES,
@@ -100,7 +97,6 @@
     findAudio,
     findOverlay,
     frameEffect,
-    frameEffectLabel,
     frameRateQuery,
     holdAtPlayhead,
     idsAt,
@@ -189,13 +185,13 @@
   import PowerLiveSentenceLength from "../PowerLiveSentenceLength.svelte";
   import ItemInspector, { type InspectedItem } from "./ItemInspector.svelte";
   import ArtworkKeyframes from "./ArtworkKeyframes.svelte";
+  import EffectPanel from "./EffectPanel.svelte";
   import MaterialBin, { type BinMaterial } from "./MaterialBin.svelte";
   import MotionPanel from "./MotionPanel.svelte";
-  import type { MotionSpec } from "./motion";
   import { renderOverlayImages, StickerLoadError } from "./overlay-render";
   import ShapePanel from "./ShapePanel.svelte";
   import OverlayStage, { type OverlayChanges } from "./OverlayStage.svelte";
-  import ProjectTimelineView, { type AudioDrop, type MaterialInfo } from "./ProjectTimeline.svelte";
+  import ProjectTimelineView, { artworkLabel, type AudioDrop, type MaterialInfo } from "./ProjectTimeline.svelte";
   import "./project-editor.css";
 
   interface Props {
@@ -251,6 +247,10 @@
   let muted = $state(false);
   type SelectionKind = "clip" | "subtitle" | "overlay" | "audio";
   let selection: { kind: SelectionKind; id: string } | null = $state(null);
+  // A manual tab choice lasts until the next selection, not just the next edit.
+  let inspectorTab: "properties" | "subtitles" = $derived(
+    selection && selection.kind !== "subtitle" ? "properties" : "subtitles",
+  );
   let selectedClipId = $derived(selection?.kind === "clip" ? selection.id : null);
   let selectedSubtitleId = $derived(selection?.kind === "subtitle" ? selection.id : null);
   let selectedOverlayId = $derived(selection?.kind === "overlay" ? selection.id : null);
@@ -267,7 +267,6 @@
   let lastStyle: TextStyle = styleOf(TEXT_STYLES[0]);
   let lastFont = "";
   let leftPanel: "materials" | "audio" | "text" | "sticker" = $state("materials");
-  let stickerPanel: HTMLDivElement = $state();
   let stickerGroup = $state(STICKER_GROUPS[0].name);
   /** URL of each sticker reference used. */
   let stickerUrls: Map<string, string> = $state.raw(new Map());
@@ -354,6 +353,7 @@
   const ROW_HEIGHT = 38;
   /** Rows drawn beyond those in view, each way. */
   const ROW_OVERSCAN = 6;
+  let subtitleScroller: HTMLElement | undefined = $state();
   let rowList: HTMLElement | undefined = $state();
   /** The part of the list in view, in its own pixels. */
   let listView = $state({ top: 0, height: 0 });
@@ -369,7 +369,7 @@
 
   $effect(() => {
     const list = rowList;
-    const scroller = list?.closest<HTMLElement>(".inspector-content");
+    const scroller = subtitleScroller;
     // Measured again when the list gets longer or shorter, as its scroll may
     // change without a "scroll".
     void subtitles.length;
@@ -411,10 +411,11 @@
   let selectedAudio = $derived(findAudio(timeline, selectedAudioId));
   let selectedSound = $derived(audio.find((entry) => entry.item.id === selectedAudioId) ?? null);
   let selectedClip = $derived(placed.find((entry) => entry.clip.id === selectedClipId) ?? null);
-  // What the inspector shows the properties of; with none, or a text or
-  // sticker selected, it lists the subtitles.
   let inspected: InspectedItem | null = $derived.by(() => {
-    if (selectedOverlay?.kind === "video" && selectedPlaced) {
+    if (selectedOverlay && selectedPlaced) {
+      if (selectedOverlay.kind !== "video") {
+        return { kind: "artwork", item: selectedOverlay, start: selectedPlaced.start, end: selectedPlaced.end };
+      }
       const sourceAspect = aspects.get(selectedOverlay.material_id);
       const aspect = sourceAspect ? videoWindow(selectedOverlay, sourceAspect).aspect : null;
       const sourceDuration = materials.get(selectedOverlay.material_id)?.duration ?? 0;
@@ -582,6 +583,7 @@
   }
 
   function inspectedName(entry: InspectedItem) {
+    if (entry.kind === "artwork") return artworkLabel(entry.item);
     return entry.kind === "audio" ? soundName(entry.item) : materialName(entry.item.material_id);
   }
 
@@ -1140,12 +1142,6 @@
 
   function selectOverlay(id: string | null) {
     select("overlay", id);
-    if (selectedOverlay?.kind === "sticker" && isMotionSticker(selectedOverlay.element)) showMotionControls();
-  }
-
-  function showMotionControls() {
-    leftPanel = "sticker";
-    if (stickerPanel) stickerPanel.scrollTop = 0;
   }
 
   /** Close a run of overlay changes as one undo step. */
@@ -1318,17 +1314,6 @@
       const { width, height } = effect;
       return { ...item, element: { ...item.element, effect, aspect: width / height, size: Math.max(width, height) } };
     });
-  }
-
-  function addMotion({ preset, aspect }: typeof MOTIONS[number], group?: MotionSpec["group"]) {
-    finishEditing();
-    if (!canAddOverlay() || (preset === "group" && !group)) return;
-    const start = overlayStart();
-    const element = newSticker(elementsAt(start), ELEMENT_MIDDLE, `motion:${preset}`, aspect, 480);
-    const motion: MotionSpec = { theme: "orbit", seconds: 1.3, delay: 0.4 };
-    if (preset === "group") motion.group = group;
-    if (preset === "counter") Object.assign(motion, { from: 0, to: 1.3, decimals: 1, suffix: " 秒" });
-    insertOverlay({ kind: "sticker", element: { ...element, motion } }, start, OVERLAY_DURATION);
   }
 
   function addShape({ src, width, height, radius }: typeof SHAPES[number]) {
@@ -2371,113 +2356,95 @@
         <AudioPanel files={audioEntries} onAdd={(file) => void addSound({ kind: "file", id: file.id })} />
       </div>
       <div class="left-panel element-panel custom-scrollbar-light" class:hidden={leftPanel !== "text"}>
+        <button type="button" class="ui-btn mb-3 h-9 w-full shrink-0 text-[13px]" onclick={() => addText()}>
+          <Plus class="h-4 w-4" />添加文字
+        </button>
         <GraphicPanel
           template={graphicTemplate}
           selected={selectedOverlay?.kind === "text" ? selectedOverlay : null}
           onSwitch={applyLayout}
           onAdd={(role) => addText(lastStyle, lastFont, role)}
           onApply={(role) => applyLayout(graphicTemplate, role)}
-          onCard={(card) => updateOverlay(withElement({ card }))}
           onInsert={(preset) => addText(lastStyle, lastFont, undefined, preset)}
         />
         {#if !(selectedOverlay?.kind === "text" && selectedOverlay.element.card)}
           <TextPanel
             selected={selectedOverlay?.kind === "text" ? selectedOverlay.element : null}
-            onAdd={() => addText()}
             onStyle={pickStyle}
             onFont={pickFont}
           />
-        {:else}
-          <button type="button" class="ui-btn w-full" onclick={() => addText()}>添加普通文字</button>
         {/if}
       </div>
-      <div bind:this={stickerPanel} class="left-panel element-panel custom-scrollbar-light" class:hidden={leftPanel !== "sticker"}>
-        <MotionPanel
-          selected={selectedOverlay?.kind === "sticker" ? selectedOverlay.element : null}
-          onAdd={addMotion}
-          onUpdate={(changes) => updateOverlay(withElement(changes))}
-        />
-        <ShapePanel
-          selected={selectedOverlay?.kind === "sticker" ? selectedOverlay.element : null}
-          onAdd={addShape}
-          onUpdate={(changes) => updateOverlay(withElement(changes))}
-        />
-        <button type="button" class="tool-button mb-1 shrink-0" disabled={!frames || pastMain}
-          title="用播放头所在的主轨原画创建静音定格层，原声和字幕继续播放"
-          onclick={freezeMainPicture}>定格当前主轨画面</button>
-        <div class="mb-3 grid shrink-0 grid-cols-4 gap-1">
-          <button type="button" class="tool-button" disabled={!frameRate} title="在图层下方添加全屏底色，可调颜色和不透明度" onclick={() => addEffect("backdrop")}>底色</button>
-          <button type="button" class="tool-button" disabled={!frameRate} onclick={() => addEffect("spotlight")}>聚光灯</button>
-          <button type="button" class="tool-button" disabled={!frameRate} title="以播放头为中心淡入黑场再淡出" onclick={() => addEffect("fade-to-black")}>淡黑</button>
-          <button type="button" class="tool-button" disabled={!frameRate} title="以播放头为中心闪白" onclick={() => addEffect("flash")}>闪白</button>
-        </div>
+      <div class="left-panel element-panel custom-scrollbar-light" class:hidden={leftPanel !== "sticker"}>
+        <ShapePanel onAdd={addShape} />
+        <EffectPanel canFreeze={!!frames && !pastMain} canAdd={!!frameRate} onFreeze={freezeMainPicture} onAdd={addEffect} />
         <StickerPanel active={leftPanel === "sticker"} bind:group={stickerGroup} onPick={addSticker} />
       </div>
       {/if}
 
-      <div class="flex min-w-0 flex-1 flex-col">
-        {#if !preview}
-        <div class="overlay-toolbar">
-          {#if selectedOverlay && frameEffect(selectedOverlay)}
+      {#snippet artworkControls()}
+        {#if selectedOverlay && selectedOverlay.kind !== "video"}
+          {#if frameEffect(selectedOverlay)}
             {@const backdrop = backdropEffect(selectedOverlay)}
             {@const aperture = spotlightAperture(selectedOverlay)}
-            <span class="text-[11px] text-fg-muted">
-              {frameEffectLabel(selectedOverlay)}
-              {#if aperture} · 拖动画面中的亮区调整位置{/if}
-            </span>
             {#if backdrop}
-              <input type="color" aria-label="全屏底色" class="h-6 w-6 shrink-0 cursor-pointer" value={backdrop.fill}
-                oninput={(event) => adjustBackdrop({ fill: event.currentTarget.value.toUpperCase() })} />
-              <label class="flex items-center gap-1 text-[11px] text-fg-muted">
-                不透明度
-                <input type="range" class="w-24" min="0" max="1" step="0.01" value={backdrop.opacity}
+              <label class="effect-field">
+                <span>底色</span>
+                <input type="color" aria-label="全屏底色" class="h-6 w-6 cursor-pointer" value={backdrop.fill}
+                  oninput={(event) => adjustBackdrop({ fill: event.currentTarget.value.toUpperCase() })} />
+                {backdrop.fill}
+              </label>
+              <label class="effect-field">
+                <span>不透明度</span>
+                <input type="range" class="min-w-0 flex-1" min="0" max="1" step="0.01" value={backdrop.opacity}
                   oninput={(event) => adjustBackdrop({ opacity: event.currentTarget.valueAsNumber })} />
-                <span class="w-8 text-right tabular-nums">{Math.round(backdrop.opacity * 100)}%</span>
+                <output>{Math.round(backdrop.opacity * 100)}%</output>
               </label>
             {:else if aperture}
               {#each ["width", "height", "opacity"] as field}
                 {@const key = field as keyof typeof aperture}
-                <label class="flex items-center gap-1 text-[11px] text-fg-muted">
-                  {key === "width" ? "宽" : key === "height" ? "高" : "压暗"}
-                  <input type="range" class="w-20" min={key === "opacity" ? 0 : 16}
+                <label class="effect-field">
+                  <span>{key === "width" ? "宽" : key === "height" ? "高" : "压暗"}</span>
+                  <input type="range" class="min-w-0 flex-1" min={key === "opacity" ? 0 : 16}
                     max={key === "width" ? 1920 : key === "height" ? 1080 : 1}
                     step={key === "opacity" ? 0.01 : 1} value={aperture[key]}
                     oninput={(event) => adjustSpotlight(key, event.currentTarget.valueAsNumber)} />
+                  <output>{key === "opacity" ? `${Math.round(aperture[key] * 100)}%` : `${Math.round(aperture[key])} px`}</output>
                 </label>
               {/each}
+              <p class="hint">拖动画面中的亮区调整位置。</p>
             {/if}
-          {:else if selectedOverlay?.kind === "sticker" && isMotionSticker(selectedOverlay.element)}
-            <button type="button" class="tool-button" onclick={showMotionControls}>
-              {motionPreset(selectedOverlay.element)?.label ?? "动态贴纸"} · 动态参数
-            </button>
-          {:else if selectedOverlay?.kind === "text" || selectedOverlay?.kind === "sticker"}
+          {:else if selectedOverlay.kind === "sticker" && isMotionSticker(selectedOverlay.element)}
+            <MotionPanel selected={selectedOverlay.element} onUpdate={(changes) => updateOverlay(withElement(changes))} />
+          {:else}
             {#if selectedOverlay.kind === "sticker" && isShapeSticker(selectedOverlay.element)}
-              <button type="button" class="tool-button" onclick={() => (leftPanel = "sticker")}>
-                {shapePreset(selectedOverlay.element)?.label ?? "图形"} · 尺寸与填色
-              </button>
+              <ShapePanel selected={selectedOverlay.element} onUpdate={(changes) => updateOverlay(withElement(changes))} />
             {:else}
-              <ElementToolbar
-                text={selectedOverlay.kind === "text" ? selectedOverlay.element : null}
-                sticker={selectedOverlay.kind === "sticker" ? selectedOverlay.element : null}
-                onUpdate={(changes) => updateOverlay(withElement(changes))}
-                onFont={pickFont}
-              />
+              <div class="artwork-tools">
+                <ElementToolbar
+                  text={selectedOverlay.kind === "text" ? selectedOverlay.element : null}
+                  sticker={selectedOverlay.kind === "sticker" ? selectedOverlay.element : null}
+                  onUpdate={(changes) => updateOverlay(withElement(changes))}
+                  onFont={pickFont}
+                />
+                {#if selectedOverlay.kind === "sticker" && !calloutName(selectedOverlay.element.src)}
+                  <button
+                    type="button"
+                    class="tool-button"
+                    class:active={selectedOverlay.graphic_role === "sticker"}
+                    title="在左侧文字面板切换图文版式"
+                    onclick={() => applyLayout(graphicTemplate, "sticker")}
+                  >
+                    {templates[graphicTemplate].label} · {selectedOverlay.graphic_role === "sticker" ? "已吸附" : "吸附装饰位"}
+                  </button>
+                {/if}
+              </div>
             {/if}
-            {#if selectedOverlay.kind === "sticker" && !isShapeSticker(selectedOverlay.element) && !calloutName(selectedOverlay.element.src)}
-              <button
-                type="button"
-                class="tool-button"
-                class:active={selectedOverlay.graphic_role === "sticker"}
-                title="在左侧文字面板切换图文版式"
-                onclick={() => applyLayout(graphicTemplate, "sticker")}
-              >
-                {templates[graphicTemplate].label} · {selectedOverlay.graphic_role === "sticker" ? "已吸附" : "吸附装饰位"}
-              </button>
-            {/if}
-            <label class="flex items-center gap-1 text-[11px] text-fg-muted">
+            <label class="mb-3 flex items-center gap-3 text-[11px] text-fg-muted">
               动效
               <select
-                class="ui-input w-auto py-1 text-[11px]"
+                class="ui-input min-w-0 flex-1 py-1 text-[11px]"
+                aria-label="动效"
                 value={selectedOverlay.keyframes?.length ? "custom" : selectedOverlay.animation ?? "none"}
                 onchange={(event) => changeAnimation(event.currentTarget.value as ArtworkAnimation | "slide")}
               >
@@ -2491,95 +2458,51 @@
                 {/if}
               </select>
             </label>
-          {:else if selectedOverlay?.kind === "video"}
-            <span class="truncate text-[11px] text-fg-muted">画中画 · {materialName(selectedOverlay.material_id)}</span>
-          {:else if selectedAudio}
-            <span class="truncate text-[11px] text-fg-muted">音频 · {soundName(selectedAudio)}</span>
-          {:else if selectedClip}
-            <span class="truncate text-[11px] text-fg-muted">主轨片段 · {materialName(selectedClip.clip.material_id)}</span>
-          {:else}
-            <span class="truncate text-[12px] text-fg-muted">
-              从左侧添加文字、贴纸，或把素材拖到时间轴主轨上方的视频轨道上叠加画面；点击画面中的内容可移动、旋转、缩放，双击文字可直接修改。
-            </span>
+            {#if frames && selectedPlaced && selectedOverlay.keyframes?.length}
+              <ArtworkKeyframes
+                keys={selectedOverlay.keyframes} placed={selectedPlaced} fps={frameRate}
+                {time} onChange={changeAnimation} onSeek={seek}
+              />
+            {/if}
           {/if}
-
-          {#if selectedAudio}
-            <div class="ml-auto flex shrink-0 items-center gap-1">
-              {#if selectedSound}
-                <span class="mr-1 text-[11px] tabular-nums text-fg-muted">
-                  {formatTimecode(selectedSound.start)} – {formatTimecode(selectedSound.end)}
-                </span>
-              {/if}
-              <button
-                type="button"
-                class="ui-btn ui-btn-sm ui-btn-icon ui-btn-ghost hover:text-danger-fg"
-                title="删除 (Delete)"
-                aria-label="删除"
-                onclick={deleteSelection}
-              >
-                <Trash2 class="h-3.5 w-3.5" />
-              </button>
-            </div>
-          {/if}
-
-          {#if selectedOverlay}
-            <div class="ml-auto flex shrink-0 items-center gap-1">
-              {#if selectedPlaced}
-                <span class="mr-1 text-[11px] tabular-nums text-fg-muted">
-                  {formatTimecode(selectedPlaced.start)} – {formatTimecode(selectedPlaced.end)}
-                </span>
-              {/if}
-              <button
-                type="button"
-                class="ui-btn ui-btn-sm ui-btn-icon ui-btn-ghost"
-                title="上移一层"
-                aria-label="上移一层"
-                disabled={!canShiftOverlay(timeline, selectedOverlay.id, 1)}
-                onclick={() => commit(shiftOverlay(timeline, selectedOverlay.id, 1, frameRate))}
-              >
-                <ArrowUp class="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                class="ui-btn ui-btn-sm ui-btn-icon ui-btn-ghost"
-                title="下移一层"
-                aria-label="下移一层"
-                disabled={!canShiftOverlay(timeline, selectedOverlay.id, -1)}
-                onclick={() => commit(shiftOverlay(timeline, selectedOverlay.id, -1, frameRate))}
-              >
-                <ArrowDown class="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                class="ui-btn ui-btn-sm ui-btn-icon ui-btn-ghost"
-                title="复制 (⌘/Ctrl+D)"
-                aria-label="复制"
-                onclick={duplicateSelectedOverlay}
-              >
-                <Copy class="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                class="ui-btn ui-btn-sm ui-btn-icon ui-btn-ghost hover:text-danger-fg"
-                title="删除 (Delete)"
-                aria-label="删除"
-                onclick={() => deleteOverlay(selectedOverlay.id)}
-              >
-                <Trash2 class="h-3.5 w-3.5" />
-              </button>
-            </div>
-          {/if}
-        </div>
-
-        {#if frames && selectedPlaced && selectedOverlay && selectedOverlay.kind !== "video" && selectedOverlay.keyframes?.length
-          && !(selectedOverlay.kind === "sticker" && isMotionSticker(selectedOverlay.element))}
-          {#key selectedOverlay.id}
-            <ArtworkKeyframes
-              keys={selectedOverlay.keyframes} placed={selectedPlaced} fps={frameRate}
-              {time} onChange={changeAnimation} onSeek={seek}
-            />
-          {/key}
         {/if}
+      {/snippet}
+
+      {#snippet itemActions()}
+        <div class="item-actions">
+          {#if selectedOverlay}
+            <button
+              type="button"
+              class="icon-button"
+              title="上移一层"
+              aria-label="上移一层"
+              disabled={!canShiftOverlay(timeline, selectedOverlay.id, 1)}
+              onclick={() => commit(shiftOverlay(timeline, selectedOverlay.id, 1, frameRate))}
+            >
+              <ArrowUp class="h-3.5 w-3.5" />上移
+            </button>
+            <button
+              type="button"
+              class="icon-button"
+              title="下移一层"
+              aria-label="下移一层"
+              disabled={!canShiftOverlay(timeline, selectedOverlay.id, -1)}
+              onclick={() => commit(shiftOverlay(timeline, selectedOverlay.id, -1, frameRate))}
+            >
+              <ArrowDown class="h-3.5 w-3.5" />下移
+            </button>
+            <button type="button" class="icon-button" title="复制 (⌘/Ctrl+D)" onclick={duplicateSelectedOverlay}>
+              <Copy class="h-3.5 w-3.5" />复制
+            </button>
+          {/if}
+          <button type="button" class="icon-button ml-auto" title="删除 (Delete)" onclick={deleteSelection}>
+            <Trash2 class="h-3.5 w-3.5" />删除
+          </button>
+        </div>
+      {/snippet}
+
+      <div class="flex min-w-0 flex-1 flex-col">
+        {#if !preview}
         <div class="flex shrink-0 items-center gap-2 border-b border-line px-3 py-1.5 text-[11px]">
           <label for="project-resolution" class="text-fg-muted">输出分辨率</label>
           <select
@@ -2655,23 +2578,41 @@
 
       {#if !preview}
       <InspectorPanel
-        title={inspected ? "属性" : `字幕${subtitles.length > 0 ? ` · ${subtitles.length}` : ""}`}
-        tabs={[{ id: "inspect", label: "检视" }]}
-        activeTab="inspect"
+        title="检视器"
+        tabs={[{ id: "properties", label: "属性" }, { id: "subtitles", label: "字幕", count: subtitles.length }]}
+        bind:activeTab={inspectorTab}
         collapsed={false}
+        fillContent
       >
-        {#if inspected}
-          {@const id = inspected.item.id}
-          <ItemInspector
-            {inspected}
-            name={inspectedName(inspected)}
-            onClipVolume={(volume) => setClipVolume(id, volume)}
-            onOverlay={(update) => updateOverlay((item) => update(item as VideoOverlay), id)}
-            onAudio={(update) => updateAudio(update, id)}
-            onSettle={settleOverlayEdit}
-            onFillFrame={() => void fillFrame()}
-          />
-        {:else}
+        <!-- Keep the subtitle scroll position and current keyframe across tab switches. -->
+        {#key inspected?.item.id}
+          <div class="inspector-page" hidden={inspectorTab !== "properties"}>
+            {#if inspected}
+              {@const id = inspected.item.id}
+              <ItemInspector
+                {inspected}
+                name={inspectedName(inspected)}
+                onClipVolume={(volume) => setClipVolume(id, volume)}
+                onOverlay={(update) => updateOverlay((item) => update(item as VideoOverlay), id)}
+                onCard={(card) => updateOverlay(withElement({ card }), id)}
+                onAudio={(update) => updateAudio(update, id)}
+                onSettle={settleOverlayEdit}
+                onFillFrame={() => void fillFrame()}
+              >
+                {@render itemActions()}
+                {#if inspected.kind === "artwork"}
+                  {@render artworkControls()}
+                {/if}
+              </ItemInspector>
+            {:else}
+              <div class="empty-state">
+                <strong>选择时间轴上的片段、文字、贴纸或音频</strong>
+                <span>选中后即可在这里调整属性。</span>
+              </div>
+            {/if}
+          </div>
+        {/key}
+        <div class="inspector-page" hidden={inspectorTab !== "subtitles"} bind:this={subtitleScroller}>
           <div class="panel-toolbar">
             <button type="button" class="tool-button" onclick={() => (showStyleEditor = true)}>
               <Settings class="h-3.5 w-3.5" />
@@ -2772,7 +2713,7 @@
           {#if hiddenSubtitleCount > 0}
             <p class="hint mt-2">另有 {hiddenSubtitleCount} 条字幕位于片段裁剪范围之外，已隐藏；拉长片段后会重新显示。</p>
           {/if}
-        {/if}
+        </div>
       </InspectorPanel>
       {/if}
     </div>
@@ -3281,16 +3222,59 @@
     padding: 12px;
   }
 
-  .overlay-toolbar {
+  .inspector-page {
+    min-height: 0;
+    flex: 1;
+    overflow-y: auto;
+    margin: 0 -16px;
+    padding: 0 16px;
+  }
+
+  .item-actions {
     display: flex;
-    min-height: 42px;
-    flex-shrink: 0;
+    gap: 8px;
+    margin: -6px 0 14px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid #293442;
+  }
+
+  .effect-field {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 12px;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: #a8b3c3;
+  }
+
+  .effect-field span,
+  .effect-field output {
+    width: 52px;
+  }
+
+  .effect-field output {
+    text-align: right;
+  }
+
+  .artwork-tools {
+    position: relative;
+    display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 4px;
-    border-bottom: 1px solid #222a35;
-    background: #171c25;
-    padding: 6px 10px;
+    margin-bottom: 12px;
+  }
+
+  /* Start the format buttons on a new row and anchor their menus to the
+     whole row, not an individual button near either edge of the panel. */
+  .artwork-tools :global(.toolbar-separator) {
+    flex-basis: 100%;
+    height: 0;
+  }
+
+  .artwork-tools > :global(.relative:not(:first-child)) {
+    position: static;
   }
 
   .transport {

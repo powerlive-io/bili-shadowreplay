@@ -1,4 +1,16 @@
 <script lang="ts" module>
+  import { calloutName } from "../cover/custom-stickers";
+  import { isMotionSticker, motionPreset, shapePreset, validShape } from "../../cover-elements";
+  import type { OverlayItem } from "../../interface";
+  import { frameEffectLabel } from "../../project-timeline";
+
+  /** The same name on the timeline and in the inspector. */
+  export function artworkLabel(item: Exclude<OverlayItem, { kind: "video" }>) {
+    if (item.kind === "text") return item.element.content.replace(/\n/g, " ") || "文字";
+    if (isMotionSticker(item.element)) return motionPreset(item.element)?.label ?? "动态贴纸";
+    return frameEffectLabel(item) ?? shapePreset(item.element)?.label ?? calloutName(item.element.src) ?? "贴纸";
+  }
+
   export interface MaterialInfo {
     id: number;
     name: string;
@@ -31,15 +43,12 @@
 <script lang="ts">
   import { AudioLines, Captions, Film, Music, Orbit, Smile, Sticker, Type } from "lucide-svelte";
   import { onDestroy } from "svelte";
-  import { calloutName } from "../cover/custom-stickers";
-  import { isMotionSticker, motionPreset, shapePreset, validShape } from "../../cover-elements";
   import type { MaterialPeaks, ProjectTimeline, TrackKind } from "../../interface";
   import {
     audioFades,
     backdropEffect,
     boundedByMain,
     canLiftClip,
-    frameEffectLabel,
     moveTimelineSelection,
     type TimelineSelection,
     idsAt,
@@ -1078,11 +1087,7 @@
   }
 
   function overlayLabel(item: PlacedOverlay["item"]) {
-    if (item.kind === "text") return item.element.content.replace(/\n/g, " ") || "文字";
-    if (item.kind === "sticker") {
-      if (isMotionSticker(item.element)) return motionPreset(item.element)?.label ?? "动态贴纸";
-      return frameEffectLabel(item) ?? shapePreset(item.element)?.label ?? calloutName(item.element.src) ?? "贴纸";
-    }
+    if (item.kind !== "video") return artworkLabel(item);
     const name = materials.get(item.material_id)?.name ?? "素材已删除";
     if (item.playback_rate == null) return name;
     return `${item.playback_rate === 0 ? "定格" : `${item.playback_rate}× 回放`} · ${name}`;

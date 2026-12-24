@@ -28,6 +28,7 @@ const result = await build({
         import { drawText } from "/src/lib/components/cover/render";
         import ShapePanel from "/src/lib/components/project/ShapePanel.svelte";
         import MotionPanel from "/src/lib/components/project/MotionPanel.svelte";
+        import EffectPanel from "/src/lib/components/project/EffectPanel.svelte";
         import * as rendering from "/src/lib/components/project/overlay-render";
         import Inspector from "/src/lib/components/project/ItemInspector.svelte";
         import Keyframes from "/src/lib/components/project/ArtworkKeyframes.svelte";
@@ -35,7 +36,7 @@ const result = await build({
         import * as library from "/src/lib/components/project/graphic-library";
         import * as model from "/src/lib/cover-elements";
         import * as timeline from "/src/lib/project-timeline";
-        window.api = { ...graphics, ...model, ...timeline, ...library, ...rendering, ShapePanel, MotionPanel, Inspector, Keyframes, TextEditField, ElementToolbar, drawText, panel(props, view = Panel) {
+        window.api = { ...graphics, ...model, ...timeline, ...library, ...rendering, ShapePanel, MotionPanel, EffectPanel, Inspector, Keyframes, TextEditField, ElementToolbar, drawText, panel(props, view = Panel) {
           const component = mount(view, { target: document.body, props });
           return () => unmount(component);
         } };
@@ -45,6 +46,8 @@ const result = await build({
   build: { write: false, rollupOptions: { input: entry, output: { format: "iife" } } },
 });
 const { window } = new JSDOM("", { url: "https://editor.invalid", runScripts: "outside-only" });
+// JSDOM has no canvas backend. Rendering tests supply their own 2D contexts.
+window.HTMLCanvasElement.prototype.getContext = () => null;
 after(() => window.close());
 window.eval(result.output.find(file => file.type === "chunk").code);
 const api = window.api;
@@ -79,10 +82,33 @@ test("panel presents shared labels, descriptions and distinct insert / apply act
     assert.equal(button.getAttribute("aria-pressed"), String(key === "story"));
     button.click();
   }
+  assert.equal(window.document.querySelectorAll(".role-grid canvas").length, 5);
   buttons.find(b => b.title.includes("新增主标题")).click();
+  buttons.find(b => b.textContent.trim() === "套用选中").click();
+  await Promise.resolve();
+  assert.equal(buttons.find(b => b.title.includes("设为说明")).getAttribute("aria-pressed"), "true");
   buttons.find(b => b.title.includes("设为说明")).click();
-  assert.deepEqual(calls, ["live", "story", "punch", "+title", "note"]);
+  buttons.find(b => b.textContent.trim() === "新增").click();
+  await Promise.resolve();
+  buttons.find(b => b.title.includes("新增信息卡")).click();
+  assert.deepEqual(calls, ["live", "story", "punch", "+title", "note", "+card"]);
   await cleanup();
+});
+
+test("effect previews keep freeze availability independent of frame effects", async () => {
+  for (const canFreeze of [false, true]) {
+    const added = [];
+    const cleanup = api.panel({
+      canFreeze, canAdd: true, onFreeze: () => added.push("freeze"), onAdd: id => added.push(id),
+    }, api.EffectPanel);
+    const buttons = window.document.querySelectorAll("button");
+    for (const button of buttons) {
+      assert.ok(button.querySelector("svg"));
+      button.click();
+    }
+    assert.deepEqual(added, [...(canFreeze ? ["freeze"] : []), "backdrop", "spotlight", "fade-to-black", "flash"]);
+    await cleanup();
+  }
 });
 
 test("each layout resolves the complete shared style and leaves other layers and callouts alone", () => {
@@ -125,36 +151,26 @@ const shape = (src = "shape:rect") => ({
   },
 });
 
-test("motion panel inserts independent stickers and edits only valid counter fields", async () => {
-  const added = [], changes = [];
+test("existing motion stickers remain editable without an insertion palette", async () => {
+  const changes = [];
   const source = await readFile(new URL("../../src/lib/components/project/ProjectEditor.svelte", import.meta.url), "utf8");
   const ast = ts.createSourceFile("editor.ts", source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1], ts.ScriptTarget.Latest, true);
-  const code = ast.statements.filter(node => ts.isFunctionDeclaration(node) && ["addMotion", "changeAnimation"].includes(node.name.text))
-    .map(node => node.getText(ast)).join("\n");
-  const state = vm.createContext({
-    ...api, finishEditing() {}, canAddOverlay: () => true, overlayStart: () => 0, elementsAt: () => [], OVERLAY_DURATION: 3,
-    insertOverlay: item => added.push(plain(item)),
-  });
+  const code = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name.text === "changeAnimation").getText(ast);
+  const state = vm.createContext({ ...api });
   vm.runInContext(ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, state);
-  const panel = selected => api.panel({
-    selected, onAdd: state.addMotion, onUpdate: change => changes.push(plain(change)),
-  }, api.MotionPanel);
-  const close = panel(null);
-  for (const button of window.document.querySelectorAll("button")) button.click();
-  await close();
-  assert.deepEqual(added.map(item => item.element.src).sort(),
-    ["motion:counter", "motion:flight", "motion:group", "motion:orbit", "motion:prism"]);
+  const panel = selected => api.panel({ selected, onUpdate: change => changes.push(plain(change)) }, api.MotionPanel);
   const common = { theme: "orbit", seconds: 1.3, delay: 0.4 };
   const counter = { ...common, from: 0, to: 1.3, decimals: 1, suffix: " 秒" };
-  for (const content of added) {
-    const { element } = content;
-    const { group, ...params } = element.motion;
-    assert.equal(!!group, element.src === "motion:group");
-    assert.deepEqual(params, element.aspect === 4 ? counter : common);
+  const group = { layers: [{ route: { points: [{ x: 80, y: 350 }, { x: 900, y: 200 }] } }] };
+  const existing = api.MOTIONS.map(({ preset, aspect }) => ({
+    ...api.newSticker([], api.ELEMENT_MIDDLE, `motion:${preset}`, aspect, 480),
+    motion: preset === "group" ? { ...common, group } : preset === "counter" ? counter : common,
+  }));
+  for (const element of existing) {
     assert.ok(api.validMotion(element));
     assert.deepEqual(plain(api.scaledSize(element, 0.01)), { size: 64 });
     assert.deepEqual(plain(api.scaledSize(element, 10)), { size: 1600 });
-    const item = { ...content, id: "m", clip_id: "a", start: 10, duration: 3 };
+    const item = { kind: "sticker", element, id: "m", clip_id: "a", start: 10, duration: 3 };
     const t = base(item);
     assert.equal(applyGraphicTemplate(t, "story", { id: item.id, role: "sticker" }), t);
     state.selectedOverlay = item;
@@ -163,7 +179,8 @@ test("motion panel inserts independent stickers and edits only valid counter fie
     const copy = api.duplicateOverlay(t, "m");
     assert.deepEqual(plain(api.findOverlay(copy.timeline, copy.id).element), element);
   }
-  const cleanup = panel(added.find(item => item.element.src === "motion:counter").element);
+  const cleanup = panel(existing.find(element => element.src === "motion:counter"));
+  assert.equal(window.document.querySelector('button[title^="添加"]'), null, "the inspector only edits the selected sticker");
   const [theme, size, seconds, delay, from, to, decimals, suffix] = window.document.querySelectorAll("select, input");
   for (const [input, value] of [[theme, "signal"], [size, "63"], [size, "1600"], [seconds, "0.1"], [delay, "-86400"],
     [from, "-99999"], [to, "100000"], [to, "99999"], [decimals, "0.5"], [decimals, "2"],
@@ -178,7 +195,7 @@ test("motion panel inserts independent stickers and edits only valid counter fie
   ]);
   await cleanup();
 
-  const sticker = added.find(item => item.element.src === "motion:group").element;
+  const sticker = existing.find(element => element.src === "motion:group");
   const before = plain(sticker);
   const closeGroup = panel(sticker);
   const x = window.document.querySelector('[aria-label="节点 1 X"]');
@@ -252,11 +269,12 @@ test("Canvas draws a rounded theme backing before the inset counter without dimm
 test("shape controls insert all three primitives and change individual dimensions, radius and fill", async () => {
   const added = [], changes = [];
   const item = shape();
-  const cleanup = api.panel({
-    selected: item.element, onAdd: preset => added.push(preset.src), onUpdate: change => changes.push(plain(change)),
-  }, api.ShapePanel);
+  const close = api.panel({ onAdd: preset => added.push(preset.src) }, api.ShapePanel);
   for (const button of window.document.querySelectorAll("button")) button.click();
+  await close();
   assert.deepEqual(added, ["shape:rect", "shape:ellipse", "shape:line"]);
+  const cleanup = api.panel({ selected: item.element, onUpdate: change => changes.push(plain(change)) }, api.ShapePanel);
+  assert.equal(window.document.querySelector("button"), null, "the inspector does not repeat the shape palette");
   const [width, height, radius] = window.document.querySelectorAll('input[type="number"]');
   assert.equal(width.value, "900");
   assert.equal(height.value, "2");
@@ -341,7 +359,16 @@ test("cards size to their longer line, reflow on removal and move as one editabl
   const plainText = applyGraphicTemplate(base(detail), "live", { id: "x", role: "title" });
   assert.equal(findOverlay(plainText, "x").element.card, undefined);
   const updates = [];
-  const cleanup = api.panel({ template: "live", selected: item, onCard: c => updates.push(c) });
+  const palette = api.panel({ template: "live", selected: item });
+  const inspect = item => api.panel({
+    inspected: { kind: "artwork", item, start: 0, end: 3 }, name: item.element.content, onCard: c => updates.push(c),
+  }, api.Inspector);
+  const plainInspector = inspect(findOverlay(plainText, "x"));
+  assert.equal(window.document.querySelector('[aria-label="信息卡图标"], [aria-label="信息卡说明"]'), null);
+  await plainInspector();
+  await palette();
+  const cleanup = inspect(item);
+  assert.ok(window.document.querySelector('[aria-label="信息卡图标"]'));
   window.document.querySelector('[aria-label="回放"]').click();
   assert.equal(updates[0].icon, "replay");
   assert.equal(updates[0].design, "live");
@@ -349,6 +376,9 @@ test("cards size to their longer line, reflow on removal and move as one editabl
   field.value = "原路返回";
   field.dispatchEvent(new window.Event("change", { bubbles: true }));
   assert.equal(updates[1].detail, field.value);
+  field.value = " 1234567890123🌙末尾";
+  field.dispatchEvent(new window.Event("change", { bubbles: true }));
+  assert.equal(updates[2].detail, "1234567890123🌙");
   await cleanup();
 });
 
