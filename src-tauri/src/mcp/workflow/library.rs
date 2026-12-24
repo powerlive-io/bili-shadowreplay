@@ -157,6 +157,12 @@ pub(super) fn definitions() -> Vec<(&'static str, String, Value)> {
             paged(json!({}), &[]),
         ),
         (
+            "prepare_sound_effect",
+            "Create or reuse an original local WAV. No project edit. Use returned audio_id and duration for an audio item. For short effects try 0.85s, volume 0.4 and a short fade out. For music try one passage, volume 0.25, duck_db 9, soft fades. Do not create assets for a read-only plan.".into(),
+            schema(json!({"preset":{"type":"string","enum":["chime","slip","ping","landing","snowfall","pursuit"],
+                "description":"1s: chime ascending, slip falling, ping confirmation, landing resolution. 24s instrumental beds: snowfall (sparse mallets, 80 BPM) or pursuit (syncopated pulse, 120 BPM)."}}), &["preset"]),
+        ),
+        (
             "rename_audio_file",
             "Rename the display name of one audio library entry without moving its file.".into(),
             schema(json!({ "id": id(), "name": { "type": "string", "minLength": 1, "maxLength": 200 } }), &["id", "name"]),
@@ -1263,10 +1269,57 @@ mod headless_tests {
         .await
         .unwrap();
         let updated = call(&state, "update_upload_render_settings", json!({
-            "id":draft["upload"]["id"], "render_settings":{"codec":"h264","priority":"quality","bitrate_kbps":5000}
+            "id":draft["upload"]["id"], "render_settings":{"codec":"h264","priority":"quality","bitrate_kbps":5000,"resolution":"square"}
         })).await.unwrap();
         assert_eq!(updated["upload"]["status"], "draft");
         assert_eq!(updated["upload"]["render_settings"]["bitrate_kbps"], 5000);
+        assert_eq!(updated["upload"]["render_settings"]["resolution"], "square");
+    }
+
+    #[tokio::test]
+    async fn short_accents_are_reusable_library_audio_and_never_overwrite_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = test_state(dir.path()).await;
+        let name = "prepare_sound_effect";
+        let args = json!({"preset":"ping"});
+        state.readonly = true;
+        assert!(call(&state, name, args.clone()).await.is_err());
+        state.readonly = false;
+        assert!(call(&state, name, json!({"preset":"../file"}))
+            .await
+            .is_err());
+        assert!(state.db.get_audio_files().await.unwrap().is_empty());
+        let (first, second) = tokio::join!(
+            call(&state, name, args.clone()),
+            call(&state, name, args.clone())
+        );
+        let first = first.unwrap();
+        assert_eq!(first, second.unwrap());
+        assert_eq!(first["duration"], 1.);
+        assert!(first.get("file").is_none());
+        let id = first["audio_id"].as_i64().unwrap();
+        state.db.rename_audio_file(id, "custom").await.unwrap();
+        assert_eq!(call(&state, name, args.clone()).await.unwrap(), first);
+        for preset in ["chime", "slip", "landing"] {
+            call(&state, name, json!({"preset":preset})).await.unwrap();
+        }
+        let files = state.db.get_audio_files().await.unwrap();
+        assert_eq!(files.len(), 4);
+        let output = std::path::PathBuf::from(&state.config.read().await.output);
+        for file in &files {
+            let mut wav = hound::WavReader::open(output.join(&file.file)).unwrap();
+            assert_eq!(wav.duration(), wav.spec().sample_rate);
+            let peak = wav
+                .samples::<i16>()
+                .map(|s| s.unwrap().unsigned_abs())
+                .max()
+                .unwrap();
+            assert!((2000..15000).contains(&peak));
+        }
+        let file = output.join(state.db.get_audio_file(id).await.unwrap().file);
+        std::fs::write(&file, b"edited").unwrap();
+        assert!(call(&state, name, args).await.is_err());
+        assert_eq!(std::fs::read(file).unwrap(), b"edited");
     }
 
     #[tokio::test]

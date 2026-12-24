@@ -138,11 +138,28 @@ fn only_consumed_tool_images_and_search_rows_shrink_on_the_wire() {
 }
 
 #[test]
+fn story_layout_and_dialogue_remain_after_the_sheet_has_been_seen() {
+    let mut story = frames("T0xE");
+    story["response"]["layout"] = json!({"title_centers":[[960,160]]});
+    story["response"]["segments"] = json!([{"cue_count": 10}]);
+    let mut history = vec![Message::user("剪十分钟素材")];
+    history.extend(turn("inspect_material_story", story.clone()));
+    history.extend(turn("get_video", json!({"id":17})));
+    let sent = wire(ChatModel((), None).prepare(request(&history)));
+    let data = result(&sent[2]);
+    assert_eq!(data["images_omitted"], 1);
+    assert_eq!(data["layout"], story["response"]["layout"]);
+    assert_eq!(data["segments"], story["response"]["segments"]);
+    assert!(!json!(sent).to_string().contains("T0xE"));
+}
+
+#[test]
 fn resumed_edits_keep_receipts_latest_project_pages_and_subtitles() {
     let cue = "测试字幕".repeat(300);
     let view = |id, revision: &str| {
         json!({
             "id":id,"revision":revision,"clips":[{"id":"clip","material_id":17}],
+            "quality_checks":{"editorial":{"cuts":1,"cut_dialogue":[{"frame":85}]}},
             "items":[{"id":"cue","kind":"subtitle","text":cue}]
         })
     };
@@ -202,6 +219,7 @@ fn resumed_edits_keep_receipts_latest_project_pages_and_subtitles() {
     assert_eq!(receipt["revision"], "saved");
     assert_eq!(receipt["edited_ids"], json!(["label"]));
     assert_eq!(receipt["comment_ids"], json!(["selected"]));
+    assert_eq!(receipt["quality_checks"]["editorial"], json!({"cuts":1}));
     assert_eq!(result(&sent[8])["reload"], "analyze_material_rhythm");
     assert_eq!(sent[9..], wire(request(&history))[9..]);
 }
@@ -233,7 +251,8 @@ fn older_candidates_keep_every_range_and_archive_identifier() {
         .map(|start| {
             json!({
                 "range":{"start":start,"end":start+30},"anchor":start+15,
-                "comments":[{"text":"弹幕".repeat(100)}],"subtitles":[{"text":"开头"}]
+                "comments":[{"text":"弹幕".repeat(100)}],
+                "subtitles":[{"text":"开头"},{"text":"后半段已转题","end":start+30}]
             })
         })
         .collect::<Vec<_>>();
@@ -251,6 +270,8 @@ fn older_candidates_keep_every_range_and_archive_identifier() {
     for (index, item) in candidates.iter().enumerate() {
         assert_eq!(summary["candidates"][index]["range"], item["range"]);
         assert_eq!(summary["candidates"][index]["anchor"], item["anchor"]);
+        assert!(summary["candidates"][index].get("comments").is_none());
+        assert_eq!(summary["candidates"][index]["subtitles"], item["subtitles"]);
     }
 }
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { loadLibModule } from "./ts-module-fixture.mjs";
 
@@ -76,8 +77,12 @@ test("normal replies and steered turns retain archive references and receipts wi
   assert.doesNotMatch(sent[0].content, /private/);
   assert.equal(sent[1].content, "改到 6:30");
 });
+const callouts = JSON.parse(await readFile(new URL("../../src/lib/components/cover/callouts.json", import.meta.url), "utf8"));
+const templates = JSON.parse(await readFile(new URL("../../src-tauri/crates/native-overlay/src/graphic-templates.json", import.meta.url), "utf8"));
 const loadActivity = async () => loadLibModule("agent/project-activity", [], {
   "./tool-label": await loadLibModule("agent/tool-label"),
+  "../components/cover/callouts.json": { default: callouts },
+  "../../../src-tauri/crates/native-overlay/src/graphic-templates.json": { default: templates },
   "../time-format": await loadLibModule("time-format"),
 });
 
@@ -87,6 +92,10 @@ test("the editor displays the actual selection, not an earlier suggestion", asyn
   const args = { create_project: true, clip_range_params: { ranges: [{ start: 340, end: 400 }] } };
   const cut = projectActivity({ name: "generate_materials", args, executed: true }, true);
   assert.equal(cut.changes[0].label, "录播选区：5:40.0 – 6:40.0");
+  const planned = projectActivity({ name: "generate_materials", executed: true,
+    args: { ...args, storyboard: [{ at: 350, purpose: "铺垫：第一次尝试" }] } }, true);
+  assert.equal(planned.changes[1].label, "分镜计划 · 5:50.0 · 铺垫：第一次尝试");
+  assert.equal(planned.projectId, null);
 });
 
 test("the editor follows actual project writes, not reads, unrelated IDs or pending confirmations", async () => {
@@ -107,6 +116,85 @@ test("the editor follows actual project writes, not reads, unrelated IDs or pend
   }
   assert.equal(projectActivity({ ...call, name: "create_project" }, true).projectId, null);
   assert.equal(projectActivity({ ...call, name: "create_project", writeReceipt: { project_id: 45 } }, false).projectId, 45);
+});
+
+test("the edit trace distinguishes dialogue timing and constrained zoom from exact frames and scale", async () => {
+  const { projectActivity } = await loadActivity();
+  const edit = projectActivity({ id: "beat", executed: true, name: "edit_project_composition", args: { id: 7, edits: [
+    { op: "add", from_subtitle: { id: "line", edge: "end", delay_frames: 4 }, duration_frames: 60,
+      item: { kind: "text", text: "慢了一步", animation: "pop" } },
+    { op: "add", from_frame: 50, duration_frames: 25, item: { kind: "zoom", scale: 1.2,
+      keep_visible: { left: 0.2, top: 0.1, right: 0.97, bottom: 0.99 } } },
+    { op: "add", from_edit: { index: 0, edge: "start", delay_frames: 6 }, duration_frames: 80,
+      item: { kind: "audio", audio_id: 4, duck_db: 10 } },
+  ] } }, true);
+  assert.match(edit.changes[0].label, /慢了一步.*弹入.*对白结束后.*延迟 4 帧/);
+  assert.match(edit.changes[1].label, /保护画面.*最多 1.2 倍.*起始帧 50/);
+  assert.match(edit.changes[2].label, /对白时降低 10 dB.*跟随第 1 项开始.*延迟 6 帧/);
+});
+
+test("script-only projects show a scene list without treating the canvas as recorded footage", async () => {
+  const { projectActivity } = await loadActivity();
+  const saved = projectActivity({ executed: true, name: "create_project", writeReceipt: { project_id: 8 },
+    args: { material_ids: [], story: { scenes: [{ title: "看得越远，\n看见的就越早。", seconds: 4 }] } } }, false);
+  assert.equal(saved.projectId, 8);
+  assert.equal(saved.operation, "制作图文视频");
+  assert.match(saved.changes[0].label, /第 1 幕.*看得越远.*4 秒/);
+});
+
+test("cutaway summary distinguishes original frame references from a new graphic project", async () => {
+  const { projectActivity } = await loadActivity();
+  const draft = projectActivity({ executed: true, name: "edit_project_composition",
+    args: { id: 7, explain: { from_frame: 60, frame_ref: 0, scenes: [{ title: "转向", seconds: 3 }] } } },
+    false, { editedIds: ["still", "background", "title"], timeline: "draft" });
+  assert.equal(draft.projectId, 7);
+  assert.equal(draft.operation, "叠加全屏图解");
+  assert.equal(draft.phase, "preview");
+  assert.match(draft.changes[0].label, /60 帧起.*定格第 0 帧.*保留原声与字幕/);
+  assert.match(draft.changes[1].label, /转向.*3 秒/);
+  assert.equal(draft.changes[1].target, undefined);
+});
+
+test("template summary leaves edit targets bound to their original indices", async () => {
+  const { projectActivity } = await loadActivity();
+  const edits = [{ op: "add", from_frame: 0, duration_frames: 60,
+    item: { kind: "text", graphic_role: "title", text: "听声辨路" } }];
+  const draft = projectActivity({ executed: true, name: "edit_project_composition",
+    args: { id: 7, graphic_template: "live", edits } }, false, { editedIds: ["title-id"] });
+  assert.equal(draft.changes[0].label, "全片版式 · 直播角标");
+  assert.match(draft.changes[1].label, /主标题.*听声辨路/);
+  assert.equal(draft.changes[1].target, "title-id");
+});
+
+test("motion summaries distinguish held frames, replay and emphasis from dialogue", async () => {
+  const { projectActivity } = await loadActivity();
+  const edits = [
+    { kind: "text", graphic_role: "card", text: "即时回放", card: { detail: "注意落点" } },
+    { kind: "video", playback_rate: 0 }, { kind: "video", playback_rate: 0.5 },
+    { kind: "subtitle", emphasis: { phrase: "落点" } },
+    { kind: "callout", preset: "circle", keyframes: [{ frame: 0 }, { frame: 10, dx: 20 }] },
+  ].map(item => ({ op: "add", item }));
+  const draft = projectActivity({ executed: true, name: "edit_project_composition", args: { id: 7, edits } }, true);
+  assert.match(draft.changes[0].label, /信息卡.*即时回放.*注意落点/);
+  assert.match(draft.changes[1].label, /静音定格/);
+  assert.match(draft.changes[2].label, /0.5 倍静音回放/);
+  assert.match(draft.changes[3].label, /强调「落点」/);
+  assert.match(draft.changes[4].label, /2 个关键帧/);
+  assert.doesNotMatch(draft.changes[4].label, /弹入/);
+});
+
+test("callout previews name the editable sticker and distinguish default pop from a still", async () => {
+  const { projectActivity } = await loadActivity();
+  const edits = callouts.map(({ preset }, i) => ({
+    op: "add", from_frame: i * 30, duration_frames: 30,
+    item: { kind: "callout", preset, position: { x: 600, y: 440 }, animation: [undefined, "rise", "none"][i] },
+  }));
+  const draft = projectActivity({ executed: true, name: "edit_project_composition", args: { id: 7, edits } },
+    false, { editedIds: ["one", "two", "three"] });
+  assert.match(draft.changes[0].label, /添加局部强调.*四角标.*目标 \(600, 440\).*弹入/);
+  assert.match(draft.changes[1].label, /手绘圈.*上浮/);
+  assert.match(draft.changes[2].label, /指示箭头.*静止/);
+  assert.equal(draft.changes[2].target, "three");
 });
 
 test("the editor follows independent operations in any order without inferring stages", async () => {
@@ -155,16 +243,18 @@ test("custom style is user context only and the original conversation is unchang
     "./stream": { streamAgentChat: async value => { request = value; return final; } },
   });
   const history = [{ kind: "human", content: "之前" }, { kind: "human", content: "剪一条" }];
-  await agentChat(history, () => {}, { style: "custom", note: "保留笑声" });
+  await agentChat(history, () => {}, { style: "custom", note: "保留笑声", graphicTemplate: "punch" });
   assert.equal(request.clipStyle, "custom");
+  assert.equal(request.graphicTemplate, "punch");
   assert.equal(request.messages[0].content, "之前");
   assert.match(request.messages[1].content, /保留笑声/);
   assert.equal(history[1].content, "剪一条");
   await agentChat(history, () => {}, { style: "highlight", note: "保留笑声" });
+  assert.equal(request.graphicTemplate, undefined);
   assert.equal(request.messages[1].content, "剪一条");
 });
 
-test("subtitle imports show only new cues and focus the selected clip", async () => {
+test("subtitle imports distinguish new cues from replaced drafts and focus the selected clip", async () => {
   const { projectActivity } = await loadActivity();
   const call = { id: "import", name: "import_project_subtitles", executed: true, args: { id: 5, clip_id: "cut" } };
   assert.equal(projectActivity(call, true).changes[0].label, "导入素材字幕到切片");
@@ -173,6 +263,8 @@ test("subtitle imports show only new cues and focus the selected clip", async ()
   assert.deepEqual(completed(2).changes, [{ label: "导入 2 条素材字幕", target: "cut" }]);
   assert.equal(completed(0).changes[0].label, "没有新增字幕");
   assert.equal(completed(0).changes[0].target, undefined);
+  const replaced = projectActivity({ ...call, writeReceipt: { imported_cues: 5, replaced_local_cues: 3 } }, false);
+  assert.deepEqual(replaced.changes, [{ label: "导入 5 条素材字幕 · 替换 3 条未修改的离线草稿", target: "cut" }]);
 });
 
 test("only completed dry runs supply a temporary timeline; saved edits focus the real IDs in request order", async () => {
@@ -199,6 +291,17 @@ test("only completed dry runs supply a temporary timeline; saved edits focus the
   const failed = projectActivity({ ...call, error: "stale" }, false, preview);
   assert.equal(failed.phase, "failed");
   assert.equal(failed.preview, undefined);
+});
+
+test("a project subtitle style is not a timed item and does not consume an edited ID", async () => {
+  const { projectActivity } = await loadActivity();
+  const args = { id: 5, subtitle_style: { font_size: 72 } };
+  const call = { name: "edit_project_composition", id: "edit", executed: true, args };
+  const style = { label: "调整工程字幕样式" };
+  assert.deepEqual(projectActivity(call, false).changes, [style]);
+  const edits = [{ op: "add", item: { kind: "text" } }];
+  assert.deepEqual(projectActivity({ ...call, args: { ...args, edits } }, false,
+    { timeline: "draft", editedIds: ["title"] }).changes, [{ label: "添加文字", target: "title" }, style]);
 });
 
 test("cuts wait for their own task's product, including the success-before-metadata race", async () => {
@@ -292,6 +395,27 @@ test("agent chat sends the opaque reference back alongside the visible tool reso
     { role: "assistant", content: "等待确认", continuationId, toolCalls: [{ id: "operation-1", name: "delete_video", args: { id: 123 } }] },
     { role: "tool", toolCallId: "operation-1", content: "用户拒绝" },
   ]);
+});
+
+test("restoring an offline choice keeps the original cloud request paired with an explicit decline", async () => {
+  const messages = await loadLibModule("agent/messages");
+  let sent;
+  const { agentChat } = await loadLibModule("agent/agent", [], {
+    "./messages": messages,
+    "./attachments": { protocolPartsFromAttachments: () => [] },
+    "./stream": { streamAgentChat: async request => { sent = request.messages; return final; } },
+  });
+  const call = { id: "batch", name: "transcribe_project_materials",
+    args: { id: 17, material_ids: [8], service: "moss", duration_seconds: 30, revision: "r1" } };
+  const content = JSON.stringify({ offline_only: true, cloud_declined: true, result: { local_cues: 4 } });
+  const history = messages.deserializeMessages([
+    { kind: "assistant", content: "", toolCalls: [{ ...call, executed: false }] },
+    { kind: "tool", name: call.name, toolCallId: call.id, resolution: "offline", content },
+  ]);
+  assert.equal(history[1].resolution, "offline");
+  await agentChat(history, () => {});
+  assert.deepEqual(sent[0].toolCalls, [call]);
+  assert.deepEqual(sent[1], { role: "tool", toolCallId: call.id, content });
 });
 
 test("after an interrupted turn, resume from saved write receipts without replaying tools or errors", async () => {

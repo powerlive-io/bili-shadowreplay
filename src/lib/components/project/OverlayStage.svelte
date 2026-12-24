@@ -1,6 +1,6 @@
 <script lang="ts" module>
   import type { ElementChanges } from "../../cover-elements";
-  import type { VideoPlacement } from "../../interface";
+  import type { VideoOverlay, VideoPlacement } from "../../interface";
 
   export type OverlayChanges = ElementChanges | Partial<VideoPlacement>;
 </script>
@@ -15,9 +15,8 @@
     scaledSize,
     snapToCenter,
     withinBox,
-    type TextElement,
   } from "../../cover-elements";
-  import type { PlacedOverlay } from "../../project-timeline";
+  import { artworkPoseAt, frameEffect, motionElapsed, moveVideoMotion, overlayActive, spotlightAperture, videoPlacementAt, videoWindow, type PlacedOverlay } from "../../project-timeline";
   import { frameScheduler, measure, redrawWhenLoaded } from "../cover/render";
   import SelectionBox from "../cover/SelectionBox.svelte";
   import TextEditField from "../cover/TextEditField.svelte";
@@ -34,6 +33,7 @@
     placed: PlacedOverlay[];
     trackCount: number;
     time: number;
+    frameRate: number;
     playing: boolean;
     /** The project's clock stopped for its own video to load. */
     waiting: boolean;
@@ -53,7 +53,7 @@
     onBackground: () => void;
     /** A drag of an overlay begins; its changes until it ends are one edit. */
     onDragStart: () => void;
-    onChange: (id: string, changes: OverlayChanges) => void;
+    onChange: (id: string, changes: OverlayChanges, motion?: VideoOverlay["motion"]) => void;
     onDragEnd: (id: string, cancelled: boolean) => void;
     onDelete: (id: string) => void;
     onStartEditing: (id: string) => void;
@@ -70,6 +70,7 @@
     placed,
     trackCount,
     time,
+    frameRate,
     playing,
     waiting,
     width,
@@ -107,8 +108,17 @@
   let unitY = $derived(height / ELEMENT_SPACE.height);
   // Positions remain normalized; artwork and editing handles retain proportions.
   let unit = $derived(Math.min(unitX, unitY));
-  let active = $derived(placed.filter((p) => time >= p.start && time < p.end));
-  let activeKey = $derived(active.map((p) => p.item.id).join());
+  let active = $derived(placed.filter((p) => overlayActive(p, time, frameRate)));
+  // Stable during the hold: a time change alone shouldn't redraw static text.
+  let activeKey = $derived(active.map((p) => {
+    if (p.item.kind === "sticker" && p.item.element.motion) {
+      const { delay, seconds } = p.item.element.motion;
+      const progress = clamp((motionElapsed(p, time, frameRate) - delay) / seconds, 0, 1);
+      return `${p.item.id}:${progress}`;
+    }
+    const { scale, dx, dy, opacity, reveal } = artworkPoseAt(p, time, frameRate);
+    return `${p.item.id}:${scale}:${dx}:${dy}:${opacity}:${reveal}`;
+  }).join());
   let videos = $derived(
     placed.filter((p) => p.item.kind === "video" && time >= p.start - PRELOAD && time < p.end + 0.5),
   );
@@ -124,11 +134,21 @@
 
   /** The overlay's box on the frame, before it is turned. */
   function boxOf(p: PlacedOverlay) {
+    if (p.item.kind === "video") {
+      const { x, y, rotation, width } = videoPlacementAt(p.item, p, time, frameRate);
+      const { aspect } = videoWindow(p.item, aspectOf(p.item.material_id));
+      return { x: x * unitX, y: y * unitY, rotation, width: width * unit, height: width * unit / aspect };
+    }
     const { x, y, rotation } = p.item.element;
-    const size = p.item.kind === "video"
-      ? { width: p.item.element.width, height: p.item.element.width / aspectOf(p.item.material_id) }
-      : elementSize(p.item.element, measure);
-    return { x: x * unitX, y: y * unitY, rotation, width: size.width * unit, height: size.height * unit };
+    const aperture = spotlightAperture(p.item);
+    if (aperture) {
+      const { width, height } = aperture;
+      return { x: x * unitX, y: y * unitY, rotation: 0, width: width * unitX, height: height * unitY };
+    }
+    const size = elementSize(p.item.element, measure);
+    const pose = artworkPoseAt(p, time, frameRate);
+    const scale = unit * pose.scale;
+    return { x: x * unitX + pose.dx * unit, y: y * unitY + pose.dy * unit, rotation, width: size.width * scale, height: size.height * scale };
   }
 
   // Each track's texts and stickers are drawn again only when what shows changes.
@@ -155,9 +175,18 @@
       const rows = Math.max(1, Math.round(height * ratio));
       if (canvas.width !== pixels) canvas.width = pixels;
       if (canvas.height !== rows) canvas.height = rows;
-      const items = active
-        .filter((p) => p.track === track && p.item.kind !== "video")
-        .map((p) => p.item as DrawnOverlay);
+      const items: DrawnOverlay[] = [];
+      for (const p of active) {
+        if (p.track !== track || p.item.kind === "video") continue;
+        if (p.item.kind === "sticker" && p.item.element.motion) {
+          items.push({ ...p.item, elapsed: motionElapsed(p, time, frameRate) });
+        } else {
+          items.push({ ...p.item, pose: artworkPoseAt(p, time, frameRate) });
+        }
+      }
+      // Items on one track never overlap. Fade the finished artwork, not
+      // its individual fill, outline and background passes.
+      canvas.style.opacity = String(items[0]?.pose?.opacity ?? 1);
       pending.push(...drawOverlays(canvas.getContext("2d"), items, (ref) => stickerUrls.get(ref), editingId));
     }
     redrawWhenLoaded(pending, scheduleRedraw);
@@ -170,11 +199,10 @@
   interface Drag {
     pointerId: number;
     mode: "move" | "rotate" | "scale";
-    id: string;
     start: { x: number; y: number };
-    /** The element as the drag began. */
-    origin: PlacedOverlay["item"]["element"];
-    kind: PlacedOverlay["item"]["kind"];
+    /** The saved endpoints and the displayed box at pointer down. */
+    item: PlacedOverlay["item"];
+    box: ReturnType<typeof boxOf>;
     moved: boolean;
   }
 
@@ -194,6 +222,11 @@
     const point = toFrame(event);
     const slop = 4;
     for (let index = active.length - 1; index >= 0; index--) {
+      // Only spotlights have a movable aperture. Full-frame fills and
+      // transitions are selected on their timeline track, never here.
+      const effect = frameEffect(active[index].item);
+      if (effect && effect !== "spotlight") continue;
+      if (artworkPoseAt(active[index], time, frameRate).opacity <= 0) continue;
       if (withinBox(boxOf(active[index]), point.x, point.y, slop)) return active[index];
     }
     return null;
@@ -206,10 +239,9 @@
     drag = {
       pointerId: event.pointerId,
       mode,
-      id: p.item.id,
       start: toFrame(event),
-      origin: { ...p.item.element },
-      kind: p.item.kind,
+      item: p.item,
+      box: boxOf(p),
       moved: false,
     };
     onDragStart();
@@ -237,46 +269,58 @@
     }
     const point = toFrame(event);
     if (event.pointerId !== drag.pointerId) return;
-    const origin = drag.origin;
+    const { item, box } = drag;
     // Moves use normalized positions; rotation and scaling use undistorted
     // screen geometry so the pointer stays on the handle in portrait canvases.
     if (drag.mode === "move") {
       const dx = point.x - drag.start.x;
       const dy = point.y - drag.start.y;
       if (!drag.moved && Math.hypot(dx, dy) < 3) return;
-      const snapped = snapToCenter(
-        clamp(origin.x * unitX + dx, 0, width),
-        clamp(origin.y * unitY + dy, 0, height),
-        { x: width / 2, y: height / 2 },
-        8,
-      );
-      guides = { x: snapped.snapX, y: snapped.snapY };
+      const snapped = snapToCenter(box.x + dx, box.y + dy, { x: width / 2, y: height / 2 }, 8);
+      const moveX = (snapped.x - box.x) / unitX;
+      const moveY = (snapped.y - box.y) / unitY;
+      const { x, y } = item.element;
       drag.moved = true;
-      onChange(drag.id, { x: Math.round(snapped.x / unitX), y: Math.round(snapped.y / unitY) });
+      const moved = item.kind === "video" && moveVideoMotion(item, moveX, moveY, ELEMENT_SPACE);
+      if (moved) {
+        guides = { x: snapped.snapX && moved.dx === moveX, y: snapped.snapY && moved.dy === moveY };
+        onChange(item.id, moved.position, moved.motion);
+        return;
+      }
+      guides = { x: snapped.snapX, y: snapped.snapY };
+      onChange(item.id, {
+        x: clamp(Math.round(x + moveX), 0, ELEMENT_SPACE.width),
+        y: clamp(Math.round(y + moveY), 0, ELEMENT_SPACE.height),
+      });
       return;
     }
-    const update = dragChanges(drag.mode, { ...origin, x: origin.x * unitX, y: origin.y * unitY }, drag.start, point, 1, {
+    const update = dragChanges(drag.mode, box, drag.start, point, 1, {
       moved: drag.moved,
       snapStep: event.shiftKey ? 15 : undefined,
     });
     if (!update) return;
-    let changes: OverlayChanges;
-    if ("scale" in update) {
-      changes =
-        drag.kind === "video"
-          ? { width: clamp(Math.round((origin as VideoPlacement).width * update.scale), 64, 3840) }
-          : scaledSize(origin as TextElement, update.scale);
-    } else {
-      changes = update.changes;
-      if ("guides" in update) guides = update.guides;
-    }
     drag.moved = true;
-    onChange(drag.id, changes);
+    if (!("scale" in update)) {
+      onChange(item.id, update.changes);
+    } else if (item.kind !== "video") {
+      onChange(item.id, scaledSize(item.element, update.scale));
+    } else if (item.motion) {
+      const { width } = item.element;
+      const { from_width } = item.motion;
+      // Keep the zoom ratio, including for fitted videos wider than 3840.
+      const minScale = Math.min(1, 64 / Math.min(width, from_width));
+      const largest = Math.max(width, from_width);
+      const scale = Math.max(minScale, update.scale);
+      const scaled = (w: number) => largest * scale > 7680 ? (w / largest) * 7680 : w * scale;
+      onChange(item.id, { width: scaled(width) }, { ...item.motion, from_width: scaled(from_width) });
+    } else {
+      onChange(item.id, { width: clamp(Math.round(item.element.width * update.scale), 64, 3840) });
+    }
   }
 
   function handlePointerUp(event?: PointerEvent | FocusEvent) {
     if (!drag || (event && "pointerId" in event && event.pointerId !== drag.pointerId)) return;
-    const id = drag.id;
+    const id = drag.item.id;
     drag = null;
     guides = { x: false, y: false };
     if (surface) surface.style.cursor = "";
@@ -293,6 +337,8 @@
   function handleKeydown(event: KeyboardEvent) {
     // Arrow keys nudge the selected overlay here, and seek elsewhere.
     if (!selected || editingId || event.altKey || event.metaKey || event.ctrlKey) return;
+    const effect = frameEffect(selected.item);
+    if (effect && effect !== "spotlight") return;
     const step = event.shiftKey ? 20 : 2;
     const moves: Record<string, [number, number]> = {
       ArrowLeft: [-step, 0],
@@ -320,6 +366,7 @@
             placed={p}
             url={materialUrls.get(item.material_id)}
             {time}
+            {frameRate}
             {playing}
             {waiting}
             {unit}
@@ -368,7 +415,7 @@
       <div class="guide horizontal"></div>
     {/if}
 
-    {#if selected && !editing}
+    {#if selected && !editing && !frameEffect(selected.item)}
       {@const box = boxOf(selected)}
       <SelectionBox
         left={box.x}
@@ -383,13 +430,14 @@
     {/if}
 
     {#if editing && editing.item.kind === "text"}
+      {@const pose = artworkPoseAt(editing, time, frameRate)}
       {#key editing.item.id}
         <TextEditField
           bind:this={editField}
           text={editing.item.element}
-          {unit}
-          left={editing.item.element.x * unitX}
-          top={editing.item.element.y * unitY}
+          unit={unit * pose.scale}
+          left={editing.item.element.x * unitX + pose.dx * unit}
+          top={editing.item.element.y * unitY + pose.dy * unit}
           selectAll={editSelectAll}
           onInput={onEditInput}
           onDone={(byKey) => {

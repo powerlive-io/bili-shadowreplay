@@ -5,6 +5,7 @@
   import type { ProjectItem } from "../interface";
   import { invoke } from "../invoker";
   import { parseTimeline } from "../project-timeline";
+  import { formatTimecode } from "../time-format";
   import { createStateRefresh, watchStateChanges } from "../state-refresh";
   import ProjectEditor from "./project/ProjectEditor.svelte";
 
@@ -14,7 +15,7 @@
   let openError = $state("");
   let syncedCall = $state("");
   let comparing = $state(false);
-  let requested = $state.raw<{ id: string; manual: true } | null>(null);
+  let requested = $state.raw<{ id: string; manual: true } | { seconds: number; manual: true } | null>(null);
 
   // The parent keys the panel by project. A completion frame triggers a read
   // even if the project notification arrived before the subscription was ready.
@@ -127,18 +128,37 @@
       {#if review.clipsWithoutCues}<span class="text-warning-fg"> · {review.clipsWithoutCues} 段无字幕</span>{/if}
       {#if review.longestUncaptionedSeconds >= 12}<span class="text-warning-fg"> · 最长 {review.longestUncaptionedSeconds} 秒无字幕，不代表静音</span>{/if}
       {#if review.hardToReadCount}<span class="text-warning-fg"> · {review.hardToReadCount} 处文字可能难读</span>{/if}
+      {#if review.earlyTextExamples}<span class="text-warning-fg"> · 有花字早于相关对白，请核对时机</span>{/if}
+      {#if review.zoomCropCount} · {review.zoomCropCount} 处放大，请核对画面边缘{/if}
       {#if review.reviewPacing}<span class="text-warning-fg"> · 建议复核节奏</span>{/if}
       {#if review.truncatedSubtitles}<span class="text-warning-fg"> · {review.truncatedSubtitles} 条字幕被截</span>{/if}
       {#if review.framesPastMain}<span class="text-warning-fg"> · 超出主轨 {review.framesPastMain} 帧</span>{/if}
     </p>
   {/if}
   {#if activity.error}<p class="select-text break-words px-3 pb-1 text-danger-fg">{activity.error}</p>{/if}
+  {#if activity.phase === "inspected" && activity.inspection?.fps && project && !loadError}
+    {@const inspection = activity.inspection}
+    {@const fps = activity.inspection.fps}
+    {#each [ {label: "图层位置", frames: inspection.artworkFlagFrames}, {label: "中心近黑", frames: inspection.darkCenterFrames} ] as group}
+      {#if group.frames?.length}
+        <div class="flex flex-wrap items-center gap-1 px-3.5 pb-1 text-fg-secondary">
+          <span>{group.label} · 核对</span>
+          {#each [...new Set(group.frames)] as frame}
+            <button class="text-accent-fg tabular-nums hover:underline"
+              title={`定位到抽样帧 ${frame}`} onclick={() => requested = { seconds: frame / fps, manual: true }}>
+              {formatTimecode(frame / fps)}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    {/each}
+  {/if}
   <ol>
     {#each activity.changes as change}
       {@const id = change.target}
       <li>
         {#if id && project && !loadError}
-          <button class="change" aria-pressed={id === focus?.id}
+          <button class="change" aria-pressed={!!focus && "id" in focus && id === focus.id}
             title="定位到此处" onclick={() => { comparing = false; requested = { id, manual: true }; }}>
             <Crosshair size={13} class="shrink-0" />{change.label}
           </button>
@@ -153,7 +173,7 @@
 <style>
   header, .status, .change { display:flex;align-items:center;gap:8px }
   header { padding:7px 10px 7px 14px;border-bottom:1px solid rgb(var(--c-line)) }
-  section { max-height:24%;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain;border-top:1px solid rgb(var(--c-line));padding-bottom:6px }
+  section { flex:0 0 11rem;max-height:24%;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain;border-top:1px solid rgb(var(--c-line));padding-bottom:6px }
   .status { position:sticky;top:0;background:rgb(var(--c-surface));color:rgb(var(--c-fg-secondary));padding:9px 14px 5px }
   .change { width:100%;text-align:left;padding:5px 14px;overflow-wrap:anywhere;line-height:1.5 }
   button.change:hover { background:rgb(var(--c-control-hover)) }

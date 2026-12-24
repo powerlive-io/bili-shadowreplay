@@ -3,11 +3,17 @@
   import type { ToolCall } from "../agent/messages";
   import { toolLabel } from "../agent/tool-label";
 
-  let { call, disabled, onConfirm, onReject }: {
+  let { call, disabled, onConfirm, onReject, onOfflineSubtitles }: {
     call: ToolCall; disabled: boolean;
     onConfirm?: (call: ToolCall) => void; onReject?: (call: ToolCall) => void;
+    onOfflineSubtitles?: (call: ToolCall) => void;
   } = $props();
 
+  const services = new Map([
+    ["powerlive", "PowerLive"], ["moss", "MOSS Pro"],
+    ["tencent", "腾讯云"], ["whisper_online", "在线 Whisper"],
+  ]);
+  const positiveInteger = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n > 0;
   const fieldNames = new Map(Object.entries({
     enabled: "启用", force: "清除已有结果并重新生成", name: "名称",
     parent_id: "场次编号", selected_live_ids: "录播分段", storage_backend_id: "录制存储",
@@ -23,6 +29,7 @@
   let label = $derived(toolLabel(call.name));
   let known = $derived(label !== call.name);
   let destructive = $derived(known && /^(delete|remove)_/.test(call.name));
+  let transcription = $derived(call.name === "transcribe_project_materials");
   let materialTarget = $derived(call.name === "delete_video" && Number.isSafeInteger(call.args.id));
   let heading = $derived(materialTarget ? `${label} #${call.args.id}` : known ? label : "执行此操作");
   let confirmLabel = $derived(destructive ? (call.name.startsWith("remove_") ? "确认移除" : "确认删除") : known ? label : "确认执行");
@@ -30,6 +37,17 @@
   // Summarize identifiers from the actual call, never from assistant prose.
   // The disclosure below always keeps the original payload, including nested options.
   let fields = $derived.by(() => {
+    if (transcription) {
+      const { id, service, material_ids, duration_seconds, revision } = call.args;
+      const provider = typeof service === "string" && services.get(service);
+      if (!provider || !positiveInteger(id) || !positiveInteger(duration_seconds) ||
+          !Array.isArray(material_ids) || !material_ids.length || !material_ids.every(positiveInteger) ||
+          typeof revision !== "string" || !revision.trim()) return [];
+      return [
+        ["转写服务", provider], ["切片工程", `#${id}`],
+        ["素材 ID", material_ids.join("、")], ["总时长", `${duration_seconds} 秒（合计向上取整）`],
+      ];
+    }
     const params = call.args.clip_range_params;
     const source = (call.name === "clip_range" || call.name === "generate_materials") && params && typeof params === "object"
       ? { ...params, merge: call.args.merge, create_project: call.args.create_project } : call.args;
@@ -66,8 +84,15 @@
       {/each}
     </dl>
   {/if}
-  {#if call.name === "generate_archive_subtitle"}
-    <p>将转写整场录播并替换已有字幕。使用云服务时会发送整场音频，可能产生费用。只剪高光时，建议拒绝并改为转写短素材。</p>
+  {#if transcription}
+    {#if fields.length}
+      <p>同意后，会将上述每个短素材的整段音频发送给转写服务，消耗服务额度，可能产生费用。转写成功后，字幕会导入工程，替换未修改的离线草稿，不覆盖人工字幕。</p>
+      <p>仅用离线识别不会上传音频，生成的字幕草稿需校对。</p>
+    {:else}
+      <p>无法核实转写范围或服务，请拒绝并重新发起。</p>
+    {/if}
+  {:else if call.name === "generate_archive_subtitle"}
+    <p>将转写整场录播并替换已有字幕。使用云服务时会发送整场音频，可能产生费用。自动选段需要字幕。如果已知道具体时间，可以拒绝并指定范围，只转写短素材。</p>
   {:else if call.name === "generate_video_subtitle"}
     <p>将整段素材的音频发送给当前配置的转写服务，可能产生费用，并替换该素材的已有字幕。</p>
   {:else if call.name === "generate_archive_summary"}
@@ -93,10 +118,17 @@
       <pre>{JSON.stringify(call.args, null, 2)}</pre>
     </div>
   </details>
-  <div class="actions">
+  <div class="actions" class:transcription>
     <button type="button" class="ui-btn ui-btn-sm" {disabled} onclick={() => onReject?.(call)}>拒绝</button>
-    <button type="button" class="ui-btn ui-btn-sm" class:ui-btn-danger={destructive} class:ui-btn-primary={!destructive}
-      {disabled} onclick={() => onConfirm?.(call)}>{confirmLabel}</button>
+    {#if transcription}
+      {#if fields.length}
+        <button type="button" class="ui-btn ui-btn-sm" {disabled} onclick={() => onOfflineSubtitles?.(call)}>仅用离线识别</button>
+        <button type="button" class="ui-btn ui-btn-sm ui-btn-primary" {disabled} onclick={() => onConfirm?.(call)}>同意转写</button>
+      {/if}
+    {:else}
+      <button type="button" class="ui-btn ui-btn-sm" class:ui-btn-danger={destructive} class:ui-btn-primary={!destructive}
+        {disabled} onclick={() => onConfirm?.(call)}>{confirmLabel}</button>
+    {/if}
   </div>
 </aside>
 
@@ -117,5 +149,6 @@
   .payload {padding:8px 12px;border-radius:5px;background:rgb(var(--c-sunken));color:rgb(var(--c-fg-secondary));overflow-wrap:anywhere;font-size:12px}
   pre {margin-top:4px;max-height:12rem;overflow:auto;white-space:pre-wrap}
   .actions {grid-column:2;display:flex;align-items:center;gap:8px}
+  .actions.transcription {grid-column:1/-1;flex-wrap:wrap;justify-content:flex-end}
   .actions button {min-height:28px;padding-inline:11px}
 </style>

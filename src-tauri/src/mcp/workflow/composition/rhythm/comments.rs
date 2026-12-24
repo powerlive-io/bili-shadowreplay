@@ -558,7 +558,10 @@ impl Bounds {
                     return Some(canvas());
                 };
                 let rotation = element["rotation"].as_f64().unwrap_or_default();
-                Some(if let OverlayContent::Text { .. } = content {
+                Some(if element["card"].is_object() {
+                    let size = element["fontSize"].as_f64().unwrap_or(64.);
+                    Self::new(x, y, 14. * size, 3.2 * size, rotation)
+                } else if let OverlayContent::Text { .. } = content {
                     Self::text(
                         x,
                         y,
@@ -611,7 +614,28 @@ impl Layout {
             if start >= end {
                 continue;
             }
-            if let Some(bounds) = Bounds::overlay(c, &p.overlay.content) {
+            if let Some(mut bounds) = Bounds::overlay(c, &p.overlay.content) {
+                // Reserve the entire entrance/exit envelope, not just the
+                // resting box. A moving accent may otherwise cross the quote.
+                if !p.overlay.keyframes.is_empty() {
+                    let (dx, dy) = (bounds.dx, bounds.dy);
+                    for key in &p.overlay.keyframes {
+                        bounds.dx = bounds.dx.max(dx * key.scale + key.dx.abs());
+                        bounds.dy = bounds.dy.max(dy * key.scale + key.dy.abs());
+                    }
+                } else if let Some(motion) =
+                    p.overlay.animation.motion(p.start - p.skip, p.end, c.fps)
+                {
+                    let mut scale = 1.0_f64;
+                    let mut travel = 0.0_f64;
+                    for frame in motion.first..=motion.first + motion.enter {
+                        let pose = motion.pose(frame);
+                        scale = scale.max(pose.scale);
+                        travel = travel.max(pose.dy.abs());
+                    }
+                    bounds.dx *= scale;
+                    bounds.dy = bounds.dy * scale + travel;
+                }
                 busy.push((start, end, bounds));
             }
             if let OverlayContent::Text { element } = &p.overlay.content {
@@ -762,8 +786,15 @@ pub(super) fn plan(
         highlight["text"] = json!(text);
         highlights.push(highlight);
         let item = Item::Text {
+            // Viewer quotes have their own measured placement and styling.
+            card: None,
+            tracking: None,
+            emphasis: None,
+            graphic_role: Some("free".into()),
             font_size: Some(FONT_SIZE),
             text: Some(text),
+            animation: None,
+            keyframes: None,
             bold: None,
             position: Some(position),
             style: args.style.clone(),

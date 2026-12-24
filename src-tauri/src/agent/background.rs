@@ -17,6 +17,7 @@ fn task_to_follow<'a>(name: &str, args: &Value, output: &'a Value) -> Option<&'a
             output["task"]["id"].as_str()
         }
         "generate_materials"
+        | crate::handlers::project::TRANSCRIBE_BATCH
         | "clip_range"
         | "generate_video_subtitle"
         | "generate_archive_subtitle"
@@ -50,31 +51,34 @@ fn apply_result(output: &mut Value, row: &Value, query: bool) {
 }
 
 impl BsrTool {
-    /// Local ASR doesn't create a paid or queued material job. Keep its trace
-    /// alive on both transports, without putting audio or cue text in a frame.
+    /// Native analysis doesn't create a queued job. Keep its trace alive on
+    /// both transports, without putting audio, images or cue text in a frame.
     pub(super) async fn with_local_progress<T>(
         &self,
         call: &ExecutedToolCall,
         work: impl Future<Output = Result<T, String>>,
     ) -> Result<T, String> {
-        let Some(tx) = self
-            .frames
-            .as_ref()
-            .filter(|_| call.name == "prepare_rough_subtitles")
-        else {
+        let Some(tx) = self.frames.as_ref() else {
             return work.await;
+        };
+        let label = match call.name.as_str() {
+            "prepare_rough_subtitles" => "准备字幕",
+            "inspect_material_story" => "分析素材与画面布局",
+            "review_export_audio" => "检查成片混音",
+            "analyze_material_rhythm" => "分析原声与切点",
+            _ => return work.await,
         };
         let start = Instant::now();
         tokio::pin!(work);
         loop {
             tokio::select! {
-                _ = self.run.control.requested() => return Err("已中止字幕准备，请回读原工程核对进度".into()),
+                _ = self.run.control.requested() => return Err(format!("已中止{label}，请回读原工程核对进度")),
                 result = &mut work => return result,
                 _ = tx.closed() => return Err("对话已断开".into()),
                 _ = tokio::time::sleep(Duration::from_secs(3)) => {
                     tx.send(AgentFrame::Tool{
                         call:Box::new(call.clone()), running:true, preview:None,
-                        progress:Some(format!("准备字幕 · 已等待 {} 秒",start.elapsed().as_secs())),
+                        progress:Some(format!("{label} · 已等待 {} 秒",start.elapsed().as_secs())),
                     }).await.map_err(|_| "对话已断开")?;
                 }
             }
@@ -109,6 +113,14 @@ impl BsrTool {
             let Ok(mut output) = serde_json::from_str::<Value>(&result.content) else {
                 continue;
             };
+            if call.name == crate::handlers::project::TRANSCRIBE_BATCH
+                && (output["rejected"] == true || output["cloud_declined"] == true)
+            {
+                self.run
+                    .subtitle_declined
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             if !matches!(
                 output["status"].as_str(),
                 Some("pending" | "processing" | "success")
@@ -225,6 +237,7 @@ mod tests {
             write_receipt: Some(json!({"task_id":"mcp-cut","status":"pending"})),
             review: None,
             inspection: None,
+            mix: None,
         }
     }
 

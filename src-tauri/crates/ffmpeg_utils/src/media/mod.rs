@@ -7,6 +7,7 @@ mod audio;
 mod audio_encoder;
 mod decode;
 mod execute;
+mod gain_envelope;
 mod graph;
 mod input;
 mod packet_clock;
@@ -86,6 +87,12 @@ impl MediaInput {
         input.source = MediaSource::GeneratedAudio(source);
         input
     }
+    /// Linear stereo gains in [0, 1], from sample zero to the exclusive end.
+    pub fn gain_envelope(rate: u32, points: Vec<(u64, f32)>) -> Result<Self, String> {
+        let mut input = Self::file(PathBuf::new());
+        input.source = MediaSource::GainEnvelope(gain_envelope::GainEnvelope::new(rate, points)?);
+        Ok(input)
+    }
     pub fn raw_video(spec: RawVideoSpec) -> Self {
         let mut input = Self::file(PathBuf::new());
         input.source = MediaSource::RawVideo(spec);
@@ -113,6 +120,7 @@ pub enum MediaSource {
     File(PathBuf),
     GeneratedVideo(ColorSource),
     GeneratedAudio(SilenceSource),
+    GainEnvelope(gain_envelope::GainEnvelope),
     RawVideo(RawVideoSpec),
 }
 #[derive(Debug, Clone)]

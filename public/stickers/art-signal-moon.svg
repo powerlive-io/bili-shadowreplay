@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="sm-edge"><circle cx="512" cy="512" r="344"/></clipPath>
+    <linearGradient id="sm-day" x1=".35" y1=".9" x2=".72" y2=".05">
+      <stop stop-color="#02ac94"/><stop offset=".56" stop-color="#63f3b6"/><stop offset="1" stop-color="#e2ffdb"/>
+    </linearGradient>
+    <pattern id="sm-scan" width="9" height="9" patternUnits="userSpaceOnUse">
+      <path stroke="#187f70" stroke-width="3" d="M0 4H9"/>
+    </pattern>
+    <pattern id="sm-grit" width="13" height="13" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <circle cx="4" cy="4" r="2.5" fill="#0a5b54"/>
+    </pattern>
+    <g id="sm-pit">
+      <circle r="59" fill="#1fa88b"/>
+      <circle r="52" fill="#cafee0"/>
+      <circle cx="4" cy="-5" r="44" fill="#074844"/>
+      <path fill="#24bf92" d="M-37 12Q-26-31 23-18L34-1Q21 54-37 12"/>
+      <path fill="#acffd9" d="M-17 7L2-8 15 8 8 19 2 10Z"/>
+      <path d="M-65-6A65 65 0 0 1-8-65M58 28A65 65 0 0 1-27 59" stroke="#e3ffdc" stroke-width="4" fill="none"/>
+    </g>
+    <g id="sm-angle" stroke="#d5ff59" stroke-width="9" fill="none">
+      <path d="M146 251V177L177 146H251"/>
+      <path d="M187 188H210M187 204H202" stroke-width="6"/>
+    </g>
+  </defs>
+  <g fill="none">
+    <circle cx="512" cy="512" r="395" stroke="#28bc9e" stroke-width="3"/>
+    <circle cx="512" cy="512" r="381" stroke="#55dbbb" stroke-width="15" stroke-dasharray="4 20"/>
+    <path d="M512 94V152M512 872V930M94 512H152M872 512H930" stroke="#e3ffdf" stroke-width="9"/>
+  </g>
+  <use xlink:href="#sm-angle"/>
+  <use xlink:href="#sm-angle" transform="rotate(90 512 512)"/>
+  <use xlink:href="#sm-angle" transform="rotate(180 512 512)"/>
+  <use xlink:href="#sm-angle" transform="rotate(270 512 512)"/>
+  <g clip-path="url(#sm-edge)">
+    <circle cx="512" cy="512" r="344" fill="url(#sm-day)"/>
+    <path fill="#39c59d" d="M342 124Q359 227 431 213C519 190 488 264 548 265Q609 261 645 319C649 383 582 353 552 384S444 441 388 371ZM825 339Q739 334 753 427C768 489 698 489 719 572Q745 610 829 590ZM449 616C498 569 592 632 597 695S488 719 476 774L269 773Z"/>
+    <path fill="url(#sm-grit)" d="M312 152C362 200 420 312 521 327Q548 397 393 413ZM606 332Q648 383 731 302L785 342Q685 466 606 332M443 610C510 582 528 689 627 660S729 728 804 661L721 783 394 812Z"/>
+    <path fill="#dcffe1" d="M574 477L571 329 613 467 693 390 642 489 791 446 659 525 751 606 619 558 579 708 568 558 421 588 555 517 445 421Z"/>
+    <use xlink:href="#sm-pit" transform="translate(602 519) scale(1.51)"/>
+    <use xlink:href="#sm-pit" transform="translate(494 292) scale(.96 .79)"/>
+    <use xlink:href="#sm-pit" transform="translate(703 345) rotate(46) scale(.79 .52)"/>
+    <use xlink:href="#sm-pit" transform="translate(628 280) scale(.27)"/>
+    <use xlink:href="#sm-pit" transform="translate(776 551) scale(.5 .71)"/>
+    <use xlink:href="#sm-pit" transform="translate(724 622) scale(.28)"/>
+    <use xlink:href="#sm-pit" transform="translate(465 652) rotate(10) scale(.73 .66)"/>
+    <use xlink:href="#sm-pit" transform="translate(672 706) rotate(-31) scale(.93 .63)"/>
+    <use xlink:href="#sm-pit" transform="translate(565 684) scale(.31)"/>
+    <use xlink:href="#sm-pit" transform="translate(468 413) scale(.38)"/>
+    <path fill="#074141" d="M436 152Q382 229 395 292C351 354 415 364 402 409Q380 504 439 536L446 580Q400 657 478 698C572 788 674 787 765 757L732 885H122V150Z"/>
+    <path fill="url(#sm-scan)" d="M436 152Q318 388 428 534Q407 604 389 629Q451 783 714 776L553 867H160V159Z"/>
+    <g opacity=".45">
+      <use xlink:href="#sm-pit" transform="translate(307 469) rotate(25) scale(.77 .95)"/>
+      <use xlink:href="#sm-pit" transform="translate(355 566) scale(.37)"/>
+      <use xlink:href="#sm-pit" transform="translate(314 643) rotate(-26) scale(.55)"/>
+    </g>
+  </g>
+  <circle cx="512" cy="512" r="344" fill="none" stroke="#b7ffdb" stroke-width="5"/>
+  <g transform="translate(602 519)" fill="none" stroke="#dcff4e">
+    <circle r="116" stroke-width="7" stroke-dasharray="118 64" transform="rotate(16)"/>
+    <path d="M-157 0H-96M157 0H96M0-157V-96M0 157V96" stroke-width="10"/>
+    <circle r="14" fill="#dcff4e"/>
+  </g>
+</svg>

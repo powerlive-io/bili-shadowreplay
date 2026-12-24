@@ -14,7 +14,7 @@ use super::{
     changes, finish_edit, project_frame_rate, revision, visible_spans, Composition, ProjectPreview,
     State, EPSILON, MAX_EDITS, STALE,
 };
-use crate::project::{new_id, AudioItem, OverlayContent, Timeline, TimelineClip};
+use crate::project::{new_id, AudioItem, OverlayContent, Timeline, TimelineClip, VideoMotion};
 
 // Repeating a range must not multiply an entire project's contents unchecked.
 const MAX_CLIPS: usize = 500;
@@ -26,6 +26,8 @@ struct Request {
     id: i64,
     revision: String,
     dry_run: Option<bool>,
+    #[serde(default)]
+    snap_dialogue: bool,
     mode: Mode,
     ranges: Vec<FrameRange>,
 }
@@ -38,7 +40,7 @@ enum Mode {
     Split,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct FrameRange {
     from_frame: u32,
@@ -52,6 +54,60 @@ impl Request {
             return Err(format!("Provide 1 to {MAX_EDITS} ranges"));
         }
         Ok(request)
+    }
+
+    /// Snap both ends on the original project grid, never on an already
+    /// shortened timeline. Overlapping cues form one protected speech span;
+    /// touching sentences still have a legal cut between them.
+    fn snap(&mut self, c: &Composition) -> Result<(), String> {
+        if matches!(self.mode, Mode::Split) {
+            return Err("Split does not remove footage; omit snap_dialogue".into());
+        }
+        let mut cues: Vec<_> = c
+            .timeline
+            .visible_subtitles()
+            .map(|(a, b, _)| c.frame(a)..c.frame(b))
+            .filter(|span| !span.is_empty())
+            .collect();
+        cues.sort_unstable_by_key(|span| span.start);
+        let mut speech: Vec<Range<u64>> = Vec::new();
+        for cue in cues {
+            if let Some(last) = speech.last_mut().filter(|s| s.end > cue.start) {
+                last.end = last.end.max(cue.end);
+            } else {
+                speech.push(cue);
+            }
+        }
+        let snap = |frame| {
+            let i = speech.partition_point(|s| s.end <= frame);
+            match speech.get(i) {
+                Some(s) if s.start < frame => {
+                    if frame - s.start <= s.end - frame {
+                        s.start
+                    } else {
+                        s.end
+                    }
+                }
+                _ => frame,
+            }
+        };
+        let frames = c.frame(c.timeline.main_duration());
+        for (i, range) in self.ranges.iter_mut().enumerate() {
+            let start = u64::from(range.from_frame);
+            let end = start + u64::from(range.duration_frames);
+            if start >= end || end > frames {
+                return Err(format!(
+                    "ranges[{i}] must be nonempty within {frames} frames"
+                ));
+            }
+            let (from, to) = (snap(start), snap(end));
+            if from >= to {
+                return Err(format!("ranges[{i}] collapses at dialogue boundary {from}; include a whole line or omit the range"));
+            }
+            range.from_frame = from.try_into().map_err(|_| "Start frame overflow")?;
+            range.duration_frames = (to - from).try_into().map_err(|_| "Duration overflow")?;
+        }
+        Ok(())
     }
 
     /// Original frame intervals in output order, including explicit splits.
@@ -195,30 +251,11 @@ impl<'a> Plan<'a> {
     /// Only discontinuities can sever a sentence. Adjacent ranges and pure
     /// splits share a run so a cue may safely span their internal boundaries.
     fn guard_dialogue(&self, c: &Composition) -> Result<(), String> {
-        let clips: HashMap<_, _> = c
-            .timeline
-            .placed()
-            .into_iter()
-            .map(|p| (&p.clip.id, p))
-            .collect();
-        for cue in &c.timeline.subtitles {
-            let Some(p) = clips.get(&cue.clip_id) else {
-                continue;
-            };
-            if cue.text.trim().is_empty() {
-                continue;
-            }
-            let start = c.frame(p.offset + cue.start.max(p.clip.start) - p.clip.start);
-            let end = c.frame(p.offset + cue.end.min(p.clip.end) - p.clip.start);
-            if start >= end {
-                continue;
-            }
+        for (start, end, cue) in c.timeline.visible_subtitles() {
+            let (start, end) = (c.frame(start), c.frame(end));
             for run in &self.runs {
-                let (from, to) = (c.frame(run.start), c.frame(run.end));
-                for frame in [from, to] {
-                    if start < frame && frame < end {
-                        return Err(format!("Frame {frame} cuts through cue {} [{start},{end}). Keep the whole line or remove it whole; preview again.",cue.id));
-                    }
+                for frame in [c.frame(run.start), c.frame(run.end)] {
+                    cue.guard_boundary(start, end, frame, "Frame")?;
                 }
             }
         }
@@ -277,7 +314,7 @@ impl<'a> Plan<'a> {
         Ok(parts)
     }
 
-    fn apply(self, original: &Timeline) -> Result<Timeline, String> {
+    fn apply(self, original: &Timeline, fps: f64) -> Result<Timeline, String> {
         let mut next = original.clone();
         let mut count = 0;
         let mut reserve = || {
@@ -331,10 +368,27 @@ impl<'a> Plan<'a> {
                             element_id = id.checked_add(1);
                         }
                     }
+                    // A previous main-track trim can have hidden the layer's
+                    // tail. Do not let that tail reappear over the next run.
+                    if item.bounded_by_main() {
+                        if let Some(&(start, end, skip)) = self.spans.get(&item.id) {
+                            copy.duration = copy.duration.min(end - start + skip);
+                        }
+                    }
                     let advance =
                         part.anchor(&mut copy.clip_id, &mut copy.start, &mut copy.duration);
+                    if advance > EPSILON || part.tail > EPSILON {
+                        // A cut starts on a project frame. Count from the
+                        // first sample at or after the old item origin.
+                        let frames = -crate::project::motion_frame(-advance, fps);
+                        copy.trim_keyframes(frames, fps)?;
+                        copy.shift_motion(frames, fps)?;
+                    }
                     if let OverlayContent::Video(video) = &mut copy.content {
-                        video.source_start += advance;
+                        video.source_start = video.source_at(advance);
+                        if let Some(motion) = video.motion {
+                            video.motion = part.trim_motion(motion, advance, item.duration, fps)?;
+                        }
                     }
                     track.items.push(copy);
                 }
@@ -378,6 +432,34 @@ struct Part<'a> {
 }
 
 impl Part<'_> {
+    /// As with an audio fade, do not restart a push after a jump or invent a
+    /// pull-back before a new cut. A truncated curve needs an explicit re-edit.
+    fn trim_motion(
+        &self,
+        mut motion: VideoMotion,
+        advance: f64,
+        duration: f64,
+        fps: f64,
+    ) -> Result<Option<VideoMotion>, String> {
+        let into = f64::from(motion.ease_in_frames) / fps;
+        let out = f64::from(motion.ease_out_frames) / fps;
+        let inside_ramp = |edge: f64| edge + EPSILON < into || edge > duration - out + EPSILON;
+        if (advance > EPSILON && inside_ramp(advance))
+            || (self.tail > EPSILON && inside_ramp(duration - self.tail))
+        {
+            return Err(
+                "Cut crosses a zoom ramp; trim outside the motion or remove it first".into(),
+            );
+        }
+        if advance > EPSILON {
+            motion.ease_in_frames = 0;
+        }
+        if self.tail > EPSILON {
+            motion.ease_out_frames = 0;
+        }
+        Ok((motion.ease_in_frames > 0 || motion.ease_out_frames > 0).then_some(motion))
+    }
+
     /// Only bake in a previous hidden head when changing the source in-point.
     fn anchor(&self, id: &mut String, start: &mut f64, duration: &mut f64) -> f64 {
         id.clone_from(&self.clip.id);
@@ -413,15 +495,28 @@ impl Part<'_> {
     }
 }
 
-fn apply(c: &mut Composition, request: &Request, guard_dialogue: bool) -> Result<(), String> {
+fn apply(c: &mut Composition, request: &mut Request, guard_dialogue: bool) -> Result<(), String> {
     if request.revision != revision(c.id, &c.saved, c.fps) {
         return Err(STALE.into());
     }
+    if request.snap_dialogue {
+        request.snap(c)?;
+    }
     let plan = Plan::new(c, request)?;
     if guard_dialogue {
-        plan.guard_dialogue(c)?;
+        if let Err(error) = plan.guard_dialogue(c) {
+            // Give the model one concrete repair for *all* intersected
+            // sentences, not just the first error. Never save a guessed cut.
+            if !request.snap_dialogue && request.ranges.len() <= 12 && request.snap(c).is_ok() {
+                return Err(format!(
+                    "{error} Nearest whole-line ranges to review: {}",
+                    json!(request.ranges)
+                ));
+            }
+            return Err(error);
+        }
     }
-    let next = plan.apply(&c.timeline)?;
+    let next = plan.apply(&c.timeline, c.fps)?;
     if guard_dialogue && c.timeline.has_visible_subtitles() && !next.has_visible_subtitles() {
         return Err("The cut discards all visible subtitles. Recheck the selected ranges.".into());
     }
@@ -446,12 +541,15 @@ pub(in crate::mcp) async fn cut(
     args: &Value,
     guard_dialogue: bool,
 ) -> Result<(Value, Option<ProjectPreview>), String> {
-    let request = Request::parse(args)?;
+    let mut request = Request::parse(args)?;
     let dry_run = request.dry_run.unwrap_or(true);
     let _operation = crate::material::output_operation().await;
     let mut composition = Composition::load(state, request.id).await?;
-    apply(&mut composition, &request, guard_dialogue)?;
+    apply(&mut composition, &mut request, guard_dialogue)?;
     let (mut view, preview) = finish_edit(state, composition, dry_run, None).await?;
+    if request.snap_dialogue {
+        view["applied_ranges"] = json!(request.ranges);
+    }
     if dry_run {
         // Preview shows the new fps, but approval must address the old snapshot.
         view["revision"] = json!(request.revision);

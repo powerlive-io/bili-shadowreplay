@@ -1,0 +1,36 @@
+{
+  "material_ids": [],
+  "title": "夺旗复盘：绕到侧门",
+  "story": {
+    "theme": "signal",
+    "resolution": "1080p",
+    "scenes": [
+      {
+        "layout": "focus", "seconds": 5,
+        "label": "夺旗复盘 · 路线示意", "title": "出门先转向",
+        "body": "从出生点出发，沿河道外沿走。",
+        "counter": { "from": 0, "to": 9, "decimals": 1, "suffix": "秒" },
+        "group": { "layers": [{ "route": { "curve": "straight", "marker": "arrow", "trail": true, "points": [
+          { "x": 140, "y": 740, "at": 0, "label": "出生点" },
+          { "x": 370, "y": 740, "at": 0.2 },
+          { "x": 370, "y": 315, "at": 0.5, "label": "河道拐角" },
+          { "x": 835, "y": 315, "at": 1, "label": "侧门" }
+        ] } }] }
+      },
+      {
+        "continue_motion": true, "layout": "focus", "seconds": 5,
+        "label": "夺旗复盘 · 路线示意", "title": "拐弯去侧门",
+        "body": "绕过河道，往右走到门口停下。"
+      },
+      {
+        "layout": "closing", "seconds": 5, "motion_seconds": 1.5,
+        "label": "进场时机", "title": "人齐再进", "highlight": "人齐",
+        "body": "绕路避开防守，不是让你单冲。",
+        "group": { "layers": [{ "sequence": { "style": "replay", "items": [
+          { "label": "正门", "detail": "有人守，不硬闯" },
+          { "label": "侧门", "detail": "等队友到位再进" }
+        ] } }] }
+      }
+    ]
+  }
+}

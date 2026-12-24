@@ -24,7 +24,7 @@ before(async () => {
       name: "agent-openui-fixture", enforce: "pre",
       resolveId(id) {
         if (id === entry) return `\0${id}`;
-        if (id === "../../invoker") return "\0archive-api";
+        if (id === "../../invoker" || id === "../invoker") return "\0archive-api";
       },
       load(id) {
         if (id === "\0archive-api") return `
@@ -355,9 +355,35 @@ test("archive transcription warns about scope and cost without executing on disp
   const { doc, confirmed } = await reply(t, "需要转写。", { toolCalls: [call] });
   const card = doc.querySelector('[aria-label="待确认操作"]');
   assert.match(card.textContent, /整场录播.*费用.*短素材/);
+  assert.doesNotMatch(card.textContent, /仅用离线识别/);
   assert.deepEqual(confirmed, []);
   [...card.querySelectorAll("button")].find(b => b.textContent.includes("生成录播字幕")).click();
   assert.deepEqual(confirmed, ["voice"]);
+});
+
+test("batch consent discloses the actual service, full material scope, quota and replacement policy", async t => {
+  const providers = { powerlive: "PowerLive", moss: "MOSS Pro", tencent: "腾讯云", whisper_online: "在线 Whisper" };
+  const toolCalls = Object.keys(providers).map(service => ({
+    id: service, name: "transcribe_project_materials", executed: false,
+    args: { id: 29, service, material_ids: [21, 42, 63], duration_seconds: 121, revision: "v2" },
+  }));
+  const { doc, confirmed, rejected } = await reply(t, "只转写一秒", { toolCalls }, { streaming: true });
+  const cards = [...doc.querySelectorAll(".approval")];
+  assert.equal(cards.length, toolCalls.length);
+  for (const [i, card] of cards.entries()) {
+    assert.deepEqual([...card.querySelectorAll("dd")].map(item => item.textContent),
+      [providers[toolCalls[i].args.service], "#29", "21、42、63", "121 秒（合计向上取整）"]);
+    assert.match(card.textContent, /短素材的整段音频.*发送.*消耗.*额度.*导入工程.*替换未修改的离线草稿.*不覆盖人工字幕/);
+    assert.match(card.textContent, /离线识别不会上传音频/);
+    assert.deepEqual(JSON.parse(card.querySelector("pre").textContent), toolCalls[i].args);
+    const buttons = [...card.querySelectorAll("button")];
+    assert.deepEqual(buttons.map(b => b.textContent), ["拒绝", "仅用离线识别", "同意转写"]);
+    assert.ok(buttons.every(b => b.disabled));
+  }
+  assert.deepEqual(confirmed, []);
+  assert.deepEqual(rejected, []);
+  const incomplete = await reply(t, "", { toolCalls: [{ ...toolCalls[0], args: { id: 29 } }] });
+  assert.deepEqual([...incomplete.doc.querySelectorAll(".approval button")].map(b => b.textContent), ["拒绝"]);
 });
 
 test("background heartbeats show live progress with a single tool entry", async t => {
@@ -372,14 +398,48 @@ test("rough cut and visual review traces show actual coverage without private pa
   const { doc } = await reply(t, "", { toolCalls: [
     { id: "asr", name: "prepare_rough_subtitles", args: { id: 30 }, executed: true,
       writeReceipt: { visible_cues: 6, local_cues: 4, missing_material_ids: [133] } },
+    { id: "import", name: "import_project_subtitles", args: { id: 30 }, executed: true,
+      writeReceipt: { imported_cues: 5, replaced_local_cues: 4 } },
     { id: "tiles", name: "preview_project_frames", args: { id: 30 }, executed: true,
-      inspection: { page: 0, totalPages: 2, frames: [1,2,3], revision: "snapshot" } },
+      inspection: { page: 0, totalPages: 2, frames: [1,2,3], revision: "snapshot",
+        darkCenterFrames: [1], artworkFlagFrames: [2,3] } },
   ] });
   assert.match(doc.body.textContent, /切片字幕：6 条可见/);
   assert.match(doc.body.textContent, /本地识别 4 条/);
   assert.match(doc.body.textContent, /缺少字幕的素材：133/);
+  assert.match(doc.body.textContent, /导入 5 条素材字幕.*替换 4 条未修改的离线草稿/);
   assert.match(doc.body.textContent, /自动抽查 1\/2 页 · 3 帧，不含声音/);
+  assert.match(doc.body.textContent, /核对图层位置（工程帧）：2、3/);
+  assert.match(doc.body.textContent, /中心近黑（抽样帧）：1/);
   assert.doesNotMatch(doc.body.textContent, /snapshot/);
+});
+
+test("exports use only completed managed receipts and seek to matching mix warnings", async t => {
+  const task = "dba5c4f7-20fd-479d-a200-1db72f63cdde";
+  const done = { id: "export", name: "export_project", executed: true, args: { id: 47 },
+    writeReceipt: { id: 47, status: "success", task_id: task, path: "https://bad.invalid/demo.mp4" } };
+  const mix = { analyzedSeconds: 89.25, complete: true, peakDbfs: -0.1, peaks: [57.78], quiet: [3], quietCount: 1 };
+  const { doc } = await reply(t, "", { toolCalls: [
+    done,
+    { ...done, id: "bad", writeReceipt: { ...done.writeReceipt, task_id: "../outside" } },
+    { ...done, id: "pending", writeReceipt: { ...done.writeReceipt, status: "pending" } },
+    { id: "check", name: "review_export_audio", executed: true, args: { task_id: task }, mix },
+  ] });
+  assert.equal(doc.querySelectorAll("section").length, 1);
+  const card = doc.querySelector("section");
+  assert.equal(card.querySelector("video"), null);
+  assert.match(card.textContent, /已测量全片 1:29.25/);
+  assert.match(card.textContent, /近静音 1 处/);
+  card.querySelector("button[title]").click();
+  await new Promise(resolve => setImmediate(resolve));
+  const video = card.querySelector("video");
+  assert.equal(video.getAttribute("src"), `/cache/exports/47/${task}.mp4`);
+  assert.equal(card.querySelector("a").getAttribute("href"), video.getAttribute("src"));
+  video.dispatchEvent(new doc.defaultView.Event("loadedmetadata"));
+  assert.equal(video.currentTime, 56.28);
+  video.dispatchEvent(new doc.defaultView.Event("error"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(card.textContent, /缓存可能已失效/);
 });
 
 test("unknown tools never abbreviate the proposed action or interpret arguments as markup", async t => {

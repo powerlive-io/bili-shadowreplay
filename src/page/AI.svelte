@@ -245,30 +245,43 @@
     void respond();
   }
 
-  async function resolveCall(call: ToolCall, accept: boolean) {
+  async function resolveCall(call: ToolCall, resolution: ToolMessage["resolution"]) {
     if (disposed || !loaded || busy || switchingModel || call.executed || !call.id || results.has(call.id)) return;
+    if (resolution === "offline" && call.name !== "transcribe_project_materials") return;
     resolving = true; following = true;
     const result: ToolMessage = { kind: "tool", name: call.name, toolCallId: call.id,
-      timestamp: new Date().toISOString(), resolution: accept ? "confirmed" : "rejected",
-      status: accept ? "success" : "error", content: "" };
+      timestamp: new Date().toISOString(), resolution,
+      status: resolution === "rejected" ? "error" : "success", content: "" };
+    // Keep the server's pending call intact. Only this button can select the
+    // fixed local operation; never take a replacement tool or args from history.
+    const offline = resolution === "offline" ? {
+      offline_only: true, cloud_declined: true, tool: "prepare_rough_subtitles", args: { id: call.args.id },
+    } : null;
     try {
-      if (accept) {
-        try {
-          const value = await invokeToolByName(call.name, call.args);
-          result.content = typeof value === "string" ? value : JSON.stringify(value) ?? "";
-          if (call.name === "generate_materials" && value && typeof value === "object") {
-            const job = value as { task_id?: string; result?: { project_id?: number } };
-            followProject({ ...call, executed: true, writeReceipt: {
-              task_id: job.task_id, project_id: job.result?.project_id,
-            } }, false);
-          }
-        } catch (e) {
-          result.status = "error";
-          result.content = JSON.stringify({ error: true, message: String(e), tool: call.name, args: call.args });
+      if (resolution === "rejected") {
+        result.content = JSON.stringify({ rejected: true, tool: call.name, args: call.args });
+      } else if (offline) {
+        const value = await invokeToolByName(offline.tool, offline.args);
+        result.content = JSON.stringify({ ...offline, result: value });
+        if (value && typeof value === "object") {
+          followProject({ id: call.id, name: offline.tool, args: offline.args,
+            executed: true, writeReceipt: value as Record<string, unknown> }, false);
         }
-      } else result.content = JSON.stringify({ rejected: true, tool: call.name, args: call.args });
-      messages = [...messages, result]; void persist();
+      } else if (resolution === "confirmed") {
+        const value = await invokeToolByName(call.name, call.args);
+        result.content = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+        if (call.name === "generate_materials" && value && typeof value === "object") {
+          const job = value as { task_id?: string; result?: { project_id?: number } };
+          followProject({ ...call, executed: true, writeReceipt: {
+            task_id: job.task_id, project_id: job.result?.project_id,
+          } }, false);
+        }
+      }
+    } catch (e) {
+      result.status = "error";
+      result.content = JSON.stringify({ error: true, message: String(e), ...(offline ?? { tool: call.name, args: call.args }) });
     } finally { resolving = false; }
+    messages = [...messages, result]; void persist();
     if (!disposed && !pending && configured) void respond();
   }
   onMount(() => {
@@ -319,7 +332,9 @@
         {:else if message.kind === "tool"}<ToolResult {message} />
         {:else}
           <AIMessage {message} formatTime={clock} getToolCallState={id => results.get(id)?.resolution ?? "none"}
-            confirmationDisabled={busy || switchingModel || !loaded} onToolCallConfirm={c => resolveCall(c, true)} onToolCallReject={c => resolveCall(c, false)} />
+            confirmationDisabled={busy || switchingModel || !loaded}
+            onToolCallConfirm={c => resolveCall(c, "confirmed")} onToolCallReject={c => resolveCall(c, "rejected")}
+            onOfflineSubtitles={c => resolveCall(c, "offline")} />
         {/if}
       {/each}
       {#if draft}<AIMessage message={draft} formatTime={clock} streaming {runningIds} />

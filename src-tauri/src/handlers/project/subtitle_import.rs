@@ -9,6 +9,7 @@ pub(crate) struct SubtitleImport {
     project_id: i64,
     imported_clips: usize,
     imported_cues: usize,
+    replaced_local_cues: usize,
     skipped_existing: usize,
     skipped_no_cues: usize,
 }
@@ -70,13 +71,18 @@ pub(super) async fn material_cues(
         .map_err(|_| format!("Cannot parse material {id} SRT"))
 }
 
+fn visible(clip: &TimelineClip, start: f64, end: f64, text: &str) -> bool {
+    start.is_finite()
+        && end.is_finite()
+        && start.max(clip.start) < end.min(clip.end)
+        && !text.trim().is_empty()
+}
+
 pub(super) fn clip_cues(clip: &TimelineClip, cues: &[Cue]) -> Vec<Cue> {
     // Preserve material timestamps, even across a trim boundary. subtitle_span
     // alone clips them to the visible range and adds the preceding clips' time.
     cues.iter()
-        .filter(|(start, end, text)| {
-            *start < clip.end && *end > clip.start && !text.trim().is_empty()
-        })
+        .filter(|(start, end, text)| visible(clip, *start, *end, text))
         .cloned()
         .collect()
 }
@@ -89,36 +95,87 @@ pub(super) fn add(subtitles: &mut Vec<TimelineSubtitle>, clip: &TimelineClip, cu
         start,
         end,
         text,
+        emphasis: None,
         local_asr: None,
     }));
 }
 
-// Only fill whole uncovered sentences. Never truncate the new line around a
-// user edit, and compare full source times, including hidden heads or tails.
-fn uncovered(timeline: &Timeline, clip: &TimelineClip, cues: &mut Vec<Cue>) {
-    let mut spans: Vec<_> = timeline
-        .subtitles
-        .iter()
-        .filter(|s| s.clip_id == clip.id)
-        .map(|s| (s.start, s.end))
-        .collect();
+// Prefix maximum ends let us check even nested, unsorted spans in O(log n).
+fn overlaps_any(mut spans: Vec<(f64, f64)>) -> impl Fn(f64, f64) -> bool {
     spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut furthest = 0.0_f64;
     for (_, end) in &mut spans {
         furthest = furthest.max(*end);
         *end = furthest;
     }
-    cues.retain(|(start, end, _)| {
-        let index = spans.partition_point(|(s, _)| s < end);
-        index == 0 || spans[index - 1].1 <= *start
-    });
+    move |start, end| {
+        let index = spans.partition_point(|(s, _)| *s < end);
+        index > 0 && spans[index - 1].1 > start
+    }
 }
 
+/// Import whole SRT lines in material time, including gaps. A visible draft
+/// is expendable only if an accepted line actually overlaps it on this clip.
+pub(super) fn merge_recognized(
+    timeline: &mut Timeline,
+    clip: &TimelineClip,
+    cues: Vec<Cue>,
+) -> (usize, usize) {
+    merge_cues(timeline, clip, cues, true)
+}
+
+fn merge_cues(
+    timeline: &mut Timeline,
+    clip: &TimelineClip,
+    mut cues: Vec<Cue>,
+    replace_local_drafts: bool,
+) -> (usize, usize) {
+    if cues.is_empty() {
+        return (0, 0);
+    }
+    let replaceable = |s: &TimelineSubtitle| {
+        replace_local_drafts && s.local_asr.is_some() && visible(clip, s.start, s.end, &s.text)
+    };
+    // Protect full source ranges, including hidden heads and tails. Never
+    // truncate a recognized sentence to work around a protected line.
+    let mut has_drafts = false;
+    let mut protected = Vec::new();
+    for s in timeline.subtitles.iter().filter(|s| s.clip_id == clip.id) {
+        if replaceable(s) {
+            has_drafts = true;
+        } else {
+            protected.push((s.start, s.end));
+        }
+    }
+    let protected = overlaps_any(protected);
+    cues.retain(|(start, end, text)| visible(clip, *start, *end, text) && !protected(*start, *end));
+    if cues.is_empty() {
+        return (0, 0);
+    }
+    let before = timeline.subtitles.len();
+    if has_drafts {
+        let covered = overlaps_any(cues.iter().map(|&(start, end, _)| (start, end)).collect());
+        timeline.subtitles.retain(|s| {
+            s.clip_id != clip.id
+                || !replaceable(s)
+                || !covered(s.start.max(clip.start), s.end.min(clip.end))
+        });
+    }
+    let replaced = before - timeline.subtitles.len();
+    let imported = cues.len();
+    add(&mut timeline.subtitles, clip, cues);
+    (imported, replaced)
+}
+
+/// Default: bare clips only. `fill_gaps` preserves every existing cue on one
+/// explicit clip. `replace_local_drafts` also fills gaps but can upgrade drafts
+/// on the selected clip or, without a selector, on all clips.
 pub(crate) async fn import_project_subtitles(
     state: &State,
     id: i64,
     clip_id: Option<&str>,
     fill_gaps: bool,
+    replace_local_drafts: bool,
 ) -> Result<SubtitleImport, String> {
     let _operation = crate::material::output_operation().await;
     let project = state.db.get_project(id).await?;
@@ -128,6 +185,7 @@ pub(crate) async fn import_project_subtitles(
         &project,
         clip_id,
         fill_gaps,
+        replace_local_drafts,
     )
     .await
 }
@@ -138,7 +196,11 @@ async fn import_saved(
     project: &ProjectRow,
     clip_id: Option<&str>,
     fill_gaps: bool,
+    replace_local_drafts: bool,
 ) -> Result<SubtitleImport, String> {
+    if fill_gaps && replace_local_drafts {
+        return Err("fill_gaps and replace_local_drafts are mutually exclusive".into());
+    }
     if fill_gaps && clip_id.is_none() {
         return Err("fill_gaps requires an explicit clip_id".into());
     }
@@ -147,11 +209,14 @@ async fn import_saved(
         project_id: project.id,
         ..Default::default()
     };
-    let before = timeline.subtitles.len();
+    let before = timeline.subtitles.clone();
     let mut cache = HashMap::new();
     for clip in targets(&timeline, clip_id)? {
         // By default even one hidden or hand-edited cue protects the clip.
-        if !fill_gaps && timeline.subtitles.iter().any(|cue| cue.clip_id == clip.id) {
+        if !fill_gaps
+            && !replace_local_drafts
+            && timeline.subtitles.iter().any(|cue| cue.clip_id == clip.id)
+        {
             receipt.skipped_existing += 1;
             continue;
         }
@@ -162,29 +227,28 @@ async fn import_saved(
                 entry.insert(material_cues(output, &row, 64 * 1024 * 1024).await?)
             }
         };
-        let mut cues = clip_cues(&clip, material);
-        if fill_gaps {
-            uncovered(&timeline, &clip, &mut cues);
-        }
-        if cues.is_empty() {
+        let cues = clip_cues(&clip, material);
+        let (imported, replaced) = merge_cues(&mut timeline, &clip, cues, replace_local_drafts);
+        if imported == 0 {
             receipt.skipped_no_cues += 1;
             continue;
         }
-        add(&mut timeline.subtitles, &clip, cues);
         receipt.imported_clips += 1;
+        receipt.imported_cues += imported;
+        receipt.replaced_local_cues += replaced;
     }
-    let added = &timeline.subtitles[before..];
-    receipt.imported_cues = added.len();
-    append_cues(db, project, added).await?;
+    save_cues(db, project, &before, &timeline.subtitles).await?;
     Ok(receipt)
 }
 
-pub(super) async fn append_cues(
+/// Both importers retain untouched cues in saved order and append new ones.
+pub(super) async fn save_cues(
     db: &Database,
     project: &ProjectRow,
-    added: &[crate::project::TimelineSubtitle],
+    before: &[TimelineSubtitle],
+    after: &[TimelineSubtitle],
 ) -> Result<(), String> {
-    if added.is_empty() {
+    if before == after {
         return Ok(());
     }
 
@@ -199,7 +263,21 @@ pub(super) async fn append_cues(
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .ok_or("Invalid subtitles")?;
-    subtitles.extend(added.iter().map(|cue| json!(cue)));
+    if subtitles.len() != before.len() {
+        return Err("Expected original saved subtitles".into());
+    }
+    // Match by position and content, not just ID: a split or repeated clip
+    // must keep its own raw object, including fields unknown to this version.
+    let mut remaining = after;
+    for (cue, raw) in before.iter().zip(std::mem::take(subtitles)) {
+        if remaining.first() == Some(cue) {
+            subtitles.push(raw);
+            remaining = &remaining[1..];
+        } else if cue.local_asr.is_none() {
+            return Err("Cannot replace a protected subtitle".into());
+        }
+    }
+    subtitles.extend(remaining.iter().map(|cue| json!(cue)));
     let now = Local::now().to_rfc3339();
     if !db
         .replace_project_timeline(project.id, &project.timeline, &saved.to_string(), &now)

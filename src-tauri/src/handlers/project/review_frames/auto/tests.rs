@@ -19,6 +19,71 @@ fn project(clips: usize, graphics: usize) -> Timeline {
 }
 
 #[test]
+fn long_reaction_uses_spare_tiles_even_when_split_without_a_cut() {
+    let mut timeline = project(2, 0);
+    timeline.clips[0].end = 21.;
+    timeline.clips[1].material_id = 1;
+    timeline.clips[1].start = 21.;
+    timeline.clips[1].end = 68.;
+    let selection = plan(&timeline, 0).unwrap();
+    let coverage = &selection.metadata["coverage"];
+    assert_eq!(coverage["cuts_total"], 0);
+    assert_eq!(coverage["pacing_frames"].as_array().unwrap().len(), 8);
+    assert!(selection.frames.windows(2).all(|w| w[1] - w[0] <= 255));
+    timeline.clips.truncate(1);
+    timeline.clips[0].end = 68.;
+    assert_eq!(plan(&timeline, 0).unwrap().frames, selection.frames);
+    let mut frames = BTreeSet::from([0, 300, 3000]);
+    assert_eq!(pacing_samples(&mut frames, 301, 30.), [150]);
+    frames.extend(0..PAGE_SIZE as u64);
+    assert!(pacing_samples(&mut frames, 3001, 30.).is_empty());
+}
+
+#[test]
+fn style_and_short_motion_can_be_judged_from_automatic_frames() {
+    let mut timeline: Timeline = serde_json::from_value(json!({
+        "clips":[{"id":"a","material_id":1,"start":0,"end":10}],
+        "subtitles":[{"id":"s","clip_id":"a","start":2,"end":3,"text":"一行需要检查的长字幕"}]
+    }))
+    .unwrap();
+    assert!(plan(&timeline, 0).unwrap().frames.contains(&75));
+    timeline.tracks = serde_json::from_value(json!([{"id":"v","kind":"video","items":[{
+        "id":"push","kind":"video","clip_id":"a","material_id":1,"source_start":4,
+        "start":4,"duration":0.4,"element":{"x":960,"y":540,"width":2400},
+        "motion":{"from_x":960,"from_y":540,"from_width":1920,"ease_in_frames":4,"ease_out_frames":3}
+    }]}])).unwrap();
+    let selection = plan(&timeline, 0).unwrap();
+    for frame in [120, 124, 128, 131] {
+        assert!(selection.frames.contains(&frame));
+    }
+    assert_eq!(selection.metadata["coverage"]["overlays_total"], 1);
+}
+
+#[test]
+fn short_animated_titles_are_sampled_at_full_opacity() {
+    let mut timeline = project(1, 1);
+    let overlay = &mut timeline.tracks[0].items[0];
+    overlay.animation = crate::project::ArtworkAnimation::Rise;
+    overlay.duration = 0.3;
+    let selection = plan(&timeline, 0).unwrap();
+    assert!(selection.frames.contains(&34)); // 9 frames from 30, 4 to enter
+    assert_eq!(selection.metadata["coverage"]["overlays_total"], 1);
+}
+
+#[test]
+fn keyframe_review_samples_the_original_curve_after_a_head_trim() {
+    let mut timeline = project(1, 1);
+    timeline.clips[0].start = 1.1;
+    timeline.tracks[0].items[0].keyframes = serde_json::from_value(json!([
+        {"frame":0,"opacity":0},{"frame":10},{"frame":27,"dx":-120}
+    ]))
+    .unwrap();
+    let selection = plan(&timeline, 0).unwrap();
+    assert!(selection.frames.contains(&7));
+    assert!(selection.frames.contains(&24));
+}
+
+#[test]
 fn short_edit_fits_one_page_with_neighbors_and_reaction_samples() {
     let timeline = project(5, 16);
     let first = plan(&timeline, 0).unwrap();
@@ -49,6 +114,7 @@ fn caption_collisions_outrank_optional_reaction_frames() {
             start: item.start + 0.2,
             end: item.start + 0.3,
             text: "caption".into(),
+            emphasis: None,
             local_asr: None,
         });
     }

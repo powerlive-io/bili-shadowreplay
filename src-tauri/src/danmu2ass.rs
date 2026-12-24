@@ -961,7 +961,9 @@ mod tests {
         assert!(renderer
             .frame(3.0)
             .unwrap()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|pixel| pixel[3] != 0));
     }
 

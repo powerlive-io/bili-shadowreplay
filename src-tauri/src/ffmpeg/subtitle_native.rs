@@ -4,8 +4,14 @@ use std::{collections::HashSet, sync::OnceLock};
 
 use regex::Regex;
 
+use crate::project::{SubtitleEmphasis, SUBTITLE_TAGS};
+
+pub(crate) mod subtitle_style;
+
 const SCALE_X: f64 = 1920.0 / 384.0;
 const SCALE_Y: f64 = 1080.0 / 288.0;
+// Indexed by V4+ keypad alignment - 1. See ASS_TO_LEGACY in subtitle-ass.ts.
+const LEGACY_ALIGNMENT: [u8; 9] = [1, 2, 3, 9, 10, 11, 5, 6, 7];
 
 const FIELDS: [&str; 23] = [
     "Name",
@@ -159,23 +165,11 @@ fn style_values(force_style: &str) -> Result<Vec<String>, String> {
                     return Err(format!("{key} cannot be negative"));
                 }
                 if index == 18 {
-                    match n as i64 {
-                        1 => "1",
-                        2 => "2",
-                        3 => "3",
-                        5 => "7",
-                        6 => "8",
-                        7 => "9",
-                        9 => "4",
-                        10 => "5",
-                        11 => "6",
-                        _ => {
-                            return Err(
-                                "Invalid legacy Alignment (expected 1,2,3,5,6,7,9,10,11)".into()
-                            )
-                        }
-                    }
-                    .into()
+                    let index = LEGACY_ALIGNMENT
+                        .iter()
+                        .position(|&value| f64::from(value) == n)
+                        .ok_or("Invalid legacy Alignment (expected 1,2,3,5,6,7,9,10,11)")?;
+                    (index + 1).to_string()
                 } else {
                     n.to_string()
                 }
@@ -280,10 +274,7 @@ struct Font {
 impl Font {
     fn transition(&self, next: &Self, output: &mut String) {
         if self.color != next.color {
-            match &next.color {
-                Some(color) => output.push_str(&format!("{{\\c&H{color}&}}")),
-                None => output.push_str("{\\c}"),
-            }
+            color_tag(next.color.as_deref(), output);
         }
         if self.face != next.face {
             output.push_str(&format!("{{\\fn{}}}", next.face.as_deref().unwrap_or("")));
@@ -291,6 +282,13 @@ impl Font {
         if self.size != next.size {
             output.push_str(&format!("{{\\fs{}}}", next.size.as_deref().unwrap_or("")));
         }
+    }
+}
+
+fn color_tag(color: Option<&str>, output: &mut String) {
+    match color {
+        Some(color) => output.push_str(&format!("{{\\c&H{color}&}}")),
+        None => output.push_str("{\\c}"),
     }
 }
 
@@ -338,17 +336,36 @@ fn font_attributes(attributes: &str, current: &Font) -> Result<Font, String> {
 }
 
 fn cue_text(text: &str) -> Result<String, String> {
-    static TAGS: OnceLock<Regex> = OnceLock::new();
-    let tags =
-        TAGS.get_or_init(|| Regex::new(r"(?i)<\s*(/?)\s*(b|i|u|s|br|font)\b([^<>]*)>").unwrap());
+    styled_cue_text(text, None)
+}
+
+fn styled_cue_text(text: &str, emphasis: Option<&SubtitleEmphasis>) -> Result<String, String> {
+    let mut emphasis = emphasis.filter(|e| e.validate(text).is_ok());
+    // Apply after tokenization, escaping every literal including the match.
+    // Restore the enclosing <font> color, not necessarily the default style.
+    let mut literal = |part: &str, font: &Font, output: &mut String| -> Result<(), String> {
+        if let Some(e) = emphasis {
+            if let Some((before, after)) = part.split_once(&e.phrase) {
+                literal_text(before, output);
+                color_tag(Some(&ass_color(&e.color)?[4..]), output);
+                literal_text(&e.phrase, output);
+                color_tag(font.color.as_deref(), output);
+                literal_text(after, output);
+                emphasis = None;
+                return Ok(());
+            }
+        }
+        literal_text(part, output);
+        Ok(())
+    };
     let mut output = String::new();
     let mut offset = 0;
     let mut font = Font::default();
     let mut fonts = Vec::new();
     let mut depths = [0usize; 4];
-    for tag in tags.captures_iter(text) {
+    for tag in SUBTITLE_TAGS.captures_iter(text) {
         let whole = tag.get(0).unwrap();
-        literal_text(&text[offset..whole.start()], &mut output);
+        literal(&text[offset..whole.start()], &font, &mut output)?;
         let name = tag[2].to_ascii_lowercase();
         let closing = !tag[1].is_empty();
         let attributes = tag[3].trim();
@@ -389,7 +406,7 @@ fn cue_text(text: &str) -> Result<String, String> {
         }
         offset = whole.end();
     }
-    literal_text(&text[offset..], &mut output);
+    literal(&text[offset..], &font, &mut output)?;
     Ok(output)
 }
 
@@ -456,8 +473,8 @@ pub(super) fn srt_to_ass(content: &str, force_style: &str) -> Result<String, Str
 
 fn ass_document(values: &[String], cues: impl Iterator<Item = (u64, u64, String)>) -> String {
     let mut output = format!(
-        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\nScaledBorderAndShadow: yes\nYCbCr Matrix: None\n\n[V4+ Styles]\nFormat: {}\nStyle: {}\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
-        FIELDS.join(", "), values.join(",")
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\nScaledBorderAndShadow: yes\nYCbCr Matrix: None\n\n{}{}\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        subtitle_style::prefix(), values.join(",")
     );
     for (start, end, text) in cues {
         if end <= start {
@@ -474,52 +491,6 @@ fn ass_document(values: &[String], cues: impl Iterator<Item = (u64, u64, String)
     output
 }
 
-// The editor stores one canonical V4+ row, or (on older projects) the fields
-// in 384 × 288 units. An absent style uses DEFAULT_SUBTITLE_STYLE, not the
-// different FFmpeg SRT defaults. Room-specific browser storage isn't available.
-fn project_style(style: Option<&serde_json::Value>) -> Result<Vec<String>, String> {
-    let Some(style) = style else {
-        return normalized_style("FontSize=18,Outline=2,MarginL=20,MarginR=20,MarginV=20");
-    };
-    if let Some(code) = style.get("assStyle") {
-        let prefix = format!("[V4+ Styles]\nFormat: {}\nStyle: ", FIELDS.join(", "));
-        let row = code
-            .as_str()
-            .and_then(|code| code.strip_prefix(&prefix))
-            .filter(|row| row.len() <= 16_384 && !row.contains(['\r', '\n', '\0']))
-            .ok_or("请在编辑器重新保存标准 V4+ 字幕样式")?;
-        let values: Vec<_> = row.split(',').map(|v| v.trim().to_owned()).collect();
-        if values.len() != FIELDS.len() {
-            return Err("字幕 Style 需要 23 个字段".into());
-        }
-        // Only the style name is interpolated into events. The native parser
-        // validates the entire row and the generated events before queueing.
-        safe_name(&values[0])?;
-        return Ok(values);
-    }
-
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct LegacyStyle {
-        font_name: String,
-        font_size: f64,
-        font_color: String,
-        outline_color: String,
-        outline_width: f64,
-        alignment: u8,
-        margin_l: f64,
-        margin_r: f64,
-        margin_v: f64,
-    }
-    let style: LegacyStyle = serde_json::from_value(style.clone()).map_err(|e| e.to_string())?;
-    normalized_style(&format!(
-        "Fontname={},Fontsize={},PrimaryColour={},OutlineColour={},Outline={},Alignment={},MarginL={},MarginR={},MarginV={}",
-        safe_name(style.font_name.trim())?, style.font_size, ass_color(&style.font_color)?,
-        ass_color(&style.outline_color)?, style.outline_width, style.alignment,
-        style.margin_l, style.margin_r, style.margin_v
-    ))
-}
-
 /// Match project-timeline.ts `projectCues`: trim to each anchor, order by
 /// visible start, and move boundaries between frames before rounding to ASS.
 pub(crate) fn project_subtitle_ass(
@@ -531,14 +502,15 @@ pub(crate) fn project_subtitle_ass(
         return Ok(None);
     }
     visible.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let values = project_style(timeline.subtitle_style.as_ref())?;
+    let values = subtitle_style::fields(timeline.subtitle_style.as_ref())?;
     let mid_frame = |time: f64| {
         let frame = (time * fps - 1e-6).ceil();
         (((frame - 0.5) / fps).max(0.) * 100.).round() as u64
     };
     let mut cues = Vec::with_capacity(visible.len());
     for (start, end, cue) in visible {
-        let text = cue_text(&cue.text).map_err(|e| format!("字幕 {}: {e}", cue.id))?;
+        let text = styled_cue_text(&cue.text, cue.emphasis.as_ref())
+            .map_err(|e| format!("字幕 {}: {e}", cue.id))?;
         // The editor interprets only color on <font>, not SRT face or size.
         if text.contains("{\\fn") || text.contains("{\\fs") {
             return Err(format!("字幕 {} 含有不支持的字体或字号标签", cue.id));
@@ -598,16 +570,57 @@ mod tests {
     }
 
     #[test]
+    fn project_emphasis_is_one_safe_color_run_not_a_new_event() {
+        let mut timeline = crate::project::Timeline::from_materials(&[(1, 3.)]);
+        let clip = timeline.clips[0].id.clone();
+        let phrase = r"逆转{\pos(1,2)}";
+        let text = format!("🎉{phrase}，{phrase}\n下一行");
+        timeline.set_clip_subtitles(&clip, vec![(0., 2., text.clone())]);
+        timeline.subtitles[0].emphasis = Some(SubtitleEmphasis {
+            phrase: phrase.into(),
+            color: "#Ffc123".into(),
+        });
+        let ass = project_subtitle_ass(&timeline, 30.).unwrap().unwrap();
+        assert_eq!(ass.matches("Dialogue: ").count(), 1);
+        assert!(ass.ends_with("🎉{\\c&H23C1FF&}逆转\\{\\\u{2060}pos(1,2)\\}{\\c}，逆转\\{\\\u{2060}pos(1,2)\\}\\N下一行\n"), "{ass}");
+        assert_eq!(timeline.subtitles[0].text, text);
+
+        let plain = cue_text(&text).unwrap();
+        for (phrase, color) in [("旧词", "#123456"), (phrase, "#123456}\nDialogue: 0,")] {
+            timeline.subtitles[0].emphasis = Some(SubtitleEmphasis {
+                phrase: phrase.into(),
+                color: color.into(),
+            });
+            let ass = project_subtitle_ass(&timeline, 30.).unwrap().unwrap();
+            assert!(ass.ends_with(&format!("{plain}\n")));
+            let saved = crate::project::Timeline::parse(&timeline.to_json()).unwrap();
+            assert!(saved.subtitles[0].emphasis.is_none());
+        }
+    }
+
+    #[test]
+    fn emphasis_skips_srt_attributes_and_restores_the_outer_color() {
+        let emphasis = SubtitleEmphasis {
+            phrase: "red".into(),
+            color: "#123456".into(),
+        };
+        assert_eq!(
+            styled_cue_text("<font color=red>red red</font> red", Some(&emphasis)).unwrap(),
+            r"{\c&H0000FF&}{\c&H563412&}red{\c&H0000FF&} red{\c} red"
+        );
+    }
+
+    #[test]
     fn legacy_project_style_uses_editor_units_and_rejects_field_injection() {
         let mut style = serde_json::json!({
             "fontName":"Arial", "fontSize":16, "fontColor":"#112233", "outlineColor":"#000000",
             "outlineWidth":2, "alignment":6, "marginL":10, "marginR":20, "marginV":30
         });
-        let values = project_style(Some(&style)).unwrap();
+        let values = subtitle_style::fields(Some(&style)).unwrap();
         assert_eq!(values[3], "&H00332211");
         assert_eq!(values[16..22], ["7.5", "0", "8", "50", "100", "113"]);
         style["fontName"] = serde_json::json!("Arial,Shadow=3");
-        assert!(project_style(Some(&style)).is_err());
+        assert!(subtitle_style::fields(Some(&style)).is_err());
     }
 
     fn srt(text: &str) -> String {

@@ -11,7 +11,7 @@
 - ProjectList([工程 ID, ...])：可编辑的切片工程。交付新切片时用已核实的真实工程数字 ID 展示打开入口，不要用素材 ID 代替。查询已有工程用 get_projects，按直播间筛选时同时传 platform 和 room_id；查询全部工程时两者都省略。用 offset、limit 分页。
 - RoomList([{platform: "平台", roomId: "房间 ID"}, ...])：直播间列表。使用 get_recorder_list 结果中的 room_info.platform 和 room_info.room_id。
 - ArchivePreview("room_id", "live_id")：单场录播的预览，可放在时间线前。
-- Timeline([{time: "录播内时间", note: "发生了什么"}, ...])：按时间顺序列出有字幕或弹幕依据的片段。相关片段放在同一个 Timeline，界面会分页，不必拆成多个报告。
+- Timeline([{time: "录播内时间", note: "发生了什么"}, ...])：高光按时间顺序列出有字幕依据的片段。仅分析弹幕时明确标注为观众反应，不当作主播事件。相关片段放在同一个 Timeline，界面会分页，不必拆成多个报告。
 - ResultTable(["列名", ...], [["单元格", ...], ...])：没有目录入口的统计或通用比较，每行与列一一对应，数字也写成字符串。
 
 下面是格式示例，不是实际数据。只选与用户问题有关的组件，不能复制示例里的录播或时间点。

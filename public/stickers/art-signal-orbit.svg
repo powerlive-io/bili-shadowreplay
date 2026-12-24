@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="so-core" cx=".8" cy=".28" r=".75">
+      <stop stop-color="#ecffb4"/><stop offset=".39" stop-color="#acff67"/>
+      <stop offset=".72" stop-color="#27e0a4"/><stop offset="1" stop-color="#08796f"/>
+    </radialGradient>
+    <pattern id="so-scan" width="11" height="11" patternUnits="userSpaceOnUse" patternTransform="rotate(38)">
+      <path d="M0 5H11" stroke="#40ebc3" stroke-width="3"/>
+    </pattern>
+    <clipPath id="so-rim"><circle r="298"/></clipPath>
+  </defs>
+  <g transform="translate(512 512)">
+    <g fill="none" stroke="#34c4a3">
+      <circle r="374" stroke-width="3" stroke-dasharray="3 18"/>
+      <path d="M-376 0A376 376 0 0 1 0-376M376 0A376 376 0 0 1 0 376" stroke-width="4"/>
+      <path d="M-423 0H-326M423 0H326M0-423V-326M0 423V326" stroke-width="6"/>
+      <path d="M-323-289V-330H-282M323 289V330H282" stroke="#dbff57" stroke-width="9"/>
+    </g>
+    <g transform="rotate(-38)">
+      <g fill="none">
+        <ellipse rx="493" ry="167" stroke="#baffea" stroke-width="4"/>
+        <ellipse rx="459" ry="142" stroke="#93dc54" stroke-width="20"/>
+        <ellipse rx="417" ry="111" stroke="#2ccea8" stroke-width="5"/>
+      </g>
+      <g clip-path="url(#so-rim)">
+        <circle r="298" fill="url(#so-core)"/>
+        <path fill="#063f40" d="M-137-271C-224-5-33 247 296 74V308H-316V-265Z"/>
+        <path fill="url(#so-scan)" d="M-10-306C-215-105-42 242 294 34L311 108Q52 279-113 90T-204-284Z"/>
+        <g stroke="#085b50" stroke-width="4" fill="none">
+          <ellipse rx="102" ry="298"/>
+          <ellipse rx="196" ry="298"/>
+          <ellipse rx="266" ry="298"/>
+          <path d="M-298 0Q0 194 298 0M-286-97Q0 75 286-97M-246-174Q0-24 246-174M-178-242Q0-156 178-242"/>
+        </g>
+        <path d="M-290 86Q-65 285 295 85M-255 155Q0 340 256 155M-193 223Q0 315 193 223" stroke="#2cb89b" stroke-width="4" fill="none"/>
+        <path fill="#dfffe9" d="M-47-280Q165-252 268-62Q194-277-47-280"/>
+        <path d="M-459 44A459 142 0 0 0 459 44" stroke="#053432" stroke-width="31" fill="none"/>
+      </g>
+      <circle r="298" fill="none" stroke="#5affcd" stroke-width="5"/>
+      <g fill="none">
+        <path d="M-493 0A493 167 0 0 0 493 0" stroke="#baffea" stroke-width="4"/>
+        <path d="M-459 0A459 142 0 0 0 459 0" stroke="#dcff51" stroke-width="20"/>
+        <path d="M-417 0A417 111 0 0 0 417 0" stroke="#34d4ae" stroke-width="5"/>
+        <path d="M-304 106A459 142 0 0 0 199 128" stroke="#0c604e" stroke-width="20" stroke-dasharray="5 28"/>
+      </g>
+      <circle cx="377" cy="98" r="35" fill="#e1ffed" stroke="#093431" stroke-width="7"/>
+      <circle cx="-411" cy="64" r="16" fill="#073b35"/>
+    </g>
+    <circle cx="-284" cy="-222" r="53" fill="#cfff4a"/>
+    <path fill="#249878" d="M-329-251Q-270-180-232-223A53 53 0 0 1-329-251"/>
+    <g fill="#d7ffee">
+      <path d="M235 190H253V172H263V190H281V200H263V218H253V200H235ZM-155-388H-141V-402H-133V-388H-119V-380H-133V-366H-141V-380H-155Z"/>
+      <circle cx="120" cy="356" r="11"/><circle cx="-343" cy="-85" r="6"/>
+    </g>
+  </g>
+</svg>

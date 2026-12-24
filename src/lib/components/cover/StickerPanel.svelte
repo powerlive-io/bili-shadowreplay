@@ -2,6 +2,7 @@
   import { ImagePlus, Loader2, X } from "lucide-svelte";
   import {
     builtinStickerRef,
+    CALLOUTS,
     customStickerRef,
     deleteCustomSticker,
     importSticker,
@@ -9,6 +10,7 @@
     type CustomSticker,
   } from "./custom-stickers";
   import { STICKER_GROUPS, stickerUrl } from "./render";
+  import stories from "../../../../src-tauri/crates/native-overlay/src/graphic-stories.json";
 
   interface Props {
     /** Paste images only while the editor is open. */
@@ -21,6 +23,9 @@
     onPick: (sticker: { src: string; ref: string }, size?: number) => void;
   }
 
+  const EMPHASIS = "强调";
+  const ART = "插画";
+  const illustrations = { orbit: "行星", moon: "月亮", pulse: "波纹", prism: "棱镜" };
   const MINE = "我的";
   let { active, group = $bindable(), onPick }: Props = $props();
   let stickers = $derived(STICKER_GROUPS.find((g) => g.name === group)?.stickers ?? []);
@@ -111,8 +116,8 @@
     void importFiles(event.dataTransfer?.files ?? []);
   }}
 >
-  <div class="grid grid-cols-7" role="tablist" aria-label="贴纸分类">
-    {#each [...STICKER_GROUPS.map((g) => g.name), MINE] as name (name)}
+  <div class="grid grid-cols-5" role="tablist" aria-label="贴纸分类">
+    {#each [ART, EMPHASIS, ...STICKER_GROUPS.map((g) => g.name), MINE] as name (name)}
       <button
         type="button"
         role="tab"
@@ -127,7 +132,42 @@
     {/each}
   </div>
 
-  {#if group === MINE}
+  {#if group === ART}
+    <div class="space-y-3" role="tabpanel" aria-label={ART}>
+      {#each Object.entries(stories.themes) as [theme, palette]}
+        <div>
+          <p class="mb-1.5 text-[11px] text-fg-muted">{palette.label}</p>
+          <div class="grid grid-cols-2 gap-1.5">
+            {#each Object.entries(illustrations) as [art, label]}
+              {@const id = `art-${theme}-${art}`}
+              <button type="button" class="aspect-square rounded-lg p-1.5 focus-visible:outline-accent"
+                style:background={palette.background} title={label} aria-label={`添加${palette.label}插画：${label}`}
+                onclick={() => onPick({ src: stickerUrl(id), ref: builtinStickerRef(id) }, 680)}>
+                <img src={stickerUrl(id)} alt="" class="h-full w-full" draggable="false" loading="lazy" />
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/each}
+    </div>
+  {:else if group === EMPHASIS}
+    <div class="grid grid-cols-3 gap-1.5" role="tabpanel" aria-label={EMPHASIS}>
+      {#each CALLOUTS as sticker (sticker.id)}
+        <button
+          type="button"
+          class="flex flex-col items-center rounded-[8px] bg-control/60 px-1 pb-2 text-[12px] text-fg-secondary transition-colors hover:bg-control-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+          onclick={() => onPick({ src: stickerUrl(sticker.id), ref: sticker.ref })}
+        >
+          <span class="relative flex aspect-square w-full items-center justify-center">
+            <span class="absolute h-1/4 w-1/4 rounded-full bg-fg-muted/30"></span>
+            <img src={stickerUrl(sticker.id)} alt="" class="w-full" draggable="false" />
+          </span>
+          {sticker.name}
+        </button>
+      {/each}
+    </div>
+    <p class="ui-hint">把贴纸中心对准目标，旋转或翻转箭头可避开画面信息。灰点仅示意目标位置。</p>
+  {:else if group === MINE}
     <div class="grid grid-cols-4 gap-1.5" role="tabpanel" aria-label={MINE}>
       <button
         type="button"

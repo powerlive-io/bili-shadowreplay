@@ -1,5 +1,5 @@
 //! Bounded premultiplied/straight BGRA input for native renderers. The plan
-//! holds only RawVideoSpec; the non-clone channel binding is consumed per job.
+//! holds only RawVideoSpec; the channel or pull binding is consumed per job.
 //! Queue closure is independently callable, even while a media worker is queued.
 
 use ffmpeg_next::{self as ffmpeg, ffi, frame, Rational};
@@ -212,6 +212,20 @@ pub struct RawVideoInput {
     reader: Option<RawVideoReader>,
 }
 impl RawVideoInput {
+    /// Render packed BGRA synchronously on the media worker, only on graph
+    /// demand. The zero-based index is always below `spec.frame_count`; the
+    /// reader supplies EOF itself. No producer thread or frame queue is needed.
+    pub fn pull(
+        spec: RawVideoSpec,
+        render: impl Fn(u64) -> Result<Vec<u8>, String> + Send + Sync + 'static,
+    ) -> Result<Self, String> {
+        let mut reader = RawVideoReader::new(spec, 0)?;
+        reader.render = Some(Box::new(render));
+        Ok(Self {
+            reader: Some(reader),
+        })
+    }
+
     pub fn spec(&self) -> RawVideoSpec {
         self.reader
             .as_ref()
@@ -250,43 +264,27 @@ pub fn raw_video_channel(
     spec: RawVideoSpec,
     capacity: usize,
 ) -> Result<(RawVideoSender, RawVideoInput), String> {
-    let bytes = spec.validate()?;
     if !(1..=3).contains(&capacity) {
         return Err("raw BGRA queue capacity must be one to three frames".into());
     }
-    let shared = Arc::new(Shared {
-        state: Mutex::new(State {
-            queue: VecDeque::new(),
-            closed: false,
-            producer_alive: true,
-            finished_sent: false,
-        }),
-        changed: Condvar::new(),
-        capacity,
-    });
+    let reader = RawVideoReader::new(spec, capacity)?;
     Ok((
         RawVideoSender {
-            shared: shared.clone(),
+            shared: reader.shared.clone(),
         },
         RawVideoInput {
-            reader: Some(RawVideoReader {
-                spec,
-                bytes,
-                shared,
-                recycle: None,
-                destination: None,
-                stats: RawVideoStats::default(),
-                received: 0,
-                finished: false,
-            }),
+            reader: Some(reader),
         },
     ))
 }
+
+type RenderFrame = dyn Fn(u64) -> Result<Vec<u8>, String> + Send + Sync;
 
 pub(crate) struct RawVideoReader {
     spec: RawVideoSpec,
     bytes: usize,
     shared: Arc<Shared>,
+    render: Option<Box<RenderFrame>>,
     recycle: Option<SyncSender<Vec<u8>>>,
     destination: Option<Arc<Mutex<RawVideoStats>>>,
     stats: RawVideoStats,
@@ -294,6 +292,33 @@ pub(crate) struct RawVideoReader {
     finished: bool,
 }
 impl RawVideoReader {
+    fn new(spec: RawVideoSpec, capacity: usize) -> Result<Self, String> {
+        Ok(Self {
+            spec,
+            bytes: spec.validate()?,
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    queue: VecDeque::new(),
+                    closed: false,
+                    producer_alive: capacity > 0,
+                    finished_sent: false,
+                }),
+                changed: Condvar::new(),
+                capacity,
+            }),
+            render: None,
+            recycle: None,
+            destination: None,
+            stats: RawVideoStats::default(),
+            received: 0,
+            finished: false,
+        })
+    }
+
+    pub(crate) fn is_pull(&self) -> bool {
+        self.render.is_some()
+    }
+
     pub(crate) fn next(&mut self, cancelled: &AtomicBool) -> Result<Option<frame::Video>, String> {
         if cancelled.load(Ordering::Acquire) {
             self.close();
@@ -393,6 +418,15 @@ impl RawVideoReader {
             }
             if state.closed {
                 return Err("raw BGRA input closed".into());
+            }
+            if let Some(render) = &self.render {
+                // Never hold the cancellation lock while rendering.
+                drop(state);
+                return Ok(if self.received == self.spec.frame_count {
+                    Ok(RawVideoFrame::Finished)
+                } else {
+                    render(self.received).map(RawVideoFrame::Frame)
+                });
             }
             if let Some(message) = state.queue.pop_front() {
                 self.shared.changed.notify_all();

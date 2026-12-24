@@ -80,6 +80,16 @@ pub struct MediaProbe {
     pub audio: Option<AudioStreamMetadata>,
 }
 
+impl MediaProbe {
+    /// Material in/out points are measured from the start of playback. An
+    /// earlier audio packet can make this longer than the video stream alone.
+    pub fn playback_duration(&self) -> f64 {
+        self.container_duration
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+            .unwrap_or(self.metadata.duration)
+    }
+}
+
 /// Probe through libavformat, without starting ffprobe. Blocking demuxer work
 /// stays off Tokio's executor and observes cancellation while opening/reading.
 pub async fn probe_media(file_path: &Path) -> Result<MediaProbe, String> {

@@ -97,6 +97,8 @@ export function taskTypeName(taskType: string) {
       return "切片投稿";
     case "generate_video_subtitle":
       return "生成字幕";
+    case "transcribe_project_materials":
+      return "转写切片素材";
     case "generate_archive_subtitle":
       return "生成录播字幕";
     case "encode_video_subtitle":

@@ -8,6 +8,8 @@ export interface ClipReview {
   longestShotSeconds?: number;
   longestUncaptionedSeconds?: number;
   hardToReadCount?: number;
+  earlyTextExamples?: number;
+  zoomCropCount?: number;
   clipsWithoutCues?: number;
   cuts: number;
   graphics: number;
@@ -27,9 +29,32 @@ export interface ToolCall {
   /** Identifiers returned by a successful write, including queued task IDs. */
   writeReceipt?: Record<string, unknown>;
   review?: ClipReview;
-  inspection?: { revision: string; frames: number[]; page?: number | null; totalPages?: number | null };
+  mix?: MixReview;
+  inspection?: {
+    revision: string; frames: number[]; fps?: number; page?: number | null; totalPages?: number | null;
+    darkCenterFrames?: number[]; artworkFlagFrames?: number[];
+  };
   /** Present only on a live draft, never part of the model conversation. */
   progress?: string;
+}
+
+export interface MixReview {
+  analyzedSeconds: number;
+  complete: boolean;
+  peakDbfs: number | null;
+  peaks: number[];
+  quietCount: number;
+  quiet: number[];
+}
+
+function isMixReview(value: unknown): value is MixReview {
+  if (!isRecord(value) || typeof value.analyzedSeconds !== "number") return false;
+  const duration = value.analyzedSeconds;
+  const points = (list: unknown, limit: number) => Array.isArray(list) && list.length <= limit &&
+    list.every(t => Number.isFinite(t) && t >= 0 && t <= duration);
+  return duration > 0 && duration <= 1200 && typeof value.complete === "boolean" &&
+    (value.peakDbfs === null || Number.isFinite(value.peakDbfs)) &&
+    Number.isSafeInteger(value.quietCount) && points(value.peaks, 2) && points(value.quiet, 3);
 }
 
 export interface ImageAttachment {
@@ -82,7 +107,7 @@ export interface ToolMessage {
   name: string;
   toolCallId: string;
   status: "success" | "error";
-  resolution: "confirmed" | "rejected";
+  resolution: "confirmed" | "rejected" | "offline";
 }
 
 export type ChatMessage = HumanMessage | AssistantMessage | ToolMessage;
@@ -304,13 +329,17 @@ function isClipReview(value: unknown): value is ClipReview {
   return isRecord(value) && typeof value.reviewPacing === "boolean" &&
     ["cuts", "graphics", "interiorGraphics", "longestPlainSeconds", "truncatedSubtitles", "framesPastMain"]
       .every(key => Number.isFinite(value[key])) &&
-    ["visibleSubtitles", "localAsrCues", "clipsWithoutOriginalSound", "longestShotSeconds", "longestUncaptionedSeconds", "hardToReadCount", "clipsWithoutCues"]
+    ["visibleSubtitles", "localAsrCues", "clipsWithoutOriginalSound", "longestShotSeconds", "longestUncaptionedSeconds",
+      "hardToReadCount", "earlyTextExamples", "zoomCropCount", "clipsWithoutCues"]
       .every(key => value[key] == null || Number.isFinite(value[key]));
 }
 
 function isInspection(value: unknown): value is ToolCall["inspection"] {
   return isRecord(value) && typeof value.revision === "string" && Array.isArray(value.frames) &&
     value.frames.length <= 96 && value.frames.every(Number.isSafeInteger) &&
+    (value.fps == null || (typeof value.fps === "number" && value.fps >= 1 && value.fps <= 60)) &&
+    [value.darkCenterFrames, value.artworkFlagFrames].every(list =>
+      list == null || (Array.isArray(list) && list.length <= 8 && list.every(Number.isSafeInteger))) &&
     (value.page == null || Number.isSafeInteger(value.page)) &&
     (value.totalPages == null || Number.isSafeInteger(value.totalPages));
 }
@@ -329,6 +358,7 @@ export function normalizeToolCalls(value: unknown): ToolCall[] {
       ...(isRecord(raw.writeReceipt) ? { writeReceipt: raw.writeReceipt } : {}),
       ...(isClipReview(raw.review) ? { review: raw.review } : {}),
       ...(isInspection(raw.inspection) ? { inspection: raw.inspection } : {}),
+      ...(isMixReview(raw.mix) ? { mix: raw.mix } : {}),
     }];
   });
 }
@@ -401,16 +431,17 @@ export function deserializeMessages(stored: unknown): ChatMessage[] {
       if (!toolCallId) return [];
       const content = messageContent(fields.content ?? raw.content);
       const resolution = fields.resolution ?? raw.resolution;
+      const name = String(fields.name ?? raw.name ?? "未知工具");
       return [{
         kind: "tool",
         content,
         timestamp: timestamp(savedTimestamp),
-        name: String(fields.name ?? raw.name ?? "未知工具"),
+        name,
         toolCallId: String(toolCallId),
         status: fields.status === "error" || raw.status === "error" ? "error" : "success",
         resolution: resolution === "rejected" || wasRejected(content)
           ? "rejected"
-          : "confirmed",
+          : resolution === "offline" && name === "transcribe_project_materials" ? "offline" : "confirmed",
       }];
     }
 

@@ -11,6 +11,7 @@ fn project() -> Composition {
             id,
             Media {
                 duration: 90.,
+                picture_end: 90.,
                 fps: 29.97,
                 dimensions: (1920, 1080),
                 has_audio: true,
@@ -130,7 +131,7 @@ fn verified_comments_make_editable_text_and_never_cross_a_cut_or_end() {
     assert!(c.timeline.tracks.is_empty());
     let edits = plan(&c, &sources, &args).unwrap();
     let before = c.timeline.main_duration();
-    changes::apply(&mut c.timeline, c.fps, &c.sources, edits).unwrap();
+    changes::apply(&mut c.timeline, c.fps, &c.sources, edits, false).unwrap();
     assert!(c.timeline.subtitles.is_empty());
     assert_eq!(before, c.timeline.duration());
     let overlays = c.timeline.placed_overlays();
@@ -160,7 +161,7 @@ fn overlapping_highlights_stagger_and_reject_stale_or_unsafe_input() {
     let mut args = highlight_args(json!([rows[0]["comment_id"], rows[1]["comment_id"]]));
     args.duration_frames = Some(60);
     let edits = plan(&c, &sources, &args).unwrap();
-    changes::apply(&mut c.timeline, c.fps, &c.sources, edits).unwrap();
+    changes::apply(&mut c.timeline, c.fps, &c.sources, edits, false).unwrap();
     let overlays = c.timeline.placed_overlays();
     let y = |i: usize| match &overlays[i].overlay.content {
         OverlayContent::Text { element } => element["y"].as_f64().unwrap(),
@@ -252,7 +253,7 @@ fn a_late_chat_message_in_a_third_shot_follows_the_source_clock_across_both_jump
     let mut args = highlight_args(json!([rows[0]["comment_id"]]));
     args.sync = serde_json::from_value(json!([anchor(&rows[0], 29.15)])).unwrap();
     let edits = plan(&c, &sources, &args).unwrap();
-    changes::apply(&mut c.timeline, c.fps, &c.sources, edits).unwrap();
+    changes::apply(&mut c.timeline, c.fps, &c.sources, edits, false).unwrap();
     let placed = &c.timeline.placed_overlays()[0];
     assert_eq!(placed.overlay.clip_id, c.timeline.clips[3].id);
     assert_eq!(c.frame(placed.start), 4129); // ≈68.82s on the edited timeline
@@ -298,7 +299,7 @@ fn timing_uses_material_time_before_remapping_skips_and_revalidates_references()
     args.sync = serde_json::from_value(json!([frame])).unwrap();
     let by_frame = comments::plan(&c, &args, &selected, &sources).unwrap();
     assert_eq!(result.highlights, by_frame.highlights);
-    changes::apply(&mut c.timeline, c.fps, &c.sources, by_frame.edits).unwrap();
+    changes::apply(&mut c.timeline, c.fps, &c.sources, by_frame.edits, false).unwrap();
     let overlay = c.timeline.placed_overlays()[0].overlay;
     assert_eq!(overlay.clip_id, c.timeline.clips[1].id);
     assert_eq!(overlay.start, 21.);
@@ -428,7 +429,7 @@ fn spam_is_quoted_once_and_long_excerpts_wrap_at_a_readable_rate() {
             .strip_suffix('…')
             .unwrap()
     ));
-    changes::apply(&mut c.timeline, c.fps, &c.sources, result.edits).unwrap();
+    changes::apply(&mut c.timeline, c.fps, &c.sources, result.edits, false).unwrap();
     assert!(plan(&c, &sources, &args).is_err());
 }
 
@@ -492,7 +493,7 @@ fn placement_checks_boxes_for_visible_layers_subtitles_and_manual_positions() {
     }
     args.position = None;
     let edits = plan(&c, &sources, &args).unwrap();
-    changes::apply(&mut c.timeline, c.fps, &c.sources, edits).unwrap();
+    changes::apply(&mut c.timeline, c.fps, &c.sources, edits, false).unwrap();
     let overlays = c.timeline.placed_overlays();
     let OverlayContent::Text { element } = &overlays[1].overlay.content else {
         panic!()
@@ -500,6 +501,22 @@ fn placement_checks_boxes_for_visible_layers_subtitles_and_manual_positions() {
     assert_eq!(element["y"], 600.);
     assert_eq!(element["x"], 670.);
     assert_eq!(element["fontSize"], 56);
+}
+
+#[test]
+fn highlight_placement_accounts_for_the_animated_entrance() {
+    let mut c = cut_project();
+    let sources = material(json!([{"type":"danmu","ts":20000,"content":"留言"}]));
+    let rows = suggestions(&c, &sources, 1);
+    let mut args = highlight_args(json!([rows[0]["comment_id"]]));
+    args.position = Some(serde_json::from_value(json!({"x":670,"y":390})).unwrap());
+    c.timeline.tracks = serde_json::from_value(json!([{
+        "id":"track","items":[{"id":"label","clip_id":c.timeline.clips[1].id,"start":20.,"duration":1.,
+            "kind":"text","element":{"x":670,"y":250,"fontSize":56,"content":"起点"}}]
+    }])).unwrap();
+    assert!(plan(&c, &sources, &args).is_ok());
+    c.timeline.tracks[0].items[0].animation = crate::project::ArtworkAnimation::Rise;
+    assert!(plan(&c, &sources, &args).is_err());
 }
 
 #[test]

@@ -44,6 +44,22 @@ test("the shared encoding form defaults to original resolution, HEVC, speed and 
   assert.match(body, /速度优先/);
 });
 
+test("the shared form displays the selected canvas and keeps it through stream copy", () => {
+  for (const [resolution, label] of [
+    ["portrait", "竖屏 9:16（1080 × 1920）"],
+    ["square", "方形 1:1（1080 × 1080）"],
+  ]) {
+    const value = { ...timeline.namespace.defaultRenderSettings(), resolution };
+    const copy = render(component.namespace.default, { props: { value, streamCopy: true } });
+    assert.equal(selected(copy.body, "分辨率"), "original");
+    const { body } = render(component.namespace.default, { props: { value } });
+    assert.equal(selected(body, "分辨率"), resolution);
+    assert.ok(body.includes(label));
+    assert.match(body, /等比缩放并补黑边/);
+    assert.doesNotMatch(body, /固定横屏/);
+  }
+});
+
 test("all four independent settings and non-preset saved bitrates are displayed", () => {
   const { body } = render(component.namespace.default, {
     props: { value: { codec: "h264", priority: "quality", bitrate_kbps: 15000, resolution: "original" }, disabled: true },

@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { coverModelModule } from "./cover-model-fixture.mjs";
+import { loadLibModule } from "./ts-module-fixture.mjs";
 
 async function fixture() {
   const images = [];
@@ -28,6 +29,27 @@ async function fixture() {
   await module.evaluate();
   return { images, ...module.namespace };
 }
+
+test("callout picker entries resolve from saved sticker references to bundled, square SVGs", async () => {
+  const presets = JSON.parse(await readFile(new URL("../../src/lib/components/cover/callouts.json", import.meta.url), "utf8"));
+  const { CALLOUTS, calloutName, stickerRefUrl } = await loadLibModule("components/cover/custom-stickers", [], {
+    "../../invoker": { get_static_url: assert.fail, invoke: assert.fail },
+    "./callouts.json": { default: presets },
+    "./render": { stickerUrl: id => `stickers/${id}.svg` },
+  });
+  assert.deepEqual([...CALLOUTS].map(c => c.id),
+    ["callout-corners", "callout-circle", "callout-arrow", "callout-viewfinder", "callout-pointer"]);
+  for (const { id, ref, name } of CALLOUTS) {
+    assert.equal(ref, `builtin:${id}`);
+    assert.equal(calloutName(ref), name);
+    const path = await stickerRefUrl(ref);
+    const svg = await readFile(new URL(`../../public/${path}`, import.meta.url), "utf8");
+    assert.match(svg, /<svg [^>]*width="512" height="512"/);
+    assert.doesNotMatch(svg, /<(?:image|script|foreignObject)\b|href=|url\(/i);
+  }
+  assert.equal(calloutName("builtin:1f600"), undefined);
+  assert.equal(calloutName("custom:callout-arrow"), undefined);
+});
 
 test("backgrounds and stickers set CORS before requesting remote images, but only stickers are shared", async () => {
   const { images, loadCanvasImage, loadSticker } = await fixture();

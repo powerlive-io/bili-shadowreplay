@@ -40,7 +40,7 @@ async function loadModule() {
   return module.namespace;
 }
 
-const { ProjectPlayer } = await loadModule();
+const { ProjectPlayer, VideoFollower } = await loadModule();
 
 /** Settle what is waiting on promises. */
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -97,6 +97,66 @@ class FakeVideo extends EventTarget {
     this.dispatchEvent(new Event("seeked"));
   }
 }
+
+test("replay follows scaled project time, holds without playing and restores the baseline rate", () => {
+  const video = new FakeVideo();
+  video.loaded();
+  const follower = new VideoFollower(video);
+  follower.play(0, 30, 0.25);
+  assert.equal(video.playbackRate, 0.25);
+  follower.play(0.03, 30, 0.25);
+  assert.equal(video.playbackRate, 0.275);
+  follower.play(0, 30, 0.25);
+  assert.equal(video.playbackRate, 0.25);
+  follower.play(10, 30, 4);
+  assert.equal(video.playbackRate, 4);
+  assert.equal(video.seeks.at(-1), 11.2);
+  video.land();
+  follower.play(8, 30, 0);
+  assert.equal(video.paused, true);
+  video.land();
+  follower.play(8, 30, 0);
+  assert.equal(video.paused, true);
+  assert.deepEqual(video.seeks, [11.2, 8]);
+  follower.play(8);
+  assert.equal(video.paused, false);
+  assert.equal(video.playbackRate, 1);
+  follower.dispose();
+});
+
+test("OverlayVideo sync scales the hidden head, seeks a paused frame, and never plays a hold", async () => {
+  const script = await readFile(new URL("../../src/lib/components/project/OverlayVideo.svelte", import.meta.url), "utf8");
+  const timeline = await readFile(new URL("../../src/lib/project-timeline.ts", import.meta.url), "utf8");
+  const functions = (source, names) => {
+    const ast = ts.createSourceFile("test.ts", source, ts.ScriptTarget.Latest, true);
+    return ast.statements.filter((node) => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
+      .map((node) => node.getText(ast).replace(/^export /, "")).join("\n");
+  };
+  const source = functions(script.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1], ["sync", "target"])
+    + "\n" + functions(timeline, ["overlaySourceAt"]);
+  const video = new FakeVideo();
+  video.loaded();
+  const state = {
+    VideoFollower, video, follower: null, item: { kind: "video", source_start: 2, playback_rate: 0.5 },
+    placed: { start: 1, end: 4, skip: 1 }, time: 2.049, active: true, frameRate: 10, playing: false, waiting: false,
+  };
+  vm.runInContext(ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText,
+    vm.createContext(state));
+  state.sync();
+  assert.equal(video.currentTime, 3);
+  video.land();
+  state.playing = true;
+  state.sync();
+  assert.equal(video.paused, false);
+  state.item.playback_rate = 0;
+  state.sync();
+  assert.equal(video.paused, true);
+  video.land();
+  state.time = 3.95;
+  state.sync();
+  assert.deepEqual(video.seeks, [3, 2]);
+  state.follower.dispose();
+});
 
 /** The preview's sound, whose time the test sets, and which loads when it says. */
 class FakeClock {

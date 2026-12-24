@@ -163,6 +163,74 @@ async fn pooled_native_stream_profiles_real_frames_and_stops_at_primary_eof() {
         }
     }
 }
+
+#[tokio::test]
+async fn overlapping_pull_inputs_keep_exact_frames_under_a_native_stream() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = directory.path().join("motion.bgra");
+    let mut spec = spec();
+    spec.fps = 10.;
+    let mut plan = plan(&spec, &output, [0; 3]);
+    let mut raw_video = Vec::new();
+    let mut filter = "[0:v]settb=AVTB,setpts=N/10/TB[layer0];".to_owned();
+    for (start, count, channel) in [(2, 4, 2), (4, 3, 1), (8, 1, 0)] {
+        let raw = RawVideoSpec::bgra(64, 64, spec.fps, count, RawVideoAlpha::Straight).unwrap();
+        let input = RawVideoInput::pull(raw, move |frame| {
+            let mut pixel = [0, 0, 0, 255];
+            pixel[channel] = 100 + 30 * frame as u8;
+            Ok(pixel.repeat(64 * 64))
+        })
+        .unwrap();
+        let index = plan.inputs.len();
+        raw_video.push((index, input));
+        plan.inputs.push(MediaInput::raw_video(raw));
+        filter.push_str(&format!(
+            "[{index}:v]settb=AVTB,setpts=(N+{start})/10/TB,format=yuva420p[ov{index}];\
+             [layer{}][ov{index}]overlay=alpha=straight:eof_action=pass:repeatlast=0[layer{index}];",
+            index - 1
+        ));
+    }
+    filter.push_str(
+        "[layer3]format=bgra[base];\
+         [base][4:v]overlay=shortest=1:format=rgb:alpha=premultiplied,format=bgra[v]",
+    );
+    let graph = plan.filter_graph.as_mut().unwrap();
+    graph.inputs = super::super::runner::first_stream_graph_inputs(&filter, 5);
+    graph.spec = filter;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_overlay_plan_with_sources::<Reporter>(
+            plan,
+            spec,
+            4,
+            raw_video,
+            ProgressMode::None,
+            "motion test",
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let frames = std::fs::read(output).unwrap();
+    assert_eq!(frames.len(), 10 * 64 * 64 * 4);
+    for (index, frame) in frames.as_chunks::<{ 64 * 64 * 4 }>().0.iter().enumerate() {
+        let expected = match index {
+            2 | 3 => [0, 0, 100 + 30 * (index as u8 - 2)],
+            4..=6 => [0, 100 + 30 * (index as u8 - 4), 0],
+            8 => [100, 0, 0],
+            _ => [0; 3],
+        };
+        for channel in 0..3 {
+            assert!(
+                frame[channel].abs_diff(expected[channel]) <= 5,
+                "frame {index}: {:?}",
+                &frame[..4]
+            );
+        }
+    }
+}
+
 fn visual_input() -> native_overlay::RenderInput {
     use native_overlay::{AssSource, ImageEvent, RenderInput, SourceKind};
     RenderInput {
@@ -193,8 +261,12 @@ async fn premultiplied_native_stream_matches_straight_preview_on_coloured_backgr
     let previews: Vec<_> = (0..frames)
         .map(|frame| preview.frame(frame as f64 / fps).unwrap())
         .collect();
-    assert!(previews[5].chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
-    assert!(previews[9].chunks_exact(4).all(|p| p == [0, 0, 0, 0]));
+    assert!(previews[5]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[3] > 0 && p[3] < 255));
+    assert!(previews[9].as_chunks::<4>().0.iter().all(|p| *p == [0; 4]));
     for background in [[0u8, 0, 0], [255, 255, 255], [16, 192, 224]] {
         let output = directory.path().join("composited.bgra");
         let spec = OverlaySpec {
@@ -223,8 +295,10 @@ async fn premultiplied_native_stream_matches_straight_preview_on_coloured_backgr
             .enumerate()
         {
             for (pixel, (rgba, bgra)) in drawn
-                .chunks_exact(4)
-                .zip(composited.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(composited.as_chunks::<4>().0)
                 .enumerate()
             {
                 assert_eq!(bgra[3], 255);

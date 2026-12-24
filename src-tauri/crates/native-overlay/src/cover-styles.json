@@ -8,5 +8,8 @@
   "tag-yellow": {"label":"黄底黑字","fill":"#1A1A1A","stroke":null,"strokeWidth":0.1,"background":"#FFE14D","shadow":false},
   "tag-red": {"label":"红底白字","fill":"#FFFFFF","stroke":null,"strokeWidth":0.1,"background":"#FF3B30","shadow":false},
   "tag-black": {"label":"黑底黄字","fill":"#FFE14D","stroke":null,"strokeWidth":0.1,"background":"#1A1A1A","shadow":false},
-  "shadow": {"label":"白字投影","fill":"#FFFFFF","stroke":null,"strokeWidth":0.1,"background":null,"shadow":true}
+  "shadow": {"label":"白字投影","fill":"#FFFFFF","stroke":null,"strokeWidth":0.1,"background":null,"shadow":true},
+  "frost": {"label":"冰蓝描边","fill":"#B8F5FF","stroke":"#0D1C32","strokeWidth":0.075,"background":null,"shadow":true},
+  "tag-ink": {"label":"墨蓝白字","fill":"#F4FBFF","stroke":null,"strokeWidth":0.075,"background":"#10223A","shadow":false},
+  "tag-mint": {"label":"薄荷深字","fill":"#10223A","stroke":null,"strokeWidth":0.075,"background":"#98F5D6","shadow":false}
 }

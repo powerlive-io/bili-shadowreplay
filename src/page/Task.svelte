@@ -186,6 +186,7 @@
       case "upload_procedure":
         return "bg-success";
       case "generate_video_subtitle":
+      case "transcribe_project_materials":
         return "bg-accent";
       case "encode_video_subtitle":
         return "bg-warning";

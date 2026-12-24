@@ -644,7 +644,9 @@ mod subtitle_tests {
             assert!(frame.status.success());
             let colored = frame
                 .stdout
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .filter(|p| {
                     let high = *p.iter().max().unwrap();
                     let low = *p.iter().min().unwrap();
@@ -767,7 +769,9 @@ mod native_srt_tests {
         renderer
             .frame(0.0)
             .unwrap()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|pixel| {
                 pixel[0] > 80
                     && pixel[0].saturating_sub(pixel[1]) > 50

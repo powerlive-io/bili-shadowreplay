@@ -1,0 +1,32 @@
+{
+  "live": {
+    "label": "直播角标",
+    "description": "右上薄荷信号栏，适合左上有血条的画面",
+    "card":    { "x": 1440,"y": 162, "size": 60, "style": "tag-ink", "accent": "#98F5D6", "animation": "rise", "limit": 9 },
+    "title":   { "x": 960, "y": 460, "size": 116, "style": "frost",    "animation": "rise", "limit": 12 },
+    "kicker":  { "x": 960, "y": 292, "size": 46,  "style": "tag-mint", "animation": "rise", "limit": 16 },
+    "heading": { "x": 1460,"y": 118, "size": 62,  "style": "tag-mint", "animation": "rise", "limit": 9 },
+    "note":    { "x": 1460,"y": 228, "size": 50,  "style": "tag-ink",  "animation": "rise", "limit": 11 },
+    "sticker": { "x": 1070,"y": 168, "size": 128, "animation": "pop" }
+  },
+  "story": {
+    "label": "叙事居中",
+    "description": "中轴冰蓝细线，适合讲述与对话",
+    "card":    { "x": 960, "y": 174, "size": 64, "style": "tag-ink", "accent": "#B8F5FF", "animation": "rise", "limit": 9 },
+    "title":   { "x": 960, "y": 460, "size": 106, "style": "white",    "animation": "rise", "limit": 14 },
+    "kicker":  { "x": 960, "y": 308, "size": 44,  "style": "tag-ink",  "animation": "rise", "limit": 18 },
+    "heading": { "x": 960, "y": 122, "size": 72,  "style": "frost",    "animation": "rise", "limit": 10 },
+    "note":    { "x": 960, "y": 246, "size": 48,  "style": "tag-ink",  "animation": "rise", "limit": 16 },
+    "sticker": { "x": 460, "y": 175, "size": 136, "animation": "rise" }
+  },
+  "punch": {
+    "label": "综艺快切",
+    "description": "左上黄黑分栏，适合右侧有主播或聊天栏的画面",
+    "card":    { "x": 490, "y": 170, "size": 62, "style": "tag-yellow", "accent": "#1A1A1A", "animation": "pop", "limit": 9 },
+    "title":   { "x": 960, "y": 460, "size": 126, "style": "yellow",     "animation": "pop", "limit": 11 },
+    "kicker":  { "x": 960, "y": 282, "size": 50,  "style": "tag-yellow", "animation": "pop", "limit": 16 },
+    "heading": { "x": 510, "y": 126, "size": 72,  "style": "tag-yellow", "animation": "pop", "limit": 9 },
+    "note":    { "x": 510, "y": 258, "size": 54,  "style": "tag-black",  "animation": "pop", "limit": 13 },
+    "sticker": { "x": 962, "y": 182, "size": 148, "animation": "pop" }
+  }
+}

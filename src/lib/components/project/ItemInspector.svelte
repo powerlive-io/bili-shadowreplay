@@ -5,7 +5,7 @@
   export type InspectedItem =
     | { kind: "clip"; item: TimelineClip; start: number; end: number }
     /** `aspect` is the material's width over height, null until known. */
-    | { kind: "overlay"; item: VideoOverlay; start: number; end: number; aspect: number | null }
+    | { kind: "overlay"; item: VideoOverlay; start: number; end: number; aspect: number | null; sourceDuration: number; frameRate: number; mainLength: number }
     | { kind: "audio"; item: AudioItem; start: number; end: number };
 </script>
 
@@ -58,10 +58,43 @@
     });
   }
 
+  let replayError = $state("");
+  $effect(() => {
+    inspected.item.id;
+    replayError = "";
+  });
+
+  function changeReplay(field: "playback_rate" | "source_start", value: number) {
+    if (inspected.kind !== "overlay") return value;
+    const { item, sourceDuration, frameRate } = inspected;
+    const rate = field === "playback_rate" ? value : item.playback_rate;
+    const source = field === "source_start" ? Math.round(value) / frameRate : item.source_start;
+    const previous = field === "playback_rate" ? item.playback_rate : Math.round(item.source_start * frameRate);
+    if (rate == null || (rate !== 0 && (rate < 0.25 || rate > 4))) {
+      replayError = "倍率应为 0 或 0.25–4。";
+    } else if (!(source >= 0 && source < sourceDuration && source + item.duration * rate <= sourceDuration + 1e-6)) {
+      replayError = "超出素材范围，请调整入点或先缩短回放。";
+    } else {
+      replayError = "";
+      onOverlay((video) => ({ ...video, playback_rate: rate, source_start: source, volume: 0 }));
+      return field === "source_start" ? Math.round(value) : value;
+    }
+    return previous ?? 1;
+  }
+
   function setVolume(volume: number) {
     if (inspected.kind === "clip") onClipVolume(volume);
     else if (inspected.kind === "overlay") onOverlay((item) => ({ ...item, volume }));
     else onAudio((item) => ({ ...item, volume }));
+  }
+
+  function setDuck(db: number) {
+    const value = db <= 0 ? 0 : clamp(db, 1, 24);
+    onAudio((item) => {
+      const { duck_db: _, ...rest } = item;
+      return value ? { ...rest, duck_db: value } : rest;
+    });
+    return value;
   }
 
   /** Set a fade of the sound, in seconds; none at 0. */
@@ -290,10 +323,39 @@
     </div>
   </section>
 
-  <section class="group">
-    <h3>声音</h3>
-    {@render volumeRow("画中画音量")}
-  </section>
+  {#if inspected.item.playback_rate != null}
+    <section class="group">
+      <h3>静音回放</h3>
+      {@render numberField("倍率", inspected.item.playback_rate, "×", (n) => changeReplay("playback_rate", n), 0.25)}
+      {#if inspected.frameRate > 0}
+        {@render numberField("素材入点", Math.round(inspected.item.source_start * inspected.frameRate), "帧", (n) => changeReplay("source_start", n))}
+      {/if}
+      <p class="hint">{replayError || "0 为定格，0.25–4 倍仅改变叠加画面，主轨声音不变。"}</p>
+      <button type="button" class="tool-button" title="保留静音，恢复完整画面和原速"
+        onclick={() => {
+          onOverlay(({ playback_rate, crop, ...item }) => item);
+          onSettle();
+        }}>恢复普通画中画</button>
+    </section>
+  {:else}
+    <section class="group">
+      <h3>声音</h3>
+      {@render volumeRow("画中画音量")}
+    </section>
+    {#if !inspected.item.motion}
+      {@const tooLong = inspected.end > inspected.mainLength + 1e-6}
+      <section class="group">
+        <h3>转为静音回放</h3>
+        <div class="button-row">
+          <button type="button" class="tool-button" disabled={tooLong}
+            onclick={() => { changeReplay("playback_rate", 0); onSettle(); }}>入点定格</button>
+          <button type="button" class="tool-button" disabled={tooLong}
+            onclick={() => { changeReplay("playback_rate", 0.5); onSettle(); }}>半速回放</button>
+        </div>
+        <p class="hint">{tooLong ? "请先将画中画缩短至主轨范围内。" : replayError || "只改变这一层画面，主轨声音不变。"}</p>
+      </section>
+    {/if}
+  {/if}
 {:else if inspected.kind === "clip"}
   {@const clip = inspected.item}
   <section class="group">
@@ -320,6 +382,8 @@
   <section class="group">
     <h3>声音</h3>
     {@render volumeRow("音量")}
+    {@render numberField("对白避让", sound.duck_db ?? 0, "dB", setDuck)}
+    <p class="hint">主轨有原声且有字幕时，自动降低此音频的音量。填 1–24 dB，0 关闭。</p>
   </section>
 
   <section class="group">

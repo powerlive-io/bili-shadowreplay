@@ -573,7 +573,7 @@ mod tests {
             .unwrap();
             let frame = renderer.frame(5.0).unwrap();
             let (mut left, mut top, mut right, mut bottom) = (usize::MAX, usize::MAX, 0, 0);
-            for (index, pixel) in frame.chunks_exact(4).enumerate() {
+            for (index, pixel) in frame.as_chunks::<4>().0.iter().enumerate() {
                 if pixel[3] > 0 {
                     let (x, y) = (index % width as usize, index / width as usize);
                     left = left.min(x);
@@ -876,10 +876,11 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let pixels = preview.frame(0.0).unwrap();
+        let frame = preview.frame(0.0).unwrap();
+        let (pixels, _) = frame.as_chunks::<4>();
         assert!(
             pixels
-                .chunks_exact(4)
+                .iter()
                 .filter(|p| p[0] > 100
                     && p[0] > p[1].saturating_add(30)
                     && p[0] > p[2].saturating_add(30))
@@ -889,7 +890,7 @@ mod tests {
         if settings.is_some() {
             assert!(
                 pixels
-                    .chunks_exact(4)
+                    .iter()
                     .filter(|p| p[0] > p[1].saturating_add(30) && p[0] > p[2].saturating_add(30))
                     .all(|p| p[0] < 190),
                 "50%-opaque red must be composited once over the source black"

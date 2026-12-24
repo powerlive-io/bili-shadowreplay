@@ -1,6 +1,7 @@
 // The user's imported stickers, which the backend keeps in its output
 // directory so every client of the server shares them.
 import { get_static_url, invoke } from "../../invoker";
+import callouts from "./callouts.json";
 import { stickerUrl } from "./render";
 
 export interface CustomSticker {
@@ -30,6 +31,15 @@ async function resolve(sticker: StoredSticker): Promise<CustomSticker> {
 
 export function builtinStickerRef(id: string): string {
   return `builtin:${id}`;
+}
+
+export const CALLOUTS = callouts.map(({ preset, name }) => {
+  const id = `callout-${preset}`;
+  return { id, name, ref: builtinStickerRef(id) };
+});
+
+export function calloutName(ref: string): string | undefined {
+  return CALLOUTS.find((item) => item.ref === ref)?.name;
 }
 
 export function customStickerRef(sticker: CustomSticker): string {

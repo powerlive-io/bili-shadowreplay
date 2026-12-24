@@ -1,5 +1,6 @@
 const labels: Record<string, string> = {
   load_tool_group: "加载相关工具",
+  inspect_archive_range: "核对录播画面",
   get_recorder_list: "查看录制房间", get_recorder_info: "读取房间信息",
   get_project_composition: "查看切片时间轴", edit_project_composition: "按帧编辑切片",
   cut_project_ranges: "裁剪主轨", analyze_material_rhythm: "分析音频节奏和弹幕",
@@ -19,7 +20,7 @@ const labels: Record<string, string> = {
   get_archive_summary_statuses: "查看录播总结状态", get_archive_summary: "读取录播总结",
   generate_archive_summary: "生成录播总结", delete_archive_summary: "删除录播总结",
   update_video_note: "修改素材备注", get_material_usage: "查看素材引用", get_material_danmu: "读取素材弹幕",
-  get_audio_files: "查看音频库", rename_audio_file: "重命名音频", get_audio_usage: "查看音频引用", delete_audio_file: "删除音频",
+  get_audio_files: "查看音频库", prepare_sound_effect: "准备本地配乐或音效", rename_audio_file: "重命名音频", get_audio_usage: "查看音频引用", delete_audio_file: "删除音频",
   get_cover_stickers: "查看封面贴纸", list_recording_screenshots: "查看录播图库",
   get_recording_screenshot: "读取录播截图", save_recording_screenshot: "保存录播截图", delete_recording_screenshot: "删除录播截图",
   update_upload_render_settings: "修改投稿草稿压制参数", get_workflow_settings: "查看录制与生成设置",
@@ -34,6 +35,7 @@ const labels: Record<string, string> = {
   get_project: "读取切片时间轴", create_project: "新建切片", set_project_clips: "替换切片主轨",
   import_project_subtitles: "导入素材字幕到切片",
   prepare_rough_subtitles: "补充切片字幕",
+  transcribe_project_materials: "批量转写切片工程的短素材",
   update_project_info: "修改切片信息", update_project_output_settings: "修改切片导出设置",
   delete_project: "删除切片及导出文件", get_uploads: "查看投稿列表", get_upload: "查看投稿信息",
   create_upload_draft: "新建投稿草稿", update_upload_draft: "修改投稿草稿",
@@ -41,7 +43,18 @@ const labels: Record<string, string> = {
   extract_video_frames: "提取画面", get_video_metadata: "读取素材信息", merge_videos: "合并素材",
   extract_video_audio: "提取音频", get_archive_metadata: "读取录播信息",
   export_project: "导出切片",
+  inspect_material_story: "浏览素材分段与画面布局",
+  plan_graphic_story: "试排分镜与镜头节奏",
+  review_export_audio: "检查成片混音",
 };
 export function toolLabel(name: string) {
   return Object.prototype.hasOwnProperty.call(labels, name) ? labels[name] : name;
+}
+
+export function subtitleImportLabel(receipt: Record<string, unknown>) {
+  const { imported_cues, replaced_local_cues } = receipt;
+  const imported = imported_cues ? `导入 ${imported_cues} 条素材字幕` : "没有新增字幕";
+  return typeof replaced_local_cues === "number" && replaced_local_cues > 0
+    ? `${imported} · 替换 ${replaced_local_cues} 条未修改的离线草稿`
+    : imported;
 }

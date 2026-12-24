@@ -1,4 +1,5 @@
 import type {
+  ArtworkKeyframe,
   AudioItem,
   AudioTrack,
   OverlayItem,
@@ -6,6 +7,7 @@ import type {
   ProjectTimeline,
   RenderResolution,
   RenderSettings,
+  SubtitleEmphasis,
   SubtitleStyle,
   TimelineClip,
   TimelineSubtitle,
@@ -69,14 +71,22 @@ export function defaultRenderSettings(): RenderSettings {
   return { codec: "hevc", priority: "speed", bitrate_kbps: 10000, resolution: "original" };
 }
 
-/** Mirrors RenderResolution::dimensions; YUV 4:2:0 output requires even sizes. */
+/** Fixed canvases in selector order, mirroring RenderResolution::dimensions. */
+export const RENDER_PRESETS = {
+  "4k": { label: "4K", width: 3840, height: 2160 },
+  "2k": { label: "2K", width: 2560, height: 1440 },
+  "1080p": { label: "1080p", width: 1920, height: 1080 },
+  portrait: { label: "竖屏 9:16", width: 1080, height: 1920 },
+  square: { label: "方形 1:1", width: 1080, height: 1080 },
+} satisfies Record<Exclude<RenderResolution, "original">, { label: string; width: number; height: number }>;
+
+/** YUV 4:2:0 output requires even sizes. */
 export function renderDimensions(resolution: RenderResolution, sourceWidth: number, sourceHeight: number): { width: number; height: number } {
   if (resolution === "original") {
     const even = (value: number) => Math.ceil(Math.max(2, Number.isFinite(value) ? value : 2) / 2) * 2;
     return { width: even(sourceWidth), height: even(sourceHeight) };
   }
-  const [width, height] = resolution === "4k" ? [3840, 2160]
-    : resolution === "2k" ? [2560, 1440] : [1920, 1080];
+  const { width, height } = RENDER_PRESETS[resolution];
   return { width, height };
 }
 
@@ -90,8 +100,8 @@ export function normalizeRenderSettings(value?: Partial<RenderSettings> & { qual
     bitrate_kbps: legacy && value?.bitrate_kbps === 0
       ? defaults.bitrate_kbps
       : value?.bitrate_kbps ?? defaults.bitrate_kbps,
-    resolution: ["original", "4k", "2k", "1080p"].includes(value?.resolution ?? "")
-      ? value!.resolution! : defaults.resolution,
+    resolution: value?.resolution && Object.keys(RENDER_PRESETS).includes(value.resolution)
+      ? value.resolution : defaults.resolution,
   };
 }
 
@@ -114,8 +124,9 @@ export function parseTimeline(json: string): ProjectTimeline {
     return {
       version: value.version ?? TIMELINE_VERSION,
       clips: Array.isArray(value.clips) ? value.clips : [],
-      subtitles: Array.isArray(value.subtitles) ? value.subtitles : [],
+      subtitles: Array.isArray(value.subtitles) ? value.subtitles.map(withMatchingEmphasis) : [],
       tracks: Array.isArray(value.tracks) ? kindTracks(value.tracks) : [],
+      graphic_template: ["live", "story", "punch"].includes(value.graphic_template) ? value.graphic_template : undefined,
       subtitle_style: value.subtitle_style ?? null,
       danmu: Boolean(value.danmu),
       render_settings: normalizeRenderSettings(value.render_settings),
@@ -221,6 +232,20 @@ export function toSourceTime(placed: PlacedClip, projectTime: number): number {
   return placed.clip.start + projectTime - placed.offset;
 }
 
+/** Freeze the original picture at this project frame, not a composited
+ * screenshot. Resolve once so the reference survives a later reorder. */
+export function holdAtPlayhead(timeline: ProjectTimeline, frame: number, fps: number, seconds: number) {
+  if (!Number.isSafeInteger(frame) || frame < 0 || !(fps > 0) || !Number.isFinite(fps)) return null;
+  const start = frame / fps;
+  const duration = Math.min(seconds, mainDuration(timeline) - start);
+  if (!(duration >= MIN_OVERLAY_DURATION)) return null;
+  const placed = placeClips(timeline).find(p =>
+    motionFrame(p.offset, fps) <= frame && frame < motionFrame(p.offset + p.duration, fps));
+  if (!placed) return null;
+  const source_start = toSourceTime(placed, Math.max(start, placed.offset));
+  return { start, duration, material_id: placed.clip.material_id, source_start };
+}
+
 function visibleSpan(subtitle: TimelineSubtitle, placed: PlacedClip): { start: number; end: number } | null {
   const start = Math.max(subtitle.start, placed.clip.start);
   const end = Math.min(subtitle.end, placed.clip.end);
@@ -279,6 +304,7 @@ export function projectCues(timeline: ProjectTimeline, fps: number) {
     startTime: midFrame(start, fps),
     endTime: midFrame(end, fps),
     text: subtitle.text,
+    emphasis: subtitle.emphasis,
     layerOrder: index,
   }));
 }
@@ -391,8 +417,8 @@ export function removeClip(timeline: ProjectTimeline, clipId: string): ProjectTi
 
 /** The parts that cannot be merged independently, as in Timeline::same_structure. */
 function structure(timeline: ProjectTimeline) {
-  const { version, clips, tracks, audio_tracks, subtitle_style } = timeline;
-  return JSON.stringify([version, clips, tracks, audio_tracks, subtitle_style]);
+  const { version, clips, tracks, audio_tracks, subtitle_style, graphic_template } = timeline;
+  return JSON.stringify([version, clips, tracks, audio_tracks, subtitle_style, graphic_template]);
 }
 
 /** Adopt another editor's cut only when there is no local draft to lose. */
@@ -493,7 +519,9 @@ function subtitlesByClip(timeline: ProjectTimeline) {
 
 function sameCues(a: TimelineSubtitle[], b: TimelineSubtitle[]) {
   return a.length === b.length && a.every((cue, i) =>
-    cue.id === b[i].id && cue.start === b[i].start && cue.end === b[i].end && cue.text === b[i].text);
+    cue.id === b[i].id && cue.start === b[i].start && cue.end === b[i].end && cue.text === b[i].text
+    && cue.local_asr === b[i].local_asr
+    && cue.emphasis?.phrase === b[i].emphasis?.phrase && cue.emphasis?.color === b[i].emphasis?.color);
 }
 
 /**
@@ -627,6 +655,46 @@ export function addSubtitle(
   return { timeline: { ...timeline, subtitles: [...timeline.subtitles, { id, text, ...anchored }] }, id };
 }
 
+/** First literal occurrence, excluding the same SRT tags handled by cueText. */
+export function subtitleEmphasisIndex(text: string, emphasis: SubtitleEmphasis): number {
+  const { phrase, color } = emphasis;
+  if (typeof text !== "string" || typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)
+    || typeof phrase !== "string" || !phrase.trim() || [...phrase].length > 1000
+    || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(phrase)) return -1;
+  let start = 0;
+  for (const tag of text.matchAll(/<\s*\/?\s*(?:b|i|u|s|br|font)\b[^<>]*>/gi)) {
+    const index = text.slice(start, tag.index).indexOf(phrase);
+    if (index >= 0) return start + index;
+    start = tag.index + tag[0].length;
+  }
+  return text.indexOf(phrase, start);
+}
+
+function withMatchingEmphasis(cue: TimelineSubtitle): TimelineSubtitle {
+  if (cue.emphasis === undefined || (cue.emphasis && subtitleEmphasisIndex(cue.text, cue.emphasis) >= 0)) return cue;
+  const { emphasis, ...plain } = cue;
+  return plain;
+}
+
+export function updateSubtitleEmphasis(timeline: ProjectTimeline, id: string, emphasis: SubtitleEmphasis | null): ProjectTimeline {
+  const cue = timeline.subtitles.find((item) => item.id === id);
+  if (!cue || (emphasis && subtitleEmphasisIndex(cue.text, emphasis) < 0)
+    || (cue.emphasis?.phrase === emphasis?.phrase && cue.emphasis?.color === emphasis?.color)) return timeline;
+  const next = { ...cue };
+  if (emphasis) next.emphasis = emphasis;
+  else delete next.emphasis;
+  return { ...timeline, subtitles: timeline.subtitles.map((item) => item === cue ? next : item) };
+}
+
+// Only untouched drafts can be replaced by a material SRT. Splitting or
+// trimming the parent clip does not edit the subtitle itself.
+function editSubtitle(cue: TimelineSubtitle, patch: Partial<Pick<TimelineSubtitle, "clip_id" | "start" | "end" | "text">>) {
+  const next = { ...cue, ...patch };
+  if (cue.clip_id === next.clip_id && cue.start === next.start && cue.end === next.end && cue.text === next.text) return cue;
+  delete next.local_asr;
+  return withMatchingEmphasis(next);
+}
+
 /** Move a subtitle to start at project time `start`, re-anchoring it to the clip there. */
 export function moveSubtitle(timeline: ProjectTimeline, id: string, start: number, end?: number): ProjectTimeline {
   const subtitle = timeline.subtitles.find((item) => item.id === id);
@@ -636,7 +704,7 @@ export function moveSubtitle(timeline: ProjectTimeline, id: string, start: numbe
   if (!anchored) return timeline;
   return {
     ...timeline,
-    subtitles: timeline.subtitles.map((item) => (item.id === id ? { ...item, ...anchored } : item)),
+    subtitles: timeline.subtitles.map((item) => (item.id === id ? editSubtitle(item, anchored) : item)),
   };
 }
 
@@ -654,21 +722,15 @@ export function resizeSubtitle(
   const source = toSourceTime(placed, clamped);
   const next =
     edge === "start"
-      ? { ...subtitle, start: Math.min(source, subtitle.end - MIN_SUBTITLE_DURATION) }
-      : { ...subtitle, end: Math.max(source, subtitle.start + MIN_SUBTITLE_DURATION) };
+      ? editSubtitle(subtitle, { start: Math.min(source, subtitle.end - MIN_SUBTITLE_DURATION) })
+      : editSubtitle(subtitle, { end: Math.max(source, subtitle.start + MIN_SUBTITLE_DURATION) });
   return { ...timeline, subtitles: timeline.subtitles.map((item) => (item.id === id ? next : item)) };
 }
 
 export function updateSubtitleText(timeline: ProjectTimeline, id: string, text: string): ProjectTimeline {
   return {
     ...timeline,
-    subtitles: timeline.subtitles.map((item) => {
-      if (item.id !== id || item.text === text) return item;
-      // Only a change to the words, not a trim or split, replaces the local draft.
-      const edited = { ...item, text };
-      delete edited.local_asr;
-      return edited;
-    }),
+    subtitles: timeline.subtitles.map((item) => (item.id === id ? editSubtitle(item, { text }) : item)),
   };
 }
 
@@ -704,7 +766,7 @@ export interface Placed<T extends TrackItem> {
   end: number;
   /**
    * How much of the item is hidden before `start`, cut off with the head of
-   * its clip; a video overlay or an audio item skips as much of its source.
+   * its clip; a source advances by this much at its own rate.
    */
   skip: number;
 }
@@ -725,7 +787,7 @@ function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
 }
 
-function overlaps(a: { start: number; end: number }, b: { start: number; end: number }) {
+export function overlaps(a: { start: number; end: number }, b: { start: number; end: number }) {
   return a.start < b.end - EPSILON && b.start < a.end - EPSILON;
 }
 
@@ -742,22 +804,77 @@ function sourced(item: TrackItem): item is VideoOverlay | AudioItem {
   return "source_start" in item;
 }
 
-function overlaySpan(item: TrackItem, clip: PlacedClip | undefined) {
+/** Reserved canvas layers are never sticker URLs or decorative template slots. */
+export function frameEffect(item: TrackItem) {
+  if (item.kind !== "sticker" || !item.element?.src?.startsWith("effect:")) return;
+  return item.element.src.slice("effect:".length);
+}
+
+export function frameEffectLabel(item: TrackItem) {
+  switch (frameEffect(item)) {
+    case "backdrop": return "全屏底色";
+    case "spotlight": return "聚光灯";
+    case "fade-to-black": return "淡入黑场";
+    case "flash": return "闪白";
+  }
+}
+
+export function backdropEffect(item: TrackItem) {
+  if (item.kind !== "sticker" || frameEffect(item) !== "backdrop") return;
+  const effect = item.element.effect;
+  if (!effect || typeof effect !== "object" || !("fill" in effect)) return;
+  if (typeof effect.fill !== "string" || !/^#[0-9a-f]{6}$/i.test(effect.fill)) return;
+  if (!Number.isFinite(effect.opacity) || effect.opacity < 0 || effect.opacity > 1) return;
+  if (Object.keys(effect).every(key => key === "fill" || key === "opacity")) return effect;
+}
+
+export function spotlightAperture(item: TrackItem) {
+  if (item.kind !== "sticker" || frameEffect(item) !== "spotlight") return;
+  const effect = item.element.effect;
+  if (effect && typeof effect === "object" && "width" in effect) return effect;
+}
+
+export function isTransition(effect: string | undefined) {
+  return effect === "fade-to-black" || effect === "flash";
+}
+
+function replay(item: TrackItem) {
+  return item.kind === "video" && item.playback_rate != null;
+}
+
+export function boundedByMain(item: TrackItem) {
+  return replay(item) || !!frameEffect(item);
+}
+
+/** Elapsed project seconds from the untrimmed anchor, including any hidden head. */
+export function overlaySourceAt(item: VideoOverlay | AudioItem, elapsed: number): number {
+  return item.source_start + elapsed * (item.kind === "video" ? item.playback_rate ?? 1 : 1);
+}
+
+/** Source image within the visible box, shared by preview, selection and sizing. */
+export function videoWindow({ crop }: VideoOverlay, aspect: number) {
+  const { left, top, right, bottom } = crop ?? { left: 0, top: 0, right: 1, bottom: 1 };
+  const w = right - left, h = bottom - top;
+  return { aspect: aspect * w / h, left: -left / w, top: -top / h, width: 1 / w, height: 1 / h };
+}
+
+function overlaySpan(item: TrackItem, clip: PlacedClip | undefined, mainEnd: number) {
   // Anchored past the out point, it was trimmed away with the end of its clip.
   if (!clip || item.start >= clip.clip.end) return null;
   const from = toProjectTime(clip, item.start);
   const start = Math.max(from, clip.offset);
-  const end = from + item.duration;
+  const end = boundedByMain(item) ? Math.min(mainEnd, from + item.duration) : from + item.duration;
   if (end - start <= EPSILON) return null;
   return { start, end, skip: start - from };
 }
 
 function placeItems(timeline: ProjectTimeline, lane: Lane): Placed<TrackItem>[] {
   const clips = new Map(placeClips(timeline).map((placed) => [placed.clip.id, placed]));
+  const mainEnd = mainDuration(timeline);
   const result: Placed<TrackItem>[] = [];
   tracksOf(timeline, lane).forEach((track, index) => {
     for (const item of track.items) {
-      const span = overlaySpan(item, clips.get(item.clip_id));
+      const span = overlaySpan(item, clips.get(item.clip_id), mainEnd);
       if (span) result.push({ item, track: index, ...span });
     }
   });
@@ -767,6 +884,188 @@ function placeItems(timeline: ProjectTimeline, lane: Lane): Placed<TrackItem>[] 
 /** Visible overlays, the bottom track first and each track's items in order. */
 export function placeOverlays(timeline: ProjectTimeline): PlacedOverlay[] {
   return placeItems(timeline, "tracks") as PlacedOverlay[];
+}
+
+/** Moving overlays use the same half-open project grid as review and export. */
+export function overlayActive(p: PlacedOverlay, time: number, fps: number): boolean {
+  const moving = p.item.kind === "video"
+    ? p.item.motion || replay(p.item)
+    : (p.item.kind === "sticker" && p.item.element?.motion) || frameEffect(p.item)
+      || p.item.keyframes?.length || (p.item.animation && p.item.animation !== "none");
+  if (!moving || !(fps > 0)) return time >= p.start && time < p.end;
+  const frame = Math.floor(time * fps + EPSILON);
+  return frame >= motionFrame(p.start, fps) && frame < motionFrame(p.end, fps);
+}
+
+const STILL = { scale: 1, dx: 0, dy: 0, opacity: 1 };
+export type ArtworkPose = typeof STILL & { reveal?: number };
+
+export function motionFrame(seconds: number, fps: number) {
+  return Math.ceil(seconds * fps - EPSILON);
+}
+
+/** The clock is the current project frame, not time since playback or selection. */
+export function motionElapsed({ start, skip }: PlacedOverlay, time: number, fps: number) {
+  if (!(fps > 0)) return time - (start - skip);
+  return (Math.floor(time * fps + EPSILON) - motionFrame(start - skip, fps)) / fps;
+}
+
+/** Normalized smoothstep over just the surviving phase of a segment.
+ * Mirrors ArtworkKeyframe::ease_coefficients, including near either end. */
+function keyframeProgress(key: ArtworkKeyframe, t: number) {
+  if (key.easing !== "ease") return t;
+  const [u, v] = key.ease_range ?? [0, 1];
+  const d = v - u;
+  const norm = 3 * (u * (1 - u) + v * (1 - v)) + d * d;
+  const x = 6 * u * (1 - u) / norm;
+  const y = 3 * d * (1 - 2 * u) / norm;
+  const z = -2 * d * d / norm;
+  return clamp(t * (x + t * (y + t * z)), 0, 1);
+}
+
+/** Keyframes override presets. Hold the endpoint poses before and after the curve. */
+export function keyframePose(keys: ArtworkKeyframe[], frame: number): ArtworkPose {
+  const next = keys.findIndex((key) => key.frame > frame);
+  const a = keys[next < 0 ? keys.length - 1 : Math.max(0, next - 1)];
+  const b = next > 0 ? keys[next] : a;
+  const t = a === b ? 0 : (frame - a.frame) / (b.frame - a.frame);
+  const progress = keyframeProgress(a, t);
+  function mix(prop: keyof typeof STILL) {
+    const start = a[prop] ?? STILL[prop];
+    return start + ((b[prop] ?? STILL[prop]) - start) * progress;
+  }
+  return { dx: mix("dx"), dy: mix("dy"), scale: mix("scale"), opacity: mix("opacity") };
+}
+
+/** Map new key pairs to their old intervals. All original interior keys
+ * are retained, so a pair can only cover part of one original segment. */
+function preserveEasing(original: ArtworkKeyframe[], keys: ArtworkKeyframe[], first: number) {
+  return keys.map((key, i) => {
+    const next = { ...key };
+    delete next.ease_range;
+    if (i === keys.length - 1) return next;
+    const from = first + key.frame;
+    const j = original.findIndex(k => k.frame > from);
+    if (j <= 0) return next;
+    const a = original[j - 1], b = original[j];
+    if (a.easing !== "ease") return next;
+    next.easing = "ease";
+    const [u, v] = a.ease_range ?? [0, 1];
+    const phase = (f: number) => f === b.frame ? v : u + (v - u) * (f - a.frame) / (b.frame - a.frame);
+    const start = phase(from), end = phase(first + keys[i + 1].frame);
+    if (start !== 0 || end !== 1) next.ease_range = [start, end];
+    return next;
+  });
+}
+
+export function insertArtworkKeyframe(keys: ArtworkKeyframe[], frame: number) {
+  const next = [...keys, { frame, ...keyframePose(keys, frame) }].sort((a, b) => a.frame - b.frame);
+  return preserveEasing(keys, next, 0);
+}
+
+export function removeArtworkKeyframe(keys: ArtworkKeyframe[], index: number) {
+  const next = keys.filter((_, i) => i !== index);
+  const left = keys[index - 1]?.ease_range, right = keys[index]?.ease_range;
+  if (left) {
+    const previous = { ...next[index - 1] };
+    delete previous.ease_range;
+    // Undo a split when the two intervals are adjacent. Otherwise the
+    // deletion creates a new segment, not a continuation of the old one.
+    if (right && left[1] === right[0] && (left[0] !== 0 || right[1] !== 1)) {
+      previous.ease_range = [left[0], right[1]];
+    }
+    next[index - 1] = previous;
+  }
+  return next;
+}
+
+export function slideKeyframes(duration: number, fps: number): ArtworkKeyframe[] | undefined {
+  const count = previewFrames(duration, fps)?.count ?? 0;
+  if (count < 2) return undefined;
+  return [
+    { frame: 0, dx: -120, dy: 24, opacity: 0, scale: 0.85, easing: "ease" },
+    { frame: Math.min(count - 1, Math.max(1, Math.round(0.4 * fps))) },
+  ];
+}
+
+/** Mirrors ArtworkMotion::pose. Offsets use uniform artwork units, not the
+ * canvas height. A clipped head advances the animation instead of replaying it. */
+export function artworkPoseAt({ item, start, end, skip }: PlacedOverlay, time: number, fps: number): ArtworkPose {
+  const effect = frameEffect(item);
+  if (effect && fps > 0) {
+    if (!isTransition(effect)) return STILL;
+    // TransitionFade: one peak frame, or two astride an even-length cut.
+    const first = Math.ceil((start - skip) * fps - EPSILON);
+    const stop = Math.ceil(end * fps - EPSILON);
+    const frame = Math.floor(time * fps + EPSILON);
+    const ramp = Math.max(1, Math.ceil((stop - first) / 2));
+    return { ...STILL, opacity: clamp(Math.min(frame - first + 1, stop - frame) / ramp, 0, 1) };
+  }
+  if (item.kind === "video" || (item.kind === "sticker" && item.element?.motion) || !(fps > 0)) return STILL;
+  const first = motionFrame(start - skip, fps);
+  const frame = Math.floor(time * fps + EPSILON);
+  if (item.keyframes?.length) return keyframePose(item.keyframes, frame - first);
+  if (!item.animation || item.animation === "none") return STILL;
+  const last = motionFrame(end, fps) - 1;
+  const limit = Math.floor((last - first) / 2);
+  if (limit < 1) return STILL;
+  const into = frame - first, left = last - frame;
+  const enter = clamp(Math.round((item.animation === "reveal" ? 0.55 : 0.20) * fps), 1, limit);
+  const exit = clamp(Math.round(0.13 * fps), 1, limit);
+  if (into >= enter && left >= exit) return STILL;
+  if (item.animation === "reveal") return {
+    ...STILL, reveal: clamp((into + 1) / (enter + 1), 0, 1), opacity: clamp((left + 1) / (exit + 1), 0, 1),
+  };
+  const a = 1 - clamp(into / enter, 0, 1);
+  const b = 1 - clamp(left / exit, 0, 1);
+  const opacity = clamp(Math.min((into + 1) / (enter + 1), (left + 1) / (exit + 1)), 0, 1);
+  return item.animation === "pop"
+    ? { scale: 1 + a * a * (0.5 - 0.7 * a) - 0.08 * b * b, dx: 0, dy: 0, opacity }
+    : { scale: 1, dx: 0, dy: 36 * a * a - 20 * b * b, opacity };
+}
+
+/** Move both ends of a push together. Its destination can already be
+ * off-canvas, so bound the delta rather than clamping each endpoint. */
+export function moveVideoMotion(
+  item: VideoOverlay, dx: number, dy: number, space: { width: number; height: number },
+) {
+  const { element, motion } = item;
+  if (!motion) return null;
+  const shift = (delta: number, from: number, to: number, extent: number) => {
+    const edge = clamp(to, 0, extent);
+    return clamp(delta, -Math.min(from, edge), extent - Math.max(from, edge));
+  };
+  const x = shift(dx, motion.from_x, element.x, space.width);
+  const y = shift(dy, motion.from_y, element.y, space.height);
+  return {
+    dx: x, dy: y,
+    position: { x: element.x + x, y: element.y + y },
+    motion: { ...motion, from_x: motion.from_x + x, from_y: motion.from_y + y },
+  };
+}
+
+/** Mirrors VideoMotion::placement. A head trim does not restart the push. */
+export function videoPlacementAt(
+  item: VideoOverlay,
+  { start, end, skip }: PlacedOverlay,
+  time: number,
+  fps: number,
+): VideoPlacement {
+  const { element, motion } = item;
+  if (!motion || !(fps > 0)) return element;
+  const frame = Math.floor(time * fps + EPSILON);
+  const into = frame - Math.ceil((start - skip) * fps - EPSILON);
+  const left = Math.ceil(end * fps - EPSILON) - 1 - frame;
+  const ramp = (elapsed: number, frames: number) => frames ? clamp(elapsed / frames, 0, 1) : 1;
+  const t = Math.min(ramp(into, motion.ease_in_frames), ramp(left, motion.ease_out_frames));
+  const progress = t * t * (3 - 2 * t);
+  const mix = (from: number, to: number) => from + (to - from) * progress;
+  return {
+    x: mix(motion.from_x, element.x),
+    y: mix(motion.from_y, element.y),
+    width: mix(motion.from_width, element.width),
+    rotation: element.rotation,
+  };
 }
 
 /** Audio items heard, the top track first and each track's items in order. */
@@ -853,8 +1152,8 @@ export function overlayTarget(
 
 /**
  * The first track of `kind` free over `start..end`, else a new one just after
- * the last of that kind. With none, a new video track goes just over the main
- * one and any other new track after the last.
+ * the last of that kind. New overlays start above any active backing;
+ * video defaults to the bottom of that range and artwork to the top.
  */
 function lowestFree(
   tracks: Track<TrackItem>[],
@@ -863,14 +1162,20 @@ function lowestFree(
   start: number,
   end: number,
 ): OverlayTarget {
+  let first = 0;
+  if (kind) {
+    for (const entry of placed) {
+      if (frameEffect(entry.item) === "backdrop" && overlaps(entry, { start, end })) first = entry.track + 1;
+    }
+  }
   let last = -1;
-  for (let track = 0; track < tracks.length; track++) {
+  for (let track = first; track < tracks.length; track++) {
     if (!holds(tracks[track], kind)) continue;
     if (trackIsFree(placed, track, start, end)) return { track };
     last = track;
   }
   if (last >= 0) return { insert: last + 1 };
-  return { insert: kind === "video" ? 0 : tracks.length };
+  return { insert: kind === "video" ? first : tracks.length };
 }
 
 /** The latest project time an item can start at: it starts over the main track. */
@@ -885,15 +1190,49 @@ function anchorAt(timeline: ProjectTimeline, time: number): { clip_id: string; s
   return { clip_id: placed.clip.id, start: toSourceTime(placed, Math.max(time, placed.offset)) };
 }
 
+/** Rebase only permanently removed frames, measured on the old project grid.
+ * A main-clip trim alone uses skip and does not rewrite the original artwork. */
+function trimArtwork(item: TrackItem, from: number, at: number, fps: number): boolean {
+  const first = motionFrame(at, fps) - motionFrame(from, fps);
+  if (item.kind === "sticker" && item.element?.motion) {
+    const { motion } = item.element;
+    const removed = fps > 0 ? first / fps : at - from;
+    const delay = clamp(motion.delay - removed, -86400, 60);
+    item.element = { ...item.element, motion: { ...motion, delay } };
+    return true;
+  }
+  if (!("keyframes" in item) || !item.keyframes?.length) return true;
+  const keys = item.keyframes;
+  const length = previewFrames(item.duration, fps)?.count ?? 0;
+  if (length < 2) return false;
+  const last = first + length - 1;
+  const clipped: ArtworkKeyframe[] = [];
+  const onKey = (frame: number) => keys.some(k => k.frame === frame);
+  if (!onKey(first) && (first > keys[0].frame || last <= keys[0].frame)) {
+    clipped.push({ frame: 0, ...keyframePose(keys, first) });
+  }
+  for (const key of keys) {
+    if (first <= key.frame && key.frame <= last) clipped.push({ ...key, frame: key.frame - first });
+  }
+  if (!onKey(last) && (last < keys[keys.length - 1].frame || clipped.length === 1)) {
+    clipped.push({ frame: length - 1, ...keyframePose(keys, last) });
+  }
+  item.keyframes = preserveEasing(keys, clipped, first);
+  return true;
+}
+
 /**
  * The item of `placed` anchored to start at project time `start` and run for
  * `length`; one playing a source then plays it from `shift` past where it did.
  */
-function reanchor(timeline: ProjectTimeline, placed: Placed<TrackItem>, start: number, length: number, shift = 0) {
+function reanchor(timeline: ProjectTimeline, placed: Placed<TrackItem>, start: number, length: number, shift = 0, fps = 0) {
   const anchored = anchorAt(timeline, start);
   if (!anchored) return null;
   const item = { ...placed.item, ...anchored, duration: length } as TrackItem;
-  if (sourced(item) && sourced(placed.item)) item.source_start = placed.item.source_start + placed.skip + shift;
+  if (placed.skip + shift !== 0 || Math.abs(length - placed.item.duration) > EPSILON) {
+    if (!trimArtwork(item, placed.start - placed.skip, placed.start + shift, fps)) return null;
+  }
+  if (sourced(item) && sourced(placed.item)) item.source_start = Math.max(0, overlaySourceAt(placed.item, placed.skip + shift));
   return item;
 }
 
@@ -949,6 +1288,13 @@ function addItem(
   const placed = placeItems(timeline, lane);
   const tracks = tracksOf(timeline, lane);
   const kind = kindIn(lane, item);
+  // Tint the video (including a freeze) but leave lettering above it.
+  if (!target && frameEffect(item) === "backdrop") {
+    const at = tracks.findIndex(track => track.kind !== "video");
+    const index = at < 0 ? tracks.length : at;
+    target = holds(tracks[index], kind) && trackIsFree(placed, index, from, from + length)
+      ? { track: index } : { insert: index };
+  }
   const to = target
     ? freeTarget(tracks, placed, kind, target, from, from + length, null)
     : lowestFree(tracks, placed, kind, from, from + length);
@@ -1017,13 +1363,13 @@ export function removeAudio(timeline: ProjectTimeline, id: string): ProjectTimel
   return { ...timeline, audio_tracks: withoutItems(timeline.audio_tracks ?? [], (item) => item.id === id) };
 }
 
-function moveItem(timeline: ProjectTimeline, lane: Lane, id: string, start: number, target: OverlayTarget): ProjectTimeline {
+function moveItem(timeline: ProjectTimeline, lane: Lane, id: string, start: number, target: OverlayTarget, fps = 0): ProjectTimeline {
   const placed = placeItems(timeline, lane);
   const current = placed.find((entry) => entry.item.id === id);
   if (!current) return timeline;
   const length = current.end - current.start;
-  const from = clamp(start, 0, latestStart(timeline));
-  const item = reanchor(timeline, current, from, length);
+  const from = clamp(start, 0, boundedByMain(current.item) ? mainDuration(timeline) - length : latestStart(timeline));
+  const item = reanchor(timeline, current, from, length, 0, fps);
   if (!item) return timeline;
   const kind = kindIn(lane, item);
   const to = freeTarget(tracksOf(timeline, lane), placed, kind, target, from, from + length, id);
@@ -1050,8 +1396,9 @@ export function moveOverlay(
   id: string,
   start: number,
   target: OverlayTarget,
+  fps = 0,
 ): ProjectTimeline {
-  return moveItem(timeline, "tracks", id, start, target);
+  return moveItem(timeline, "tracks", id, start, target, fps);
 }
 
 /** Move the part heard of an audio item, as `moveOverlay` moves an overlay; a taken track gets a new one below it. */
@@ -1066,6 +1413,7 @@ function trimItem(
   edge: "start" | "end",
   time: number,
   sourceDuration: number,
+  fps = 0,
 ): ProjectTimeline {
   const placed = placeItems(timeline, lane);
   const current = placed.find((entry) => entry.item.id === id);
@@ -1073,18 +1421,21 @@ function trimItem(
   const neighbours = placed.filter((entry) => entry.track === current.track && entry.item.id !== id);
   const playing = sourced(current.item) ? current.item : null;
   // Source time played at the visible start.
-  const source = playing ? playing.source_start + current.skip : 0;
+  const source = playing ? overlaySourceAt(playing, current.skip) : 0;
+  const rate = playing?.kind === "video" ? playing.playback_rate ?? 1 : 1;
+  const maxLength = isTransition(frameEffect(current.item)) ? 10 : Infinity;
   let item: TrackItem | null;
   if (edge === "start") {
     const before = Math.max(0, ...neighbours.filter((entry) => entry.end <= current.start + EPSILON).map((entry) => entry.end));
-    const earliest = playing ? current.start - source : 0;
+    const earliest = playing && rate > 0 ? current.start - source / rate : current.end - maxLength;
     const start = clamp(time, Math.max(before, earliest), Math.min(current.end, mainDuration(timeline)) - MIN_OVERLAY_DURATION);
-    item = reanchor(timeline, current, start, current.end - start, start - current.start);
+    item = reanchor(timeline, current, start, current.end - start, start - current.start, fps);
   } else {
     const after = Math.min(...neighbours.filter((entry) => entry.start >= current.end - EPSILON).map((entry) => entry.start));
-    const latest = playing && sourceDuration > 0 ? current.start + sourceDuration - source : Number.POSITIVE_INFINITY;
-    const end = clamp(time, current.start + MIN_OVERLAY_DURATION, Math.min(after, latest));
-    item = reanchor(timeline, current, current.start, end - current.start);
+    const latest = playing && rate > 0 && sourceDuration > 0 ? current.start + (sourceDuration - source) / rate : Infinity;
+    const limit = boundedByMain(current.item) ? mainDuration(timeline) : Infinity;
+    const end = clamp(time, current.start + MIN_OVERLAY_DURATION, Math.min(after, latest, limit, current.start + maxLength));
+    item = reanchor(timeline, current, current.start, end - current.start, 0, fps);
   }
   return item ? replaceItem(timeline, lane, item) : timeline;
 }
@@ -1100,8 +1451,9 @@ export function trimOverlay(
   edge: "start" | "end",
   time: number,
   materialDuration = 0,
+  fps = 0,
 ): ProjectTimeline {
-  return trimItem(timeline, "tracks", id, edge, time, materialDuration);
+  return trimItem(timeline, "tracks", id, edge, time, materialDuration, fps);
 }
 
 /** Move one edge of an audio item, as `trimOverlay` does, within its source, `sourceDuration` long. */
@@ -1120,6 +1472,7 @@ function splitItem(
   lane: Lane,
   id: string,
   time: number,
+  fps = 0,
 ): { timeline: ProjectTimeline; left: TrackItem | null; right: TrackItem | null } {
   const none = { timeline, left: null, right: null };
   const current = placeItems(timeline, lane).find((entry) => entry.item.id === id);
@@ -1131,9 +1484,12 @@ function splitItem(
   // Where the whole item starts, including any part hidden with its clip's head.
   const from = current.start - current.skip;
   const left = { ...current.item, duration: time - from } as TrackItem;
-  const right = { ...current.item, id: newId(), ...anchored, duration: from + current.item.duration - time } as TrackItem;
-  if ("element" in right) right.element = { ...right.element } as typeof right.element;
-  if (sourced(right) && sourced(current.item)) right.source_start = current.item.source_start + time - from;
+  const right = { ...current.item, id: newId(), ...anchored, duration: current.end - time } as TrackItem;
+  if (!trimArtwork(left, from, from, fps) || !trimArtwork(right, from, time, fps)) return none;
+  if (right.kind === "sticker" && right.element?.effect) {
+    right.element = { ...right.element, effect: { ...right.element.effect } };
+  } else if ("element" in right) right.element = { ...right.element } as typeof right.element;
+  if (sourced(right) && sourced(current.item)) right.source_start = overlaySourceAt(current.item, time - from);
   const tracks = tracksOf(timeline, lane).map((track) => {
     const index = track.items.findIndex((entry) => entry.id === id);
     if (index < 0) return track;
@@ -1149,8 +1505,9 @@ export function splitOverlay(
   timeline: ProjectTimeline,
   id: string,
   time: number,
+  fps = 0,
 ): { timeline: ProjectTimeline; id: string | null } {
-  const split = splitItem(timeline, "tracks", id, time);
+  const split = splitItem(timeline, "tracks", id, time, fps);
   return { timeline: split.timeline, id: split.right?.id ?? null };
 }
 
@@ -1200,9 +1557,9 @@ export function canShiftOverlay(timeline: ProjectTimeline, id: string, step: 1 |
  * Move an item onto the track above or below, or a new one between when that
  * is taken, or past it when it is of the other kind.
  */
-export function shiftOverlay(timeline: ProjectTimeline, id: string, step: 1 | -1): ProjectTimeline {
+export function shiftOverlay(timeline: ProjectTimeline, id: string, step: 1 | -1, fps = 0): ProjectTimeline {
   const shift = shiftTarget(timeline, placeOverlays(timeline), id, step);
-  return shift ? moveOverlay(timeline, id, shift.current.start, shift.target) : timeline;
+  return shift ? moveOverlay(timeline, id, shift.current.start, shift.target, fps) : timeline;
 }
 
 /** A copy of an item, changed by `update`, on a new track just above it. */
@@ -1214,6 +1571,8 @@ export function duplicateOverlay(
   const current = placeOverlays(timeline).find((entry) => entry.item.id === id);
   if (!current) return { timeline, id: null };
   const copy = { ...update(current.item), id: newId() };
+  // The original already occupies this role for the copy's entire lifetime.
+  if (copy.kind !== "video") delete copy.graphic_role;
   const tracks = putItem(timeline.tracks, copy, { insert: current.track + 1 }, trackKindOf(copy));
   return { timeline: { ...timeline, tracks }, id: copy.id };
 }
@@ -1243,6 +1602,7 @@ export function clipToOverlay(
   start: number,
   target: OverlayTarget,
   element: VideoPlacement,
+  fps = 0,
 ): { timeline: ProjectTimeline; id: string } | null {
   const moved = placeClips(timeline).find((entry) => entry.clip.id === clipId);
   if (!moved || !canLiftClip(timeline, clipId)) return null;
@@ -1256,14 +1616,16 @@ export function clipToOverlay(
   for (const entry of visibleSubtitles(timeline)) {
     if (entry.clip.clip.id !== clipId || entry.start + shift >= total) continue;
     const anchored = anchor(rest, entry.start + shift, entry.end + shift);
-    if (anchored) subtitles.push({ ...entry.subtitle, ...anchored });
+    if (anchored) subtitles.push(editSubtitle(entry.subtitle, anchored));
   }
   const carried = (lane: Lane) => {
     const items = new Map<string, TrackItem | null>();
     for (const entry of placeItems(timeline, lane)) {
       if (entry.item.clip_id !== clipId) continue;
       const at = entry.start + shift;
-      items.set(entry.item.id, at < total ? reanchor(rest, entry, at, entry.item.duration - entry.skip) : null);
+      const item = at < total ? reanchor(rest, entry, at, entry.end - entry.start, 0, fps) : null;
+      if (!item && at < total && "keyframes" in entry.item && entry.item.keyframes?.length) return null;
+      items.set(entry.item.id, item);
     }
     // Those hidden, never placed, go too.
     return withoutItems(
@@ -1271,10 +1633,12 @@ export function clipToOverlay(
       (item) => item.clip_id === clipId,
     );
   };
+  const carriedOverlays = carried("tracks");
+  if (!carriedOverlays) return null;
   let next: ProjectTimeline = {
     ...rest,
     subtitles,
-    tracks: carried("tracks") as OverlayTrack[],
+    tracks: carriedOverlays as OverlayTrack[],
     audio_tracks: carried("audio_tracks") as AudioTrack[],
   };
 
@@ -1307,7 +1671,8 @@ export function overlayToClip(
   fps: number,
 ): { timeline: ProjectTimeline; clipId: string | null } {
   const entry = placeOverlays(timeline).find((placed) => placed.item.id === id);
-  if (entry?.item.kind !== "video") return { timeline, clipId: null };
+  // A main-track clip cannot represent a hold or a retimed source.
+  if (entry?.item.kind !== "video" || replay(entry.item)) return { timeline, clipId: null };
   const item = entry.item;
   const start = item.source_start + entry.skip;
   const clip = {
@@ -1395,6 +1760,7 @@ export function moveTimelineSelection(
   selection: TimelineSelection,
   delta: number,
   mainIndex?: number,
+  fps = 0,
 ): ProjectTimeline {
   if (!Number.isFinite(delta) || delta === 0) return timeline;
   const clipIds = new Set(selection.clips);
@@ -1430,9 +1796,9 @@ export function moveTimelineSelection(
     maxShift = Math.min(maxShift, total - Math.max(MIN_SUBTITLE_DURATION, end - start) - start);
   }
   for (const { placed } of entries) {
-    for (const { start } of placed) {
+    for (const { item, start, end } of placed) {
       minShift = Math.max(minShift, -start);
-      maxShift = Math.min(maxShift, total - MIN_OVERLAY_DURATION - start);
+      maxShift = Math.min(maxShift, boundedByMain(item) ? total - end : total - MIN_OVERLAY_DURATION - start);
     }
   }
   if (minShift > maxShift) return timeline;
@@ -1446,16 +1812,19 @@ export function moveTimelineSelection(
   if (shift !== 0 || next !== timeline) {
     const movedSubtitles = new Map(subtitles.map(({ subtitle, start, end }) => {
       const anchored = anchorAt(next, start + shift)!;
-      return [subtitle.id, { ...subtitle, ...anchored, end: anchored.start + end - start }] as const;
+      return [subtitle.id, editSubtitle(subtitle, { ...anchored, end: anchored.start + end - start })] as const;
     }));
     if (movedSubtitles.size > 0) {
       next = { ...next, subtitles: next.subtitles.map((subtitle) => movedSubtitles.get(subtitle.id) ?? subtitle) };
     }
     for (const { lane, placed } of entries) {
       if (placed.length === 0) continue;
-      const moved = new Map(placed.map((entry) => [
-        entry.item.id, reanchor(next, entry, entry.start + shift, entry.end - entry.start)!,
-      ]));
+      const moved = new Map<string, TrackItem>();
+      for (const entry of placed) {
+        const item = reanchor(next, entry, entry.start + shift, entry.end - entry.start, 0, fps);
+        if (!item) return timeline;
+        moved.set(item.id, item);
+      }
       next = withTracks(next, lane, tracksOf(next, lane).map((track) =>
         track.items.some((item) => moved.has(item.id))
           ? { ...track, items: track.items.map((item) => moved.get(item.id) ?? item) }
@@ -1478,6 +1847,55 @@ export function withOverlayFrom(current: ProjectTimeline, base: ProjectTimeline,
 export function withAudioFrom(current: ProjectTimeline, base: ProjectTimeline, id: string): ProjectTimeline {
   const original = findAudio(base, id);
   return original ? editAudio(current, id, () => original) : current;
+}
+
+// Match Dialogue in project.rs: merge before applying any attenuation, so
+// overlapping cues and pauses shorter than the two ramps never stack.
+const DUCK_ATTACK = 0.15;
+const DUCK_RELEASE = 0.45;
+type DialogueSpan = { start: number; end: number };
+
+/** Input is visibleSubtitles, already trimmed and sorted by project time. */
+export function dialogueSpans(subtitles: PlacedSubtitle[], audioMaterials: ReadonlySet<number>): DialogueSpan[] {
+  const spans: DialogueSpan[] = [];
+  for (const { subtitle, clip: { clip }, start, end } of subtitles) {
+    if (!subtitle.text.trim() || (clip.volume ?? 1) <= 0 || !audioMaterials.has(clip.material_id)) continue;
+    const last = spans[spans.length - 1];
+    if (last && start - last.end <= DUCK_ATTACK + DUCK_RELEASE + EPSILON) last.end = Math.max(last.end, end);
+    else spans.push({ start, end });
+  }
+  return spans;
+}
+
+/** Gain knots in project seconds, including partial ramps at either trim. */
+export function duckEnvelope({ item, start, end }: PlacedAudio, spans: DialogueSpan[]): [number, number][] | undefined {
+  const db = item.duck_db ?? 0;
+  if (!(db >= 1 && db <= 24) || item.volume <= 0 || end <= start) return;
+  const low = 10 ** (-db / 20);
+  let left = 0, right = spans.length;
+  while (left < right) {
+    const mid = (left + right) >>> 1;
+    if (spans[mid].end + DUCK_RELEASE <= start) left = mid + 1;
+    else right = mid;
+  }
+  const points: [number, number][] = [];
+  for (let i = left; i < spans.length; ++i) {
+    const { start: a, end: b } = spans[i];
+    if (a - DUCK_ATTACK >= end) break;
+    const gain = (t: number) =>
+      low + (1 - low) * clamp(Math.max((a - t) / DUCK_ATTACK, (t - b) / DUCK_RELEASE), 0, 1);
+    if (!points.length) points.push([start, gain(start)]);
+    for (const [t, g] of [[a - DUCK_ATTACK, 1], [a, low], [b, low], [b + DUCK_RELEASE, 1]]) {
+      if (start < t && t < end) points.push([t, g]);
+    }
+    if (b + DUCK_RELEASE >= end) {
+      points.push([end, gain(end)]);
+      return points;
+    }
+  }
+  if (!points.length) return;
+  points.push([end, 1]);
+  return points;
 }
 
 /** Nonnegative fades over the part heard, proportionally shortened to fit. */

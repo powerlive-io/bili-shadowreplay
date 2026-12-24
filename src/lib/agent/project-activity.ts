@@ -1,8 +1,10 @@
 import type { TaskRow } from "../db";
 import type { ClipReview, ToolCall } from "./messages";
 import type { ProjectPreview } from "./stream";
+import callouts from "../components/cover/callouts.json";
+import templates from "../../../src-tauri/crates/native-overlay/src/graphic-templates.json";
 import { formatTimecode } from "../time-format";
-import { toolLabel } from "./tool-label";
+import { subtitleImportLabel, toolLabel } from "./tool-label";
 
 export interface ProjectChange {
   label: string;
@@ -17,6 +19,7 @@ export interface ProjectActivity {
   phase: "running" | "preview" | "saved" | "failed" | "interrupted" | "inspected";
   operation: string;
   review?: ClipReview;
+  inspection?: ToolCall["inspection"];
   timedOut?: boolean;
   changes: ProjectChange[];
   preview?: string;
@@ -28,26 +31,84 @@ function projectId(value: unknown) {
 }
 
 const kinds = new Map([
-  ["clip", "主轨片段"], ["text", "文字"], ["sticker", "贴纸"],
+  ["clip", "主轨片段"], ["text", "文字"], ["sticker", "贴纸"], ["callout", "局部强调"],
   ["video", "画中画"], ["audio", "音频"], ["subtitle", "字幕"], ["zoom", "局部放大"],
+  ["spotlight", "聚光灯"], ["transition", "切点转场"],
+  ["shape", "图形"], ["motion", "动态组件"], ["backdrop", "全屏底色"],
+]);
+
+const roles = new Map([
+  ["title", "主标题"], ["kicker", "栏目名"], ["heading", "小标题"], ["note", "说明文字"],
+  ["sticker", "装饰贴纸"], ["free", "自由排版"], ["card", "信息卡"],
 ]);
 
 function changesFor(call: ToolCall, ids: unknown): ProjectChange[] {
   const { args, name } = call;
-  if (name === "edit_project_composition" && Array.isArray(args.edits) && args.edits.length) {
-    return args.edits.map((edit, index) => {
+  if ((name === "create_project" && args.story) || (name === "edit_project_composition" && args.explain)) {
+    const story = (args.explain ?? args.story) as { from_frame?: number; frame_ref?: number; scenes?: { title?: string; seconds?: number; continue_motion?: boolean; group?: unknown; audio?: { audio_id?: number } }[] };
+    if (Array.isArray(story.scenes)) {
+      const changes = story.scenes.slice(0, 12).map((scene, i) => ({
+        label: [`第 ${i + 1} 幕`, String(scene?.title ?? "").replace(/\n/g, " "), `${scene?.seconds} 秒`,
+          scene?.group && "组件组", scene?.continue_motion && "延续动画", scene?.audio && `音频 #${scene.audio.audio_id}`].filter(Boolean).join(" · "),
+      }));
+      if (args.explain) changes.unshift({
+        label: [`第 ${story.from_frame} 帧起`, Number.isInteger(story.frame_ref) && `定格第 ${story.frame_ref} 帧`, "保留原声与字幕"].filter(Boolean).join(" · "),
+      });
+      return changes;
+    }
+  }
+  if (name === "edit_project_composition") {
+    const edits = Array.isArray(args.edits) ? args.edits : [];
+    const changes: ProjectChange[] = edits.map((edit, index) => {
       const item = edit?.item;
       const action = edit?.op === "add" ? "添加" : edit?.op === "remove" ? "移除" : "调整";
       const kind = kinds.get(item?.kind) ?? "时间轴元素";
+      const callout = item?.kind === "callout";
+      const animation = item?.keyframes?.length ? undefined : item?.animation ?? (callout ? "pop" : undefined);
       const details = [
+        roles.get(item?.graphic_role),
+        item?.shape === "rect" && "矩形",
+        item?.shape === "ellipse" && "椭圆",
+        item?.shape === "line" && "线条",
+        item?.preset === "flight" && "月地光路",
+        item?.preset === "orbit" && "卫星环绕",
+        item?.preset === "prism" && "棱镜分光",
+        item?.preset === "counter" && "计数器",
+        (item?.preset === "group" || item?.motion?.group) && "组件组",
+        typeof item?.tracking === "number" && `字距 ${item.tracking} em`,
+        typeof item?.motion?.seconds === "number" && `演示 ${item.motion.seconds} 秒`,
+        callout && callouts.find(({ preset }) => preset === item.preset)?.name,
+        callout && Number.isFinite(item.position?.x) && Number.isFinite(item.position?.y) &&
+          `目标 (${item.position.x}, ${item.position.y})`,
         typeof item?.text === "string" && `「${item.text}」`,
-        typeof item?.scale === "number" && `${item.scale} 倍`,
+        typeof item?.card?.detail === "string" && (item.card.detail ? `说明「${item.card.detail}」` : "移除说明"),
+        Array.isArray(item?.keyframes) && (item.keyframes.length ? `${item.keyframes.length} 个关键帧` : "清除关键帧"),
+        typeof item?.playback_rate === "number" && (item.playback_rate === 0 ? "静音定格" : `${item.playback_rate} 倍静音回放`),
+        Number.isInteger(item?.frame_ref) && `定格主轨第 ${item.frame_ref} 帧`,
+        item?.preset === "fade-to-black" && "淡黑",
+        item?.preset === "flash" && "闪白",
+        typeof item?.emphasis?.phrase === "string" && `强调「${item.emphasis.phrase}」`,
+        item?.emphasis === null && "取消强调",
+        animation === "pop" && "弹入",
+        animation === "rise" && "上浮",
+        animation === "reveal" && "从左揭示",
+        animation === "none" && (callout ? "静止" : "取消动效"),
+        typeof item?.scale === "number" && (item.keep_visible ? `保护画面 · 最多 ${item.scale} 倍` : `${item.scale} 倍`),
+        item?.ease_in_frames > 0 && `推近 ${item.ease_in_frames} 帧`,
+        item?.ease_out_frames > 0 && `拉回 ${item.ease_out_frames} 帧`,
         typeof item?.index === "number" && `移至第 ${item.index + 1} 段`,
         typeof item?.source_start_frame === "number" && `素材入点 ${item.source_start_frame} 帧`,
         typeof item?.volume === "number" && `音量 ${Math.round(item.volume * 100)}%`,
+        typeof item?.duck_db === "number" && (item.duck_db > 0 ? `对白时降低 ${item.duck_db} dB` : "关闭对白避让"),
         typeof item?.fade_in_frames === "number" && `淡入 ${item.fade_in_frames} 帧`,
         typeof item?.fade_out_frames === "number" && `淡出 ${item.fade_out_frames} 帧`,
         typeof edit?.from_frame === "number" && `起始帧 ${edit.from_frame}`,
+        edit?.from_subtitle?.edge === "start" && "对白开始时",
+        edit?.from_subtitle?.edge === "end" && "对白结束后",
+        edit?.from_subtitle?.delay_frames > 0 && `延迟 ${edit.from_subtitle.delay_frames} 帧`,
+        Number.isInteger(edit?.from_edit?.index) &&
+          `跟随第 ${edit.from_edit.index + 1} 项${edit.from_edit.edge === "end" ? "结束" : "开始"}`,
+        edit?.from_edit?.delay_frames > 0 && `延迟 ${edit.from_edit.delay_frames} 帧`,
         typeof edit?.duration_frames === "number" && `时长 ${edit.duration_frames} 帧`,
       ].filter(Boolean);
       const id = Array.isArray(ids) ? ids[index] : undefined;
@@ -56,6 +117,12 @@ function changesFor(call: ToolCall, ids: unknown): ProjectChange[] {
         target: edit?.op !== "remove" && typeof id === "string" ? id : undefined,
       };
     });
+    if (typeof args.graphic_template === "string" && Object.prototype.hasOwnProperty.call(templates, args.graphic_template)) {
+      const template = templates[args.graphic_template as keyof typeof templates];
+      changes.unshift({ label: `全片版式 · ${template.label}` });
+    }
+    if (args.subtitle_style) changes.push({ label: "调整工程字幕样式" });
+    return changes;
   }
   if (name === "generate_materials") {
     const source = args.clip_range_params;
@@ -63,17 +130,26 @@ function changesFor(call: ToolCall, ids: unknown): ProjectChange[] {
       ? source.ranges.filter(r => Number.isFinite(r?.start) && Number.isFinite(r?.end))
         .map(r => `${formatTimecode(r.start)} – ${formatTimecode(r.end)}`)
       : [];
-    return [{ label: ranges.length ? `录播选区：${ranges.join("、")}` : "生成素材并创建切片" }];
+    const changes = [{ label: ranges.length ? `录播选区：${ranges.join("、")}` : "生成素材并创建切片" }];
+    if (Array.isArray(args.storyboard)) {
+      for (const beat of args.storyboard) {
+        if (Number.isFinite(beat?.at) && typeof beat?.purpose === "string") {
+          changes.push({ label: `分镜计划 · ${formatTimecode(beat.at)} · ${beat.purpose}` });
+        }
+      }
+    }
+    return changes;
   }
   if (name === "prepare_rough_subtitles") {
     const receipt = call.writeReceipt;
     if (typeof receipt?.visible_cues !== "number") {
-      return [{ label: call.error ? "字幕准备失败，工程仍保留" : "读取已有字幕，缺少时尝试本地识别" }];
+      return [{ label: call.error ? "字幕准备失败，工程仍保留" : "检查已有字幕和转写设置" }];
     }
     const missing = Array.isArray(receipt.missing_material_ids) ? receipt.missing_material_ids.length : 0;
     const result = receipt.visible_cues ? `${receipt.visible_cues} 条可见字幕` : "尚未取得可用对白";
     return [{ label: [
       result,
+      typeof receipt.replaced_local_cues === "number" && receipt.replaced_local_cues > 0 && `替换 ${receipt.replaced_local_cues} 条未修改的离线草稿`,
       typeof receipt.local_cues === "number" && receipt.local_cues > 0 && `本地识别 ${receipt.local_cues} 条，需校对`,
       missing > 0 && `${missing} 个素材有片段缺少字幕`,
     ].filter(Boolean).join(" · ") }];
@@ -99,7 +175,7 @@ function changesFor(call: ToolCall, ids: unknown): ProjectChange[] {
   if (name === "import_project_subtitles" && typeof call.writeReceipt?.imported_cues === "number") {
     const count = call.writeReceipt.imported_cues;
     return [{
-      label: count ? `导入 ${count} 条素材字幕` : "没有新增字幕",
+      label: subtitleImportLabel(call.writeReceipt),
       target: count && typeof args.clip_id === "string" ? args.clip_id : undefined,
     }];
   }
@@ -126,11 +202,12 @@ export function projectActivity(call: ToolCall, running: boolean, preview?: Proj
   if (["analyze_material_rhythm", "preview_project_frames", "get_project_composition"].includes(name)) {
     if (!previous?.projectId || previous.projectId !== args.id || previous.phase === "preview") return null;
     const sample = call.inspection;
-    const operation = sample ? `${sample.page != null ? `连续抽查 ${sample.page + 1}/${sample.totalPages} 页` : "画面细查"} · ${sample.frames.length} 帧` : toolLabel(name);
+    const operation = sample ? `${sample.page != null ? `连续抽查 ${sample.page + 1}/${sample.totalPages} 页` : args.window ? "动作抽样" : "画面细查"} · ${sample.frames.length} 帧` : toolLabel(name);
     return {
       ...previous, callId: call.id, operation,
       phase: running ? "running" : call.error ? "failed" : "inspected",
       review: call.review ?? (sample && previous.review?.revision !== sample.revision ? undefined : previous.review),
+      inspection: sample,
       error: call.error ?? undefined,
     };
   }
@@ -148,7 +225,9 @@ export function projectActivity(call: ToolCall, running: boolean, preview?: Proj
   const phase = call.error ? "failed" : running || taskId ? "running" : dryRun ? "preview" : "saved";
   const draft = phase === "preview" ? preview : undefined;
   return {
-    callId: call.id, projectId: id, taskId, phase, operation: toolLabel(name), timedOut: receipt?.status === "unknown",
+    callId: call.id, projectId: id, taskId, phase,
+    operation: name === "create_project" && args.story ? "制作图文视频"
+      : name === "edit_project_composition" && args.explain ? "叠加全屏图解" : toolLabel(name), timedOut: receipt?.status === "unknown",
     review: phase === "saved" ? call.review : undefined,
     changes: changesFor(call, draft?.editedIds ?? receipt?.edited_ids),
     preview: draft?.timeline, error: call.error ?? undefined,

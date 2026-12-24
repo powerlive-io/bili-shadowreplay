@@ -61,9 +61,31 @@ interface Placement {
   rotation: number;
 }
 
+import cardIcons from "../../src-tauri/crates/native-overlay/src/card-icons.json";
+import cardDesigns from "../../src-tauri/crates/native-overlay/src/card-designs.json";
+import type { MotionPreset, MotionSpec } from "./components/project/motion";
+import { validGroup } from "./components/project/motion-group";
+export { cardIcons };
+export function isCardDesign(value: unknown): value is NonNullable<TextCard["design"]> {
+  return typeof value === "string" && value !== "legacy" && Object.prototype.hasOwnProperty.call(cardDesigns, value);
+}
+
+export interface TextCard {
+  /** Frozen at application time. Missing on cards created before broadcast layouts. */
+  design?: Exclude<keyof typeof cardDesigns, "legacy">;
+  icon: keyof typeof cardIcons | "none";
+  detail: string;
+  accent: string;
+}
+
 export interface TextElement extends Placement, TextStyle {
   kind: "text";
   content: string;
+  card?: TextCard;
+  /** Extra letter spacing in em. Cards use their design's own spacing. */
+  tracking?: number;
+  /** First literal occurrence in single-line plain text. */
+  emphasis?: { phrase: string; color: string };
   /** Font family name; empty for the default sans-serif. */
   font: string;
   fontSize: number;
@@ -71,21 +93,108 @@ export interface TextElement extends Placement, TextStyle {
   align: "left" | "center" | "right";
 }
 
+export const MAX_TRACKING = 0.25;
+
+export function textEmphasisIndex(content: string, emphasis?: TextElement["emphasis"]): number {
+  if (!emphasis || /[\r\n\u2028\u2029]/.test(content)) return -1;
+  const { phrase, color } = emphasis;
+  if (typeof phrase !== "string" || !phrase.trim() || [...phrase].length > 1000 ||
+    /\p{Cc}/u.test(phrase) || typeof color !== "string" || !/^#[\da-f]{6}$/i.test(color)) return -1;
+  return content.indexOf(phrase);
+}
+
+/** Call on the edited copy, including a synced twin whose wording may differ. */
+export function clearStaleEmphasis(element: CoverElement) {
+  if (element.kind === "text" && element.emphasis && (element.card || textEmphasisIndex(element.content, element.emphasis) < 0)) {
+    delete element.emphasis;
+  }
+}
+
 export interface StickerElement extends Placement {
   kind: "sticker";
-  /** Image URL. */
+  /** Image URL, or a project sticker reference. */
   src: string;
   /** The longer side. */
   size: number;
   /** Width over height. */
   aspect: number;
   flip: boolean;
+  /** Local project primitives keep the same bounds and transforms as images. */
+  shape?: { fill: string; radius?: number };
+  motion?: MotionSpec;
+}
+
+export const MOTIONS = [
+  { preset: "orbit", label: "轨道", aspect: 1 },
+  { preset: "flight", label: "飞行", aspect: 1 },
+  { preset: "prism", label: "棱镜", aspect: 1 },
+  { preset: "counter", label: "计数器", aspect: 4 },
+  { preset: "group", label: "组件组", aspect: 1 },
+] as const satisfies readonly { preset: MotionPreset; label: string; aspect: number }[];
+
+/** Reserve malformed motion references too: they must never enter the image loader. */
+export function isMotionSticker(sticker: StickerElement): boolean {
+  return sticker.motion !== undefined || sticker.src?.startsWith("motion:");
+}
+
+export function motionPreset(sticker: StickerElement) {
+  return MOTIONS.find(({ preset }) => sticker.src === `motion:${preset}`);
+}
+
+export function validMotion(sticker: StickerElement): boolean {
+  const preset = motionPreset(sticker);
+  const { motion } = sticker;
+  const inRange = (n: number, min: number, max: number) => Number.isFinite(n) && n >= min && n <= max;
+  if (!preset || !motion || sticker.shape || sticker.flip !== false || sticker.aspect !== preset.aspect
+    || !inRange(sticker.size, 64, 1600) || !["orbit", "paper", "signal"].includes(motion.theme)
+    || (motion.panel !== undefined && !["soft", "solid"].includes(motion.panel))
+    || !inRange(motion.seconds, 0.1, 60) || !inRange(motion.delay, -86400, 60)) return false;
+  const counter = preset.preset === "counter";
+  const group = preset.preset === "group";
+  if (!Object.keys(motion).every(key => ["theme", "panel", "seconds", "delay"].includes(key)
+    || (group && key === "group")
+    || (counter && ["from", "to", "decimals", "suffix"].includes(key)))) return false;
+  if (group) return validGroup(motion.group);
+  const { from = 0, to, decimals = 0, suffix = "" } = motion;
+  return !counter || (inRange(from, -99999, 99999) && inRange(to, -99999, 99999)
+    && Number.isInteger(decimals) && inRange(decimals, 0, 2)
+    && typeof suffix === "string" && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(suffix) && [...suffix].length <= 4);
+}
+
+export const SHAPES = [
+  { src: "shape:rect", label: "矩形", width: 360, height: 200, radius: 0 },
+  { src: "shape:ellipse", label: "椭圆", width: 240, height: 240, radius: 0 },
+  { src: "shape:line", label: "直线", width: 480, height: 8, radius: 4 },
+] as const;
+
+/** Reserve even malformed primitives: never resolve them as an image. */
+export function isShapeSticker(sticker: StickerElement): boolean {
+  return sticker.shape !== undefined || sticker.src?.startsWith("shape:");
+}
+
+export function shapePreset(sticker: StickerElement) {
+  return SHAPES.find(({ src }) => src === sticker.src);
+}
+
+export function shapeSize(width: number, height: number) {
+  return { size: Math.max(width, height), aspect: width / height };
+}
+
+export function validShape(sticker: StickerElement): boolean {
+  const { shape } = sticker;
+  if (!shape || !shapePreset(sticker) || typeof shape.fill !== "string" || !/^#[0-9a-f]{6}$/i.test(shape.fill)) return false;
+  const { width, height } = stickerSize(sticker);
+  const { radius = 0 } = shape;
+  return Object.keys(shape).every(key => key === "fill" || key === "radius")
+    && Number.isFinite(radius) && radius >= 0 && radius <= 800
+    && Number.isFinite(sticker.size) && Number.isFinite(sticker.aspect)
+    && Math.min(width, height) >= 2 - 1e-6 && Math.max(width, height) <= 1600;
 }
 
 export type CoverElement = TextElement | StickerElement;
 
 /** Width of `text` drawn in the CSS `font`. */
-export type Measure = (text: string, font: string) => number;
+export type Measure = (text: string, font: string, letterSpacing?: number) => number;
 
 export const DEFAULT_FONT_STACK =
   '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif';
@@ -136,6 +245,8 @@ export function textFont(text: Pick<TextElement, "font" | "fontSize" | "bold">):
 export interface TextLayout {
   font: string;
   lines: string[];
+  tracking: number;
+  lineWidths: number[];
   lineHeight: number;
   /** The widest line. */
   textWidth: number;
@@ -147,11 +258,13 @@ export interface TextLayout {
   height: number;
 }
 
-export function layoutText(text: TextElement, measure: Measure): TextLayout {
+export function layoutText(text: TextElement, measure: Measure, cardTracking?: number): TextLayout {
   const font = textFont(text);
   const lines = text.content.split("\n");
   const lineHeight = text.fontSize * LINE_HEIGHT;
-  const textWidth = Math.max(text.fontSize / 2, ...lines.map((line) => measure(line, font)));
+  const tracking = cardTracking ?? (Number.isFinite(text.tracking) ? clamp(text.tracking, 0, MAX_TRACKING) * text.fontSize : 0);
+  const lineWidths = lines.map((line) => measure(line, font, tracking));
+  const textWidth = Math.max(text.fontSize / 2, ...lineWidths);
   const textHeight = lines.length * lineHeight;
   const outline = text.stroke ? text.strokeWidth * text.fontSize : 0;
   const padX = text.background ? text.fontSize * 0.35 : outline + text.fontSize * 0.05;
@@ -159,6 +272,8 @@ export function layoutText(text: TextElement, measure: Measure): TextLayout {
   return {
     font,
     lines,
+    tracking,
+    lineWidths,
     lineHeight,
     textWidth,
     textHeight,
@@ -169,6 +284,65 @@ export function layoutText(text: TextElement, measure: Measure): TextLayout {
   };
 }
 
+/** Mirror cover/card.rs. Coordinates are local to the top left of the plate;
+ * the Canvas renderer and editable SVG both use this exact stack of shapes. */
+export function layoutCard(text: TextElement, measure: Measure) {
+  const em = text.fontSize;
+  const { design, icon } = text.card;
+  const metrics = isCardDesign(design) ? cardDesigns[design] : cardDesigns.legacy;
+  const tracking = metrics.tracking * em;
+  const title = layoutText(text, measure, tracking);
+  const detail = text.card.detail?.trim() ?? "";
+  const detailSize = metrics.detailSize * em;
+  const detailFont = textFont({ ...text, fontSize: detailSize, bold: false });
+  const detailHeight = detail ? metrics.detailHeight * em : 0;
+  const bg = text.background;
+  const accent = text.card.accent ?? text.fill;
+  const punch = design === "punch" && !!bg;
+  const marked = icon && icon !== "none";
+  const gutter = marked ? metrics.gutter * em : 0;
+  const x = gutter + metrics.padX * em;
+  const top = metrics.padY * em;
+  const detailTop = top + title.textHeight + (punch ? top : 0);
+  const width = Math.max(title.textWidth, detail ? measure(detail, detailFont) : 0) + gutter + 2 * metrics.padX * em;
+  const faceHeight = title.textHeight + 2 * top;
+  const rule = metrics.rule * em;
+  const height = faceHeight + (punch && !detail ? rule : detailHeight);
+  const radius = metrics.radius * em;
+  const plates: (Rect & { radius: number; fill: string })[] = [];
+  let iconCenter = (metrics.padX + metrics.iconSize / 2) * em;
+  let iconFill = accent;
+  let detailFill = text.fill;
+  if (bg && design === "live") {
+    const rail = marked ? gutter : rule;
+    plates.push({ x: 0, y: 0, width, height, radius, fill: accent },
+      { x: rail, y: 0, width: width - rail, height, radius, fill: bg });
+    iconCenter = rail / 2;
+    iconFill = bg;
+    detailFill = accent;
+  } else if (punch) {
+    plates.push({ x: 0, y: 0, width, height, radius, fill: accent },
+      { x: gutter, y: 0, width: width - gutter, height: faceHeight, radius, fill: bg });
+    iconCenter = gutter / 2;
+    iconFill = detailFill = bg;
+  } else if (bg) {
+    plates.push({ x: 0, y: 0, width, height, radius, fill: bg });
+    if (design === "story") {
+      // A short chapter rule on the center axis and a hairline after the mark.
+      const length = Math.min(1.6 * em, width / 2);
+      plates.push({ x: (width - length) / 2, y: 0, width: length, height: rule, radius: 0, fill: accent });
+      if (marked) plates.push({ x: gutter + 0.18 * em, y: top, width: rule / 2, height: height - 2 * top, radius: 0, fill: accent });
+      detailFill = accent;
+    }
+  }
+  const iconSize = metrics.iconSize * em;
+  const mark = marked ? {
+    path: cardIcons[icon], fill: iconFill, size: iconSize,
+    x: iconCenter - iconSize / 2, y: (height - iconSize) / 2,
+  } : null;
+  return { title, tracking, detail, detailSize, detailFont, detailHeight, detailTop, detailFill, plates, mark, x, top, width, height };
+}
+
 export function stickerSize(sticker: Pick<StickerElement, "size" | "aspect">): { width: number; height: number } {
   return sticker.aspect >= 1
     ? { width: sticker.size, height: sticker.size / sticker.aspect }
@@ -177,7 +351,7 @@ export function stickerSize(sticker: Pick<StickerElement, "size" | "aspect">): {
 
 export function elementSize(element: CoverElement, measure: Measure): { width: number; height: number } {
   if (element.kind === "sticker") return stickerSize(element);
-  const { width, height } = layoutText(element, measure);
+  const { width, height } = element.card ? layoutCard(element, measure) : layoutText(element, measure);
   return { width, height };
 }
 
@@ -247,9 +421,15 @@ export function clamp(value: number, min: number, max: number): number {
 
 /** The size fields of `origin` scaled by `ratio`, within usable limits. */
 export function scaledSize(origin: CoverElement, ratio: number): Partial<TextElement> | Partial<StickerElement> {
+  if (origin.kind === "sticker" && isShapeSticker(origin)) {
+    const { width, height } = stickerSize(origin);
+    const scale = Math.min(ratio, 1600 / origin.size);
+    const side = (n: number) => clamp(Math.round(n * scale), 2, 1600);
+    return shapeSize(side(width), side(height));
+  }
   return origin.kind === "text"
-    ? { fontSize: clamp(Math.round(origin.fontSize * ratio), 12, 800) }
-    : { size: clamp(Math.round(origin.size * ratio), 24, 1600) };
+    ? { fontSize: clamp(Math.round(origin.fontSize * ratio), 12, origin.card ? 240 : 800) }
+    : { size: clamp(Math.round(origin.size * ratio), isMotionSticker(origin) ? 64 : 24, 1600) };
 }
 
 export type ElementChanges = Partial<TextElement> | Partial<StickerElement>;

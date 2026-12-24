@@ -339,10 +339,54 @@ pub(super) fn validate_arguments(schema: &Value, value: &Value, path: &str) -> R
         Some("integer") => value.is_i64() || value.is_u64(),
         Some("number") => value.is_number(),
         Some("boolean") => value.is_boolean(),
+        Some("null") => value.is_null(),
         _ => true,
     };
     if !valid_type {
         return Err(format!("{path}: expected {}", schema["type"]));
+    }
+    if let Some(alternatives) = schema["anyOf"].as_array() {
+        if !alternatives
+            .iter()
+            .any(|option| validate_arguments(option, value, path).is_ok())
+        {
+            return Err(format!("{path}: no matching argument combination"));
+        }
+    }
+    if let Some(alternatives) = schema["oneOf"].as_array() {
+        let matches = alternatives
+            .iter()
+            .filter(|option| validate_arguments(option, value, path).is_ok())
+            .take(2)
+            .count();
+        if matches != 1 {
+            return Err(format!(
+                "{path}: expected exactly one matching argument combination"
+            ));
+        }
+    }
+    if let Some(condition) = schema.get("if") {
+        let branch = if validate_arguments(condition, value, path).is_ok() {
+            "then"
+        } else {
+            "else"
+        };
+        if let Some(rule) = schema.get(branch) {
+            validate_arguments(rule, value, path)?;
+        }
+    }
+    if let Some(excluded) = schema.get("not") {
+        if validate_arguments(excluded, value, path).is_ok() {
+            return Err(format!("{path}: mutually exclusive arguments"));
+        }
+    }
+    if let Some(expected) = schema.get("const") {
+        // JSON Schema compares numbers by value: 0.0 also satisfies const: 0.
+        let same_number =
+            (expected.is_f64() || value.is_f64()) && expected.as_f64() == value.as_f64();
+        if value != expected && !same_number {
+            return Err(format!("{path}: expected {expected}"));
+        }
     }
     if let Some(allowed) = schema["enum"].as_array() {
         if !allowed.contains(value) {
@@ -359,6 +403,9 @@ pub(super) fn validate_arguments(schema: &Value, value: &Value, path: &str) -> R
             || schema["exclusiveMinimum"]
                 .as_f64()
                 .is_some_and(|minimum| number <= minimum)
+            || schema["exclusiveMaximum"]
+                .as_f64()
+                .is_some_and(|maximum| number >= maximum)
         {
             return Err(format!("{path}: number is outside the allowed range"));
         }
@@ -379,6 +426,18 @@ pub(super) fn validate_arguments(schema: &Value, value: &Value, path: &str) -> R
         }
     }
     if let Some(properties) = value.as_object() {
+        let count = properties.len() as u64;
+        if schema["minProperties"]
+            .as_u64()
+            .is_some_and(|min| count < min)
+            || schema["maxProperties"]
+                .as_u64()
+                .is_some_and(|max| count > max)
+        {
+            return Err(format!(
+                "{path}: property count is outside the allowed range"
+            ));
+        }
         if let Some(required) = schema["required"].as_array() {
             for key in required.iter().filter_map(Value::as_str) {
                 if !properties.contains_key(key) {
@@ -404,8 +463,10 @@ pub(super) fn validate_arguments(schema: &Value, value: &Value, path: &str) -> R
         {
             return Err(format!("{path}: array length is outside the allowed range"));
         }
-        for (index, item) in items.iter().enumerate() {
-            validate_arguments(&schema["items"], item, &format!("{path}[{index}]"))?;
+        if let Some(item_schema) = schema.get("items") {
+            for (index, item) in items.iter().enumerate() {
+                validate_arguments(item_schema, item, &format!("{path}[{index}]"))?;
+            }
         }
     }
     Ok(())
@@ -713,6 +774,13 @@ mod mcp_server_tests {
         ] {
             assert!(validate_arguments(&schema, &invalid, "args").is_err());
         }
+    }
+
+    #[test]
+    fn exclusive_maximum_rejects_the_endpoint() {
+        let delay = json!({"type":"number","minimum":0,"exclusiveMaximum":12});
+        assert!(validate_arguments(&delay, &json!(11.99), "delay").is_ok());
+        assert!(validate_arguments(&delay, &json!(12), "delay").is_err());
     }
 
     #[test]

@@ -37,6 +37,7 @@ fn project() -> Composition {
         7,
         Media {
             duration: 10.0,
+            picture_end: 10.0,
             fps: 29.97,
             dimensions: (1920, 1080),
             has_audio: true,
@@ -144,6 +145,8 @@ async fn local_pcm_finds_sub_display_level_antiphase_and_right_only_activity() {
     assert!(!crate::material::peaks_path(&video).exists());
     let evidence = json!(evidence);
     assert_eq!(evidence["signal"], "dynamic");
+    assert!(evidence.get("sample_peak_dbfs").is_none());
+    assert!(evidence.get("peak_risk").is_none());
     assert_eq!(evidence["floor_dbfs"], json!([null, -81]));
     assert_eq!(evidence["p90_dbfs"], json!([-51, -51]));
     assert_eq!(intervals.strong.len(), 2);
@@ -155,6 +158,21 @@ async fn local_pcm_finds_sub_display_level_antiphase_and_right_only_activity() {
     assert_eq!(intervals.strong[1].max_rms_dbfs, [None, Some(-51)]);
     assert_eq!(intervals.quiet.len(), 3);
     assert_eq!(json!(intervals.quiet[0])["review"]["basis"], "audio_only");
+
+    // Even a missing tail too short to change the reported end frame
+    // disqualifies the read from whole-clip measurements and cut checks.
+    let mut c = project();
+    c.timeline.clips[1].end = 6.;
+    let p = &c.timeline.placed()[1];
+    let mut remaining = 4.999;
+    let (status, frames, evidence) = intervals.analyze(&c, p, &video, &mut remaining).await;
+    assert_eq!(status, "partial");
+    assert_eq!(frames, covered);
+    assert!(evidence.audio.is_none());
+    let mut remaining = 5.;
+    let (status, _, evidence) = intervals.analyze(&c, p, &video, &mut remaining).await;
+    assert_eq!(status, "ok");
+    assert_eq!(json!(evidence)["sample_peak_dbfs"], json!([-51.2, -51.2]));
 }
 
 #[tokio::test]
@@ -170,6 +188,194 @@ async fn missing_audio_and_exhausted_budget_do_not_invent_quiet() {
         assert_eq!(status, expected);
         assert_eq!(covered, 0);
         assert!(evidence.levels.is_none());
+        assert!(evidence.audio.is_none());
     }
     assert!(intervals.quiet.is_empty() && intervals.strong.is_empty());
+}
+
+#[tokio::test]
+async fn muted_and_no_audio_skip_the_decoder_and_budget() {
+    let mut c = project();
+    c.timeline.clips[0].volume = 0.;
+    let mut intervals = Intervals::default();
+    let mut remaining = 10.;
+    let (status, _, evidence) = intervals
+        .analyze(&c, &c.timeline.placed()[0], Path::new(""), &mut remaining)
+        .await;
+    assert_eq!(status, "muted");
+    assert!(evidence.audio.is_none());
+    c.sources.materials.get_mut(&7).unwrap().has_audio = false;
+    let (status, _, evidence) = intervals
+        .analyze(&c, &c.timeline.placed()[1], Path::new(""), &mut remaining)
+        .await;
+    assert_eq!(status, "no_audio");
+    assert!(evidence.audio.is_none());
+    assert_eq!(remaining, 10.);
+}
+
+fn reading(volume: f64, runs: &[([i16; 2], usize)]) -> Reading {
+    let mut meter = Meter {
+        limit: runs.iter().map(|(_, n)| n).sum(),
+        ..Meter::default()
+    };
+    for &(pair, n) in runs {
+        meter.write(&pair.repeat(n)).unwrap();
+    }
+    meter.write(&[i16::MIN, i16::MIN]).unwrap(); // decoder tail beyond the out point
+    meter.finish().unwrap();
+    let evidence = Evidence {
+        subtitle_cues: 0,
+        guard_frames: 0,
+        levels: None,
+        audio: Some(diagnostics::Audio::measure(&meter, volume)),
+    };
+    ("ok", 30, evidence)
+}
+
+#[test]
+fn low_headroom_is_not_clipping_and_adjustment_converges() {
+    let pcm = [([i16::MAX, 0], 16000)];
+    let audio = json!(reading(1., &pcm).2);
+    assert_eq!(audio["low_headroom"], true);
+    assert_eq!(audio["peak_risk"], false);
+    let advised = audio["suggested_volume"].as_f64().unwrap();
+    let revised = json!(reading(advised, &pcm).2);
+    assert_eq!(revised["low_headroom"], false);
+    assert!(revised.get("suggested_volume").is_none());
+}
+
+#[test]
+fn sample_peak_and_weighted_rms_keep_channels_and_allow_a_volume_only_edit() {
+    let mut c = project();
+    c.timeline.clips[0].volume = 1.5;
+    // One full-scale negative sample in a short last bin, not a full bin
+    // of clipping. The left ear is a steady -12 dBFS throughout.
+    let pcm = [([8192, 0], 320), ([8192, i16::MIN], 1)];
+    let audio = json!(reading(1.5, &pcm).2);
+    assert_eq!(audio["sample_peak_dbfs"], json!([-12.0, 0.0]));
+    assert_eq!(audio["rms_dbfs"], json!([-12.0, -25.1]));
+    assert_eq!(audio["main_peak_dbfs"], 3.5);
+    assert_eq!(audio["peak_risk"], true);
+    let edits = serde_json::from_value(json!([{
+        "op":"update", "id":c.timeline.clips[0].id,
+        "item":{"kind":"clip", "volume":audio["suggested_volume"]}
+    }]))
+    .unwrap();
+    super::super::super::changes::apply(&mut c.timeline, c.fps, &c.sources, edits, false).unwrap();
+    let gain = c.timeline.clips[0].volume;
+    assert!(gain > 0.88 && gain < 0.9);
+    let corrected = json!(reading(gain, &pcm).2);
+    assert_eq!(corrected["main_peak_dbfs"], -1.0);
+    assert_eq!(corrected["peak_risk"], false);
+    assert!(corrected.get("suggested_volume").is_none());
+}
+
+fn cuts(c: &Composition, readings: &mut [Reading], limit: usize) -> serde_json::Value {
+    let selected: Vec<_> = c.timeline.placed().into_iter().enumerate().collect();
+    json!(review_cuts(c, &selected, readings, limit))
+}
+
+#[test]
+fn cut_levels_use_only_adjacent_edges_after_gain_not_the_loudest_part_of_each_clip() {
+    let mut c = project();
+    c.timeline.clips[0].volume = 0.5;
+    let mut readings = [
+        reading(0.5, &[([16384, -16384], 13200), ([0, 2048], EDGE_SAMPLES)]),
+        reading(1., &[([4096, -4096], EDGE_SAMPLES), ([0, 0], 140800)]),
+    ];
+    let result = cuts(&c, &mut readings, 1);
+    assert_eq!(result[0]["at_frame"], c.frame(1.025));
+    assert_eq!(result[0]["before_clip_id"], c.timeline.clips[0].id);
+    assert_eq!(result[0]["after_clip_id"], c.timeline.clips[1].id);
+    assert_eq!(result[0]["issue"], "level_jump");
+    assert_eq!(result[0]["before_rms_dbfs"], -30.1);
+    assert_eq!(result[0]["after_rms_dbfs"], -18.1);
+    assert_eq!(result[0]["delta_db"], 12.);
+    // Overall levels go the other way; don't lower a whole clip for this.
+    assert!(json!(readings[1].2).get("suggested_volume").is_none());
+    c.timeline.clips[1].start = 1.025 + 0.49 / c.fps;
+    assert_eq!(cuts(&c, &mut readings, 1), json!([]));
+    c.timeline.clips[1].material_id = 8;
+    assert_eq!(cuts(&c, &mut readings, 1), result);
+}
+
+#[test]
+fn jumps_are_bounded_and_never_stack_or_bridge_a_missing_placement() {
+    let mut c = project();
+    c.timeline = Timeline::from_materials(&[(7, 1.), (7, 1.), (7, 1.)]);
+    c.timeline.clips[1].volume = 1.5;
+    let quiet = || reading(1., &[([1024, 0], 16000)]);
+    let mut readings = [quiet(), reading(1.5, &[([0, i16::MIN], 16000)]), quiet()];
+    assert_eq!(cuts(&c, &mut readings, 1).as_array().unwrap().len(), 1);
+    let result = cuts(&c, &mut readings, 2);
+    assert_eq!(result[1]["delta_db"], -33.6);
+    assert_eq!(json!(readings[1].2)["suggested_volume"], 0.891);
+    readings[1] = reading(1.5, &[([4096, 0], 16000)]);
+    assert_eq!(cuts(&c, &mut readings, 2).as_array().unwrap().len(), 2);
+    assert_eq!(json!(readings[1].2)["suggested_volume"], 1.062);
+    readings[1].2.audio = None;
+    readings[2] = reading(1., &[([8192, 0], 16000)]);
+    assert_eq!(cuts(&c, &mut readings, 2), json!([]));
+}
+
+#[test]
+fn peak_advice_keeps_equal_gain_splits_together_or_waits_for_full_coverage() {
+    let mut c = project();
+    c.timeline.clips[1].start = 1.025;
+    for clip in &mut c.timeline.clips {
+        clip.volume = 1.5;
+    }
+    let loud = || reading(1.5, &[([i16::MIN, 0], 16400)]);
+    let mut readings = [loud(), reading(1.5, &[([1024, 0], 16000)])];
+    assert_eq!(cuts(&c, &mut readings, 1), json!([]));
+    for r in &readings {
+        assert_eq!(json!(r.2)["suggested_volume"], 0.891);
+    }
+    assert_eq!(json!(readings[1].2)["peak_risk"], false);
+
+    let selected = c
+        .timeline
+        .placed()
+        .into_iter()
+        .enumerate()
+        .take(1)
+        .collect::<Vec<_>>();
+    let mut single = [loud()];
+    assert!(review_cuts(&c, &selected, &mut single, 1).is_empty());
+    let audio = json!(single[0].2);
+    assert_eq!(audio["peak_risk"], true);
+    assert!(audio.get("suggested_volume").is_none());
+    readings[1].2.audio = None;
+    assert_eq!(cuts(&c, &mut readings, 1), json!([]));
+    assert!(json!(readings[0].2).get("suggested_volume").is_none());
+}
+
+#[test]
+fn digital_silence_is_review_only_not_an_infinite_jump_or_a_gain_target() {
+    let c = project();
+    let silent = || reading(1., &[([0, 0], 16000)]);
+    let active = || reading(1., &[([0, 8192], 16000)]);
+    let mut readings = [silent(), active()];
+    let silence = json!(readings[0].2);
+    assert_eq!(silence["rms_dbfs"], json!([null, null]));
+    assert_eq!(silence["peak_risk"], false);
+    let result = cuts(&c, &mut readings, 1);
+    assert_eq!(result[0]["issue"], "silence_before");
+    assert!(result[0].get("delta_db").is_none());
+    assert!(readings
+        .iter()
+        .all(|r| json!(r.2).get("suggested_volume").is_none()));
+    readings.swap(0, 1);
+    assert_eq!(cuts(&c, &mut readings, 1)[0]["issue"], "silence_after");
+    for other in [
+        silent(),
+        reading(1., &[([1, 0], 16000)]),
+        reading(1., &[([8192, 0], EDGE_SAMPLES - 1)]),
+    ] {
+        assert_eq!(cuts(&c, &mut [other, silent()], 1), json!([]));
+    }
+    assert_eq!(
+        cuts(&c, &mut [reading(1., &[([1, 0], 16000)]), active()], 1),
+        json!([])
+    );
 }

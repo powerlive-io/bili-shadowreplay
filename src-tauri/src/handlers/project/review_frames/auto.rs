@@ -13,6 +13,7 @@ const PAGE_SIZE: usize = TILES * 4;
 #[derive(Default)]
 struct Onset {
     cut: bool,
+    motion: bool,
     overlays: usize,
     overlay_until: u64,
     subtitle_until: u64,
@@ -35,6 +36,33 @@ pub(super) struct Selection {
     pub warnings: Vec<&'static str>,
 }
 
+// A long reaction can be the entire point of a cut, yet have no graphics
+// or other events between its first and last frames. Spend only spare
+// first-page tiles on the largest remaining gaps. Never sample a black
+// audio tail or displace a cut, collision or motion target.
+fn pacing_samples(frames: &mut BTreeSet<u64>, main_end: u64, fps: f64) -> Vec<u64> {
+    let mut added = Vec::new();
+    let threshold = frame_at(8., fps).max(1);
+    while frames.len() < PAGE_SIZE && added.len() < 8 {
+        let Some((a, b)) = frames
+            .range(..main_end)
+            .copied()
+            .zip(frames.range(..main_end).copied().skip(1))
+            .max_by_key(|(a, b)| b - a)
+        else {
+            break;
+        };
+        if b - a <= threshold {
+            break;
+        }
+        let frame = a.midpoint(b);
+        frames.insert(frame);
+        added.push(frame);
+    }
+    added.sort_unstable();
+    added
+}
+
 pub(super) fn select(
     timeline: &Timeline,
     fps: f64,
@@ -50,7 +78,7 @@ pub(super) fn select(
     for pair in timeline.placed().windows(2) {
         let (left, right) = (pair[0].clip, pair[1].clip);
         // As in composition's editorial checks, a continuous split isn't a cut.
-        if left.material_id == right.material_id && (left.end - right.start).abs() <= 0.5 / fps {
+        if left.continues_into(right, fps) {
             continue;
         }
         cuts += 1;
@@ -78,11 +106,59 @@ pub(super) fn select(
         let event = events.entry(at).or_default();
         event.overlays += 1;
         event.overlay_until = event.overlay_until.max(end);
+        // The usual onset neighbors show mostly transparent pixels. Include
+        // the fully visible pose, even if the title lasts less than 0.5 s.
+        if let Some(component) = p.overlay.motion_element()? {
+            let origin = crate::project::motion_frame(p.start - p.skip, fps);
+            for t in [0., 0.5, 1.] {
+                let elapsed = component.motion.delay + t * component.motion.seconds;
+                let frame = (origin + crate::project::motion_frame(elapsed, fps)).max(0) as u64;
+                events.entry(frame.clamp(at, end - 1)).or_default().motion = true;
+            }
+        } else if !p.overlay.keyframes.is_empty() {
+            let origin = crate::project::motion_frame(p.start - p.skip, fps);
+            for key in &p.overlay.keyframes {
+                let frame = (origin + i64::from(key.frame)).max(0) as u64;
+                events.entry(frame.clamp(at, end - 1)).or_default().motion = true;
+            }
+        } else if let Some(motion) = p.overlay.animation.motion(p.start - p.skip, p.end, fps) {
+            let settled = (motion.first + motion.enter).max(0) as u64;
+            events.entry(settled.clamp(at, end - 1)).or_default().motion = true;
+        }
+        if p.overlay
+            .frame_effect()?
+            .is_some_and(FrameEffect::is_transition)
+        {
+            let fade = TransitionFade::new(p.start - p.skip, p.end, fps);
+            let peak = (fade.end - fade.ramp).max(0) as u64;
+            events.entry(peak.clamp(at, end - 1)).or_default().motion = true;
+        }
+        // The first frame of a push is often indistinguishable from the
+        // original picture. Include the peak and the return, even for a
+        // sub-second zoom that ends before the usual +0.5s sample.
+        if let Some(motion) = p.overlay.video().and_then(|video| video.motion) {
+            let origin = crate::project::motion_frame(p.start - p.skip, fps);
+            let peak = origin + i64::from(motion.ease_in_frames);
+            let last_visible = end - 1;
+            let release = last_visible.saturating_sub(u64::from(motion.ease_out_frames));
+            for frame in [peak.max(0) as u64, release, last_visible] {
+                events
+                    .entry(frame.clamp(at, last_visible))
+                    .or_default()
+                    .motion = true;
+            }
+        }
     }
-    if overlays > 0 {
-        for (start, end, _) in timeline.visible_subtitles() {
-            let (at, end) = (frame_at(start, fps), frame_at(end, fps));
-            if at < end {
+    // A style-only trial also needs a representative caption on page one.
+    let mut caption = None;
+    for (start, end, cue) in timeline.visible_subtitles() {
+        let (at, end) = (frame_at(start, fps), frame_at(end, fps));
+        if at < end {
+            let length = cue.text.chars().count();
+            if caption.is_none_or(|(longest, _)| length > longest) {
+                caption = Some((length, at + (end - at) / 2));
+            }
+            if overlays > 0 {
                 let event = events.entry(at).or_default();
                 event.subtitle_until = event.subtitle_until.max(end);
             }
@@ -105,6 +181,9 @@ pub(super) fn select(
     }
 
     let mut first = Page::default();
+    if let Some((_, frame)) = caption {
+        first.frames.insert(frame.min(last));
+    }
     let main_end = frame_at(timeline.main_duration(), fps);
     for at in [0, duration / 2, last, main_end.min(last)] {
         first
@@ -118,7 +197,7 @@ pub(super) fn select(
     let reaction = (fps * 0.5).round() as u64;
     let mut targets: Vec<_> = events
         .into_iter()
-        .filter(|(_, e)| e.cut || e.overlays > 0 || e.overlap)
+        .filter(|(_, e)| e.cut || e.overlays > 0 || e.overlap || e.motion)
         .collect();
     targets.sort_unstable_by_key(|(at, e)| (!e.cut, *at));
     for (at, event) in targets {
@@ -163,6 +242,11 @@ pub(super) fn select(
         }
         selected.frames.insert(frame);
     }
+    let pacing = if page == 0 {
+        pacing_samples(&mut selected.frames, main_end, fps)
+    } else {
+        Vec::new()
+    };
     if total_pages > 1 {
         warnings.push("Partial page: review all pages of the same revision. Neighbor frames can repeat between pages.");
     }
@@ -175,6 +259,7 @@ pub(super) fn select(
             "page":page, "total_pages":total_pages, "next_page":next_page,
             "coverage": {
                 "cuts_total": cuts, "cut_frames": selected.cuts,
+                "pacing_frames": pacing,
                 "overlays_total": overlays, "overlays_on_page": selected.overlays,
                 "overlay_starts": selected.overlay_starts,
                 "overlaps_total": overlaps, "overlap_starts": selected.overlap_starts,

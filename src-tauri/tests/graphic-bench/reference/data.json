@@ -1,0 +1,29 @@
+{
+  "material_ids": [],
+  "title": "三天借书量：哪天最多？",
+  "story": {
+    "theme": "paper",
+    "resolution": "square",
+    "scenes": [
+      {
+        "layout": "opening", "seconds": 3, "art": "none",
+        "label": "某馆 · 周五至周日", "title": "哪天借书最多？"
+      },
+      {
+        "layout": "focus", "seconds": 7, "motion_seconds": 1.6,
+        "label": "每日借书量 · 册", "title": "周六达到峰值",
+        "body": "周五 120 册，周六 180 册，\n周日回落到 150 册。",
+        "group": { "layers": [{ "chart": { "style": "bars", "unit": "册", "max": 200, "items": [
+          { "label": "周五", "value": 120 },
+          { "label": "周六", "value": 180 },
+          { "label": "周日", "value": 150 }
+        ] } }] }
+      },
+      {
+        "layout": "closing", "seconds": 5, "art": "none",
+        "label": "以周五为基准", "title": "周六多了 50%", "highlight": "50%",
+        "body": "多出 60 册。\n60 ÷ 120 = 50%。"
+      }
+    ]
+  }
+}

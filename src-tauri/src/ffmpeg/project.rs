@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
+use ::native_overlay::cover::{FrameEffect, MotionElement};
 use async_trait::async_trait;
 #[cfg(test)]
 use ffmpeg_utils::ffmpeg_command;
@@ -39,20 +40,23 @@ use sha2::{Digest, Sha256};
 
 use crate::danmu2ass::{Danmu2AssOptions, ImageDanmu};
 use crate::progress::progress_reporter::{ProgressReporterTrait, StageProgress};
-use crate::project::MAX_VOLUME;
+use crate::project::{
+    motion_frame, ArtworkAnimation, ArtworkEasing, ArtworkKeyframe, ArtworkMotion, TransitionFade,
+    VideoCrop, VideoMotion, MAX_FPS, MAX_VOLUME,
+};
 
 use super::{
     danmu, hwaccel,
-    native_overlay::{image_events, run_overlay_plan, OverlaySpec},
+    native_overlay::{image_events, run_overlay_plan_with_sources, OverlaySpec},
     project_plan::{plan_segments, PlanClip, Segment, SegmentLimits, SAMPLE_RATE},
     runner::{
-        first_stream_graph_inputs, run_native_media, ProgressMode, ProgressTotal, TempArtifact,
+        first_stream_graph_inputs, run_native_media, run_native_media_with_sources, ProgressMode,
+        ProgressTotal, TempArtifact,
     },
 };
 
 /// Output frame rate when no clip reports one.
 const DEFAULT_FPS: f64 = 30.0;
-const MAX_FPS: f64 = 60.0;
 const SEGMENT_LIMITS: SegmentLimits = SegmentLimits {
     seconds: 60.0,
     parts: 16,
@@ -133,11 +137,26 @@ pub struct RenderOverlay {
 }
 
 pub enum OverlayLayer {
+    /// A straight-alpha raster generated at each visible project frame.
+    /// `element.x/y` are its center, `skip` the trimmed head in seconds.
+    Motion {
+        element: MotionElement,
+        skip: f64,
+    },
+    /// A native full-canvas mask, not a uniformly scaled piece of artwork.
+    Effect {
+        effect: FrameEffect,
+        skip: f64,
+    },
     /// A PNG the editor drew, placed with its top left at `x`, `y`.
     Image {
         png: Vec<u8>,
         x: f64,
         y: f64,
+        animation: ArtworkAnimation,
+        keyframes: Vec<ArtworkKeyframe>,
+        /// Hidden at the head of the anchor clip, before segment clipping.
+        skip: f64,
     },
     Video(VideoLayer),
 }
@@ -146,6 +165,9 @@ pub struct VideoLayer {
     pub path: PathBuf,
     /// In point within the file, in seconds.
     pub source_start: f64,
+    /// A silent replay, including a hold at zero; None is an ordinary PiP.
+    pub playback_rate: Option<f64>,
+    pub crop: Option<VideoCrop>,
     /// Length of the file's video, `0.0` when unknown.
     pub duration: f64,
     pub has_audio: bool,
@@ -156,6 +178,8 @@ pub struct VideoLayer {
     pub width: f64,
     /// Degrees, clockwise.
     pub rotation: f64,
+    /// Motion and its original project start, before any head trim.
+    pub motion: Option<(VideoMotion, f64)>,
     /// 0 to 1.
     pub volume: f64,
     /// 0 to 1.
@@ -177,10 +201,40 @@ pub struct RenderSound {
     /// Seconds it fades in over from `start`, and out over until `end`.
     pub fade_in: f64,
     pub fade_out: f64,
+    /// Linear attenuation knots (project seconds, gain), empty when disabled.
+    pub duck: Vec<(f64, f64)>,
+}
+
+impl RenderSound {
+    pub(crate) fn from_placed(
+        path: &Path,
+        placed: &crate::project::PlacedAudio<'_>,
+        dialogue: &crate::project::Dialogue,
+    ) -> Self {
+        let item = placed.item;
+        Self {
+            path: path.to_path_buf(),
+            start: placed.start,
+            end: placed.end,
+            source_start: item.source_start + placed.skip,
+            seek: item.material_id().is_some(),
+            volume: item.volume,
+            fade_in: item.fade_in,
+            fade_out: item.fade_out,
+            duck: if item.volume > 0.0 {
+                dialogue.envelope(placed.start, placed.end, item.duck_db)
+            } else {
+                Vec::new()
+            },
+        }
+    }
 }
 
 pub struct ProjectRender<'a> {
     pub clips: Vec<RenderClip>,
+    /// The same frame grid used to prepare subtitles and map danmaku, even
+    /// when no danmaku fall inside the clips.
+    pub fps: f64,
     /// Drawn in order, so each covers those before it.
     pub overlays: Vec<RenderOverlay>,
     pub sounds: Vec<RenderSound>,
@@ -199,13 +253,22 @@ pub struct ProjectRender<'a> {
     pub segment_cache: Option<&'a Path>,
 }
 
-fn output_fps(clips: &[RenderClip], danmu: bool) -> f64 {
+pub(crate) fn output_fps(clips: &[RenderClip], danmu: bool) -> f64 {
     project_frame_rate(clips.iter().map(|clip| clip.fps), danmu)
 }
 
+/// Source times use the container clock. Audio may lead or outlast the video.
+pub(crate) fn picture_end(probe: &ffmpeg_utils::MediaProbe) -> f64 {
+    let offset = probe
+        .video_start_time
+        .zip(probe.container_start_time)
+        .map_or(0., |(video, origin)| video - origin);
+    (offset + probe.metadata.duration).min(probe.playback_duration())
+}
+
 /// The frame rate a project of clips whose files have `rates` is rendered at,
-/// with danmaku burned or not: the fastest within limits. The editor puts
-/// edits on its frames.
+/// using the main track and the timeline's danmaku setting, not the number
+/// of visible messages. The editor puts edits on these frames.
 pub fn project_frame_rate(rates: impl IntoIterator<Item = f64>, danmu: bool) -> f64 {
     let fps = rates
         .into_iter()
@@ -332,11 +395,50 @@ struct SegmentOverlay<'a> {
 }
 
 impl SegmentOverlay<'_> {
+    fn frames(&self, fps: f64) -> std::ops::Range<i64> {
+        motion_frame(self.start, fps)..motion_frame(self.end, fps)
+    }
+
+    fn motion_phase(&self, skip: f64, fps: f64) -> i64 {
+        // Quantize the absolute boundaries separately: rounding the duration
+        // since the original start would change phase at fractional cuts.
+        motion_frame(self.start, fps) - motion_frame(self.overlay.start - skip, fps)
+    }
+
+    fn motion_input(
+        &self,
+        element: &MotionElement,
+        skip: f64,
+        fps: f64,
+    ) -> Result<ffmpeg_utils::RawVideoInput, String> {
+        use ffmpeg_utils::{RawVideoAlpha, RawVideoInput, RawVideoSpec};
+
+        let frames = self.frames(fps);
+        let count = (frames.end - frames.start) as u64;
+        let (width, height) = element.dimensions();
+        let spec = RawVideoSpec::bgra(width, height, fps, count, RawVideoAlpha::Straight)?;
+        let phase = self.motion_phase(skip, fps);
+        let element = element.clone();
+        RawVideoInput::pull(spec, move |index| {
+            element.bgra((phase + index as i64) as f64 / fps)
+        })
+    }
+
+    fn source_start(&self, layer: &VideoLayer) -> f64 {
+        layer.source_start + (self.start - self.overlay.start) * layer.playback_rate.unwrap_or(1.)
+    }
+
     /// Where the input of a video overlay is seeked to in its file, and how
     /// much of the input comes before what is shown. Near the end of the file
     /// that is read from its last frames, to hold the last one.
     fn seek(&self, layer: &VideoLayer) -> (f64, f64) {
-        let offset = layer.source_start + self.start - self.overlay.start;
+        let offset = self.source_start(layer);
+        if layer.playback_rate.is_some() {
+            // Whole seconds avoid quantizing the fractional in-point to the
+            // input stream time base when the seek is applied to packet PTS.
+            let seek = (offset - PREROLL).floor().max(0.);
+            return (seek, offset - seek);
+        }
         let from = if layer.duration > 0.0 {
             offset.min(layer.duration - LAST_FRAME_MARGIN)
         } else {
@@ -344,6 +446,15 @@ impl SegmentOverlay<'_> {
         };
         let seek = (from - PREROLL).max(0.0);
         (seek, offset - seek)
+    }
+
+    fn input_duration(&self, layer: &VideoLayer, skip: f64) -> f64 {
+        let length = self.end - self.start;
+        match layer.playback_rate {
+            // Read a bounded lookahead even for a hold at the seek target.
+            Some(rate) => skip + length * rate + 0.1,
+            None => skip + length,
+        }
     }
 }
 
@@ -362,6 +473,17 @@ fn segment_overlays(overlays: &[RenderOverlay], start: f64, end: f64) -> Vec<Seg
             })
         })
         .collect()
+}
+
+/// A nonempty time interval can contain no frame on the project grid.
+/// Omit it before numbering inputs, both for cache keys and graph execution.
+fn shown_in_segment<'a>(job: &'a ProjectRender, segment: &Segment) -> Vec<SegmentOverlay<'a>> {
+    let fps = job.fps;
+    let mut shown = segment_overlays(&job.overlays, segment.start(fps), segment.end(fps));
+    shown.retain(|s| {
+        !matches!(s.overlay.layer, OverlayLayer::Motion { .. }) || !s.frames(fps).is_empty()
+    });
+    shown
 }
 
 /// Image danmaku on screen during project time `start..end`.
@@ -384,6 +506,168 @@ struct OverlayGraph {
     audio: Vec<String>,
 }
 
+/// Both scale and overlay see the absolute project PTS. Filter-local frame
+/// counters can differ by one and start over at every segment boundary.
+fn motion_progress(motion: VideoMotion, first: i64, last: i64, fps: f64) -> String {
+    let ramp = |elapsed: String, frames: u32| {
+        if frames == 0 {
+            "1".to_string()
+        } else {
+            format!("({elapsed})/{frames}")
+        }
+    };
+    let into = ramp(format!("round(t*{fps})-({first})"), motion.ease_in_frames);
+    let left = ramp(format!("{last}-round(t*{fps})"), motion.ease_out_frames);
+    let t = format!("clip(min({into},{left}),0,1)");
+    format!("{t}*{t}*(3-2*{t})")
+}
+
+/// A PNG normally decodes to one frame. Clone only the portion needed here,
+/// plus at most one ramp of preroll: fade counts frames from its input, and
+/// trimming first would restart it at a segment boundary or a head trim.
+fn artwork_filters(
+    motion: ArtworkMotion,
+    begin: i64,
+    stop: i64,
+    fps: f64,
+    scale: f64,
+) -> (String, String) {
+    let mut fades = String::new();
+    let exit = motion.last - motion.exit;
+    let base = if begin < motion.first + motion.enter {
+        if motion.kind != ArtworkAnimation::Reveal {
+            let _ = write!(fades, "fade=in:s=0:n={}:alpha=1,", motion.enter + 1);
+        }
+        motion.first - 1
+    } else {
+        begin.min(exit)
+    };
+    // Framesync repeats the last secondary frame up to the next PTS. Keep
+    // one full-strength frame and jump over the rest of the static hold,
+    // so a long title doesn't keep rescaling the same large raster.
+    let hold = begin.max(motion.first + motion.enter);
+    let gap = (exit.min(stop - 1) - hold).max(0);
+    if stop > exit {
+        let _ = write!(
+            fades,
+            "fade=out:s={}:n={}:alpha=1,",
+            exit - base - gap,
+            motion.exit + 1,
+        );
+    }
+    let mut filters = format!(
+        "format=yuva420p,trim=end_frame=1,tpad=stop_mode=clone:stop={},{fades}\
+         trim=start_frame={},settb=AVTB,setpts='(N+{begin}+{gap}*gt(N,{}))/{fps}/TB',",
+        stop - base - 1 - gap,
+        begin - base,
+        hold - begin,
+    );
+    if motion.kind == ArtworkAnimation::Reveal {
+        // Mask the already rotated picture in screen space, preserving
+        // transparent pixels. The absolute PTS includes any skipped head.
+        if begin < motion.first + motion.enter {
+            let _ = write!(filters,
+                "geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*lt(X,W*(round(T*{fps})-({})+1)/{})':i=nearest,",
+                motion.first,motion.enter+1);
+        }
+        let _ = write!(
+            filters,
+            "scale=w='max(1,round(iw*{scale:.9}))':h='max(1,round(ih*{scale:.9}))',setsar=1"
+        );
+        return (filters, String::new());
+    }
+    // Sample just the moving edges (at most 20 frames at 60 fps) with the
+    // same function as review. Nothing grows with the length of the hold.
+    let pop = motion.kind == ArtworkAnimation::Pop;
+    let mut expr = String::new();
+    let mut count = 0;
+    for frame in (begin..stop.min(motion.first + motion.enter)).chain((exit + 1).max(begin)..stop) {
+        let pose = motion.pose(frame);
+        let value = if pop { pose.scale } else { pose.dy };
+        let _ = write!(expr, "if(eq(round(t*{fps}),{frame}),{value:.9},");
+        count += 1;
+    }
+    expr.push(if pop { '1' } else { '0' });
+    expr.push_str(&")".repeat(count));
+    let factor = if pop {
+        format!("{scale:.9}*{expr}")
+    } else {
+        format!("{scale:.9}")
+    };
+    let _ = write!(
+        filters,
+        "scale=w='max(1,round(iw*{factor}))':h='max(1,round(ih*{factor}))':eval=frame,setsar=1"
+    );
+    let dy = if pop {
+        String::new()
+    } else {
+        format!("+{scale:.9}*{expr}")
+    };
+    (filters, dy)
+}
+
+/// Bounded by key count, not by item or segment length. Each filter sees
+/// absolute project timestamps, including after a seek into a clipped head.
+fn keyframe_filters(
+    keys: &[ArtworkKeyframe],
+    origin: i64,
+    begin: i64,
+    stop: i64,
+    fps: f64,
+    unit: f64,
+) -> (String, String, String) {
+    let at = |k: &ArtworkKeyframe| origin + i64::from(k.frame);
+    let last = keys.last().unwrap();
+    let curve = |clock: &str, value: fn(&ArtworkKeyframe) -> f64| {
+        let frame = format!("round({clock}*{fps})");
+        let mut expr = format!("{:.12}", value(last));
+        for pair in keys.windows(2).rev() {
+            let (a, b) = (&pair[0], &pair[1]);
+            let (start, end) = (at(a), at(b));
+            let t = format!("clip(({frame}-({start}))/{},0,1)", end - start);
+            let t = match a.easing {
+                ArtworkEasing::Linear => t,
+                ArtworkEasing::Ease => {
+                    let [x, y, z] = a.ease_coefficients();
+                    format!("({t}*({x:.16}+{t}*(({y:.16})+{t}*({z:.16}))))")
+                }
+            };
+            expr = format!(
+                "if(lt({frame},{end}),{:.12}+({:.12})*{t},{expr})",
+                value(a),
+                value(b) - value(a)
+            );
+        }
+        expr
+    };
+    // Framesync holds the first/last pose for free. Only clone the PNG
+    // during active interpolation, at most one segment at a time.
+    let gap = (at(&keys[0]).min(stop - 1) - begin).max(0);
+    let clones = (at(last).min(stop - 1) - begin - gap).max(0);
+    let mut filters = format!(
+        "format=yuva420p,trim=end_frame=1,tpad=stop_mode=clone:stop={clones},\
+         settb=AVTB,setpts='(N+{begin}+{gap}*gt(N,0))/{fps}/TB',"
+    );
+    if keys.iter().any(|k| k.opacity != 1.) {
+        // Multiply the PNG's own alpha, not the flattened picture. geq
+        // evaluates pixels left to right; cache the factor once per row.
+        let opacity = curve("T", |k| k.opacity);
+        let _ = write!(
+            filters,
+            "geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':\
+             a='round(alpha(X,Y)*if(eq(X,0),st(0,{opacity}),ld(0)))':i=nearest,"
+        );
+    }
+    let factor = format!("{unit:.9}*{}", curve("t", |k| k.scale));
+    let _ = write!(
+        filters,
+        "scale=w='max(1,round(iw*{factor}))':h='max(1,round(ih*{factor}))':eval=frame,setsar=1"
+    );
+    let dx = format!("+{unit:.9}*{}", curve("t", |k| k.dx));
+    let dy = format!("+{unit:.9}*{}", curve("t", |k| k.dy));
+    (filters, dx, dy)
+}
+
 /// Lay `overlays` over a segment starting at project time `start` and
 /// `samples` long.
 #[cfg(test)]
@@ -404,6 +688,13 @@ fn overlay_filter(
     )
 }
 
+fn artwork_scale((width, height): (u32, u32)) -> (f64, f64, f64) {
+    // Positions remain normalized to the 1920×1080 editor canvas, while
+    // dimensions scale uniformly so portrait output never stretches artwork.
+    let (sx, sy) = (f64::from(width) / 1920.0, f64::from(height) / 1080.0);
+    (sx, sy, sx.min(sy))
+}
+
 fn overlay_filter_for_canvas(
     overlays: &[SegmentOverlay],
     first_input: usize,
@@ -412,10 +703,13 @@ fn overlay_filter_for_canvas(
     video: &str,
     (width, height): (u32, u32),
 ) -> OverlayGraph {
-    let (sx, sy) = (f64::from(width) / 1920.0, f64::from(height) / 1080.0);
-    // Positions remain normalized to the 1920×1080 editor canvas, while
-    // dimensions scale uniformly so portrait output never stretches artwork.
-    let scale = sx.min(sy);
+    let (sx, sy, scale) = artwork_scale((width, height));
+    let centered = |x: f64, y: f64| {
+        (
+            format!("{:.9}-overlay_w/2", x * sx),
+            format!("{:.9}-overlay_h/2", y * sy),
+        )
+    };
     let image_scale = if (width, height) == (1920, 1080) {
         String::new()
     } else {
@@ -434,8 +728,70 @@ fn overlay_filter_for_canvas(
         let (from, to) = (shown.start, shown.end);
         let enable = format!("enable='gte(t,{from:.6})*lt(t,{to:.6})'");
         match &shown.overlay.layer {
-            OverlayLayer::Image { x, y, png } => {
-                let (left, top) = if (width, height) == (1920, 1080) {
+            OverlayLayer::Motion { element, .. } => {
+                let frames = shown.frames(fps);
+                let (begin, stop) = (frames.start, frames.end);
+                let (left, top) = centered(element.x, element.y);
+                // At native size the PNG path rounds the raster's top-left.
+                let (left, top) = if image_scale.is_empty() {
+                    (format!("round({left})"), format!("round({top})"))
+                } else {
+                    (left, top)
+                };
+                // Match [joined]'s AVTB expression exactly, including at
+                // fractional rates. Neither the lead-in nor the tail is drawn.
+                let _ = writeln!(
+                    filter,
+                    "[{input}:v]settb=AVTB,setpts=(N+{begin})/{fps}/TB,\
+                     {image_scale}format=yuva420p,setsar=1[ov{index}];\n\
+                     [{current}][ov{index}]overlay=x={left}:y={top}:\
+                     alpha=straight:eof_action=pass:repeatlast=0:\
+                     enable='gte(round(t*{fps}),{begin})*lt(round(t*{fps}),{stop})'[layer{index}];",
+                );
+            }
+            OverlayLayer::Effect { effect, skip } => {
+                let begin = motion_frame(from, fps);
+                let stop = motion_frame(to, fps);
+                let _ = write!(filter, "[{input}:v]format=yuva420p,");
+                if effect.is_transition() && begin < stop {
+                    // Run both ramps on a 2×2 swatch before scaling. Frame 0
+                    // is the transparent sample *before* the original span.
+                    // Trim only after fading to keep phase across segment cuts.
+                    let fade =
+                        TransitionFade::new(shown.overlay.start - skip, shown.overlay.end, fps);
+                    let base = fade.first - 1;
+                    let _ = write!(
+                        filter,
+                        "trim=end_frame=1,tpad=stop_mode=clone:stop={},\
+                         fade=in:s=0:n={}:alpha=1,fade=out:s={}:n={}:alpha=1,\
+                         trim=start_frame={},settb=AVTB,setpts='(N+{begin})/{fps}/TB',",
+                        stop - base - 1,
+                        fade.ramp,
+                        fade.end - fade.ramp - base,
+                        fade.ramp,
+                        begin - base,
+                    );
+                }
+                let _ = writeln!(
+                    filter,
+                    "scale={width}:{height},setsar=1[ov{index}];\n\
+                     [{current}][ov{index}]overlay=x=0:y=0:\
+                     enable='gte(round(t*{fps}),{begin})*lt(round(t*{fps}),{stop})'[layer{index}];"
+                );
+            }
+            OverlayLayer::Image {
+                x,
+                y,
+                png,
+                animation,
+                keyframes,
+                skip,
+            } => {
+                let origin = shown.overlay.start - skip;
+                let motion = animation.motion(origin, shown.overlay.end, fps);
+                let custom = !keyframes.is_empty();
+                let (left, top) = if !custom && motion.is_none() && (width, height) == (1920, 1080)
+                {
                     (
                         format!("{}", x.round() as i64),
                         format!("{}", y.round() as i64),
@@ -443,12 +799,9 @@ fn overlay_filter_for_canvas(
                 } else if let Some((image_width, image_height)) = overlay_png_dimensions(png) {
                     // Raster overlays arrive cropped. Map their original center,
                     // then subtract half the scaled raster (including rounding).
-                    (
-                        format!("{:.9}-overlay_w/2", (x + f64::from(image_width) / 2.0) * sx),
-                        format!(
-                            "{:.9}-overlay_h/2",
-                            (y + f64::from(image_height) / 2.0) * sy
-                        ),
+                    centered(
+                        x + f64::from(image_width) / 2.0,
+                        y + f64::from(image_height) / 2.0,
                     )
                 } else {
                     // Invalid images still fail decoding; this also supports
@@ -458,10 +811,36 @@ fn overlay_filter_for_canvas(
                         format!("{:.9}+overlay_h*{:.9}/2", y * sy, sy / scale - 1.0),
                     )
                 };
-                filter.push_str(&format!(
-                    "[{input}:v]{image_scale}format=rgba[ov{index}];\n\
-                     [{current}][ov{index}]overlay=x={left}:y={top}:{enable}[layer{index}];\n",
-                ));
+                if !custom && *animation == ArtworkAnimation::None {
+                    filter.push_str(&format!(
+                        "[{input}:v]{image_scale}format=rgba[ov{index}];\n\
+                         [{current}][ov{index}]overlay=x={left}:y={top}:{enable}[layer{index}];\n",
+                    ));
+                } else {
+                    let begin = motion_frame(from, fps);
+                    let stop = motion_frame(to, fps);
+                    let (prepare, dx, dy) = if custom && begin < stop {
+                        keyframe_filters(
+                            keyframes,
+                            motion_frame(origin, fps),
+                            begin,
+                            stop,
+                            fps,
+                            scale,
+                        )
+                    } else {
+                        let (prepare, dy) = match motion {
+                            Some(m) if begin < stop => artwork_filters(m, begin, stop, fps, scale),
+                            _ => (format!("{image_scale}format=rgba"), String::new()),
+                        };
+                        (prepare, String::new(), dy)
+                    };
+                    filter.push_str(&format!(
+                        "[{input}:v]{prepare}[ov{index}];\n\
+                         [{current}][ov{index}]overlay=x='round({left}{dx})':y='round({top}{dy})':\
+                         enable='gte(round(t*{fps}),{begin})*lt(round(t*{fps}),{stop})'[layer{index}];\n",
+                    ));
+                }
             }
             OverlayLayer::Video(layer) => {
                 let (_, skip) = shown.seek(layer);
@@ -481,21 +860,83 @@ fn overlay_filter_for_canvas(
                 } else {
                     String::new()
                 };
-                // Shifted to its place on the timeline; the clips show through
-                // before it starts. A file ending early holds its last frame
-                // until the overlay ends, as the preview does.
-                filter.push_str(&format!(
-                    "[{input}:v]fps={fps}:start_time=0,\
-                     tpad=stop_mode=clone:stop_duration={:.6},trim=start={skip:.6}:duration={length:.6},\
-                     setpts=PTS-STARTPTS,scale={width}:-2,setsar=1,\
-                     format=yuva420p{rotate}{fade}{video_scale},setpts=PTS+{from:.6}/TB[ov{index}];\n\
-                     [{current}][ov{index}]overlay=x={:.3}-overlay_w/2:y={:.3}-overlay_h/2:\
-                     eof_action=repeat:{enable}[layer{index}];\n",
-                    skip + length,
-                    layer.x * sx,
-                    layer.y * sy,
-                ));
-                if layer.has_audio && layer.volume > 0.0 {
+                if let Some(rate) = layer.playback_rate {
+                    let begin = motion_frame(from, fps);
+                    let stop = motion_frame(to, fps);
+                    let offset = skip + (begin as f64 / fps - from).max(0.) * rate;
+                    let speed = if rate == 0. { 1. } else { rate };
+                    let frames = if rate == 0. { 1 } else { (stop - begin).max(1) };
+                    // Put source PTS on the segment's output grid before
+                    // sampling. Round up so a picture never appears before
+                    // its presentation interval (allow 2 us of rescaling
+                    // noise). Supply one lookahead at EOF, then hold the
+                    // first picture alone for a freeze via overlay framesync.
+                    let origin = (offset * 1e6).round() as i64 + 2;
+                    let crop = layer.crop.map_or_else(String::new, |c| {
+                        let (w, h) = c.fractions();
+                        format!("crop=w=round(iw*{w}):h=round(ih*{h}):x=round(iw*{}):y=round(ih*{}):exact=1,", c.left, c.top)
+                    });
+                    filter.push_str(&format!(
+                        "[{input}:v]tpad=stop_mode=clone:stop=1,settb=AVTB,\
+                         setpts=floor((PTS-{origin})/{speed}),fps={fps}:start_time=0:round=up,\
+                         trim=end_frame={frames},settb=AVTB,setpts=(N+{begin})/{fps}/TB,\
+                         {crop}scale={width}:-2,setsar=1,format=yuva420p{rotate}{fade}{video_scale}[ov{index}];\n\
+                         [{current}][ov{index}]overlay=x={:.3}-overlay_w/2:y={:.3}-overlay_h/2:\
+                         eof_action=repeat:enable='gte(round(t*{fps}),{begin})*lt(round(t*{fps}),{stop})'[layer{index}];\n",
+                        layer.x * sx, layer.y * sy,
+                    ));
+                } else if let Some((motion, origin)) = layer.motion {
+                    let first = motion_frame(origin, fps);
+                    let last = motion_frame(shown.overlay.end, fps) - 1;
+                    let progress = motion_progress(motion, first, last, fps);
+                    let mix = |a: f64, b: f64| format!("lerp({a},{b},{progress})");
+                    let x = mix(motion.from_x * sx, layer.x * sx);
+                    let y = mix(motion.from_y * sy, layer.y * sy);
+                    let size = mix(motion.from_width * scale, layer.width * scale);
+                    // Rotate on a constant-size surface before scaling; the
+                    // rotated bounding box grows along with the picture.
+                    let (prepare, size) = if rotate.is_empty() {
+                        ("format=yuva420p".to_string(), size)
+                    } else {
+                        (
+                            format!("scale={width}:-2,setsar=1,format=yuva420p{rotate}"),
+                            format!("iw/{width}*{size}"),
+                        )
+                    };
+                    // Use the same grid and time base as [joined], including
+                    // fractional rates. Trim source frames before evaluating
+                    // motion; tpad holds the picture, not the animation.
+                    let begin = motion_frame(from, fps);
+                    let stop = motion_frame(to, fps);
+                    let preroll = skip + begin as f64 / fps - from;
+                    let head = (preroll * fps).ceil() as i64;
+                    let lead = head as f64 / fps - preroll;
+                    let tail = head + (stop - begin).max(1);
+                    filter.push_str(&format!(
+                        "[{input}:v]setpts=PTS+{lead:.6}/TB,fps={fps}:start_time=0,\
+                         tpad=stop_mode=clone:stop_duration={:.6},trim=start_frame={head}:end_frame={tail},\
+                         settb=AVTB,setpts=(N+{begin})/{fps}/TB,{prepare}{fade},\
+                         scale=w='max(2,2*round({size}/2))':h=-2:eval=frame,setsar=1[ov{index}];\n\
+                         [{current}][ov{index}]overlay=x='2*round(({x}-overlay_w/2)/2)':\
+                         y='2*round(({y}-overlay_h/2)/2)':eof_action=repeat:\
+                         enable='gte(round(t*{fps}),{begin})*lt(round(t*{fps}),{stop})'[layer{index}];\n",
+                        tail as f64 / fps,
+                    ));
+                } else {
+                    // A file ending early holds its last frame until the overlay ends.
+                    filter.push_str(&format!(
+                        "[{input}:v]fps={fps}:start_time=0,\
+                         tpad=stop_mode=clone:stop_duration={:.6},trim=start={skip:.6}:duration={length:.6},\
+                         setpts=PTS-STARTPTS,scale={width}:-2,setsar=1,\
+                         format=yuva420p{rotate}{fade}{video_scale},setpts=PTS+{from:.6}/TB[ov{index}];\n\
+                         [{current}][ov{index}]overlay=x={:.3}-overlay_w/2:y={:.3}-overlay_h/2:\
+                         eof_action=repeat:{enable}[layer{index}];\n",
+                        skip + length,
+                        layer.x * sx,
+                        layer.y * sy,
+                    ));
+                }
+                if layer.playback_rate.is_none() && layer.has_audio && layer.volume > 0.0 {
                     let delay = ((from - start) * 1000.0).round() as i64;
                     filter.push_str(&format!(
                         "[{input}:a]aresample={SAMPLE_RATE}:async=1:first_pts=0,atrim=start_sample={},\
@@ -933,7 +1374,6 @@ struct Render<'a> {
     /// Absolute directory containing cached segments and graph resources.
     directory: &'a Path,
     resource: Option<ffmpeg_utils::MediaResourceLease>,
-    fps: f64,
     canvas: (u32, u32),
     pipeline: hwaccel::RenderPipeline,
     /// What each input file is now, by path.
@@ -954,7 +1394,7 @@ impl Render<'_> {
     /// from its first frame, so that it is the same for the segment moved by
     /// whole frames and its files are used again.
     fn key(&self, segment: &Segment, overlays: &[SegmentOverlay]) -> String {
-        let (job, fps) = (self.job, self.fps);
+        let (job, fps) = (self.job, self.job.fps);
         let start = segment.start(fps);
         let mut key = format!(
             "{RENDER_VERSION} {fps} {} {}\n{} {}\n",
@@ -997,17 +1437,64 @@ impl Render<'_> {
         for shown in overlays {
             let (from, to) = (shown.start - start, shown.end - start);
             let _ = match &shown.overlay.layer {
-                OverlayLayer::Image { x, y, .. } => writeln!(
-                    key,
-                    "picture {from:.6} {to:.6} {} {x} {y}",
-                    self.pictures[shown.index].as_deref().unwrap_or_default(),
-                ),
+                OverlayLayer::Motion { element, skip } => {
+                    let frames = shown.frames(fps);
+                    let first = segment.first_frame as i64;
+                    writeln!(
+                        key,
+                        "motion-bgra-v2 {} {} {} {}",
+                        serde_json::to_string(element).unwrap(),
+                        shown.motion_phase(*skip, fps),
+                        frames.start - first,
+                        frames.end - first,
+                    )
+                }
+                OverlayLayer::Effect { effect, skip } => {
+                    let first = motion_frame(start, fps);
+                    writeln!(
+                        key,
+                        "effect-v1 {effect:?} {} {} {} {}",
+                        motion_frame(shown.overlay.start - skip, fps) - first,
+                        motion_frame(shown.overlay.end, fps) - first,
+                        motion_frame(shown.start, fps) - first,
+                        motion_frame(shown.end, fps) - first,
+                    )
+                }
+                OverlayLayer::Image {
+                    x,
+                    y,
+                    animation,
+                    keyframes,
+                    skip,
+                    ..
+                } => {
+                    let _ = write!(
+                        key,
+                        "picture {from:.6} {to:.6} {} {x} {y}",
+                        self.pictures[shown.index].as_deref().unwrap_or_default(),
+                    );
+                    if !keyframes.is_empty() {
+                        let _ = write!(key, " keyframes-v2 {keyframes:?}");
+                    }
+                    if !keyframes.is_empty() || *animation != ArtworkAnimation::None {
+                        let first = motion_frame(start, fps);
+                        let _ = write!(
+                            key,
+                            " artwork-v1 {animation:?} {} {} {} {}",
+                            motion_frame(shown.overlay.start - skip, fps) - first,
+                            motion_frame(shown.overlay.end, fps) - first,
+                            motion_frame(shown.start, fps) - first,
+                            motion_frame(shown.end, fps) - first,
+                        );
+                    }
+                    writeln!(key)
+                }
                 OverlayLayer::Video(layer) => {
                     let _ = write!(
                         key,
                         "video {from:.6} {to:.6} {} {:.6} {:.6} {} {} {} {} {} {}",
                         self.file(&layer.path),
-                        layer.source_start + shown.start - shown.overlay.start,
+                        shown.source_start(layer),
                         layer.duration,
                         layer.has_audio,
                         layer.x,
@@ -1016,10 +1503,29 @@ impl Render<'_> {
                         layer.rotation,
                         layer.volume,
                     );
+                    if let Some(rate) = layer.playback_rate {
+                        let _ = write!(
+                            key,
+                            " replay-v1 {rate} {:?} {} {}",
+                            layer.crop,
+                            motion_frame(from, fps),
+                            motion_frame(to, fps)
+                        );
+                    }
                     // Only when see-through, so keys from before overlays had
                     // an opacity stay as they were.
                     if layer.opacity != 1.0 {
                         let _ = write!(key, " opacity {}", layer.opacity);
+                    }
+                    if let Some((motion, origin)) = layer.motion {
+                        // Even a segment entirely inside the span needs its
+                        // distance to both original edges, not the clipped ones.
+                        let _ = write!(
+                            key,
+                            " motion {motion:?} {} {}",
+                            motion_frame(origin - start, fps),
+                            motion_frame(shown.overlay.end - start, fps),
+                        );
                     }
                     writeln!(key)
                 }
@@ -1077,7 +1583,7 @@ impl Render<'_> {
     fn native_overlay(&self, segment: &Segment) -> Option<OverlaySpec> {
         use ::native_overlay::{AssSource, RenderInput, SourceKind};
 
-        let (start, end) = (segment.start(self.fps), segment.end(self.fps));
+        let (start, end) = (segment.start(self.job.fps), segment.end(self.job.fps));
         let mut input = RenderInput::default();
         if let Some(subtitles) = &self.subtitles {
             if subtitles.document.during(start, end).next().is_some() {
@@ -1107,7 +1613,7 @@ impl Render<'_> {
             input,
             width: self.canvas.0,
             height: self.canvas.1,
-            fps: self.fps,
+            fps: self.job.fps,
             start,
             duration: end - start,
         })
@@ -1121,9 +1627,9 @@ impl Render<'_> {
         key: &str,
         reporter: &R,
     ) -> Result<(), String> {
-        let (job, fps) = (self.job, self.fps);
+        let (job, fps) = (self.job, self.job.fps);
         let (start, end) = (segment.start(fps), segment.end(fps));
-        let overlays = segment_overlays(&job.overlays, start, end);
+        let overlays = shown_in_segment(job, segment);
         let graph = overlay_filter_for_canvas(
             &overlays,
             segment.parts.len(),
@@ -1196,9 +1702,25 @@ impl Render<'_> {
             }
             inputs.push(seeked_input(&clip.path, Some(seek), preroll + length)?);
         }
+        let mut raw_video = Vec::new();
+        let mut motion_pixels = 0_u64;
         for shown in &overlays {
             match &shown.overlay.layer {
-                OverlayLayer::Image { .. } => {
+                OverlayLayer::Motion { element, skip } => {
+                    let input = shown.motion_input(element, *skip, fps)?;
+                    let spec = input.spec();
+                    // Framesync may hold a lookahead even for a layer that
+                    // starts late. Bound the aggregate, not just each raster.
+                    let scale = artwork_scale(self.canvas).2.max(1.0);
+                    let scaled = |side| (f64::from(side) * scale).ceil() as u64;
+                    motion_pixels += scaled(spec.width) * scaled(spec.height);
+                    if motion_pixels > 32 * 1024 * 1024 {
+                        return Err("单段动态图形总像素过多，请缩小图形或减少图层".into());
+                    }
+                    raw_video.push((inputs.len(), input));
+                    inputs.push(ffmpeg_utils::MediaInput::raw_video(spec));
+                }
+                OverlayLayer::Image { .. } | OverlayLayer::Effect { .. } => {
                     let mut input = ffmpeg_utils::MediaInput::file(
                         self.directory.join(overlay_image_name(shown.index)),
                     );
@@ -1210,7 +1732,7 @@ impl Render<'_> {
                     inputs.push(seeked_input(
                         &layer.path,
                         Some(seek),
-                        skip + shown.end - shown.start,
+                        shown.input_duration(layer, skip),
                     )?);
                 }
             }
@@ -1299,17 +1821,28 @@ impl Render<'_> {
                 duration: end - start,
             })
         }) {
-            run_overlay_plan(
+            run_overlay_plan_with_sources(
                 plan,
                 spec,
                 native_input,
+                raw_video,
                 progress,
                 "Render project segment",
                 Some(reporter),
             )
             .await?;
         } else {
-            run_native_media(plan, progress, "Render project segment", Some(reporter)).await?;
+            run_native_media_with_sources(
+                plan,
+                ffmpeg_utils::MediaBindings {
+                    raw_video,
+                    ..Default::default()
+                },
+                progress,
+                "Render project segment",
+                Some(reporter),
+            )
+            .await?;
         }
         for (from, to) in [(partial_sound, sound), (partial_video, video)] {
             tokio::fs::rename(self.directory.join(from), self.directory.join(to))
@@ -1323,21 +1856,21 @@ impl Render<'_> {
     }
 }
 
-/// Where project time `time` falls in the joined sound of `segments`, in
-/// samples: counted from the start of its segment, as the segment's sound is.
-fn project_sample(segments: &[Segment], time: f64) -> u64 {
-    let mut before = 0;
-    let mut found = (0, 0.0);
+/// Each segment rounds samples from its own start. Index the cuts once so
+/// every gain knot uses the same clock as item placement, even on long edits.
+fn project_samples(segments: &[Segment]) -> impl Fn(f64) -> u64 {
+    let mut total = 0;
+    let mut cuts = Vec::with_capacity(segments.len());
     for segment in segments {
-        if segment.cut > time + EPSILON {
-            break;
-        }
-        found = (before, segment.cut);
-        before += segment.samples;
+        cuts.push((segment.cut, total));
+        total += segment.samples;
     }
-    let total: u64 = segments.iter().map(|segment| segment.samples).sum();
-    let into = ((time - found.1).max(0.0) * SAMPLE_RATE).round() as u64;
-    (found.0 + into).min(total)
+    move |time| {
+        let i = cuts.partition_point(|&(cut, _)| cut <= time + EPSILON);
+        let (cut, before) = if i == 0 { (0.0, 0) } else { cuts[i - 1] };
+        let into = ((time - cut).max(0.0) * SAMPLE_RATE).round() as u64;
+        (before + into).min(total)
+    }
 }
 
 /// A sound with where it is heard in the joined sound, in samples.
@@ -1345,6 +1878,7 @@ struct PlacedSound<'a> {
     sound: &'a RenderSound,
     first: u64,
     samples: u64,
+    duck: Vec<(u64, f32)>,
 }
 
 impl PlacedSound<'_> {
@@ -1364,16 +1898,30 @@ impl PlacedSound<'_> {
 /// `sounds` that are heard at all, where they are heard in the joined sound
 /// of `segments`, in order.
 fn place_sounds<'a>(sounds: &'a [RenderSound], segments: &[Segment]) -> Vec<PlacedSound<'a>> {
+    if sounds.is_empty() {
+        return Vec::new();
+    }
+    let sample = project_samples(segments);
     let mut placed: Vec<PlacedSound> = sounds
         .iter()
         .filter(|sound| sound.volume > 0.0)
         .map(|sound| {
-            let first = project_sample(segments, sound.start);
-            let samples = project_sample(segments, sound.end).saturating_sub(first);
+            let first = sample(sound.start);
+            let samples = sample(sound.end).saturating_sub(first);
+            let mut duck: Vec<(u64, f32)> = Vec::with_capacity(sound.duck.len());
+            for &(time, gain) in &sound.duck {
+                let at = sample(time).saturating_sub(first).min(samples);
+                // Sub-sample cues or trims can put two knots on one sample.
+                if duck.last().is_some_and(|&(last, _)| last == at) {
+                    duck.pop();
+                }
+                duck.push((at, gain as f32));
+            }
             PlacedSound {
                 sound,
                 first,
                 samples,
+                duck,
             }
         })
         .filter(|placed| placed.samples > 0)
@@ -1399,7 +1947,11 @@ fn fade_samples(sound: &RenderSound, samples: u64) -> (u64, u64) {
 ///
 /// Sounds that do not overlap are joined, with silence between them, into one
 /// lane, which is as long as the joined sound like every input of the mix.
-fn sound_filter(sounds: &[PlacedSound], total: u64) -> String {
+fn sound_filter(
+    sounds: &mut [PlacedSound],
+    total: u64,
+    inputs: &mut Vec<ffmpeg_utils::MediaInput>,
+) -> Result<String, String> {
     let mut filter = "[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[main];\n".to_string();
     let silence = |label: &str, samples: u64| {
         format!(
@@ -1409,7 +1961,7 @@ fn sound_filter(sounds: &[PlacedSound], total: u64) -> String {
     };
     // Each lane's parts and where it ends.
     let mut lanes: Vec<(Vec<String>, u64)> = Vec::new();
-    for (index, placed) in sounds.iter().enumerate() {
+    for (index, placed) in sounds.iter_mut().enumerate() {
         let (sound, samples) = (placed.sound, placed.samples);
         let (_, skip) = placed.seek();
         let (fade_in, fade_out) = fade_samples(sound, samples);
@@ -1422,6 +1974,16 @@ fn sound_filter(sounds: &[PlacedSound], total: u64) -> String {
                 ",afade=t=out:ss={}:ns={fade_out}",
                 samples - fade_out
             ));
+        }
+        // One streamed multiplier per affected sound, independent of cue count.
+        // Apply after trim and fades, before combining with any other sound.
+        if !placed.duck.is_empty() {
+            let input = inputs.len();
+            inputs.push(ffmpeg_utils::MediaInput::gain_envelope(
+                SAMPLE_RATE as u32,
+                std::mem::take(&mut placed.duck),
+            )?);
+            fades.push_str(&format!("[dry{index}];\n[dry{index}][{input}:a]amultiply"));
         }
         // Cut to the samples it is heard for, and padded to them if its file
         // ends before.
@@ -1459,7 +2021,7 @@ fn sound_filter(sounds: &[PlacedSound], total: u64) -> String {
         labels.push(format!("lane{lane}"));
     }
     filter.push_str(&mix_filter("main", &labels));
-    filter
+    Ok(filter)
 }
 
 /// Join the rendered segments, with the files named by `keys`, into
@@ -1500,7 +2062,7 @@ async fn join_segments<R: ProgressReporterTrait>(
         input.format = Some("concat".into());
         inputs.push(input);
     }
-    let mixed = place_sounds(mixed, segments);
+    let mut mixed = place_sounds(mixed, segments);
     let (filter_graph, audio_source) = if mixed.is_empty() {
         (
             None,
@@ -1519,7 +2081,7 @@ async fn join_segments<R: ProgressReporterTrait>(
             )?);
         }
         let samples = segments.iter().map(|segment| segment.samples).sum();
-        let filter = sound_filter(&mixed, samples);
+        let filter = sound_filter(&mut mixed, samples, &mut inputs)?;
         tokio::fs::write(directory.join("mix.txt"), &filter)
             .await
             .map_err(|error| error.to_string())?;
@@ -1630,6 +2192,7 @@ async fn render_with_pipeline_and_resources<R: ProgressReporterTrait>(
     if job.clips.is_empty() {
         return Err("时间轴上没有片段".to_string());
     }
+    let fps = job.fps;
     let canvas = if let Some(first) = job.clips.iter().find(|clip| !clip.is_blank()) {
         hwaccel::output_dimensions(&first.path, Some(&job.render_settings)).await?
     } else {
@@ -1643,7 +2206,6 @@ async fn render_with_pipeline_and_resources<R: ProgressReporterTrait>(
                 .filter(|clip| !clip.is_blank())
                 .map(|clip| clip.path.clone()),
         );
-        let fps = output_fps(&job.clips, !job.danmus.is_empty());
         let end = job
             .clips
             .iter()
@@ -1700,8 +2262,6 @@ async fn render_with_pipeline_and_resources<R: ProgressReporterTrait>(
         _temporary: temporary,
         _resources: resources,
     });
-    let burn_danmu = !job.danmus.is_empty();
-    let fps = output_fps(&job.clips, burn_danmu);
     let clips: Vec<PlanClip> = job
         .clips
         .iter()
@@ -1721,6 +2281,13 @@ async fn render_with_pipeline_and_resources<R: ProgressReporterTrait>(
     }
     for (index, overlay) in job.overlays.iter().enumerate() {
         match &overlay.layer {
+            OverlayLayer::Motion { .. } => pictures.push(None),
+            OverlayLayer::Effect { effect, .. } => {
+                tokio::fs::write(directory.join(overlay_image_name(index)), effect.png()?)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                pictures.push(None);
+            }
             OverlayLayer::Image { png, .. } => {
                 tokio::fs::write(directory.join(overlay_image_name(index)), png)
                     .await
@@ -1738,7 +2305,7 @@ async fn render_with_pipeline_and_resources<R: ProgressReporterTrait>(
     let subtitles = job.subtitle_ass.as_ref().map(|ass| Subtitles {
         document: AssDocument::parse(ass),
     });
-    let danmaku = if burn_danmu {
+    let danmaku = if !job.danmus.is_empty() {
         let images = danmu::prepare_danmu_layers(
             Some(reporter),
             &job.danmus,
@@ -1776,7 +2343,6 @@ async fn render_with_pipeline_and_resources<R: ProgressReporterTrait>(
         job,
         directory: &directory,
         resource: Some(workspace.clone()),
-        fps,
         canvas,
         pipeline,
         files,
@@ -1789,7 +2355,7 @@ async fn render_with_pipeline_and_resources<R: ProgressReporterTrait>(
     let keys: Vec<String> = segments
         .iter()
         .map(|segment| {
-            let overlays = segment_overlays(&job.overlays, segment.start(fps), segment.end(fps));
+            let overlays = shown_in_segment(job, segment);
             render.key(segment, &overlays)
         })
         .collect();
@@ -1981,13 +2547,23 @@ mod tests {
     }
 
     #[test]
-    fn portrait_canvas_conforms_sources_and_scales_overlay_coordinates() {
+    fn portrait_and_square_canvases_fit_the_entire_main_picture() {
+        use crate::project::RenderResolution;
         let segment = one_segment(&[2.5], 30.0);
-        let filter =
-            concat_filter_for_canvas(&[clip(false, 30.0)], &segment, 30.0, "outa", (1080, 1920));
-        assert!(
-            filter.contains("scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:")
-        );
+        for resolution in [RenderResolution::Portrait, RenderResolution::Square] {
+            let canvas = resolution.dimensions(1920, 1080);
+            let filter =
+                concat_filter_for_canvas(&[clip(false, 30.0)], &segment, 30.0, "outa", canvas);
+            let size = format!("{}:{}", canvas.0, canvas.1);
+            assert!(filter.contains(&format!(
+                "scale={size}:force_original_aspect_ratio=decrease,pad={size}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+            )));
+            assert!(!filter.contains("crop"));
+        }
+    }
+
+    #[test]
+    fn portrait_canvas_scales_overlay_coordinates() {
         let overlays = [RenderOverlay {
             start: 0.0,
             end: 1.0,
@@ -2000,6 +2576,9 @@ mod tests {
                 .concat(),
                 x: 860.0,
                 y: 490.0,
+                animation: ArtworkAnimation::None,
+                keyframes: vec![],
+                skip: 0.,
             },
         }];
         let shown = segment_overlays(&overlays, 0.0, 1.0);
@@ -2038,6 +2617,7 @@ mod tests {
         .await;
         let output = directory.path().join("render.mp4");
         let project = ProjectRender {
+            fps: 30.0,
             clips: vec![RenderClip {
                 path: source,
                 start: 0.0,
@@ -2052,6 +2632,9 @@ mod tests {
                     png: std::fs::read(png).unwrap(),
                     x: 760.0,
                     y: 440.0,
+                    animation: ArtworkAnimation::None,
+                    keyframes: vec![],
+                    skip: 0.,
                 },
             }],
             sounds: Vec::new(),
@@ -2085,7 +2668,7 @@ mod tests {
             String::from_utf8_lossy(&frame.stderr)
         );
         let mut bounds = (180, 320, 0, 0);
-        for (index, rgb) in frame.stdout.chunks_exact(3).enumerate() {
+        for (index, rgb) in frame.stdout.as_chunks::<3>().0.iter().enumerate() {
             if rgb[0] > 150 && rgb[1] < 50 && rgb[2] < 50 {
                 let (x, y) = (index % 180, index / 180);
                 bounds = (
@@ -2111,6 +2694,7 @@ mod tests {
             super::super::clip::encoding_tests::rotated_landscape_source(directory.path()).await;
         let output = directory.path().join("project.mp4");
         let project = ProjectRender {
+            fps: 30.0,
             clips: vec![RenderClip {
                 path: source,
                 start: 0.0,
@@ -2144,11 +2728,13 @@ mod tests {
         let project = job(vec![clip(false, 30.0)], 0.0, 0.0);
         let segment = native_segment(1.0, 1.0);
         let mut render = document_render(&project, ASS, ASS);
-        let landscape_key = render.key(&segment, &[]);
-        render.canvas = (1080, 1920);
-        assert_ne!(landscape_key, render.key(&segment, &[]));
-        let spec = render.native_overlay(&segment).unwrap();
-        assert_eq!((spec.width, spec.height), (1080, 1920));
+        let mut keys = std::collections::HashSet::new();
+        for canvas in [(1920, 1080), (1080, 1920), (1080, 1080)] {
+            render.canvas = canvas;
+            assert!(keys.insert(render.key(&segment, &[])), "{canvas:?}");
+            let spec = render.native_overlay(&segment).unwrap();
+            assert_eq!((spec.width, spec.height), canvas);
+        }
     }
 
     #[test]
@@ -2233,15 +2819,682 @@ mod tests {
         OverlayLayer::Video(VideoLayer {
             path: PathBuf::from("pip.mp4"),
             source_start: 3.0,
+            playback_rate: None,
+            crop: None,
             duration: 0.0,
             has_audio,
             x: 1500.0,
             y: 800.0,
             width: 641.0,
             rotation,
+            motion: None,
             volume: 0.5,
             opacity: 1.0,
         })
+    }
+
+    fn replay(path: PathBuf, rate: f64, from: u32, to: u32, source: u32) -> RenderOverlay {
+        RenderOverlay {
+            start: f64::from(from) / 30.,
+            end: f64::from(to) / 30.,
+            layer: OverlayLayer::Video(VideoLayer {
+                path,
+                source_start: f64::from(source) / 30.,
+                playback_rate: Some(rate),
+                crop: Some(VideoCrop {
+                    left: 0.5,
+                    top: 0.,
+                    right: 1.,
+                    bottom: 0.5,
+                }),
+                duration: 3.,
+                has_audio: false,
+                x: 960.,
+                y: 540.,
+                width: 1920.,
+                rotation: 0.,
+                motion: None,
+                volume: 0.,
+                opacity: 1.,
+            }),
+        }
+    }
+
+    #[test]
+    fn replay_seeks_and_keys_follow_the_segment_source_clock() {
+        let mut project = job(vec![clip(false, 30.)], 0., 0.);
+        let mut previous = None;
+        for rate in [0., 0.25, 1., 4.] {
+            project.overlays = vec![replay("pip.mp4".into(), rate, 0, 18, 15)];
+            let OverlayLayer::Video(layer) = &mut project.overlays[0].layer else {
+                unreachable!()
+            };
+            layer.has_audio = true;
+            let shown = segment_overlays(&project.overlays, 0.5, 0.6);
+            let OverlayLayer::Video(layer) = &shown[0].overlay.layer else {
+                unreachable!()
+            };
+            let (seek, skip) = shown[0].seek(layer);
+            assert_eq!(seek + skip, 0.5 + 0.5 * rate);
+            assert!((shown[0].input_duration(layer, skip) - skip - 0.1 * rate - 0.1).abs() < 1e-6);
+            let graph = overlay_filter(&shown, 1, 30., (0.5, 4800), "joined");
+            assert!(graph.audio.is_empty() && !graph.filter.contains("[1:a]"));
+            assert!(graph.filter.contains("setpts=(N+15)/30/TB,crop="));
+            assert!(graph.filter.contains(if rate == 0. {
+                "trim=end_frame=1,"
+            } else {
+                "trim=end_frame=3,"
+            }));
+            let key = keys(&project, "");
+            assert_ne!(previous.as_ref(), Some(&key));
+            if let OverlayLayer::Video(layer) = &mut project.overlays[0].layer {
+                layer.crop = None;
+            }
+            assert_ne!(keys(&project, ""), key);
+            previous = Some(key);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg with libx264"]
+    async fn native_replay_export_samples_the_cropped_picture_across_segment_cuts() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("counter.mp4");
+        let output = directory.path().join("out.mp4");
+        // The top-right quarter encodes the source frame. Elsewhere the
+        // picture is black. A left-side probe detects an ignored crop too.
+        run_ffmpeg(&[
+            "-f", "lavfi", "-i",
+            "color=c=black:s=320x180:r=30:d=3,geq=lum='if(gte(X,160)*lt(Y,90),32+mod(N*17,180),16)':cb=128:cr=128",
+            "-an", "-c:v", "libx264", "-qp", "0",
+        ], &source).await;
+        let main = RenderClip {
+            path: source.clone(),
+            start: 0.,
+            duration: 2.,
+            file_duration: 3.,
+            ..clip(false, 30.)
+        };
+        let project = ProjectRender {
+            overlays: vec![
+                replay(source.clone(), 0.5, 2, 22, 10),
+                replay(source.clone(), 0., 22, 37, 89),
+                replay(source.clone(), 4., 37, 52, 30),
+                replay(source, 0.25, 52, 59, 3),
+            ],
+            output: &output,
+            ..job(vec![main], 0., 0.)
+        };
+        let stats = render_with_encoder(
+            &NoopReporter,
+            &project,
+            SegmentLimits {
+                seconds: 0.5,
+                parts: 16,
+            },
+            "libx264",
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.segments, 4);
+        let decoded = ffmpeg_command()
+            .args(["-v", "error", "-i"])
+            .arg(&output)
+            .args([
+                "-an",
+                "-vf",
+                "extractplanes=y,crop=2:2:20:90,scale=1:1",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(decoded.status.success());
+        assert_eq!(decoded.stdout.len(), 60);
+        for (frame, actual) in decoded.stdout.into_iter().enumerate() {
+            let source = match frame {
+                2..22 => Some(10 + (frame - 2) / 2),
+                22..37 => Some(89),
+                37..52 => Some(30 + (frame - 37) * 4),
+                52..59 => Some(3 + (frame - 52) / 4),
+                _ => None,
+            };
+            let expected = source.map_or(16, |n| (32 + n * 17 % 180) as u8);
+            assert!(
+                actual.abs_diff(expected) < 6,
+                "frame {frame}: {actual} != {expected}"
+            );
+        }
+    }
+
+    fn moving_video(path: PathBuf) -> RenderOverlay {
+        let motion = VideoMotion {
+            from_x: 960.,
+            from_y: 540.,
+            from_width: 1920.,
+            ease_in_frames: 10,
+            ease_out_frames: 10,
+        };
+        let start = 5. / 30.;
+        RenderOverlay {
+            start,
+            end: 26. / 30.,
+            layer: OverlayLayer::Video(VideoLayer {
+                path,
+                source_start: start,
+                playback_rate: None,
+                crop: None,
+                duration: 1.,
+                has_audio: false,
+                x: 720.,
+                y: 540.,
+                width: 2880.,
+                rotation: 0.,
+                motion: Some((motion, start)),
+                volume: 0.,
+                opacity: 1.,
+            }),
+        }
+    }
+
+    #[test]
+    fn motion_uses_one_input_and_both_original_edges_across_segments() {
+        let mut project = job(vec![clip(false, 30.)], 0., 0.);
+        project.overlays = vec![moving_video("pip.mp4".into())];
+        let shown = segment_overlays(&project.overlays, 0.5, 0.8);
+        let graph = overlay_filter(&shown, 1, 30., (0.5, 14400), "joined");
+        assert_eq!(graph.filter.matches("[1:v]").count(), 1);
+        assert_eq!(graph.filter.matches("eval=frame").count(), 1);
+        assert!(graph.filter.contains("setpts=(N+15)/30/TB"));
+        assert!(graph.filter.contains("round(t*30)-(5)"));
+        assert!(graph.filter.contains("25-round(t*30)"));
+        let before = keys(&project, "");
+        if let OverlayLayer::Video(layer) = &mut project.overlays[0].layer {
+            layer.motion.as_mut().unwrap().0.ease_in_frames = 6;
+        }
+        assert_ne!(before, keys(&project, ""));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg with libx264"]
+    async fn native_motion_export_tracks_the_focus_through_a_segment_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("markers.mp4");
+        let output = directory.path().join("out.mp4");
+        run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=320x180:r=30:d=1,\
+                 drawbox=x=156:y=0:w=8:h=180:c=white:t=fill,\
+                 drawbox=x=236:y=0:w=8:h=180:c=white:t=fill",
+                "-c:v",
+                "libx264",
+            ],
+            &source,
+        )
+        .await;
+        let main = RenderClip {
+            path: source.clone(),
+            start: 0.,
+            duration: 1.,
+            file_duration: 1.,
+            ..clip(false, 30.)
+        };
+        let project = ProjectRender {
+            overlays: vec![moving_video(source)],
+            output: &output,
+            ..job(vec![main], 0., 0.)
+        };
+        let limits = SegmentLimits {
+            seconds: 0.5,
+            parts: 16,
+        };
+        let stats = render_with_encoder(&NoopReporter, &project, limits, "libx264")
+            .await
+            .unwrap();
+        assert_eq!(stats.segments, 2);
+        let decoded = ffmpeg_command()
+            .args(["-v", "error", "-i"])
+            .arg(&output)
+            .args(["-vf", "crop=320:2:0:90,format=gray", "-f", "rawvideo", "-"])
+            .output()
+            .await
+            .unwrap();
+        assert!(decoded.status.success());
+        assert_eq!(decoded.stdout.len(), 30 * 640);
+        // The center marker moves while the one at 75% stays put. The
+        // peak is the first frame in the second segment.
+        for (frame, center) in [(5, 160), (10, 140), (15, 120), (20, 140), (25, 160)] {
+            let row = &decoded.stdout[frame * 640..frame * 640 + 320];
+            assert!(row[center] > 200 && row[240] > 200, "frame {frame}");
+            assert!(row[center - 10] < 50 && row[center + 10] < 50);
+        }
+    }
+
+    fn motion_layer(skip: f64, delay: f64) -> OverlayLayer {
+        let element: MotionElement = serde_json::from_value(serde_json::json!({
+            "id": 1, "kind": "sticker", "src": "motion:flight", "x": 960., "y": 540.,
+            "rotation": 0, "size": 360, "aspect": 1, "flip": false,
+            "motion": {"theme": "orbit", "seconds": 1.3, "delay": delay}
+        }))
+        .unwrap();
+        element.validate().unwrap();
+        OverlayLayer::Motion { element, skip }
+    }
+
+    #[test]
+    fn motion_uses_only_visible_frames_and_keeps_trimmed_phase_at_fractional_fps() {
+        let fps = 29.97;
+        let overlays = [RenderOverlay {
+            start: 0.7 / fps,
+            end: 25.2 / fps,
+            layer: motion_layer(4.1 / fps, 0.4),
+        }];
+        let OverlayLayer::Motion { element, skip } = &overlays[0].layer else {
+            unreachable!()
+        };
+        // Untrimmed origin -3.4 rounds up to -3; first visible frame is 1.
+        for (from, to, phase, count) in [(0., 15., 4, 14), (15., 30., 18, 11)] {
+            let shown = segment_overlays(&overlays, from / fps, to / fps);
+            assert_eq!(shown[0].motion_phase(*skip, fps), phase);
+            let input = shown[0].motion_input(element, *skip, fps).unwrap();
+            let spec = input.spec();
+            assert_eq!((spec.width, spec.height), element.dimensions());
+            assert_eq!(spec.alpha, ffmpeg_utils::RawVideoAlpha::Straight);
+            assert_eq!(spec.frame_count, count);
+        }
+    }
+
+    #[test]
+    fn motion_keys_include_parameters_and_phase_but_not_absolute_segment_time() {
+        let key = |start: f64, skip, delay| {
+            let mut project = job(vec![clip(false, 30.)], start, 0.);
+            project.overlays[0].layer = motion_layer(skip, delay);
+            let segment = native_segment(start + 0.5, 0.5);
+            let render = document_render(&project, "", "");
+            render.key(&segment, &shown_in_segment(&project, &segment))
+        };
+        let original = key(0., 0.1, 0.4);
+        assert_eq!(original, key(2., 0.1, 0.4));
+        assert_ne!(original, key(0., 0.2, 0.4));
+        assert_ne!(original, key(0., 0.1, 0.5));
+    }
+
+    #[test]
+    fn motion_preserves_layer_order_video_audio_and_native_input_indices() {
+        let mut project = job(vec![clip(true, 30.)], 0., 0.);
+        let motion = |start, end| RenderOverlay {
+            start,
+            end,
+            layer: motion_layer(0., 0.4),
+        };
+        project.overlays = vec![
+            motion(0.2, 0.85),
+            motion(0.501, 0.502), // no visible frame
+            RenderOverlay {
+                start: 0.5,
+                end: 1.0,
+                layer: video_layer(true, 0.),
+            },
+            motion(0.7, 1.3),
+            motion(1.3, 1.5),
+        ];
+        let shown = shown_in_segment(&project, &native_segment(0.5, 1.));
+        assert_eq!(shown.len(), 4);
+        let graph = overlay_filter_for_canvas(&shown, 2, 30., (0.5, 48000), "joined", (1080, 1920));
+        assert_eq!(graph.audio, ["oa1"]);
+        assert!(graph.filter.contains("[3:a]aresample="));
+        assert!(graph
+            .filter
+            .contains("[2:v]settb=AVTB,setpts=(N+15)/30/TB,scale='max(1,round(iw*0.562500000))'"));
+        assert!(graph.filter.contains("[layer1][ov2]overlay=x=540.000000000-overlay_w/2:y=960.000000000-overlay_h/2:alpha=straight:eof_action=pass:repeatlast=0:enable='gte(round(t*30),21)*lt(round(t*30),39)'"));
+        assert!(graph.filter.contains("[5:v]settb=AVTB,setpts=(N+39)/30/TB"));
+        let native = native_overlay_filter(&graph.video, 2 + shown.len(), 0.5);
+        assert!(native.contains("[layer3]format=bgra"));
+        assert!(native.contains("[6:v]"));
+    }
+
+    #[test]
+    fn native_effects_scale_to_canvas_and_keep_fade_phase_across_segments() {
+        let mut project = job(vec![clip(false, 30.)], 0., 0.);
+        project.overlays[0].layer = OverlayLayer::Effect {
+            effect: FrameEffect::Flash,
+            skip: 0.,
+        };
+        let flash = keys(&project, "");
+        let shown = segment_overlays(&project.overlays, 0.5, 1.);
+        let graph = overlay_filter_for_canvas(&shown, 1, 30., (0.5, 24000), "joined", (1080, 1920));
+        assert!(graph.audio.is_empty());
+        assert!(graph
+            .filter
+            .contains("fade=in:s=0:n=15:alpha=1,fade=out:s=16:n=15:alpha=1"));
+        assert!(graph
+            .filter
+            .contains("trim=start_frame=16,settb=AVTB,setpts='(N+15)/30/TB',scale=1080:1920"));
+        assert!(graph.filter.contains("overlay=x=0:y=0:"));
+        project.overlays[0].layer = OverlayLayer::Effect {
+            effect: FrameEffect::Flash,
+            skip: 0.1,
+        };
+        assert_ne!(keys(&project, ""), flash);
+        project.overlays[0].layer = OverlayLayer::Effect {
+            effect: FrameEffect::FadeToBlack,
+            skip: 0.,
+        };
+        assert_ne!(keys(&project, ""), flash);
+        let effect =
+            serde_json::from_value(serde_json::json!({"src":"effect:spotlight","x":960,"y":540,
+            "effect":{"width":480,"height":300,"opacity":0.6}}))
+            .unwrap();
+        project.overlays[0].layer = OverlayLayer::Effect { effect, skip: 0. };
+        let shown = segment_overlays(&project.overlays, 0., 1.);
+        let graph = overlay_filter_for_canvas(&shown, 1, 30., (0., 48000), "joined", (1080, 1080));
+        assert!(graph.filter.contains("scale=1080:1080"));
+        assert!(!graph.filter.contains("fade="));
+    }
+
+    #[test]
+    fn backdrop_uses_static_full_canvas_scaling_across_segments_and_keys_its_color() {
+        let mut project = job(vec![clip(false, 30.)], 0., 0.);
+        let layer = |fill: &str, opacity: f64| OverlayLayer::Effect {
+            effect: serde_json::from_value(serde_json::json!({
+                "src":"effect:backdrop", "effect":{"fill":fill,"opacity":opacity}
+            }))
+            .unwrap(),
+            skip: 0.5,
+        };
+        project.overlays[0].layer = layer("#112233", 0.4);
+        let original = keys(&project, "");
+        let shown = segment_overlays(&project.overlays, 0.5, 1.);
+        let graph = overlay_filter_for_canvas(&shown, 1, 30., (0.5, 24000), "joined", (1080, 1920));
+        assert!(graph
+            .filter
+            .contains("format=yuva420p,scale=1080:1920,setsar=1"));
+        assert!(graph
+            .filter
+            .contains("overlay=x=0:y=0:enable='gte(round(t*30),15)*lt(round(t*30),30)'"));
+        assert!(!graph.filter.contains("fade="));
+        project.overlays[0].layer = layer("#112234", 0.4);
+        assert_ne!(keys(&project, ""), original);
+        project.overlays[0].layer = layer("#112233", 1.);
+        assert_ne!(keys(&project, ""), original);
+    }
+
+    #[test]
+    fn shape_png_keys_include_fill_and_motion_and_map_the_center_on_both_canvases() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut project = job(vec![clip(false, 30.)], 0., 0.);
+        let layer = |fill: &str| {
+            let element: ::native_overlay::cover::Element =
+                serde_json::from_value(serde_json::json!({
+                    "id":1,"kind":"sticker","src":"shape:rect","x":960,"y":540,
+                    "rotation":0,"size":900,"aspect":450,"flip":false,
+                    "shape":{"fill":fill,"radius":0}
+                }))
+                .unwrap();
+            let image = element.render_overlay(|_| panic!("asset lookup")).unwrap();
+            OverlayLayer::Image {
+                png: STANDARD
+                    .decode(image.image.split_once(',').unwrap().1)
+                    .unwrap(),
+                x: image.x,
+                y: image.y,
+                animation: ArtworkAnimation::None,
+                keyframes: vec![],
+                skip: 0.,
+            }
+        };
+        project.overlays[0].layer = layer("#FFFFFF");
+        let white = keys(&project, "");
+        project.overlays[0].layer = layer("#85E3FF");
+        let cyan = keys(&project, "");
+        assert_ne!(white, cyan);
+        let OverlayLayer::Image { keyframes, .. } = &mut project.overlays[0].layer else {
+            unreachable!()
+        };
+        *keyframes = serde_json::from_value(serde_json::json!([
+            {"frame":0,"opacity":0}, {"frame":12,"dx":100}
+        ]))
+        .unwrap();
+        assert_ne!(cyan, keys(&project, ""));
+        let shown = segment_overlays(&project.overlays, 0., 1.);
+        for (canvas, center) in [
+            ((1920, 1080), "960.000000000-overlay_w/2"),
+            ((1080, 1920), "540.000000000-overlay_w/2"),
+        ] {
+            let graph = overlay_filter_for_canvas(&shown, 1, 30., (0., 48000), "joined", canvas);
+            assert!(graph.audio.is_empty());
+            assert_eq!(graph.filter.matches("[1:v]").count(), 1);
+            assert!(graph.filter.contains(center));
+            assert!(graph.filter.contains("alpha(X,Y)"));
+        }
+    }
+
+    #[test]
+    fn artwork_clones_one_picture_and_keys_the_original_animation_phase() {
+        let mut project = job(vec![clip(false, 30.)], 0., 0.);
+        let still = keys(&project, "");
+        let update = |project: &mut ProjectRender, kind, hidden| {
+            let OverlayLayer::Image {
+                animation, skip, ..
+            } = &mut project.overlays[0].layer
+            else {
+                unreachable!()
+            };
+            *animation = kind;
+            *skip = hidden;
+            keys(project, "")
+        };
+        assert_eq!(still, update(&mut project, ArtworkAnimation::None, 0.1));
+        let pop = update(&mut project, ArtworkAnimation::Pop, 0.);
+        assert_ne!(still, pop);
+        assert_ne!(pop, update(&mut project, ArtworkAnimation::Rise, 0.));
+        assert_ne!(pop, update(&mut project, ArtworkAnimation::Pop, 0.1));
+        let shown = segment_overlays(&project.overlays, 0., 0.5);
+        let graph = overlay_filter(&shown, 1, 30., (0., 24000), "joined");
+        assert_eq!(graph.filter.matches("[1:v]").count(), 1);
+        assert!(graph.filter.contains("tpad=stop_mode=clone:stop=7"));
+        assert!(graph
+            .filter
+            .contains("trim=start_frame=4,settb=AVTB,setpts='(N+0+11*gt(N,3))/30/TB'"));
+        assert!(graph.filter.contains("if(eq(round(t*30),0),1.037500000,"));
+        let tail = segment_overlays(&project.overlays, 0.9, 1.);
+        let graph = overlay_filter(&tail, 1, 30., (0.9, 4800), "joined");
+        assert!(graph
+            .filter
+            .contains("fade=out:s=0:n=5:alpha=1,trim=start_frame=2"));
+        assert!(!graph.filter.contains("fade=in"));
+    }
+
+    #[test]
+    fn artwork_keyframes_key_the_curve_and_phase_without_expanding_long_holds() {
+        let mut project = job(vec![clip(false, 30.)], 0., 0.);
+        let still = keys(&project, "");
+        let update = |project: &mut ProjectRender, ease: &str, dx: f64, hidden: f64| {
+            let OverlayLayer::Image {
+                keyframes, skip, ..
+            } = &mut project.overlays[0].layer
+            else {
+                unreachable!()
+            };
+            *skip = hidden;
+            *keyframes = serde_json::from_value(serde_json::json!([
+                {"frame":2, "opacity":0.5, "easing":ease}, {"frame":12, "dx":dx}
+            ]))
+            .unwrap();
+            keys(project, "")
+        };
+        let original = update(&mut project, "linear", 80., 0.);
+        assert_ne!(original, still);
+        assert_ne!(original, update(&mut project, "ease", 80., 0.));
+        let full = keys(&project, "");
+        let OverlayLayer::Image { keyframes, .. } = &mut project.overlays[0].layer else {
+            unreachable!()
+        };
+        keyframes[0].ease_range = Some([0.25, 1.]);
+        assert_ne!(full, keys(&project, ""));
+        assert_ne!(original, update(&mut project, "linear", 81., 0.));
+        assert_ne!(original, update(&mut project, "linear", 80., 0.1));
+        let shown = segment_overlays(&project.overlays, 0.5, 1.);
+        let graph = overlay_filter(&shown, 1, 30., (0.5, 24000), "joined");
+        assert_eq!(graph.filter.matches("[1:v]").count(), 1);
+        assert!(graph.filter.contains("tpad=stop_mode=clone:stop=0,"));
+        assert!(graph.filter.contains("round(T*30)"));
+        assert!(graph.filter.contains("round(t*30)"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg with libx264"]
+    async fn native_artwork_export_animates_one_png_across_a_segment_cut() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("black.mp4");
+        let png = directory.path().join("marker.png");
+        let output = directory.path().join("out.mp4");
+        run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=320x180:r=30:d=1",
+                "-c:v",
+                "libx264",
+            ],
+            &source,
+        )
+        .await;
+        run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=white:s=600x240",
+                "-frames:v",
+                "1",
+            ],
+            &png,
+        )
+        .await;
+        let main = RenderClip {
+            path: source,
+            start: 0.,
+            duration: 1.,
+            file_duration: 1.,
+            ..clip(false, 30.)
+        };
+        let marker = |animation, x| RenderOverlay {
+            start: 12. / 30.,
+            end: 25. / 30.,
+            layer: OverlayLayer::Image {
+                png: std::fs::read(&png).unwrap(),
+                x,
+                y: 420.,
+                animation,
+                keyframes: vec![],
+                skip: 0.,
+            },
+        };
+        // Trim two frames permanently, then hide one with a main-track
+        // trim. The surviving ease must still sample original frames 3–12.
+        let mut artwork: crate::project::Overlay = serde_json::from_value(serde_json::json!({
+            "id":"marker", "clip_id":"clip", "kind":"text", "element":{},
+            "start":0, "duration":14. / 30.,
+            "keyframes":[
+                {"frame":0,"dx":-480,"dy":-60,"scale":0.5,"opacity":0.2,"easing":"ease"},
+                {"frame":12,"dx":480,"dy":60},
+                {"frame":14,"dx":240,"scale":0.6,"opacity":0.5}
+            ]
+        }))
+        .unwrap();
+        artwork.trim_keyframes(2, 30.).unwrap();
+        let project = ProjectRender {
+            overlays: vec![
+                marker(ArtworkAnimation::Pop, 180.),
+                marker(ArtworkAnimation::Rise, 1140.),
+                // Top row: a cropped PNG with a partially trimmed ease.
+                // The custom curve overrides the preset, even across the cut.
+                RenderOverlay {
+                    start: 12. / 30.,
+                    end: 25. / 30.,
+                    layer: OverlayLayer::Image {
+                        png: std::fs::read(&png).unwrap(),
+                        x: 660.,
+                        y: 60.,
+                        animation: ArtworkAnimation::Rise,
+                        skip: 1. / 30.,
+                        keyframes: artwork.keyframes,
+                    },
+                },
+            ],
+            output: &output,
+            ..job(vec![main], 0., 0.)
+        };
+        let limits = SegmentLimits {
+            seconds: 0.5,
+            parts: 16,
+        };
+        let stats = render_with_encoder(&NoopReporter, &project, limits, "libx264")
+            .await
+            .unwrap();
+        assert_eq!(stats.segments, 2);
+        let decoded = ffmpeg_command()
+            .args(["-v", "error", "-i"])
+            .arg(&output)
+            .args(["-vf", "format=gray", "-f", "rawvideo", "-"])
+            .output()
+            .await
+            .unwrap();
+        assert!(decoded.status.success());
+        assert_eq!(decoded.stdout.len(), 30 * 320 * 180);
+        let pixel = |frame: usize, x: usize, y: usize| decoded.stdout[(frame * 180 + y) * 320 + x];
+        // The first frame after the cut is the overshoot, not a second entrance.
+        for (frame, width, top, alpha) in [
+            (12, 80, 76, 36),
+            (15, 104, 71, 146),
+            (18, 100, 70, 255),
+            (24, 92, 67, 51),
+        ] {
+            let measured = (0..160).filter(|&x| pixel(frame, x, 90) > 16).count();
+            assert!(
+                measured.abs_diff(width) <= 3,
+                "frame {frame}: width {measured}"
+            );
+            let y = (62..180).find(|&y| pixel(frame, 240, y) > 16).unwrap();
+            assert!(y.abs_diff(top) <= 2, "frame {frame}: top {y}");
+            assert!(pixel(frame, 240, 90).abs_diff(alpha) <= 10);
+        }
+        assert!(pixel(11, 80, 90) < 10 && pixel(25, 240, 90) < 10);
+        // Measure the decoded result against the original, untrimmed
+        // smoothstep on every eased frame, including the segment join.
+        let eased = (12..=21).map(|frame| {
+            let t = (frame - 9) as f64 / 12.;
+            let s = t * t * (3. - 2. * t);
+            (
+                frame,
+                (80. + 160. * s).round() as usize,
+                (20. + 20. * s).round() as usize,
+                (50. + 50. * s).round() as usize,
+                (51. + 204. * s).round() as u8,
+            )
+        });
+        for (frame, x, y, width, alpha) in eased.chain([
+            (22, 220, 35, 80, 191), // linear return
+            (24, 200, 30, 60, 128), // held endpoint
+        ]) {
+            let row: Vec<_> = (0..320).filter(|&i| pixel(frame, i, y) > 16).collect();
+            assert!(row.len().abs_diff(width) <= 3, "width at frame {frame}");
+            assert!(row[0].abs_diff(x - width / 2) <= 3, "x at frame {frame}");
+            let top = (0..62).find(|&i| pixel(frame, x, i) > 16).unwrap();
+            assert!(top.abs_diff(y - width / 5) <= 3, "y at frame {frame}");
+            assert!(
+                pixel(frame, x, y).abs_diff(alpha) <= 10,
+                "opacity at frame {frame}"
+            );
+        }
+        assert!(pixel(11, 105, 23) < 10 && pixel(25, 200, 30) < 10);
     }
 
     #[test]
@@ -2259,6 +3512,9 @@ mod tests {
                     png: Vec::new(),
                     x: -10.4,
                     y: 20.6,
+                    animation: ArtworkAnimation::None,
+                    keyframes: vec![],
+                    skip: 0.,
                 },
             },
             RenderOverlay {
@@ -2531,6 +3787,7 @@ mod tests {
             volume: 0.5,
             fade_in: 0.0,
             fade_out: 0.0,
+            duck: Vec::new(),
         }
     }
 
@@ -2548,11 +3805,43 @@ mod tests {
     fn sounds_are_placed_by_the_samples_of_the_segment_they_fall_in() {
         // The first segment's sound came out a sample longer than a second.
         let segments = [timed_segment(0.0, 48_001), timed_segment(1.0, 48_000)];
-        assert_eq!(project_sample(&segments, 0.0), 0);
-        assert_eq!(project_sample(&segments, 0.5), 24_000);
-        assert_eq!(project_sample(&segments, 1.0), 48_001);
-        assert_eq!(project_sample(&segments, 1.5), 72_001);
-        assert_eq!(project_sample(&segments, 5.0), 96_001);
+        let sample = project_samples(&segments);
+        assert_eq!(sample(0.0), 0);
+        assert_eq!(sample(0.5), 24_000);
+        assert_eq!(sample(1.0), 48_001);
+        assert_eq!(sample(1.5), 72_001);
+        assert_eq!(sample(5.0), 96_001);
+    }
+
+    #[test]
+    fn ducking_has_one_multiplier_even_for_hours_of_dialogue() {
+        let seconds = 36_000;
+        let total = seconds * 48_000;
+        let segments = [timed_segment(0.0, total)];
+        let mut music = sound(0.0, seconds as f64, 5.0, false);
+        music.fade_in = 1.0;
+        music.duck = (0..=seconds)
+            .map(|i| (i as f64, if i % 2 == 0 { 1.0 } else { 0.25 }))
+            .collect();
+        let other = sound(0.0, 2.0, 0.0, true);
+        let sounds = [music, other];
+        let mut placed = place_sounds(&sounds, &segments);
+        let mut inputs = vec![ffmpeg_utils::MediaInput::file("dummy"); 4];
+        let filter = sound_filter(&mut placed, total, &mut inputs).unwrap();
+        assert_eq!(inputs.len(), 5);
+        assert_eq!(filter.matches("amultiply").count(), 1);
+        assert!(filter.contains("afade=t=in:ns=48000[dry0];\n[dry0][4:a]amultiply[sound0]"));
+        assert!(filter.len() < 1500);
+    }
+
+    #[test]
+    fn ducking_rounds_each_knot_on_the_segment_clock_and_coalesces_equal_samples() {
+        let segments = [timed_segment(0.0, 48_001), timed_segment(1.0, 48_000)];
+        let mut music = sound(0.5, 2.0, 8.0, false);
+        music.duck = vec![(0.5, 1.0), (1.0, 0.25), (1.000001, 0.25), (2.0, 1.0)];
+        let sounds = [music];
+        let placed = place_sounds(&sounds, &segments);
+        assert_eq!(placed[0].duck, [(0, 1.0), (24_001, 0.25), (72_001, 1.0)]);
     }
 
     #[test]
@@ -2567,7 +3856,7 @@ mod tests {
         let mut silent = sound(0.0, 2.0, 0.0, false);
         silent.volume = 0.0;
         let sounds = [after, silent, overlapping, first];
-        let placed = place_sounds(&sounds, &segments);
+        let mut placed = place_sounds(&sounds, &segments);
         assert_eq!(
             placed
                 .iter()
@@ -2575,7 +3864,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(0, 48_000), (24_000, 48_000), (60_000, 36_000)]
         );
-        let filter = sound_filter(&placed, 96_000);
+        let mut inputs = Vec::new();
+        let filter = sound_filter(&mut placed, 96_000, &mut inputs).unwrap();
+        assert!(inputs.is_empty() && !filter.contains("amultiply"));
         // Read from the start of its file to 3 s in, or seeked to 1 s before.
         assert!(
             filter.contains("[2:a]aresample=48000:async=1:first_pts=0,atrim=start_sample=144000,")
@@ -2641,7 +3932,6 @@ mod tests {
             job,
             directory: Path::new("."),
             resource: None,
-            fps: 30.0,
             canvas: (1920, 1080),
             pipeline: hwaccel::RenderPipeline::cpu("libx264"),
             files: HashMap::new(),
@@ -2759,6 +4049,15 @@ mod tests {
     }
 
     #[test]
+    fn empty_danmaku_does_not_share_segments_across_frame_rates() {
+        let mut project = job(vec![clip(true, 25.0)], 0.0, 0.0);
+        let original = keys(&project, "");
+        project.fps = output_fps(&project.clips, true);
+        assert_eq!(project.fps, 60.0);
+        assert_ne!(original, keys(&project, ""));
+    }
+
+    #[test]
     fn changing_output_settings_invalidates_cached_segments() {
         let mut project = job(vec![clip(true, 30.0)], 0.0, 0.0);
         let original = keys(&project, "");
@@ -2798,6 +4097,7 @@ mod tests {
         )
         .await;
         let mut project = ProjectRender {
+            fps: 30.0,
             clips: vec![RenderClip {
                 id: "clip".into(),
                 path: source,
@@ -2859,6 +4159,7 @@ mod tests {
         )
         .await;
         let mut project = ProjectRender {
+            fps: 30.0,
             clips: vec![RenderClip {
                 id: "portrait".into(),
                 path: source,
@@ -2884,6 +4185,8 @@ mod tests {
         };
         for (resolution, dimensions) in [
             (RenderResolution::Original, (180, 320)),
+            (RenderResolution::Square, (1080, 1080)),
+            (RenderResolution::Portrait, (1080, 1920)),
             (RenderResolution::FullHd1080p, (1920, 1080)),
         ] {
             project.render_settings.resolution = resolution;
@@ -2955,6 +4258,7 @@ mod tests {
         let cache = directory.path().join("cache [项目]'s");
         let output = directory.path().join("export.mp4");
         let mut project = ProjectRender {
+            fps: DEFAULT_FPS,
             clips: vec![RenderClip::blank(0.2)],
             overlays: Vec::new(),
             sounds: Vec::new(),
@@ -3098,6 +4402,7 @@ mod tests {
         let (render_output, render_cache) = (output.clone(), cache.clone());
         let task = tokio::spawn(async move {
             let project = ProjectRender {
+                fps: DEFAULT_FPS,
                 clips: vec![RenderClip::blank(60.0)],
                 overlays: Vec::new(),
                 sounds: Vec::new(),
@@ -3151,6 +4456,7 @@ mod tests {
     /// `x`, without rendering it.
     fn job(clips: Vec<RenderClip>, picture: f64, x: f64) -> ProjectRender<'static> {
         ProjectRender {
+            fps: output_fps(&clips, false),
             clips,
             overlays: vec![RenderOverlay {
                 start: picture,
@@ -3159,6 +4465,9 @@ mod tests {
                     png: Vec::new(),
                     x,
                     y: 0.0,
+                    animation: ArtworkAnimation::None,
+                    keyframes: vec![],
+                    skip: 0.,
                 },
             }],
             subtitle_ass: None,
@@ -3173,15 +4482,10 @@ mod tests {
     }
 
     fn keys(job: &ProjectRender, ass: &str) -> Vec<String> {
-        keys_with_danmaku(job, ass, &[])
-    }
-
-    /// The segments' keys, with `danmus` in project time burned.
-    fn keys_with_danmaku(job: &ProjectRender, ass: &str, danmus: &[DanmuEntry]) -> Vec<String> {
-        let fps = output_fps(&job.clips, !danmus.is_empty());
-        let danmaku = (!danmus.is_empty()).then(|| {
-            let options = Danmu2AssOptions::default();
-            let plan = crate::danmu2ass::danmu_render_plan(danmus, &options, |_| None);
+        let fps = job.fps;
+        let danmaku = (!job.danmus.is_empty()).then(|| {
+            let plan =
+                crate::danmu2ass::danmu_render_plan(&job.danmus, &job.danmu_options, |_| None);
             Danmaku {
                 document: AssDocument::parse(&plan.ass),
                 images: plan.images,
@@ -3192,11 +4496,17 @@ mod tests {
             job,
             directory: Path::new("."),
             resource: None,
-            fps,
             canvas: (1920, 1080),
             pipeline: hwaccel::RenderPipeline::cpu("libx264"),
             files: HashMap::new(),
-            pictures: vec![Some("picture".to_string()); job.overlays.len()],
+            pictures: job
+                .overlays
+                .iter()
+                .map(|overlay| match &overlay.layer {
+                    OverlayLayer::Image { png, .. } => Some(digest(png)),
+                    _ => None,
+                })
+                .collect(),
             subtitles: Some(Subtitles {
                 document: AssDocument::parse(ass),
             }),
@@ -3214,8 +4524,7 @@ mod tests {
         plan_segments(&clips, fps, SEGMENT_LIMITS)
             .iter()
             .map(|segment| {
-                let overlays =
-                    segment_overlays(&job.overlays, segment.start(fps), segment.end(fps));
+                let overlays = shown_in_segment(job, segment);
                 render.key(segment, &overlays)
             })
             .collect()
@@ -3355,6 +4664,7 @@ mod tests {
                 ));
             }
             let job = ProjectRender {
+                fps,
                 clips: clips
                     .iter()
                     .map(|(id, duration)| timed(id, *duration))
@@ -3363,14 +4673,14 @@ mod tests {
                 subtitle_ass: None,
                 sounds: Vec::new(),
                 fonts_directory: None,
-                danmus: Vec::new(),
+                danmus,
                 danmu_options: Danmu2AssOptions::default(),
                 render_settings: crate::project::RenderSettings::default(),
                 output: Path::new("out.mp4"),
                 segment_cache: None,
             };
             // The lead clip's segment changes; those after it are compared.
-            keys_with_danmaku(&job, &ass, &danmus)[1..].to_vec()
+            keys(&job, &ass)[1..].to_vec()
         };
         // The lead clip's segment, one with the subtitles and danmaku, and one
         // after.
@@ -3568,6 +4878,7 @@ mod tests {
         render_project_with_resources(
             &NoopReporter,
             ProjectRender {
+                fps: 30.0,
                 clips: vec![clip(&red, 2.4, true), clip(&blue, 2.0, false)],
                 overlays: Vec::new(),
                 subtitle_ass: None,
@@ -3600,6 +4911,7 @@ mod tests {
         render_in_segments(
             &NoopReporter,
             &ProjectRender {
+                fps: 30.0,
                 clips: vec![clip(&red, 6.0, true), clip(&blue, 2.0, false)],
                 overlays: Vec::new(),
                 subtitle_ass: None,
@@ -3667,6 +4979,7 @@ mod tests {
         render_project_with_resources(
             &NoopReporter,
             ProjectRender {
+                fps: 30.0,
                 clips: vec![
                     RenderClip {
                         id: String::new(),
@@ -3687,12 +5000,15 @@ mod tests {
                     layer: OverlayLayer::Video(VideoLayer {
                         path: blue.clone(),
                         source_start: 0.0,
+                        playback_rate: None,
+                        crop: None,
                         duration: 4.0,
                         has_audio: false,
                         x: 960.0,
                         y: 540.0,
                         width: 1920.0,
                         rotation: 0.0,
+                        motion: None,
                         volume: 1.0,
                         opacity: 1.0,
                     }),
@@ -3787,6 +5103,7 @@ mod tests {
         render_project_with_resources(
             &NoopReporter,
             ProjectRender {
+                fps: 30.0,
                 clips,
                 overlays: Vec::new(),
                 subtitle_ass: None,
@@ -3854,14 +5171,15 @@ mod tests {
             command
                 .args(["-v", "error", "-nostdin", "-ss", &seconds.to_string(), "-i"])
                 .arg(file);
-            let pixels = cropped_rgb(command).await;
+            let bytes = cropped_rgb(command).await;
+            let (pixels, _) = bytes.as_chunks::<3>();
             let mut sums = [0u64; 3];
-            for pixel in pixels.chunks_exact(3) {
+            for pixel in pixels {
                 for (sum, value) in sums.iter_mut().zip(pixel) {
                     *sum += u64::from(*value);
                 }
             }
-            let count = (pixels.len() / 3) as u64;
+            let count = pixels.len() as u64;
             sums.map(|sum| (sum / count) as u8)
         }
 
@@ -3893,6 +5211,7 @@ mod tests {
             Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
             Dialogue: 0,0:00:00.20,0:00:00.80,Default,,0,0,0,,Native text 😀\n";
         let project = ProjectRender {
+            fps: DEFAULT_FPS,
             clips: vec![RenderClip::blank(1.0)],
             overlays: Vec::new(),
             sounds: Vec::new(),
@@ -3954,6 +5273,7 @@ mod tests {
         .await
         .unwrap();
         let project = ProjectRender {
+            fps: DEFAULT_FPS,
             clips: vec![RenderClip::blank(1.0)],
             overlays: Vec::new(),
             sounds: Vec::new(),
@@ -4067,6 +5387,7 @@ mod tests {
         render_in_segments(
             &NoopReporter,
             &ProjectRender {
+                fps: 60.0,
                 clips: vec![
                     RenderClip {
                         id: String::new(),
@@ -4214,12 +5535,15 @@ mod tests {
                 layer: OverlayLayer::Video(VideoLayer {
                     path: blue.clone(),
                     source_start,
+                    playback_rate: None,
+                    crop: None,
                     duration: 6.0,
                     has_audio: true,
                     x,
                     y,
                     width,
                     rotation,
+                    motion: None,
                     volume: 1.0,
                     opacity: 1.0,
                 }),
@@ -4229,6 +5553,7 @@ mod tests {
         render_in_segments(
             &NoopReporter,
             &ProjectRender {
+                fps: 30.0,
                 clips: vec![RenderClip {
                     id: String::new(),
                     path: red.clone(),
@@ -4249,6 +5574,9 @@ mod tests {
                             png: std::fs::read(&green).unwrap(),
                             x: 1600.0,
                             y: 900.0,
+                            animation: ArtworkAnimation::None,
+                            keyframes: vec![],
+                            skip: 0.,
                         },
                     },
                     // Turned on its side, still centered where it was placed.
@@ -4387,9 +5715,142 @@ mod tests {
     async fn mono(file: &Path) -> Vec<i16> {
         mono_samples(file)
             .await
-            .chunks_exact(2)
-            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair))
             .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg with libx264"]
+    async fn native_dialogue_ducking_survives_segment_cuts_and_fades() {
+        let directory = tempfile::tempdir().unwrap();
+        let video = directory.path().join("main.mp4");
+        let music = directory.path().join("tone.wav");
+        // The main track has an audio stream, but there is no waveform to
+        // trigger a compressor. Only the timeline cues can lower the tone.
+        run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=320x180:r=30:d=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=4",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "aac",
+            ],
+            &video,
+        )
+        .await;
+        run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=1000:sample_rate=48000:duration=5",
+                "-ac",
+                "2",
+            ],
+            &music,
+        )
+        .await;
+        let mut timeline = crate::project::Timeline::parse(
+            r#"{
+            "clips":[{"id":"a","material_id":1,"start":0,"end":4}],
+            "audio_tracks":[{"id":"track","items":[{
+                "id":"m","kind":"file","audio_id":2,"clip_id":"a","start":0.25,
+                "duration":3.5,"source_start":0.5,"volume":0.6,"fade_in":1,"fade_out":0.75
+            }]}]
+        }"#,
+        )
+        .unwrap();
+        timeline.set_clip_subtitles(
+            "a",
+            vec![
+                (1.0, 1.9, "one".into()),
+                (1.5, 2.25, "overlap".into()),
+                (2.6, 2.75, "close".into()),
+                (3.25, 3.75, "  ".into()),
+            ],
+        );
+        let dialogue = timeline.dialogue(|id| id == 1);
+        let cache = directory.path().join("segments");
+        let mut renders = Vec::new();
+        for db in [0.0, 12.0] {
+            timeline.audio_tracks[0].items[0].duck_db = db;
+            let sound = RenderSound::from_placed(&music, &timeline.placed_audio()[0], &dialogue);
+            let output = directory.path().join(format!("out-{db}.mp4"));
+            let project = ProjectRender {
+                clips: vec![RenderClip {
+                    path: video.clone(),
+                    file_duration: 4.0,
+                    ..timed("a", 4.0)
+                }],
+                fps: 30.0,
+                overlays: Vec::new(),
+                sounds: vec![sound],
+                subtitle_ass: None,
+                fonts_directory: None,
+                danmus: Vec::new(),
+                danmu_options: Danmu2AssOptions::default(),
+                render_settings: crate::project::RenderSettings::default(),
+                output: &output,
+                segment_cache: Some(&cache),
+            };
+            let stats = render_with_encoder(
+                &NoopReporter,
+                &project,
+                SegmentLimits {
+                    seconds: 2.0,
+                    parts: 16,
+                },
+                "libx264",
+            )
+            .await
+            .unwrap();
+            assert_eq!(stats.segments, 2);
+            if db > 0.0 {
+                assert_eq!(stats.reused, 2);
+            }
+            renders.push(mono(&output).await);
+        }
+        let rms = |samples: &[i16], time: f64| {
+            let center = (time * SAMPLE_RATE).round() as usize;
+            let sum: f64 = samples[center - 960..center + 960]
+                .iter()
+                .map(|&s| f64::from(s).powi(2))
+                .sum();
+            (sum / 1920.0).sqrt()
+        };
+        let low = 10_f64.powf(-12.0 / 20.0);
+        for (time, expected) in [
+            (0.6, 1.0),
+            (0.925, (1.0 + low) / 2.0),
+            (1.1, low),
+            (1.7, low),
+            (2.0, low),
+            (2.4, low),
+            (2.975, (1.0 + low) / 2.0),
+            (3.4, 1.0),
+        ] {
+            let dry = rms(&renders[0], time);
+            assert!(dry > 100.0);
+            let actual = rms(&renders[1], time) / dry;
+            assert!(
+                (actual - expected).abs() < 0.04,
+                "{time}: {actual} vs {expected}"
+            );
+        }
+        assert_eq!(renders[0].len(), renders[1].len());
+        assert!(rms(&renders[1], 0.1) < 5.0 && rms(&renders[1], 3.9) < 5.0);
     }
 
     #[tokio::test]
@@ -4483,6 +5944,7 @@ mod tests {
                         volume: music_volume,
                         fade_in: 1.0,
                         fade_out: 0.0,
+                        duck: Vec::new(),
                     },
                     // Over the music from 3 s, 2 s into the material.
                     RenderSound {
@@ -4494,11 +5956,13 @@ mod tests {
                         volume: 1.0,
                         fade_in: 0.0,
                         fade_out: 0.3,
+                        duck: Vec::new(),
                     },
                 ];
                 let stats = render_with_encoder(
                     &NoopReporter,
                     &ProjectRender {
+                        fps: 30.0,
                         clips,
                         overlays: Vec::new(),
                         sounds,
@@ -4613,6 +6077,7 @@ mod tests {
             render_with_encoder(
                 &NoopReporter,
                 &ProjectRender {
+                    fps: 25.0,
                     clips: vec![RenderClip {
                         id: String::new(),
                         path: source.to_path_buf(),
@@ -4761,6 +6226,7 @@ mod tests {
                 render_in_segments(
                     &NoopReporter,
                     &ProjectRender {
+                        fps: 30.0,
                         clips,
                         overlays: Vec::new(),
                         subtitle_ass: Some(ass),

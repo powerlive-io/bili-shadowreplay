@@ -13,7 +13,7 @@ use super::runner::{run_native_media_with_sources, ProgressMode};
 use crate::{danmu2ass::ImageDanmu, progress::progress_reporter::ProgressReporterTrait};
 use ffmpeg_utils::{
     MediaBindings, MediaInput, MediaJobResult, MediaPlan, MediaProbe, RawVideoAlpha,
-    RawVideoCancelHandle, RawVideoFrame, RawVideoSpec, RawVideoStats,
+    RawVideoCancelHandle, RawVideoFrame, RawVideoInput, RawVideoSpec, RawVideoStats,
 };
 
 const FRAME_BUFFERS: usize = 3;
@@ -140,18 +140,44 @@ pub async fn run_overlay_plan<R: ProgressReporterTrait>(
     context: impl Into<String>,
     reporter: Option<&R>,
 ) -> Result<MediaJobResult, String> {
+    run_overlay_plan_with_sources(
+        plan,
+        spec,
+        input_index,
+        Vec::new(),
+        progress,
+        context,
+        reporter,
+    )
+    .await
+}
+
+/// Project artwork is already part of the filter graph. Keep its raw
+/// bindings whether the final native layer is a CPU input or a GPU processor.
+pub(super) async fn run_overlay_plan_with_sources<R: ProgressReporterTrait>(
+    plan: MediaPlan,
+    spec: OverlaySpec,
+    input_index: usize,
+    raw_video: Vec<(usize, RawVideoInput)>,
+    progress: ProgressMode,
+    context: impl Into<String>,
+    reporter: Option<&R>,
+) -> Result<MediaJobResult, String> {
     let context = context.into();
     spec.layout()
         .inspect_err(|error| log::warn!("{context}: {error}"))?;
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     if super::native_gpu::uses_vulkan(&plan) {
-        return super::native_gpu::run_overlay_plan(plan, spec, progress, context, reporter).await;
+        return super::native_gpu::run_overlay_plan(
+            plan, spec, raw_video, progress, context, reporter,
+        )
+        .await;
     }
     let profile = log::log_enabled!(log::Level::Debug);
     let (output, stats) = run_overlay_inner(
         plan,
         spec,
-        input_index,
+        (input_index, raw_video),
         progress,
         context,
         reporter,
@@ -176,7 +202,7 @@ pub async fn run_overlay_plan_profiled<R: ProgressReporterTrait>(
     run_overlay_inner(
         plan,
         spec,
-        input_index,
+        (input_index, Vec::new()),
         progress,
         context.into(),
         reporter,
@@ -188,7 +214,7 @@ pub async fn run_overlay_plan_profiled<R: ProgressReporterTrait>(
 async fn run_overlay_inner<R: ProgressReporterTrait>(
     mut plan: MediaPlan,
     spec: OverlaySpec,
-    input_index: usize,
+    (input_index, mut raw_video): (usize, Vec<(usize, RawVideoInput)>),
     progress: ProgressMode,
     context: String,
     reporter: Option<&R>,
@@ -283,10 +309,11 @@ async fn run_overlay_inner<R: ProgressReporterTrait>(
         }
         result.map(|()| stats)
     });
+    raw_video.push((input_index, input));
     let result = run_native_media_with_sources(
         plan,
         MediaBindings {
-            raw_video: vec![(input_index, input)],
+            raw_video,
             ..Default::default()
         },
         progress,

@@ -1,0 +1,18 @@
+{
+  "legacy": {
+    "padX": 0.5, "padY": 0.325, "radius": 0.28, "tracking": 0, "rule": 0,
+    "iconSize": 1.2, "gutter": 1.65, "detailSize": 0.68, "detailHeight": 0.95
+  },
+  "live": {
+    "padX": 0.48, "padY": 0.26, "radius": 0.13, "tracking": 0.02, "rule": 0.12,
+    "iconSize": 1.06, "gutter": 1.8, "detailSize": 0.62, "detailHeight": 0.88
+  },
+  "story": {
+    "padX": 0.62, "padY": 0.34, "radius": 0.1, "tracking": 0.055, "rule": 0.055,
+    "iconSize": 1.0, "gutter": 1.86, "detailSize": 0.62, "detailHeight": 0.94
+  },
+  "punch": {
+    "padX": 0.46, "padY": 0.24, "radius": 0.06, "tracking": 0.01, "rule": 0.09,
+    "iconSize": 1.12, "gutter": 1.72, "detailSize": 0.66, "detailHeight": 1.06
+  }
+}

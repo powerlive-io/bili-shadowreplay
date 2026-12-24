@@ -2,11 +2,16 @@
 //! frame rate belongs to the main track, not the source of an overlay.
 
 mod changes;
+mod dialogue;
+mod explain;
+mod graphics;
 pub(in crate::mcp) mod rhythm;
 mod schema;
 mod splice;
+mod subtitle_style;
 #[cfg(test)]
 mod tests;
+mod zoom;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -18,7 +23,8 @@ use serde_json::{json, Value};
 use crate::ffmpeg::project::{overlay_png_dimensions, project_frame_rate};
 use crate::mcp::tools::ProjectPreview;
 use crate::project::{
-    timeline_revision as revision, AudioSource, OverlayContent, Timeline, TIMELINE_VERSION,
+    timeline_revision as revision, AudioSource, OverlayContent, PlacedOverlay, Timeline,
+    TIMELINE_VERSION,
 };
 use crate::state::State;
 use changes::{Edit, Item};
@@ -39,6 +45,20 @@ static STYLES: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
     .expect("bundled text styles")
 });
 
+static CALLOUTS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    #[derive(Deserialize)]
+    struct Callout {
+        preset: String,
+    }
+    serde_json::from_str::<Vec<Callout>>(include_str!(
+        "../../../../src/lib/components/cover/callouts.json"
+    ))
+    .expect("bundled callout manifest")
+    .into_iter()
+    .map(|item| item.preset)
+    .collect()
+});
+
 static BUILTINS: LazyLock<HashSet<String>> = LazyLock::new(|| {
     let catalog: Value = serde_json::from_str(include_str!(
         "../../../../src/lib/components/cover/stickers.json"
@@ -50,6 +70,14 @@ static BUILTINS: LazyLock<HashSet<String>> = LazyLock::new(|| {
         .iter()
         .flat_map(|group| group["stickers"].as_array().unwrap())
         .map(|sticker| sticker["id"].as_str().unwrap().to_owned())
+        .chain(CALLOUTS.iter().map(|preset| format!("callout-{preset}")))
+        .chain(
+            crate::handlers::project::graphic_story::themes().flat_map(|theme| {
+                crate::handlers::project::graphic_story::ART
+                    .into_iter()
+                    .map(move |art| format!("art-{theme}-{art}"))
+            }),
+        )
         .collect()
 });
 
@@ -67,11 +95,16 @@ struct Request {
     id: i64,
     revision: String,
     dry_run: Option<bool>,
+    graphic_template: Option<String>,
+    explain: Option<crate::handlers::project::graphic_story::Explainer>,
+    subtitle_style: Option<subtitle_style::Patch>,
+    #[serde(default)]
     edits: Vec<Edit>,
 }
 
 struct Media {
     duration: f64,
+    picture_end: f64,
     fps: f64,
     dimensions: (u32, u32),
     has_audio: bool,
@@ -97,19 +130,26 @@ async fn probe(output: &Path, file: &str, recorded: f64) -> Result<Media, String
     let probe = ffmpeg_utils::probe_local_media_details(&path)
         .await
         .map_err(|_| "Cannot probe library media")?;
+    inspected_media(probe, recorded)
+}
+
+fn inspected_media(probe: ffmpeg_utils::MediaProbe, recorded: f64) -> Result<Media, String> {
+    let playback = probe.playback_duration();
+    let picture_end = crate::ffmpeg::project::picture_end(&probe);
     let meta = probe.metadata;
     // Unlike the UI's lazy migration, even probing a legacy row in a dry run
     // must not write anything. Do not guess a duration from whole seconds.
     let duration = if recorded > 0.0 {
-        recorded.min(meta.duration)
+        recorded.min(playback)
     } else {
-        meta.duration
+        playback
     };
     if !duration.is_finite() || duration <= 0.0 {
         return Err("Unknown source duration".into());
     }
     Ok(Media {
         duration,
+        picture_end: picture_end.min(duration),
         fps: meta.fps,
         dimensions: probe.display_dimensions,
         has_audio: !meta.audio_codec.is_empty(),
@@ -162,7 +202,7 @@ impl Sources {
                 continue;
             }
             let builtin = id.strip_prefix("builtin:").unwrap_or(id);
-            // The editor's Fluent emoji SVGs all have square view boxes.
+            // All bundled stickers have square view boxes.
             let reference = if BUILTINS.contains(builtin) {
                 (format!("builtin:{builtin}"), 1.0)
             } else {
@@ -221,6 +261,7 @@ impl Sources {
         let material = |id| self.materials.get(&id).map(|m| m.duration);
         let audio = |id| self.audio.get(&id).copied();
         timeline.validate(material, audio)?;
+        timeline.validate_keyframes(fps)?;
         // The render validator tolerates half a second of padding for legacy
         // cuts and skips hidden items. New edits must fit their whole source,
         // allowing only the editor's 0.01 frame tolerance for rounded rates.
@@ -244,6 +285,15 @@ impl Sources {
         }
         for overlay in timeline.tracks.iter().flat_map(|t| &t.items) {
             if let Some(video) = overlay.video() {
+                if video.playback_rate.is_some() {
+                    let source = self
+                        .materials
+                        .get(&video.material_id)
+                        .ok_or("Missing replay material")?;
+                    video.validate_replay(overlay.duration, source.picture_end)?;
+                    video.validate_crop(source.dimensions)?;
+                    continue;
+                }
                 check(
                     &overlay.id,
                     video.source_start,
@@ -353,33 +403,32 @@ impl Composition {
     /// in project-timeline.ts). Round neither the source time nor each clip's
     /// duration before accumulating offsets: existing cuts may be sub-frame.
     fn frame(&self, seconds: f64) -> u64 {
-        (seconds * self.fps - EPSILON).ceil() as u64
+        crate::project::timeline_frame(seconds, self.fps)
     }
 
     /// Splitting a continuous shot into adjacent pieces is not a pacing edit.
     /// Count actual changes of source/time and visible accents, not source
     /// subtitles. These are review cues, never instructions to delete footage.
-    fn editorial_checks(&self) -> Value {
+    fn editorial_checks(&self, overlays: &[PlacedOverlay<'_>], long_punch_ins: &[Value]) -> Value {
         let timeline = &self.timeline;
         let length = timeline.main_duration();
         let margin = (length * 0.1).min(5.0);
         let mut events = Vec::new();
         for pair in timeline.placed().windows(2) {
             let (left, right) = (pair[0].clip, pair[1].clip);
-            if left.material_id != right.material_id
-                || (left.end - right.start).abs() > 0.5 / self.fps
-            {
+            if !left.continues_into(right, self.fps) {
                 events.push((pair[1].offset, pair[1].offset));
             }
         }
         let cuts = events.len();
+        let joins = dialogue::cut_dialogue(timeline, self.fps, &events);
         // Pacing and cue coverage are independent of packaging. Dropping an
         // emoji every few seconds must never make a long shot pass review.
         let shot = longest_gap(&mut events, length);
         let mut accents = 0;
         let mut interior = 0;
         let mut hard_to_read = Vec::new();
-        for item in timeline.placed_overlays() {
+        for item in overlays {
             if item.start >= length || item.overlay.video().is_some_and(|v| v.opacity == 0.0) {
                 continue;
             }
@@ -389,7 +438,12 @@ impl Composition {
             }
             if let OverlayContent::Text { element } = &item.overlay.content {
                 let text = element["content"].as_str().unwrap_or_default();
-                let chars = text.chars().filter(|c| !c.is_whitespace()).count();
+                let detail = element["card"]["detail"].as_str().unwrap_or_default();
+                let chars = text
+                    .chars()
+                    .chain(detail.chars())
+                    .filter(|c| !c.is_whitespace())
+                    .count();
                 let size = element["fontSize"].as_f64().unwrap_or(0.);
                 if chars as f64 > 10. * (item.end - item.start) || (size > 0. && size < 36.) {
                     hard_to_read.push(&item.overlay.id);
@@ -406,6 +460,9 @@ impl Composition {
             "longest_shot_seconds":(shot.1 * 100.).round() / 100.,
             "hard_to_read_count":hard_to_read.len(),
             "hard_to_read_examples":hard_to_read.iter().take(5).collect::<Vec<_>>(),
+            "early_text_matches":dialogue::early_text_matches(timeline, self.fps),
+            "cut_dialogue":joins,
+            "long_punch_ins":long_punch_ins,
             "review_pacing":shot.1 >= 20.0 || (length >= 15.0 && cuts == 0)
         })
     }
@@ -419,6 +476,13 @@ impl Composition {
             .into_iter()
             .map(|p| (&p.clip.id, p))
             .collect();
+        let overlays = timeline.placed_overlays();
+        let mut zooms = zoom::Review::default();
+        for p in &overlays {
+            if let Some(anchor) = clips.get(&p.overlay.clip_id) {
+                zooms.inspect(self, p, anchor.clip);
+            }
+        }
         let mut visible = 0;
         let mut local_asr_cues = 0;
         let mut truncated = 0;
@@ -450,6 +514,14 @@ impl Composition {
             }
         }
         let gap = longest_gap(&mut dialogue, timeline.main_duration());
+        // longest_gap sorts the visible spans; count their union, not hidden
+        // handles or the same instant twice under overlapping subtitles.
+        let mut until: f64 = 0.;
+        let mut captioned = 0.;
+        for (start, end) in dialogue {
+            captioned += (end - start.max(until)).max(0.);
+            until = until.max(end);
+        }
         let unverified: Vec<_> = timeline
             .clips
             .iter()
@@ -466,13 +538,15 @@ impl Composition {
             .collect::<Vec<_>>();
         json!({
             "visible_subtitles":visible, "truncated_subtitles":truncated,
+            "zoom_crop_count":zooms.count, "zoom_crops":zooms.crops,
+            "captioned_seconds":(captioned*100.).round()/100.,
             "local_asr_cues":local_asr_cues,
             "clips_without_cues":unverified,
             "longest_uncaptioned_from_frame":self.frame(gap.0),
             "longest_uncaptioned_seconds":(gap.1*100.).round()/100.,
             "truncated_cue_examples":examples, "clips_without_original_sound":silent,
             "frames_past_main_video":self.frame(timeline.duration()).saturating_sub(self.frame(timeline.main_duration())),
-            "editorial":self.editorial_checks()
+            "editorial":self.editorial_checks(&overlays, &zooms.long_punch_ins)
         })
     }
 
@@ -522,6 +596,14 @@ impl Composition {
                 if let Some(video) = item.video() {
                     value["source_start_frame"] =
                         json!((video.source_start * self.fps).round() as u64);
+                    if video.playback_rate.is_some() {
+                        if let Some(&(start, _, skip)) = spans.get(&item.id) {
+                            // A quarter-speed head cut can leave a fractional source frame.
+                            let into = (self.frame(start) as f64 / self.fps - start).max(0.);
+                            value["visible_source_start_seconds"] =
+                                json!(video.source_at(skip + into));
+                        }
+                    }
                     value["opacity"] = json!(video.opacity);
                 }
                 push(value, spans.get(&item.id).copied());
@@ -535,6 +617,7 @@ impl Composition {
                 value["source_start_frame"] = json!((item.source_start * self.fps).round() as u64);
                 value["fade_in_frames"] = json!((item.fade_in * self.fps).round() as u64);
                 value["fade_out_frames"] = json!((item.fade_out * self.fps).round() as u64);
+                value["duck_db"] = json!(item.duck_db);
                 push(value, spans.get(&item.id).copied());
             }
         }
@@ -551,6 +634,8 @@ impl Composition {
         json!({
             "id":self.id, "revision":revision(self.id, &self.saved, self.fps), "fps":self.fps,
             "width":width, "height":height, "danmu":timeline.danmu,
+            "graphic_template":timeline.graphic_template,
+            "subtitle_style":subtitle_style::view(timeline.subtitle_style.as_ref()),
             "duration_frames":self.frame(timeline.duration()), "main_duration_frames":self.frame(timeline.main_duration()),
             "clips":clips, "items":items, "total_items":total,
             "quality_checks":self.quality_checks()
@@ -572,20 +657,36 @@ pub(in crate::mcp) async fn get(state: &State, args: &Value) -> Result<Value, St
 pub(in crate::mcp) async fn edit(
     state: &State,
     args: &Value,
+    guard_dialogue: bool,
 ) -> Result<(Value, Option<ProjectPreview>), String> {
     let request = Request::deserialize(args).map_err(|e| e.to_string())?;
-    if !(1..=MAX_EDITS).contains(&request.edits.len()) {
-        return Err(format!("Provide 1 to {MAX_EDITS} edits"));
+    if request.explain.is_some()
+        && (args.get("edits").is_some()
+            || request.subtitle_style.is_some()
+            || request.graphic_template.is_some())
+    {
+        return Err("Use explain alone, without edits, graphic_template or subtitle_style".into());
+    }
+    if request.edits.len() > MAX_EDITS
+        || (request.edits.is_empty()
+            && request.explain.is_none()
+            && request.subtitle_style.is_none()
+            && request.graphic_template.is_none())
+    {
+        return Err(format!(
+            "Provide explain alone or graphic_template, subtitle_style and/or 1 to {MAX_EDITS} edits"
+        ));
     }
     let _operation = crate::material::output_operation().await;
     let composition = Composition::load(state, request.id).await?;
-    apply_edits(state, composition, request).await
+    apply_edits(state, composition, request, guard_dialogue).await
 }
 
 async fn apply_edits(
     state: &State,
     mut composition: Composition,
     request: Request,
+    guard_dialogue: bool,
 ) -> Result<(Value, Option<ProjectPreview>), String> {
     let dry_run = request.dry_run.unwrap_or(true);
     let Composition {
@@ -599,9 +700,41 @@ async fn apply_edits(
     if request.revision != revision(*id, saved, *fps) {
         return Err(STALE.into());
     }
+    if let Some(explain) = request.explain {
+        let (changed, report) = explain::insert(timeline, *fps, sources, explain).await?;
+        let (mut view, preview) = finish_edit(state, composition, dry_run, Some(changed)).await?;
+        view["explain"] = report;
+        return Ok((view, preview));
+    }
+    if let Some(style) = request.subtitle_style {
+        timeline.subtitle_style = Some(style.apply(timeline.subtitle_style.as_ref())?);
+    }
+    let switch = request.graphic_template.is_some();
+    if let Some(name) = request.graphic_template {
+        timeline.graphic_template = Some(name);
+    }
     sources.stickers(state, output, &request.edits).await?;
-    let changed = changes::apply(timeline, *fps, sources, request.edits)?;
-    finish_edit(state, composition, dry_run, Some(changed)).await
+    // Material need not occur on the main track. Probe before resolving
+    // fitted placement, but keep the project's frame rate main-track-only.
+    for edit in &request.edits {
+        if let Some(Item::Video {
+            material_id: Some(id),
+            playback_rate: Some(_),
+            ..
+        }) = &edit.item
+        {
+            sources.material(state, output, *id).await?;
+        }
+    }
+    let changed = changes::apply(timeline, *fps, sources, request.edits, guard_dialogue)?;
+    // Resolve after all operations: an edit may shorten a title for the new
+    // preset, or remove it altogether. Keep edited_ids in request order.
+    let restyled = graphics::resolve(timeline, &changed, switch, *fps)?;
+    let (mut view, preview) = finish_edit(state, composition, dry_run, Some(changed)).await?;
+    if switch {
+        view["restyled_count"] = json!(restyled);
+    }
+    Ok((view, preview))
 }
 
 /// None means a structural edit: check all sources, show the first page of

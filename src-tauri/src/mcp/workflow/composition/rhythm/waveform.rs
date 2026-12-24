@@ -10,11 +10,14 @@ use super::Composition;
 use crate::material::PEAKS_PER_SECOND;
 use crate::project::PlacedClip;
 
+mod diagnostics;
+pub(super) use diagnostics::review_cuts;
 #[cfg(test)]
 mod tests;
 
 const SAMPLE_RATE: u32 = 16_000;
 const WINDOW: usize = PEAKS_PER_SECOND as usize / 5; // 200 ms
+const EDGE_SAMPLES: usize = SAMPLE_RATE as usize / 5; // 200 ms on each side
 const GUARD_SECONDS: f64 = 0.2;
 
 // Keep 20 ms measurements, not an entire recording. Do not mix channels or
@@ -25,38 +28,65 @@ struct Bin {
 }
 
 #[derive(Default)]
-struct Meter {
-    bins: Vec<Bin>,
+struct Stats {
     peaks: [u16; 2],
     squares: [u64; 2],
-    frames: u32,
+    frames: usize,
+}
+
+impl Stats {
+    fn push(&mut self, pair: &[i16; 2]) {
+        for (ch, sample) in pair.iter().enumerate() {
+            let amplitude = sample.unsigned_abs();
+            self.peaks[ch] = self.peaks[ch].max(amplitude);
+            self.squares[ch] += u64::from(amplitude).pow(2);
+        }
+        self.frames += 1;
+    }
+
+    fn rms(&self) -> [f64; 2] {
+        self.squares.map(|s| (s as f64 / self.frames as f64).sqrt())
+    }
+}
+
+#[derive(Default)]
+struct Meter {
+    bins: Vec<Bin>,
+    bin: Stats,
+    all: Stats,
+    head: Stats,
+    tail: Stats,
+    limit: usize,
 }
 
 impl Meter {
     fn flush_bin(&mut self) {
-        if self.frames == 0 {
+        if self.bin.frames == 0 {
             return;
         }
         self.bins.push(Bin {
-            peak: self.peaks,
-            rms: self.squares.map(|s| (s as f32 / self.frames as f32).sqrt()),
+            peak: self.bin.peaks,
+            rms: self.bin.rms().map(|rms| rms as f32),
         });
-        self.peaks = [0; 2];
-        self.squares = [0; 2];
-        self.frames = 0;
+        self.bin = Stats::default();
     }
 }
 
 impl AudioSink for Meter {
     fn write(&mut self, samples: &[i16]) -> Result<(), String> {
-        for pair in samples.as_chunks::<2>().0 {
-            for (ch, sample) in pair.iter().enumerate() {
-                let amplitude = sample.unsigned_abs();
-                self.peaks[ch] = self.peaks[ch].max(amplitude);
-                self.squares[ch] += u64::from(amplitude).pow(2);
+        // The decoder can emit a whole final frame. Never measure PCM beyond
+        // the requested trim, even inside a partly filled 20 ms bin.
+        let pairs = samples.as_chunks::<2>().0;
+        for pair in pairs.iter().take(self.limit - self.all.frames) {
+            if self.all.frames < EDGE_SAMPLES {
+                self.head.push(pair);
             }
-            self.frames += 1;
-            if self.frames == SAMPLE_RATE / PEAKS_PER_SECOND {
+            if self.all.frames >= self.limit.saturating_sub(EDGE_SAMPLES) {
+                self.tail.push(pair);
+            }
+            self.all.push(pair);
+            self.bin.push(pair);
+            if self.bin.frames == (SAMPLE_RATE / PEAKS_PER_SECOND) as usize {
                 self.flush_bin();
             }
         }
@@ -132,7 +162,11 @@ pub(super) struct Evidence {
     guard_frames: u64,
     #[serde(flatten)]
     levels: Option<Levels>,
+    #[serde(flatten)]
+    audio: Option<diagnostics::Audio>,
 }
+
+type Reading = (&'static str, u64, Evidence);
 
 #[derive(Serialize)]
 struct Levels {
@@ -220,13 +254,14 @@ impl<'a> Intervals<'a> {
         p: &PlacedClip<'a>,
         video: &Path,
         remaining: &mut f64,
-    ) -> (&'static str, u64, Evidence) {
+    ) -> Reading {
         let guard_frames = c.frame(GUARD_SECONDS);
         let spans = protected(c, p, guard_frames);
         let mut evidence = Evidence {
             subtitle_cues: spans.len(),
             guard_frames,
             levels: None,
+            audio: None,
         };
         if !c.sources.materials[&p.clip.material_id].has_audio {
             return ("no_audio", 0, evidence);
@@ -250,23 +285,31 @@ impl<'a> Intervals<'a> {
                 start: p.clip.start,
                 duration: seconds,
             },
-            Meter::default(),
+            Meter {
+                limit: (seconds * f64::from(SAMPLE_RATE)).round() as usize,
+                ..Meter::default()
+            },
         );
         let timeout = Duration::from_secs_f64(3.0 + seconds / 20.0);
         let Ok(Ok(decoded)) = tokio::time::timeout(timeout, decode).await else {
             return ("unavailable", 0, evidence);
         };
-        if decoded.sink.bins.is_empty() {
+        let meter = decoded.sink;
+        if meter.all.frames == 0 {
             return ("unavailable", 0, evidence);
         }
-        let covered = seconds.min(decoded.samples as f64 / f64::from(SAMPLE_RATE));
-        evidence.levels = self.collect_bins(c, p, &decoded.sink.bins, covered, &spans);
-        let end = c.frame(p.offset + covered);
-        let status = if end < c.frame(p.offset + p.clip.duration()) {
-            "partial"
+        // Rounding both endpoints to the same video frame doesn't establish
+        // coverage of the audio tail. A partial read is only interval evidence.
+        let complete = seconds == p.clip.duration() && meter.all.frames == meter.limit;
+        let covered = if complete {
+            evidence.audio = Some(diagnostics::Audio::measure(&meter, p.clip.volume));
+            seconds
         } else {
-            "ok"
+            seconds.min(meter.all.frames as f64 / f64::from(SAMPLE_RATE))
         };
+        evidence.levels = self.collect_bins(c, p, &meter.bins, covered, &spans);
+        let end = c.frame(p.offset + covered);
+        let status = if complete { "ok" } else { "partial" };
         (status, end - c.frame(p.offset), evidence)
     }
 
