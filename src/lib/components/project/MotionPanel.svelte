@@ -1,13 +1,11 @@
 <script lang="ts">
   import { themes } from "../../../../src-tauri/crates/native-overlay/src/graphic-stories.json";
-  import { MOTIONS, validMotion, type StickerElement } from "../../cover-elements";
+  import { validMotion, type StickerElement } from "../../cover-elements";
   import GroupEditor from "./GroupEditor.svelte";
-  import { newMotionGroup } from "./group-editor";
   import type { MotionSpec } from "./motion";
 
-  let { selected, onAdd, onUpdate }: {
-    selected: StickerElement | null;
-    onAdd: (preset: typeof MOTIONS[number], group?: MotionSpec["group"]) => void;
+  let { selected, onUpdate }: {
+    selected: StickerElement;
     onUpdate: (changes: Partial<StickerElement>) => void;
   } = $props();
 
@@ -34,18 +32,9 @@
   </label>
 {/snippet}
 
-<div class="mb-2 shrink-0 space-y-2 border-b border-line pb-2 text-[11px] text-fg-muted">
-  <div>动态贴纸</div>
-  <div class="grid grid-cols-5 gap-1">
-    {#each MOTIONS as entry}
-      <button type="button" class="tool-button !px-0" title="添加{entry.label}"
-        onclick={() => onAdd(entry, entry.preset === "group" ? newMotionGroup() : undefined)}>
-        {entry.label}
-      </button>
-    {/each}
-  </div>
-  {#if selected && validMotion(selected)}
-    {@const motion = selected.motion}
+{#if validMotion(selected)}
+  {@const motion = selected.motion}
+  <div class="mb-2 space-y-2 text-[11px] text-fg-muted">
     <div class="grid grid-cols-2 gap-2">
       <label class="flex min-w-0 items-center gap-1">
         主题
@@ -89,5 +78,5 @@
         <GroupEditor group={motion.group} onChange={group => update({ group })} />
       {/key}
     {/if}
-  {/if}
-</div>
+  </div>
+{/if}

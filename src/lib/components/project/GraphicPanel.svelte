@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { cardIcons, type TextCard } from "../../cover-elements";
+  import { Check, Plus, Replace } from "lucide-svelte";
+  import { newText } from "../../cover-elements";
   import type { GraphicTemplate, GraphicTextRole, TextOverlay } from "../../interface";
+  import { drawText } from "../cover/render";
   import { graphicStyle, templates, textLabels } from "./graphic-templates";
   import { LIBRARY_LIMIT, loadGraphics, savedGraphic, storeGraphics, type SavedGraphic } from "./graphic-library";
 
@@ -10,19 +12,31 @@
     onSwitch: (template: GraphicTemplate) => void;
     onAdd: (role: GraphicTextRole) => void;
     onApply: (role: GraphicTextRole) => void;
-    onCard: (card: TextCard) => void;
     onInsert: (entry: SavedGraphic) => void;
   }
 
-  let { template, selected, onSwitch, onAdd, onApply, onCard, onInsert }: Props = $props();
+  let { template, selected, onSwitch, onAdd, onApply, onInsert }: Props = $props();
   const choices = Object.keys(templates) as GraphicTemplate[];
   const roles = (Object.keys(textLabels) as GraphicTextRole[]).filter((role) => role !== "card");
-  const icons = { none: "无图标", signal: "信号", replay: "回放", spark: "闪光", person: "人物" };
-  const marks = Object.keys(icons) as TextCard["icon"][];
-  const card = $derived(selected?.element.card);
+  let applyTo = $state<string | null>(null);
+  let applying = $derived(!!selected && selected.id === applyTo);
   let library = $state(loadGraphics());
   let name = $state("");
   let error = $state("");
+
+  function sample(canvas: HTMLCanvasElement, role: GraphicTextRole) {
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const slot = templates[template][role];
+    const text = newText([], { x: canvas.width / 2, y: canvas.height / 2 }, graphicStyle(slot.style));
+    text.content = textLabels[role];
+    // Keep small captions legible while preserving the title hierarchy.
+    text.fontSize = Math.round(24 + slot.size * 0.36);
+    if (role === "card") {
+      text.card = { design: template, accent: templates[template].card.accent, icon: "signal", detail: "补充说明" };
+    }
+    drawText(ctx, text);
+  }
 
   function saveLibrary(next: SavedGraphic[]) {
     if (!storeGraphics(next)) {
@@ -44,23 +58,21 @@
   }
 </script>
 
-<section class="mb-3 shrink-0 space-y-1.5" aria-label="图文版式">
-  <div class="flex items-center justify-between">
-    <h4 class="text-[12px] font-medium text-fg-secondary">图文版式</h4>
-    <span class="text-[11px] text-fg-muted">切换会重排已套版图层</span>
-  </div>
-  <div class="grid grid-cols-3 gap-1">
+<details class="preset-section" open>
+  <summary>图文版式<span class="ml-auto text-[10px] font-normal text-fg-muted">切换会重排已套版图层</span></summary>
+  <div class="preset-grid grid-cols-3">
     {#each choices as key (key)}
       {@const layout = templates[key]}
       <button
         type="button"
-        class="tool-button flex-col !h-auto !gap-0 !py-1"
-        class:active={template === key}
+        class="preset-tile"
         aria-pressed={template === key}
         title={layout.description}
         onclick={() => onSwitch(key)}
       >
-        <svg viewBox="0 0 1920 1080" class="w-full rounded bg-black/30" aria-hidden="true">
+        <svg viewBox="0 0 1920 1080" class="w-full rounded bg-[#101722]" aria-hidden="true">
+          <path d="M0 780L380 560L780 880L1370 620L1920 860V1080H0Z" fill="#283549" />
+          <path d="M0 900L420 720L1200 1020L1920 800V1080H0Z" fill="#3b4b62" />
           {#each roles as role}
             {@const slot = layout[role]}
             {@const style = graphicStyle(slot.style)}
@@ -77,64 +89,48 @@
       </button>
     {/each}
   </div>
-  <p class="text-[11px] leading-4 text-fg-muted">{templates[template].description}</p>
-  {#snippet row(apply: boolean)}
-    <div class="grid grid-cols-[auto_repeat(4,minmax(0,1fr))] items-center gap-1">
-      <span class="text-[11px] text-fg-muted">{apply ? "套用" : "新增"}</span>
-      {#each roles as role (role)}
-        {@const action = apply ? "将选中文字设为" : "在播放位置新增"}
+  <p class="mt-1.5 text-[11px] leading-4 text-fg-muted">{templates[template].description}</p>
+  <div class="mt-2 flex h-7 items-center justify-between">
+    <h4 class="text-xs font-medium text-fg-secondary">版式元素</h4>
+    {#if selected}
+      <div class="mode" role="group" aria-label="版式元素操作">
+        <button type="button" aria-pressed={!applying} onclick={() => (applyTo = null)}>新增</button>
+        <button type="button" aria-pressed={applying} onclick={() => (applyTo = selected.id)}>套用选中</button>
+      </div>
+    {/if}
+  </div>
+  <div class="role-grid">
+    {#key template}
+      {#each [...roles, "card" as const] as role (role)}
+        {@const action = applying ? "将选中文字设为" : "在播放位置新增"}
         {@const label = `${action}${textLabels[role]}，单行最多 ${templates[template][role].limit} 字`}
         <button
           type="button"
-          class="tool-button !px-0"
-          class:active={apply && selected?.graphic_role === role}
-          aria-pressed={apply ? selected?.graphic_role === role : undefined}
+          class="preset-tile"
+          class:card-sample={role === "card"}
+          aria-pressed={applying ? selected.graphic_role === role : undefined}
           title={label}
           aria-label={label}
-          onclick={() => apply ? onApply(role) : onAdd(role)}
-        >{textLabels[role]}</button>
-      {/each}
-    </div>
-  {/snippet}
-  {@render row(false)}
-  {#if selected}
-    {@render row(true)}
-  {/if}
-  <div class="flex gap-1">
-    <button type="button" class="tool-button min-w-0 flex-1" onclick={() => onAdd("card")}>
-      <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" aria-hidden="true"><path fill="currentColor" d={cardIcons.signal}/></svg>
-      新增信息卡
-    </button>
-    {#if selected}
-      <button type="button" class="tool-button" class:active={selected.graphic_role === "card"}
-        onclick={() => onApply("card")}>{card ? "重新套版" : "转为信息卡"}</button>
-    {/if}
-  </div>
-  {#if card}
-    <div class="grid grid-cols-5 gap-1" role="group" aria-label="信息卡图标">
-      {#each marks as icon}
-        <button type="button" class="tool-button" title={icons[icon]} aria-label={icons[icon]}
-          aria-pressed={card.icon === icon} class:active={card.icon === icon}
-          onclick={() => onCard({ ...card, icon })}>
-          {#if icon === "none"}无{:else}
-            <svg viewBox="0 0 24 24" class="h-4 w-4" aria-hidden="true"><path fill="currentColor" d={cardIcons[icon]}/></svg>
-          {/if}
+          onclick={() => applying ? onApply(role) : onAdd(role)}
+        >
+          <canvas width="300" height="132" use:sample={role} aria-hidden="true"></canvas>
+          <span class="role-caption">
+            最多 {templates[template][role].limit} 字
+            {#if !applying}
+              <Plus size={13} />
+            {:else if selected.graphic_role === role}
+              <Check size={13} />
+            {:else}
+              <Replace size={13} />
+            {/if}
+          </span>
         </button>
       {/each}
-    </div>
-    {#key selected.id}
-      <input type="text" class="panel-input" aria-label="信息卡说明" placeholder="说明（选填，最多 14 字）"
-        value={card.detail}
-        onchange={(event) => {
-          const field = event.currentTarget;
-          field.value = [...field.value.trim().replace(/[\u2028\u2029]/g, " ")].slice(0, 14).join("");
-          onCard({ ...card, detail: field.value });
-        }} />
     {/key}
-    <p class="text-[11px] text-fg-muted">双击画面改标题。套用普通文字角色会移除说明和图标。</p>
-  {/if}
-  <details class="text-xs" ontoggle={() => { library = loadGraphics(); }}>
-    <summary class="cursor-pointer py-1 text-fg-secondary">我的版式（{library.length}）</summary>
+  </div>
+</details>
+  <details class="preset-section text-xs" ontoggle={() => { library = loadGraphics(); }}>
+    <summary>我的版式（{library.length}）</summary>
     <p class="mb-2 text-[11px] leading-4 text-fg-muted">选中文字或信息卡，保存外观、位置和预设动效到本机。不保存文案和关键帧。点击名称插入独立图层。</p>
     {#if selected}
       <form class="mb-1 flex gap-1" onsubmit={(event) => { event.preventDefault(); saveCurrent(); }}>
@@ -154,4 +150,61 @@
       </div>
     {/each}
   </details>
-</section>
+
+<style>
+  .mode {
+    display: flex;
+    padding: 2px;
+    border-radius: 6px;
+    background: #0f131a;
+    font-size: 11px;
+    color: #a8b3c3;
+  }
+
+  .mode button {
+    padding: 3px 8px;
+    border-radius: 4px;
+  }
+
+  .mode [aria-pressed="true"] {
+    color: #90d5ff;
+    background: #173754;
+  }
+
+  .role-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    margin-top: 5px;
+  }
+
+  .role-grid canvas {
+    width: 100%;
+    height: 42px;
+    object-fit: contain;
+  }
+
+  .role-caption {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 5px;
+    font-size: 10px;
+    color: #a8b3c3;
+  }
+
+  .role-grid .card-sample {
+    grid-column: span 2;
+    flex-direction: row;
+  }
+
+  .card-sample canvas {
+    width: 50%;
+  }
+
+  .preset-tile:hover .role-caption,
+  .preset-tile[aria-pressed="true"] .role-caption {
+    color: #75c9ff;
+  }
+</style>

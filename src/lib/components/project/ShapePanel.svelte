@@ -1,11 +1,11 @@
 <script lang="ts">
   import { SHAPES, shapeSize, stickerSize, validShape, type StickerElement } from "../../cover-elements";
 
-  let { selected, onAdd, onUpdate }: {
-    selected: StickerElement | null;
-    onAdd: (preset: typeof SHAPES[number]) => void;
-    onUpdate: (changes: Partial<StickerElement>) => void;
-  } = $props();
+  type Props =
+    | { onAdd: (preset: typeof SHAPES[number]) => void; selected?: never; onUpdate?: never }
+    | { selected: StickerElement; onUpdate: (changes: Partial<StickerElement>) => void; onAdd?: never };
+
+  let { selected, onAdd, onUpdate }: Props = $props();
 
   function setFill(fill: string) {
     onUpdate({ shape: { ...selected.shape, fill: fill.toUpperCase() } });
@@ -26,18 +26,29 @@
   </label>
 {/snippet}
 
-<div class="mb-2 shrink-0 space-y-2">
-  <div class="grid grid-cols-3 gap-1">
-    {#each SHAPES as preset}
-      <button type="button" class="tool-button" title="添加{preset.label}" onclick={() => onAdd(preset)}>
-        <span class="inline-block w-3.5 bg-current" class:rounded-full={preset.src !== "shape:rect"}
-          style:height={preset.src === "shape:line" ? "2px" : "10px"}></span>
-        {preset.label}
-      </button>
-    {/each}
-  </div>
-  {#if selected && validShape(selected)}
-    {@const size = stickerSize(selected)}
+{#if onAdd}
+  <details class="preset-section" open>
+    <summary>基础图形</summary>
+    <div class="preset-grid grid-cols-3">
+      {#each SHAPES as preset}
+        <button type="button" class="preset-tile" title="添加{preset.label}" onclick={() => onAdd(preset)}>
+          <svg viewBox="0 0 56 28" class="h-7 w-full" fill="#85e3ff" aria-hidden="true">
+            {#if preset.src === "shape:ellipse"}
+              <circle cx="28" cy="14" r="11" />
+            {:else if preset.src === "shape:line"}
+              <path d="M10 22L46 6" stroke="#85e3ff" stroke-width="3" stroke-linecap="round" />
+            {:else}
+              <rect x="12" y="5" width="32" height="18" />
+            {/if}
+          </svg>
+          {preset.label}
+        </button>
+      {/each}
+    </div>
+  </details>
+{:else if selected && validShape(selected)}
+  {@const size = stickerSize(selected)}
+  <div class="mb-2">
     <div class="grid grid-cols-2 gap-2 border-b border-line pb-3 text-[11px] text-fg-muted">
       {@render field("宽", size.width, 2, 1600, w => onUpdate(shapeSize(w, size.height)))}
       {@render field("高", size.height, 2, 1600, h => onUpdate(shapeSize(size.width, h)))}
@@ -57,5 +68,5 @@
         {@render field("圆角", selected.shape.radius ?? 0, 0, 800, radius => onUpdate({ shape: { ...selected.shape, radius } }))}
       {/if}
     </div>
-  {/if}
-</div>
+  </div>
+{/if}

@@ -7,7 +7,7 @@
   interface Props {
     /** The selected text, which the styles and fonts change. */
     selected: TextElement | null;
-    onAdd: () => void;
+    onAdd?: () => void;
     onStyle: (style: TextStyle) => void;
     onFont: (family: string) => void;
   }
@@ -44,10 +44,12 @@
 </script>
 
 <div class="space-y-4">
-  <button type="button" class="ui-btn h-9 w-full text-[13px]" onclick={onAdd}>
-    <Plus class="h-4 w-4" />
-    添加文字
-  </button>
+  {#if onAdd}
+    <button type="button" class="ui-btn h-9 w-full text-[13px]" onclick={onAdd}>
+      <Plus class="h-4 w-4" />
+      添加文字
+    </button>
+  {/if}
 
   <section class="space-y-2">
     <h4 class="text-[12px] font-medium text-fg-secondary">花字样式</h4>

@@ -331,9 +331,10 @@ test("portrait spotlight moves by its aperture, but transitions and backdrops ne
 
 test("a timeline backdrop drag selects it, previews the bounded span and lands exactly there", async () => {
   const source = await readFile(new URL("../../src/lib/components/project/ProjectTimeline.svelte", import.meta.url), "utf8");
-  const script = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
+  const script = [...source.matchAll(/<script lang="ts"(?: module)?>([\s\S]*?)<\/script>/g)]
+    .map(match => match[1]).join("\n");
   const ast = ts.createSourceFile("Timeline.ts", script, ts.ScriptTarget.Latest, true);
-  const names = ["startOverlayDrag", "moveOverlayDrag", "endOverlayDrag", "overlayLabel"];
+  const names = ["startOverlayDrag", "moveOverlayDrag", "endOverlayDrag", "overlayLabel", "artworkLabel"];
   const functions = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text));
   const api = timelineModel.namespace;
   const item = sticker();
@@ -347,7 +348,7 @@ test("a timeline backdrop drag selects it, previews the bounded span and lands e
     timeAt: x => x / 10, overlaySnapTargets: () => [], snapSpan: t => t,
     onSelectOverlay: id => state.selected = id, onCommit: next => state.committed = next,
   });
-  vm.runInContext(transpile(functions.map(node => node.getText(ast)).join("\n")), state);
+  vm.runInContext(transpile(functions.map(node => node.getText(ast).replace(/^export /, "")).join("\n")), state);
   assert.equal(state.overlayLabel(item), "全屏底色");
   state.startOverlayDrag({ button: 0, clientX: 30, clientY: 5, stopPropagation() {},
     currentTarget: { getBoundingClientRect: () => ({ left: 10, width: 150 }) } }, state.overlays[0], "overlay");

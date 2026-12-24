@@ -1,37 +1,40 @@
 <script lang="ts" module>
-  import type { AudioItem, TimelineClip, VideoOverlay } from "../../interface";
+  import type { AudioItem, OverlayItem, TimelineClip, VideoOverlay } from "../../interface";
 
   /** What the inspector shows the properties of, with where it plays in project time. */
   export type InspectedItem =
     | { kind: "clip"; item: TimelineClip; start: number; end: number }
+    | { kind: "artwork"; item: Exclude<OverlayItem, VideoOverlay>; start: number; end: number }
     /** `aspect` is the material's width over height, null until known. */
     | { kind: "overlay"; item: VideoOverlay; start: number; end: number; aspect: number | null; sourceDuration: number; frameRate: number; mainLength: number }
     | { kind: "audio"; item: AudioItem; start: number; end: number };
 </script>
 
 <script lang="ts">
-  import { Crosshair, Film, Maximize, Music, PictureInPicture2, Volume2, VolumeX } from "lucide-svelte";
-  import { clamp, ELEMENT_MIDDLE, ELEMENT_SPACE } from "../../cover-elements";
+  import { Crosshair, Film, Maximize, Music, PictureInPicture2, Smile, Type, Volume2, VolumeX } from "lucide-svelte";
+  import type { Snippet } from "svelte";
+  import { cardIcons, clamp, ELEMENT_MIDDLE, ELEMENT_SPACE, type TextCard } from "../../cover-elements";
   import type { VideoPlacement } from "../../interface";
   import { formatTimecode } from "../../time-format";
 
-  // The properties of the clip, picture in picture or sound selected on the
-  // timeline. Sliders change it as they move, a run of changes being one undo
-  // step; typed values apply when entered.
+  // Sliders change the selected item as they move, a run of changes being
+  // one undo step; typed values apply when entered.
 
   interface Props {
     inspected: InspectedItem;
-    /** The material or audio file it plays. */
     name: string;
+    /** Layer actions and artwork controls supplied by the editor. */
+    children?: Snippet;
     onClipVolume: (volume: number) => void;
     onOverlay: (update: (item: VideoOverlay) => VideoOverlay) => void;
+    onCard: (card: TextCard) => void;
     onAudio: (update: (item: AudioItem) => AudioItem) => void;
     /** Close a run of changes as one undo step. */
     onSettle: () => void;
     onFillFrame: () => void;
   }
 
-  let { inspected, name, onClipVolume, onOverlay, onAudio, onSettle, onFillFrame }: Props = $props();
+  let { inspected, name, children, onClipVolume, onOverlay, onCard, onAudio, onSettle, onFillFrame }: Props = $props();
 
   /** Narrowest a picture in picture is made, in pixels of the 1920×1080 picture. */
   const MIN_WIDTH = 16;
@@ -41,11 +44,16 @@
 
   const KINDS = {
     clip: { label: "主轨片段", icon: Film },
+    text: { label: "文字", icon: Type },
+    sticker: { label: "贴纸", icon: Smile },
     overlay: { label: "画中画", icon: PictureInPicture2 },
     audio: { label: "音频", icon: Music },
   } as const;
 
-  let kind = $derived(KINDS[inspected.kind]);
+  const icons = { none: "无图标", signal: "信号", replay: "回放", spark: "闪光", person: "人物" };
+  const marks = Object.keys(icons) as TextCard["icon"][];
+  let card = $derived(inspected.kind === "artwork" && inspected.item.kind === "text" ? inspected.item.element.card : null);
+  let kind = $derived(KINDS[inspected.kind === "artwork" ? inspected.item.kind : inspected.kind]);
 
   function place(changes: Partial<VideoPlacement>) {
     onOverlay((item) => ({ ...item, element: { ...item.element, ...changes } }));
@@ -85,7 +93,7 @@
   function setVolume(volume: number) {
     if (inspected.kind === "clip") onClipVolume(volume);
     else if (inspected.kind === "overlay") onOverlay((item) => ({ ...item, volume }));
-    else onAudio((item) => ({ ...item, volume }));
+    else if (inspected.kind === "audio") onAudio((item) => ({ ...item, volume }));
   }
 
   function setDuck(db: number) {
@@ -118,7 +126,7 @@
     event.currentTarget.value = String(applied);
   }
 
-  let volume = $derived(inspected.kind === "clip" ? (inspected.item.volume ?? 1) : inspected.item.volume);
+  let volume = $derived(inspected.kind === "artwork" ? 0 : (inspected.item.volume ?? 1));
 </script>
 
 {#snippet numberField(label: string, value: number, unit: string, apply: (value: number) => number, step = 1)}
@@ -232,13 +240,45 @@
   <div class="min-w-0">
     <strong title={name}>{name}</strong>
     <span>
-      {kind.label} · {formatTimecode(inspected.start)} – {formatTimecode(inspected.end)}
-      · {(inspected.end - inspected.start).toFixed(1)} 秒
+      {card ? "信息卡" : kind.label} · {formatTimecode(inspected.start)} – {formatTimecode(inspected.end)}
+      · <time datetime="PT{(inspected.end - inspected.start).toFixed(1)}S" class="whitespace-nowrap">{(inspected.end - inspected.start).toFixed(1)} 秒</time>
     </span>
   </div>
 </header>
 
-{#if inspected.kind === "overlay"}
+{@render children?.()}
+
+{#if card}
+  <section class="group">
+    <h3>信息卡</h3>
+    <div class="slider-row">
+      <span class="row-label">图标</span>
+      <div class="grid min-w-0 flex-1 grid-cols-5 gap-1" role="group" aria-label="信息卡图标">
+        {#each marks as icon}
+          <button type="button" class="tool-button" title={icons[icon]} aria-label={icons[icon]}
+            aria-pressed={card.icon === icon} class:active={card.icon === icon}
+            onclick={() => onCard({ ...card, icon })}>
+            {#if icon === "none"}无{:else}
+              <svg viewBox="0 0 24 24" class="h-4 w-4" aria-hidden="true"><path fill="currentColor" d={cardIcons[icon]}/></svg>
+            {/if}
+          </button>
+        {/each}
+      </div>
+    </div>
+    <label class="slider-row">
+      <span class="row-label">说明</span>
+      <input type="text" class="panel-input min-w-0 flex-1" aria-label="信息卡说明" placeholder="选填，最多 14 字"
+        value={card.detail}
+        onchange={(event) => {
+          const field = event.currentTarget;
+          field.value = [...field.value.trim().replace(/[\u2028\u2029]/g, " ")].slice(0, 14).join("");
+          onCard({ ...card, detail: field.value });
+        }}
+        onkeydown={(event) => { if (!event.isComposing && event.key === "Enter") event.currentTarget.blur(); }} />
+    </label>
+    <p class="hint">双击画面改标题。套用普通文字角色会移除说明和图标。</p>
+  </section>
+{:else if inspected.kind === "overlay"}
   {@const element = inspected.item.element}
   {@const aspect = inspected.aspect}
   <section class="group">
@@ -377,7 +417,7 @@
   </section>
 
   <p class="hint">主轨片段铺满整个画面。把它向上拖到其他视频轨道上作为画中画，即可调整它的大小、位置和不透明度。</p>
-{:else}
+{:else if inspected.kind === "audio"}
   {@const sound = inspected.item}
   <section class="group">
     <h3>声音</h3>
