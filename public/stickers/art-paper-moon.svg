@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <clipPath id="pm-limb"><circle cx="514" cy="512" r="367"/></clipPath>
+    <pattern id="pm-wood" width="36" height="18" patternUnits="userSpaceOnUse" patternTransform="rotate(-13)">
+      <path fill="#842c20" d="M0 3L31 1 36 3 9 5ZM9 13L26 10 30 13 14 15Z"/>
+    </pattern>
+    <pattern id="pm-hatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(33)">
+      <path stroke="#f5d497" stroke-width="3" d="M3 0V10"/>
+    </pattern>
+    <g id="pm-scar">
+      <path fill="#ffe8b8" d="M-82 14L-67-10-81-22-61-21Q-38-78 13-64L28-75 29-59Q53-54 68-13L82-8 70 1 75 19 61 20Q38 63 2 62L-13 74-21 60Q-49 55-65 17Z"/>
+      <path fill="#842c20" d="M-55 18Q-67-35-18-50Q28-64 52-19Q69 26 13 46L-22 45Z"/>
+      <path fill="#df5832" d="M-51 21C-37-26 31-48 54-15Q66 36 9 47L-28 41Z"/>
+      <path fill="url(#pm-wood)" d="M-51 21Q-13-17 51-14Q57 32 7 46L-27 41Z"/>
+      <path fill="#ffe8b8" d="M-26 30L1 3 7 14 21 10 39 20 16 19 5 27ZM-81 22Q-66 63-24 69Q-74 67-81 22M39-60Q78-45 79-15Z"/>
+    </g>
+    <g id="pm-cloud" stroke-linejoin="round">
+      <path fill="#fff3d6" stroke="#23363a" stroke-width="6" d="M0 98Q33 91 92 89C58 55 94 14 128 39C164-25 244-3 251 47C284 26 316 50 300 75L419 81 243 88Q231 94 246 100L353 108 58 116 138 105Z"/>
+      <path fill="#273a3c" d="M73 90C175 103 192 60 150 42C159-3 234-3 244 52Q219 7 174 30C148 46 202 51 177 79Q150 96 73 90M185 84C216 68 271 84 276 62Q286 49 293 66Q287 45 268 55Q261 69 245 68ZM89 76C69 37 128 23 129 62C114 35 81 55 89 76"/>
+    </g>
+  </defs>
+  <g clip-path="url(#pm-limb)">
+    <circle cx="514" cy="512" r="367" fill="#d74528"/>
+    <path fill="#ec7341" d="M168 205Q264 360 358 299C424 257 430 304 478 289S628 221 634 148L449 105ZM748 182Q629 355 730 388Q807 389 842 514L914 349ZM239 451Q330 412 369 442Q391 495 452 475C500 430 561 486 601 464Q561 518 495 530L400 561Z"/>
+    <path fill="url(#pm-wood)" d="M199 224L493 157 438 210 408 217Q398 263 351 266L342 284 297 291 302 314 226 349ZM478 324Q491 297 580 286L631 316 675 299Q686 356 609 373L574 414Q485 420 478 324ZM668 436Q780 389 874 488L845 634 637 632Z"/>
+    <path fill="#ffcb83" d="M639 505L623 383 657 499 734 333 681 517 839 461 689 534 796 578 650 555 462 674 602 545 430 510Z"/>
+    <use xlink:href="#pm-scar" transform="translate(643 533) scale(1.32 1.23)"/>
+    <use xlink:href="#pm-scar" transform="translate(435 377) rotate(-13) scale(.98 .86)"/>
+    <use xlink:href="#pm-scar" transform="translate(611 246) rotate(19) scale(.81 .45)"/>
+    <use xlink:href="#pm-scar" transform="translate(768 387) rotate(54) scale(.74 .51)"/>
+    <use xlink:href="#pm-scar" transform="translate(526 470) scale(.36)"/>
+    <use xlink:href="#pm-scar" transform="translate(334 445) scale(.38)"/>
+    <use xlink:href="#pm-scar" transform="translate(498 271) scale(.27)"/>
+    <use xlink:href="#pm-scar" transform="translate(791 576) rotate(80) scale(.5 .35)"/>
+    <path fill="#21343c" d="M292 180C174 442 398 724 687 650L721 654 752 633 777 631 908 546 829 923H103Z"/>
+    <path fill="url(#pm-hatch)" d="M311 172Q186 408 410 579Q280 508 265 417C300 641 701 838 905 551L865 680Q685 851 438 737C197 640 251 409 144 491L173 279Z"/>
+    <path fill="#f1b568" d="M192 602Q344 848 602 802Q350 872 192 602M632 796Q721 790 818 682Q762 761 632 796"/>
+    <g opacity=".42">
+      <use xlink:href="#pm-scar" transform="translate(448 724) rotate(12) scale(.74 .47)"/>
+      <use xlink:href="#pm-scar" transform="translate(362 670) rotate(26) scale(.29 .21)"/>
+    </g>
+  </g>
+  <circle cx="514" cy="512" r="367" stroke="#243439" stroke-width="8" fill="none"/>
+  <use xlink:href="#pm-cloud" transform="translate(66 477) scale(1.14)"/>
+  <use xlink:href="#pm-cloud" transform="translate(951 668) scale(-.96 .96)"/>
+  <path fill="#26383d" d="M134 643L434 632 364 644H298Q283 650 299 653L330 658 177 665 247 653ZM719 234L947 225 899 238H836Q820 241 835 248L919 251 707 259 778 247 748 244 799 240Z"/>
+</svg>

@@ -1223,7 +1223,7 @@ seg-3.mp4
             let path = directory.path().join(format!("playlist{index}.ts"));
             let mut bytes = std::fs::read(&path).unwrap();
             let mut changed = false;
-            for packet in bytes.chunks_exact_mut(188) {
+            for packet in bytes.as_chunks_mut::<188>().0 {
                 if packet[..3] == [0x47, 0x50, 0x00] {
                     assert_eq!(packet[17], 0x1b);
                     assert_eq!(packet[27..31], [0x2f, 0x44, 0xb9, 0x9b], "unexpected PMT");

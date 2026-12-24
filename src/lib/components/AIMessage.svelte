@@ -2,22 +2,24 @@
   import { AlertTriangle } from "lucide-svelte";
   import {
     messageContentToDisplayParts, messageContentToMarkdown,
-    type AssistantMessage, type MessageDisplayPart, type ToolCall,
+    type AssistantMessage, type MessageDisplayPart, type ToolCall, type ToolMessage,
   } from "../agent/messages";
   import { renderAssistantMarkdown, type AssistantMarkdownPart } from "../safe-markdown";
   import ChatMessageFooter from "./ChatMessageFooter.svelte";
   import AgentToolTrace from "./AgentToolTrace.svelte";
+  import AgentExport from "./AgentExport.svelte";
   import AgentApproval from "./AgentApproval.svelte";
 
   let { message, formatTime, streaming = false, runningIds = [], onToolCallConfirm,
-    onToolCallReject, getToolCallState, confirmationDisabled = false }: {
+    onToolCallReject, onOfflineSubtitles, getToolCallState, confirmationDisabled = false }: {
     message: AssistantMessage;
     formatTime: (date: Date) => string;
     streaming?: boolean;
     runningIds?: string[];
     onToolCallConfirm?: (call: ToolCall) => void;
     onToolCallReject?: (call: ToolCall) => void;
-    getToolCallState?: (id: string) => "none" | "confirmed" | "rejected";
+    onOfflineSubtitles?: (call: ToolCall) => void;
+    getToolCallState?: (id: string) => "none" | ToolMessage["resolution"];
     confirmationDisabled?: boolean;
   } = $props();
 
@@ -44,6 +46,9 @@
     <span role="status" class="status">{runningIds.length ? "正在处理" : message.content ? "正在生成" : "等待模型"}</span>
   {/if}
   <AgentToolTrace calls={traces} {runningIds} resolution={getToolCallState} />
+  {#if traces.some(c => c.name === "export_project")}
+    <AgentExport calls={traces} />
+  {/if}
   {#each parts as part}
     {#if part.kind === "image"}
       <img src={part.src} alt={part.alt} loading="lazy" class="max-h-96 max-w-full rounded-md object-contain" />
@@ -63,7 +68,8 @@
   {/each}
   {#if streaming}<div class="cursor" aria-hidden="true"></div>{/if}
   {#each pending as call (call.id)}
-    <AgentApproval {call} disabled={confirmationDisabled || streaming} onConfirm={onToolCallConfirm} onReject={onToolCallReject} />
+    <AgentApproval {call} disabled={confirmationDisabled || streaming}
+      onConfirm={onToolCallConfirm} onReject={onToolCallReject} {onOfflineSubtitles} />
   {/each}
   <ChatMessageFooter timestamp={message.timestamp} {formatTime}
     content={streaming ? undefined : () => messageContentToMarkdown(message.content)} />

@@ -7,10 +7,10 @@ fn run(c: &mut Composition, mode: &str, ranges: &[(u32, u32)]) -> Result<(), Str
         .iter()
         .map(|&(from, length)| json!({"from_frame":from,"duration_frames":length}))
         .collect();
-    let request = Request::parse(&json!({
+    let mut request = Request::parse(&json!({
         "id":c.id, "revision":revision(c.id, &c.saved, c.fps), "mode":mode, "ranges":ranges
     }))?;
-    apply(c, &request, false)?;
+    apply(c, &mut request, false)?;
     c.sources.validate(&c.timeline, None, c.fps)
 }
 
@@ -38,10 +38,11 @@ fn assistant_protects_sentences_not_just_the_caption_shapes() {
             vec![(2.5, 3.0, "对话".into())],
         );
         c.saved = c.timeline.to_json();
-        let request = Request::parse(&json!({"id":c.id,"revision":revision(c.id,&c.saved,c.fps),
+        let mut request =
+            Request::parse(&json!({"id":c.id,"revision":revision(c.id,&c.saved,c.fps),
             "mode":mode,"ranges":[{"from_frame":start,"duration_frames":len}]}))
-        .unwrap();
-        let result = apply(&mut c, &request, true);
+            .unwrap();
+        let result = apply(&mut c, &mut request, true);
         assert_eq!(result.is_ok(), ok, "{mode} {start} {len}: {result:?}");
         if !ok {
             assert_eq!(c.saved, c.timeline.to_json());
@@ -75,7 +76,7 @@ fn assistant_can_trim_an_asr_draft_and_replay_a_single_line_without_extra_argume
         "id":c.id, "revision":revision(c.id, &c.saved, c.fps), "mode":"keep",
         "ranges":[{"from_frame":0,"duration_frames":60}]
     });
-    apply(&mut c, &Request::parse(&args).unwrap(), true).unwrap();
+    apply(&mut c, &mut Request::parse(&args).unwrap(), true).unwrap();
     assert_eq!(c.quality_checks()["local_asr_cues"], 2);
     c.saved = c.timeline.to_json();
     args["revision"] = json!(revision(c.id, &c.saved, c.fps));
@@ -83,8 +84,82 @@ fn assistant_can_trim_an_asr_draft_and_replay_a_single_line_without_extra_argume
         {"from_frame":0,"duration_frames":15},
         {"from_frame":0,"duration_frames":15}
     ]);
-    apply(&mut c, &Request::parse(&args).unwrap(), true).unwrap();
+    apply(&mut c, &mut Request::parse(&args).unwrap(), true).unwrap();
     assert_eq!(c.quality_checks()["local_asr_cues"], 2);
+}
+
+#[test]
+fn snapping_handles_overlaps_and_adjacent_sentences_on_the_original_grid() {
+    let mut c = example();
+    c.timeline.set_clip_subtitles(
+        &c.timeline.clips[0].id.clone(),
+        vec![
+            (2., 2.5, "first".into()),
+            (2.4, 3., "overlap".into()),
+            (3., 3.5, "next".into()),
+        ],
+    );
+    c.saved = c.timeline.to_json();
+    let args = |start, len| {
+        json!({"id":c.id,"revision":revision(c.id,&c.saved,c.fps),
+        "mode":"keep","snap_dialogue":true,"ranges":[{"from_frame":start,"duration_frames":len}]})
+    };
+    for (start, len) in [(4, 6), (31, 150)] {
+        let mut bad = Request::parse(&args(start, len)).unwrap();
+        assert!(bad.snap(&c).is_err());
+    }
+    let mut request = Request::parse(&args(13, 19)).unwrap();
+    apply(&mut c, &mut request, true).unwrap();
+    assert_eq!(
+        json!(request.ranges),
+        json!([{"from_frame":0,"duration_frames":30}])
+    );
+    assert_eq!(shots(&c), [(1, 2., 3.)]);
+}
+
+#[test]
+fn motion_repeated_ranges_retain_local_progress_without_restarting() {
+    let mut c = example();
+    edit(&mut c,json!([{"op":"add","from_frame":0,"duration_frames":60,
+        "item":{"kind":"motion","preset":"flight","motion":{"seconds":1.3,"theme":"paper","delay":0.4}}
+    }])).unwrap();
+    run(&mut c, "keep", &[(24, 12), (6, 12)]).unwrap();
+    let items = c.timeline.placed_overlays();
+    assert_eq!(items.len(), 2);
+    for (item, delay) in items.iter().zip([-0.4, 0.2]) {
+        let spec = item.overlay.motion_element().unwrap().unwrap().motion;
+        assert!((spec.delay - delay).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn replaying_a_middle_range_samples_both_artwork_edges_without_restarting() {
+    let mut c = example();
+    edit(
+        &mut c,
+        json!([{"op":"add","from_frame":0,"duration_frames":45,
+            "item":{"kind":"text","text":"Hi","keyframes":[{"frame":0,"easing":"ease"},{"frame":40,"dx":400}]}
+        }]),
+    )
+    .unwrap();
+    run(&mut c, "keep", &[(20, 10), (5, 10)]).unwrap();
+    let layers = c.timeline.placed_overlays();
+    assert_eq!(layers.len(), 2);
+    for (layer, first) in layers.iter().zip([20, 5]) {
+        let keys = &layer.overlay.keyframes;
+        assert_eq!((keys[0].frame, keys[1].frame), (0, 9));
+        for offset in 0..10 {
+            let t = (first + offset) as f64 / 40.;
+            let expected = 400. * t * t * (3. - 2. * t);
+            let pose = layer.overlay.artwork_pose(
+                layer.start,
+                layer.end,
+                crate::project::motion_frame(layer.start, c.fps) + offset,
+                c.fps,
+            );
+            assert!((pose.dx - expected).abs() < 1e-9);
+        }
+    }
 }
 
 #[test]
@@ -145,6 +220,35 @@ fn remove_takes_the_union_including_first_and_last_frames() {
 }
 
 #[test]
+fn split_emphasized_dialogue_keeps_only_still_matching_copies() {
+    let mut c = example();
+    let highlight = json!({"phrase":"精彩","color":"#FFD54F"});
+    edit(
+        &mut c,
+        json!([{
+            "op":"add","from_frame":15,"duration_frames":30,
+            "item":{"kind":"subtitle","text":"太精彩了","emphasis":highlight}
+        }]),
+    )
+    .unwrap();
+    run(&mut c, "split", &[(0, 30)]).unwrap();
+    assert_eq!(c.timeline.subtitles.len(), 2);
+    assert!(c
+        .timeline
+        .subtitles
+        .iter()
+        .all(|cue| cue.emphasis.is_some()));
+    let id = c.timeline.subtitles[0].id.clone();
+    edit(
+        &mut c,
+        json!([{"op":"update","id":id,"item":{"kind":"subtitle","text":"太"}}]),
+    )
+    .unwrap();
+    assert!(c.timeline.subtitles[0].emphasis.is_none());
+    assert_eq!(json!(c.timeline.subtitles[1])["emphasis"], highlight);
+}
+
+#[test]
 fn split_keeps_hidden_items_and_continuous_spans_even_over_black() {
     let mut c = example();
     let id = c.timeline.clips[0].id.clone();
@@ -185,6 +289,79 @@ fn split_keeps_hidden_items_and_continuous_spans_even_over_black() {
     assert_eq!(after["items"][3]["fade_in_frames"], 15);
     assert_eq!(after["items"][3]["fade_out_frames"], 30);
     assert_eq!(Timeline::parse(&t.to_json()).unwrap(), *t);
+}
+
+#[test]
+fn jumps_do_not_restart_a_zoom_or_invent_an_early_release() {
+    let mut c = example();
+    edit(
+        &mut c,
+        json!([{"op":"add","from_frame":0,"duration_frames":60,
+        "item":{"kind":"zoom","scale":1.3,"ease_in_frames":10,"ease_out_frames":12}}]),
+    )
+    .unwrap();
+    assert!(run(&mut c, "keep", &[(4, 56)])
+        .unwrap_err()
+        .contains("zoom ramp"));
+    run(&mut c, "remove", &[(20, 10)]).unwrap();
+    let motion: Vec<_> = c
+        .timeline
+        .placed_overlays()
+        .into_iter()
+        .map(|p| {
+            let m = p.overlay.video().unwrap().motion.unwrap();
+            (m.ease_in_frames, m.ease_out_frames)
+        })
+        .collect();
+    assert_eq!(motion, [(10, 0), (0, 12)]);
+}
+
+#[test]
+fn replay_cuts_and_repeats_keep_the_original_rate_and_visible_picture() {
+    for rate in [0., 0.25, 1.] {
+        let mut c = example();
+        edit(
+            &mut c,
+            json!([{
+                "op":"add","from_frame":0,"duration_frames":120,
+                "item":{"kind":"video","material_id":1,"source_start_frame":15,"playback_rate":rate}
+            }]),
+        )
+        .unwrap();
+        c.timeline.clips[0].start += 0.5;
+        run(&mut c, "keep", &[(75, 30), (0, 30), (75, 30)]).unwrap();
+        let placed = c.timeline.placed_overlays();
+        assert_eq!(placed.len(), 3);
+        for (i, p) in placed.iter().enumerate() {
+            let video = p.overlay.video().unwrap();
+            assert_eq!(video.playback_rate, Some(rate));
+            assert_eq!(video.source_at(p.skip), 0.5 + [3., 0.5, 3.][i] * rate);
+            assert_eq!((p.start, p.end), (i as f64, i as f64 + 1.));
+        }
+    }
+}
+
+#[test]
+fn replay_does_not_restore_a_hidden_tail_over_a_reordered_shot() {
+    let mut c = example();
+    edit(
+        &mut c,
+        json!([{
+            "op":"add","from_frame":0,"duration_frames":180,
+            "item":{"kind":"video","material_id":2,"source_start_frame":15,"playback_rate":0}
+        }]),
+    )
+    .unwrap();
+    c.timeline.clips[1].end -= 2.;
+    assert_eq!(c.timeline.duration(), 4.);
+    run(&mut c, "keep", &[(0, 60), (90, 30)]).unwrap();
+    let spans: Vec<_> = c
+        .timeline
+        .placed_overlays()
+        .into_iter()
+        .map(|p| (p.start, p.end))
+        .collect();
+    assert_eq!(spans, [(0., 2.), (2., 3.)]);
 }
 
 #[test]
@@ -304,7 +481,7 @@ fn schema_and_parser_reject_ambiguous_stale_empty_or_unbounded_plans() {
     );
     let mut args = json!({"id":1,"revision":"stale","mode":"keep","ranges":[{"from_frame":0,"duration_frames":30}]});
     assert_eq!(
-        apply(&mut example(), &Request::parse(&args).unwrap(), true).unwrap_err(),
+        apply(&mut example(), &mut Request::parse(&args).unwrap(), true).unwrap_err(),
         STALE
     );
     args["ranges"][0]["clip_id"] = json!("other");

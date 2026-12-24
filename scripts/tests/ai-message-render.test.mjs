@@ -14,6 +14,7 @@ const dependencies = {
   "../safe-markdown": await loadLibModule("safe-markdown", ["dompurify", "marked"]),
   "./ChatMessageFooter.svelte": { default: stub },
   "./AgentToolTrace.svelte": { default: stub },
+  "./AgentExport.svelte": { default: stub },
   "./AgentApproval.svelte": { default: stub },
   "lucide-svelte": { AlertTriangle: stub },
 };

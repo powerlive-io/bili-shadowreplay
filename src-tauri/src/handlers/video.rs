@@ -508,11 +508,7 @@ async fn clip_range_inner(
 }
 
 async fn material_playback_duration(file: &Path) -> Result<f64, String> {
-    let probe = ffmpeg_utils::probe_media(file).await?;
-    Ok(probe
-        .container_duration
-        .filter(|duration| duration.is_finite() && *duration > 0.0)
-        .unwrap_or(probe.metadata.duration))
+    Ok(ffmpeg_utils::probe_media(file).await?.playback_duration())
 }
 
 /// Cut `params.ranges` of a recording into a new material, together with the

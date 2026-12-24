@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { RenderResolution, RenderSettings } from "../interface";
-  import { defaultRenderSettings } from "../project-timeline";
+  import { defaultRenderSettings, RENDER_PRESETS } from "../project-timeline";
 
   interface Props {
     value?: RenderSettings;
@@ -37,9 +37,9 @@
       bind:value={() => streamCopy ? "original" : value.resolution, (resolution: RenderResolution) => { if (!streamCopy) value.resolution = resolution; }}
     >
       <option value="original">使用原分辨率</option>
-      <option value="4k">4K（3840 × 2160）</option>
-      <option value="2k">2K（2560 × 1440）</option>
-      <option value="1080p">1080p（1920 × 1080）</option>
+      {#each Object.entries(RENDER_PRESETS) as [resolution, preset]}
+        <option value={resolution}>{preset.label}（{preset.width} × {preset.height}）</option>
+      {/each}
     </select>
   </label>
   <label class={labelClass}>
@@ -72,7 +72,7 @@
       {#if streamCopy}
         不重新编码时保留各片段原有分辨率、编码格式和码率，编码设置不生效。调整这些参数需开启重新编码。
       {:else}
-        预设分辨率使用标注的固定横屏尺寸；使用原分辨率时{originalResolutionSource === "largest" ? "按像素面积最大的片段尺寸输出（面积相同取首个）" : "按首个素材尺寸输出"}。素材等比缩放并补黑边，不拉伸、不裁切。画质优先通常耗时更长，实际效果取决于编码器。码率为目标值，越高文件通常越大；H.264 的播放兼容性更广。
+        预设分辨率使用标注的固定尺寸；使用原分辨率时{originalResolutionSource === "largest" ? "按像素面积最大的片段尺寸输出（面积相同取首个）" : "按首个素材尺寸输出"}。素材等比缩放并补黑边，不拉伸、不裁切。画质优先通常耗时更长，实际效果取决于编码器。码率为目标值，越高文件通常越大；H.264 的播放兼容性更广。
       {/if}
     </p>
   {/if}

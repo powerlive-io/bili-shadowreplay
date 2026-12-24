@@ -29,12 +29,17 @@
 </script>
 
 <script lang="ts">
-  import { AudioLines, Captions, Film, Music, Smile, Sticker, Type } from "lucide-svelte";
+  import { AudioLines, Captions, Film, Music, Orbit, Smile, Sticker, Type } from "lucide-svelte";
   import { onDestroy } from "svelte";
+  import { calloutName } from "../cover/custom-stickers";
+  import { isMotionSticker, motionPreset, shapePreset, validShape } from "../../cover-elements";
   import type { MaterialPeaks, ProjectTimeline, TrackKind } from "../../interface";
   import {
     audioFades,
+    backdropEffect,
+    boundedByMain,
     canLiftClip,
+    frameEffectLabel,
     moveTimelineSelection,
     type TimelineSelection,
     idsAt,
@@ -606,14 +611,14 @@
         ...clipEdges()];
       const snapped = selection.clips.length || !spans.length ? delta : snapSpan(start + delta, end - start, targets, !e.shiftKey) - start;
       groupDrag = { ...state, moved: true, delta: snapped, index };
-      groupPreview = moveTimelineSelection(timeline, selection, snapped, index);
+      groupPreview = moveTimelineSelection(timeline, selection, snapped, index, frameRate);
     };
     trackEditGesture(event, move, () => {
       const state = groupDrag;
       groupDrag = null;
       groupPreview = null;
       if (state?.moved) {
-        onCommit(moveTimelineSelection(timeline, selection, state.delta, state.index), timeline);
+        onCommit(moveTimelineSelection(timeline, selection, state.delta, state.index, frameRate), timeline);
       }
     });
     return true;
@@ -959,9 +964,11 @@
     if (state.mode === "move") {
       const length = state.end - state.start;
       const snapped = snapSpan(Math.max(0, state.start + delta), length, targets, enabled);
-      const ghost = Math.max(0, Math.min(snapped, latestStart));
+      const item = sound ? null : overlays.find((p) => p.item.id === state.id)?.item;
+      const bounded = item && boundedByMain(item);
+      const ghost = Math.max(0, Math.min(snapped, bounded ? mainLength - length : latestStart));
       // A video overlay dragged onto the main track goes there as a clip.
-      if (state.trackKind === "video" && overMain(event.clientY)) {
+      if (!bounded && state.trackKind === "video" && overMain(event.clientY)) {
         snapTime = null;
         drag = { ...state, moved: true, ghost, toMain: insertionIndex(event.clientX) };
         return;
@@ -990,7 +997,7 @@
       const item = overlays.find((entry) => entry.item.id === state.id)?.item;
       const material = item?.kind === "video" ? materials.get(item.material_id) : undefined;
       const from = withOverlayFrom(timeline, state.base, state.id);
-      onPreview(trimOverlayEdge(from, state.id, state.mode, edgeTime, material?.duration ?? 0));
+      onPreview(trimOverlayEdge(from, state.id, state.mode, edgeTime, material?.duration ?? 0, frameRate));
     }
     drag = { ...state, moved: true };
   }
@@ -1019,7 +1026,7 @@
     }
     const stayed = "track" in state.target && state.target.track === state.track;
     if (stayed && Math.abs(state.ghost - state.start) < 1e-6) return;
-    onCommit((sound ? moveAudio : moveOverlay)(before, state.id, state.ghost, state.target), before);
+    onCommit((sound ? moveAudio : moveOverlay)(before, state.id, state.ghost, state.target, frameRate), before);
   }
 
   function overlayDragOver(event: DragEvent) {
@@ -1072,8 +1079,13 @@
 
   function overlayLabel(item: PlacedOverlay["item"]) {
     if (item.kind === "text") return item.element.content.replace(/\n/g, " ") || "文字";
-    if (item.kind === "sticker") return "贴纸";
-    return materials.get(item.material_id)?.name ?? "素材已删除";
+    if (item.kind === "sticker") {
+      if (isMotionSticker(item.element)) return motionPreset(item.element)?.label ?? "动态贴纸";
+      return frameEffectLabel(item) ?? shapePreset(item.element)?.label ?? calloutName(item.element.src) ?? "贴纸";
+    }
+    const name = materials.get(item.material_id)?.name ?? "素材已删除";
+    if (item.playback_rate == null) return name;
+    return `${item.playback_rate === 0 ? "定格" : `${item.playback_rate}× 回放`} · ${name}`;
   }
 
   // Materials dragged in from the material bin.
@@ -1327,7 +1339,16 @@
                   {#if overlay.kind === "text"}
                     <Type class="h-3 w-3 shrink-0" />
                   {:else if overlay.kind === "sticker"}
-                    {#if stickerUrls.get(overlay.element.src)}
+                    {@const backdrop = backdropEffect(overlay)}
+                    {#if backdrop}
+                      <span class="h-2.5 w-3.5 shrink-0 rounded-sm border border-white/30" style:background-color={backdrop.fill}></span>
+                    {:else if isMotionSticker(overlay.element)}
+                      <Orbit class="h-3 w-3 shrink-0" />
+                    {:else if validShape(overlay.element)}
+                      <span class="w-3.5 shrink-0" class:rounded-full={overlay.element.src !== "shape:rect"}
+                        style:height={overlay.element.src === "shape:line" ? "2px" : "10px"}
+                        style:background-color={overlay.element.shape.fill}></span>
+                    {:else if stickerUrls.get(overlay.element.src)}
                       <img class="sticker-thumb" src={stickerUrls.get(overlay.element.src)} alt="" draggable="false" />
                     {:else}
                       <Smile class="h-3 w-3 shrink-0" />

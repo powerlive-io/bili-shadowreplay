@@ -13,8 +13,16 @@ use skia_safe::{
 use std::collections::BTreeMap;
 use unicode_segmentation::UnicodeSegmentation;
 
+mod card;
+mod effect;
+mod motion;
 mod preview;
+mod shape;
+pub use card::{Card, CardIcon};
+pub use effect::FrameEffect;
+pub use motion::{MotionElement, MotionGroup, MotionSpec};
 pub use preview::PreviewFrame;
+pub use shape::{ShapeKind, ShapeStyle};
 
 type Result<T> = std::result::Result<T, String>;
 const HEIGHT: f32 = 1080.;
@@ -42,8 +50,44 @@ pub struct Text {
     font_size: f32,
     bold: bool,
     align: Align,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    card: Option<Card>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tracking: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emphasis: Option<TextEmphasis>,
     #[serde(flatten)]
     ink: Ink,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextEmphasis {
+    phrase: String,
+    color: String,
+}
+
+impl TextEmphasis {
+    pub fn validate(&self, content: &str) -> Result<()> {
+        self.resolve(content).map(|_| ())
+    }
+
+    fn resolve<'a>(&self, content: &'a str) -> Result<(&'a str, &'a str, Color)> {
+        let accent = color(&self.color).map_err(|_| "Use a #RRGGBB emphasis color")?;
+        if self.phrase.trim().is_empty()
+            || self.phrase.chars().count() > 1000
+            || self.phrase.chars().any(char::is_control)
+            || content.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+        {
+            return Err(
+                "emphasis.phrase must match 1–1000 non-blank characters in single-line text".into(),
+            );
+        }
+        let (before, after) = content
+            .split_once(&self.phrase)
+            .ok_or("emphasis.phrase must match the text exactly")?;
+        Ok((before, after, accent))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,6 +117,8 @@ pub enum Layer {
         size: f32,
         aspect: f32,
         flip: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape: Option<ShapeStyle>,
     },
 }
 
@@ -127,7 +173,7 @@ fn decode_image(bytes: &[u8], expected: EncodedImageFormat, side: i32) -> Result
 fn color(hex: &str) -> Result<Color> {
     let rgb = hex
         .strip_prefix('#')
-        .filter(|s| s.len() == 6)
+        .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .and_then(|s| u32::from_str_radix(s, 16).ok())
         .ok_or("无效的封面颜色")?;
     Ok(Color::new(0xff000000 | rgb))
@@ -166,13 +212,73 @@ impl Text {
 }
 
 fn line(text: &str, style: &TextStyle, fonts: &FontCollection) -> Paragraph {
+    paragraph(style, fonts, |builder| {
+        builder.add_text(text);
+    })
+}
+
+fn paragraph(
+    style: &TextStyle,
+    fonts: &FontCollection,
+    add: impl FnOnce(&mut ParagraphBuilder),
+) -> Paragraph {
     let mut p = ParagraphStyle::new();
     p.set_text_style(style);
     let mut builder = ParagraphBuilder::new(&p, fonts.clone());
-    builder.add_text(text);
+    add(&mut builder);
     let mut p = builder.build();
     p.layout(1_000_000.);
     p
+}
+
+/// Measure with exactly the same font fallback as the saved-project renderer.
+/// Keep line breaks and fitted sizes in the editable element, not in a bitmap.
+pub fn fit_column(
+    content: &str,
+    font: &str,
+    bold: bool,
+    max_size: u32,
+    width: f32,
+) -> Result<(u32, f32)> {
+    if content.len() > 1024 || !(12..=800).contains(&max_size) || !(1.0..=4096.).contains(&width) {
+        return Err("图文排版参数超出范围".into());
+    }
+    let mut text = Text {
+        content: content.into(),
+        font: font.into(),
+        font_size: max_size as f32,
+        bold,
+        align: Align::Left,
+        card: None,
+        tracking: None,
+        emphasis: None,
+        ink: Ink {
+            fill: "#FFFFFF".into(),
+            stroke: None,
+            stroke_width: 0.,
+            background: None,
+            shadow: false,
+        },
+    };
+    let fonts = fonts();
+    let mut size = max_size;
+    while size >= 12 {
+        text.font_size = size as f32;
+        let style = text.style()?;
+        let mut widest = text.font_size * 0.5;
+        for row in content.lines() {
+            let mut p = line(row, &style, &fonts);
+            if p.unresolved_glyphs().is_some_and(|n| n > 0) {
+                return Err("本机字体缺少所需字形，请更换文字或安装对应字体".into());
+            }
+            widest = widest.max(p.longest_line());
+        }
+        if widest <= width {
+            return Ok((size, widest));
+        }
+        size = (size - 1).min((text.font_size * width / widest).floor() as u32);
+    }
+    Err("文案超出版心，请精简文字".into())
 }
 
 struct Bounds {
@@ -194,7 +300,15 @@ fn draw_text(canvas: &Canvas, text: &Text, fonts: &FontCollection) -> Result<Bou
     {
         return Err("文字图层超出限制".into());
     }
+    if let Some(card) = &text.card {
+        return card.draw(canvas, text, fonts);
+    }
+    let tracking = text.tracking.unwrap_or_default();
+    if !(0.0..=0.25).contains(&tracking) {
+        return Err("文字字距需要在 0 到 0.25 em 之间".into());
+    }
     let mut style = text.style()?;
+    style.set_letter_spacing(size * tracking as f32);
     let mut outline = style.clone();
     if let Some(stroke) = &ink.stroke {
         let mut pen = Paint::default();
@@ -217,11 +331,26 @@ fn draw_text(canvas: &Canvas, text: &Text, fonts: &FontCollection) -> Result<Bou
             (size * 0.075) as f64,
         ));
     }
-    let lines: Vec<_> = text
-        .content
-        .split('\n')
-        .map(|s| (s, line(s, &style, fonts)))
-        .collect();
+    let lines: Vec<_> = if let Some(emphasis) = &text.emphasis {
+        let (before, after, accent_color) = emphasis.resolve(&text.content)?;
+        let mut accent = style.clone();
+        accent.set_color(accent_color);
+        // One shaped line, including its shadow. The outline remains uniform.
+        let p = paragraph(&style, fonts, |builder| {
+            builder
+                .add_text(before)
+                .push_style(&accent)
+                .add_text(&emphasis.phrase)
+                .pop()
+                .add_text(after);
+        });
+        vec![(text.content.as_str(), p)]
+    } else {
+        text.content
+            .split('\n')
+            .map(|s| (s, line(s, &style, fonts)))
+            .collect()
+    };
     let width = lines
         .iter()
         .map(|(_, p)| p.longest_line())
@@ -307,21 +436,29 @@ impl Element {
                 size,
                 aspect,
                 flip,
+                shape,
             } => {
                 if !(1.0..=1600.).contains(size) || !aspect.is_finite() || *aspect <= 0. {
                     return Err("无效的贴纸尺寸".into());
                 }
-                let img = sticker(src)?;
                 let (w, h) = (size * aspect.min(1.), size / aspect.max(1.));
                 if *flip {
                     canvas.scale((-1., 1.));
                 }
-                draw_image(
-                    canvas,
-                    &img,
-                    Rect::from_xywh(-w / 2., -h / 2., w, h),
-                    &Paint::default(),
-                );
+                let rect = Rect::from_xywh(-w / 2., -h / 2., w, h);
+                if shape.is_some() || src.starts_with("shape:") {
+                    let (kind, fill, radius) = self.shape_paint()?;
+                    let mut paint = Paint::default();
+                    paint.set_anti_alias(true).set_color(fill);
+                    match kind {
+                        ShapeKind::Ellipse => canvas.draw_oval(rect, &paint),
+                        ShapeKind::Rect | ShapeKind::Line => {
+                            canvas.draw_round_rect(rect, radius, radius, &paint)
+                        }
+                    };
+                } else {
+                    draw_image(canvas, &sticker(src)?, rect, &Paint::default());
+                }
                 Ok(Bounds {
                     width: w,
                     height: h,
@@ -543,6 +680,9 @@ pub fn design(background: String, title: &str, style: &str, x: f32, y: f32) -> R
         font_size: 150.,
         bold: true,
         align: Align::Center,
+        card: None,
+        tracking: None,
+        emphasis: None,
     };
     let fonts = fonts();
     let (width, height) = loop {
@@ -618,6 +758,54 @@ mod tests {
     }
 
     #[test]
+    fn typography_survives_json_and_only_colors_the_first_match() {
+        let project = design(asset(Color::BLACK), "HH", "white", 0.5, 0.5).unwrap();
+        let plain = &project.covers.wide[0];
+        let render = |element: &Element| {
+            let overlay = element.render_overlay(|_| unreachable!()).unwrap();
+            image(&overlay.image, 4096).unwrap()
+        };
+        let mut json = serde_json::to_value(plain).unwrap();
+        assert!(json.get("tracking").is_none() && json.get("emphasis").is_none());
+        json["tracking"] = serde_json::json!(0.25);
+        json["emphasis"] = serde_json::json!({"phrase":"H","color":"#ff0000"});
+        let styled: Element = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&styled).unwrap(), json);
+        let result = render(&styled);
+        assert!(result.width() > render(plain).width());
+        let pixels = result.peek_pixels().unwrap();
+        let mut red = false;
+        let mut white = false;
+        for y in 0..result.height() {
+            for x in 0..result.width() {
+                let p = pixels.get_color((x, y));
+                if p.a() > 240 && p.r() > 240 {
+                    if p.g() < 10 {
+                        assert!(x < result.width() / 2);
+                        red = true;
+                    } else if p.g() > 240 {
+                        assert!(x >= result.width() / 2);
+                        white = true;
+                    }
+                }
+            }
+        }
+        assert!(red && white);
+        for (field, value) in [
+            ("tracking", serde_json::json!(0.251)),
+            ("tracking", serde_json::json!(-0.01)),
+            ("content", serde_json::json!("H\nH")),
+            ("content", serde_json::json!("hh")),
+            ("emphasis", serde_json::json!({"phrase":"H","color":"#f00"})),
+        ] {
+            let mut invalid = json.clone();
+            invalid[field] = value;
+            let element: Element = serde_json::from_value(invalid).unwrap();
+            assert!(element.render_overlay(|_| unreachable!()).is_err());
+        }
+    }
+
+    #[test]
     fn title_is_editable_wrapped_and_inside_both_covers() {
         let title = "这是一个很长的标题，需要换行并且在两种封面中保持可见";
         let project = design(asset(Color::BLACK), title, "unknown", 0., 1.).unwrap();
@@ -652,6 +840,7 @@ mod tests {
                 size: 160.,
                 aspect: 16. / 9.,
                 flip: true,
+                shape: None,
             },
         });
         let loaded: Project =

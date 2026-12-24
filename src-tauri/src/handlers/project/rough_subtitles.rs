@@ -1,11 +1,16 @@
-//! Prepare editable dialogue for an Agent rough cut. Never use a configured
-//! transcription service or publish the partial transcript as a material SRT.
-use super::subtitle_import::{add, append_cues, clip_cues, material_cues, targets, Cue};
+//! Reuse existing dialogue first. Preparation itself never uploads audio;
+//! only the separate, confirmed batch may contact a transcription service.
+use super::subtitle_import::{
+    add, clip_cues, material_cues, merge_recognized, save_cues, targets, Cue,
+};
 use super::*;
 use crate::project::TimelineSubtitle;
+use crate::subtitle_generator::SubtitleGeneratorType;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+mod cloud;
+pub(crate) use cloud::{approved_batch, TRANSCRIBE_BATCH};
 mod engine;
 mod local;
 #[cfg(test)]
@@ -19,6 +24,7 @@ const MAX_PREVIEW: usize = 64;
 struct Report {
     engine: Option<&'static str>,
     local_cues: usize,
+    replaced_local_cues: usize,
     limitations: BTreeSet<&'static str>,
 }
 
@@ -79,11 +85,12 @@ impl Report {
         }
         json!({
             "project_id":id, "imported_cues":imported, "local_cues":self.local_cues,
+            "replaced_local_cues":self.replaced_local_cues,
             "local_asr_cues":local_asr_cues,
             "local_engine":self.engine, "missing_material_ids":missing,
             "coverage":{"total_clips":timeline.clips.len(), "covered_clips":covered},
             "segments":segments,
-            "guidance":"Coverage and captioned seconds measure timing only. local_asr_cues includes earlier offline drafts. Neither unscored nor token_filtered proves meaning. Check the saved lines in context before cutting. If incoherent, keep the rough cut or request approved short-material transcription; never infer words or silence from chat or gaps.",
+            "guidance":"Coverage measures timing only, not accuracy. local_asr marks offline drafts; check lines in context. Never infer dialogue or silence from chat or gaps. On awaiting_user_approval stop and wait; do not submit other transcription calls.",
             "visible_cues":visible_cues, "cues_truncated":truncated || visible_cues > preview.len(),
             "cues":preview, "limitations":self.limitations
         })
@@ -95,11 +102,12 @@ async fn import_saved(
     output: &Path,
     timeline: &mut Timeline,
     report: &mut Report,
+    upgrade_drafts: bool,
 ) -> Result<Vec<(TimelineClip, String)>, String> {
     let mut cache = HashMap::new();
     let mut pending = Vec::new();
     for clip in targets(timeline, None)? {
-        if visible(timeline, &clip).next().is_some() {
+        if !needs_dialogue(timeline, &clip, upgrade_drafts) {
             continue;
         }
         let (file, saved) = match cache.entry(clip.material_id) {
@@ -118,36 +126,71 @@ async fn import_saved(
             }
         };
         let cues = clip_cues(&clip, saved);
-        if cues.is_empty() {
+        if cues.is_empty() && visible(timeline, &clip).next().is_none() {
             pending.push((clip, file.clone()));
         } else {
-            add(&mut timeline.subtitles, &clip, cues);
+            let (_, replaced) = merge_recognized(timeline, &clip, cues);
+            report.replaced_local_cues += replaced;
         }
     }
     Ok(pending)
 }
 
+fn needs_dialogue(timeline: &Timeline, clip: &TimelineClip, upgrade_drafts: bool) -> bool {
+    let mut cues = visible(timeline, clip).peekable();
+    cues.peek().is_none() || (upgrade_drafts && cues.any(|c| c.local_asr.is_some()))
+}
+
+/// The public MCP tool and explicit offline fallback never initiate approvals.
 pub(crate) async fn prepare_rough_subtitles(state: &State, id: i64) -> Result<Value, String> {
+    prepare(state, id, false).await
+}
+
+pub(crate) async fn prepare_agent_subtitles(state: &State, id: i64) -> Result<Value, String> {
+    prepare(state, id, true).await
+}
+
+async fn prepare(state: &State, id: i64, configured: bool) -> Result<Value, String> {
     let project = state.db.get_project(id).await?;
     let mut timeline = Timeline::parse(&project.timeline)?;
     if timeline.clips.len() > MAX_CLIPS {
         return Err(format!("Rough subtitles support at most {MAX_CLIPS} clips"));
     }
     let mut report = Report::default();
-    let before = timeline.subtitles.len();
+    let before = timeline.subtitles.clone();
+    let service = if configured {
+        SubtitleGeneratorType::parse(&state.config.read().await.subtitle_generator_type)?
+    } else {
+        SubtitleGeneratorType::Whisper
+    };
     let pending = {
         let _operation = crate::material::output_operation().await;
         let output = output_dir(state).await;
-        import_saved(&state.db, &output, &mut timeline, &mut report).await?
+        import_saved(&state.db, &output, &mut timeline, &mut report, configured).await?
     };
-    if !pending.is_empty() {
+    if service == SubtitleGeneratorType::Whisper && !pending.is_empty() {
         let saved = timeline.subtitles.len();
         local::transcribe(state, pending, &mut timeline, &mut report).await;
         report.local_cues = timeline.subtitles.len() - saved;
     }
     // One compare-and-swap for both sources. Never apply a long-running
     // recognition result to a different trim or overwrite an editor's changes.
-    let added = &timeline.subtitles[before..];
-    append_cues(&state.db, &project, added).await?;
-    Ok(report.summary(id, &timeline, added.len()))
+    save_cues(&state.db, &project, &before, &timeline.subtitles).await?;
+    let imported = timeline.subtitles.len() + report.replaced_local_cues - before.len();
+    let mut result = report.summary(id, &timeline, imported);
+    if service != SubtitleGeneratorType::Whisper
+        && timeline
+            .clips
+            .iter()
+            .any(|c| needs_dialogue(&timeline, c, true))
+    {
+        let current = state.db.get_project(id).await?;
+        if Timeline::parse(&current.timeline)? != timeline {
+            return Err(
+                "Timeline changed; read the project again before preparing subtitles".into(),
+            );
+        }
+        cloud::propose(state, &current, &timeline, &mut result).await?;
+    }
+    Ok(result)
 }

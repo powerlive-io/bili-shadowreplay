@@ -135,6 +135,11 @@ export interface TimelineClip {
   volume?: number;
 }
 
+export interface SubtitleEmphasis {
+  phrase: string;
+  color: string;
+}
+
 /** A subtitle anchored to a clip, timed in that clip's material time. */
 export interface TimelineSubtitle {
   id: string;
@@ -142,6 +147,7 @@ export interface TimelineSubtitle {
   start: number;
   end: number;
   text: string;
+  emphasis?: SubtitleEmphasis;
   /** Offline recognizer evidence, not verification of the spoken words. */
   local_asr?: "unscored" | "token_filtered";
 }
@@ -161,16 +167,44 @@ interface OverlayBase {
   duration: number;
 }
 
+export type ArtworkAnimation = "none" | "pop" | "rise" | "reveal";
+export interface ArtworkKeyframe {
+  /** Project frames from the original item start, before any clip trim. */
+  frame: number;
+  dx?: number;
+  dy?: number;
+  scale?: number;
+  opacity?: number;
+  /** Interpolation to the next frame, linear by default. */
+  easing?: "linear" | "ease";
+  /** Retained interval of the original smoothstep; omitted for a full ease. */
+  ease_range?: [number, number];
+}
+export type GraphicTemplate = "live" | "story" | "punch";
+export type GraphicTextRole = "title" | "kicker" | "heading" | "note" | "card";
+export type GraphicRole = GraphicTextRole | "sticker";
+
 export interface TextOverlay extends OverlayBase {
   kind: "text";
+  graphic_role?: GraphicTextRole;
+  animation?: ArtworkAnimation;
+  keyframes?: ArtworkKeyframe[];
   /** Drawn as on a cover, on the 1920×1080 picture; its `id` is unused. */
   element: TextElement;
 }
 
+export interface BackdropEffect {
+  fill: string;
+  opacity: number;
+}
+
 export interface StickerOverlay extends OverlayBase {
   kind: "sticker";
-  /** As on a cover, except that `src` is a sticker reference such as `builtin:1f600`. */
-  element: StickerElement;
+  graphic_role?: "sticker";
+  animation?: ArtworkAnimation;
+  keyframes?: ArtworkKeyframe[];
+  /** Project-only `effect:` references: a full-frame fill or a spotlight aperture in editor units. */
+  element: StickerElement & { effect?: BackdropEffect | { width: number; height: number; opacity: number } };
 }
 
 /** Where a video overlay sits on the 1920×1080 picture. */
@@ -189,11 +223,23 @@ export interface VideoOverlay extends OverlayBase {
   material_id: number;
   /** Material time shown at the overlay's start. */
   source_start: number;
+  /** Only present for silent replay layers. Zero holds the source picture. */
+  playback_rate?: number;
+  /** Normalized source bounds before sizing and rotation. */
+  crop?: { left: number; top: number; right: number; bottom: number };
   /** 0 to 1.5. */
   volume: number;
   /** 0 to 1; opaque when absent. */
   opacity?: number;
   element: VideoPlacement;
+  /** Interpolate from this placement to element and back; rotation stays fixed. */
+  motion?: {
+    from_x: number;
+    from_y: number;
+    from_width: number;
+    ease_in_frames: number;
+    ease_out_frames: number;
+  };
 }
 
 export type OverlayItem = TextOverlay | StickerOverlay | VideoOverlay;
@@ -223,6 +269,8 @@ interface AudioBase extends OverlayBase {
    */
   fade_in?: number;
   fade_out?: number;
+  /** Positive attenuation during subtitled dialogue, in dB; 0 or absent disables. */
+  duck_db?: number;
 }
 
 /** A file of the audio library. */
@@ -257,14 +305,14 @@ export interface AudioFile {
   created_at: string;
 }
 
-export type RenderResolution = "original" | "4k" | "2k" | "1080p";
+export type RenderResolution = "original" | "4k" | "2k" | "1080p" | "portrait" | "square";
 
 export interface RenderSettings {
   codec: "h264" | "hevc";
   priority: "quality" | "speed";
   /** Target video bitrate in Kbps, independent of encoding priority. */
   bitrate_kbps: number;
-  /** Presets use fixed landscape sizes; original preserves source dimensions. */
+  /** Presets use fixed canvases; original preserves source dimensions. */
   resolution: RenderResolution;
 }
 
@@ -278,6 +326,8 @@ export interface ProjectTimeline {
    * lower ones. Video and sticker tracks come in any order.
    */
   tracks: OverlayTrack[];
+  /** Reflow only artwork explicitly linked by graphic_role. */
+  graphic_template?: GraphicTemplate;
   subtitle_style?: SubtitleStyle | null;
   /** Burn the materials' danmaku when exporting. */
   danmu: boolean;

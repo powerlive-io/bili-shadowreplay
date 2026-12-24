@@ -90,6 +90,279 @@ test("preview frame navigation waits for a valid project grid and round-trips fr
   }
 });
 
+test("reveal samples the visible fraction independently of the exit opacity", () => {
+  const layer = { item: { kind: "text", animation: "reveal" }, start: 0, skip: 0.2, end: 2 };
+  const at = n => api.artworkPoseAt(layer, n / 30, 30);
+  assert.equal(at(0).reveal, 7 / 18);
+  assert.equal(at(11).reveal ?? 1, 1);
+  assert.equal(at(59).opacity, 0.2);
+});
+
+test("effect stickers cannot lengthen the main track and fade on its original frame grid", () => {
+  const fps = 30000 / 1001;
+  const t = timeline([clip("a", 1, 2 / fps, 1)]);
+  const item = { id: "fx", kind: "sticker", clip_id: "a", start: 0, duration: 8 / fps, element: { src: "effect:flash" } };
+  t.tracks = [{ id: "fx-track", items: [item] }];
+  const [p] = api.placeOverlays(t);
+  const opacity = frame => api.artworkPoseAt(p, frame / fps, fps).opacity;
+  assert.deepEqual([0, 1, 2, 3, 4, 5].map(opacity), [0.75, 1, 1, 0.75, 0.5, 0.25]);
+  assert.equal(api.overlayActive(p, 6 / fps, fps), false);
+  const [moved] = api.placeOverlays(api.moveOverlay(t, "fx", 99, { track: 0 }, fps));
+  assert.ok(Math.abs(moved.end - moved.start - (p.end - p.start)) < 1e-6);
+  assert.equal(moved.end, api.mainDuration(t));
+  item.element.src = "effect:fade-to-black";
+  p.end = 5 / fps;
+  assert.deepEqual([4, 1, 0, 3, 2].map(opacity), [0.25, 1, 0.75, 0.5, 0.75]);
+  item.element.src = "effect:spotlight";
+  assert.equal(opacity(0), 1);
+  item.duration = 5;
+  assert.equal(api.timelineDuration(t), api.mainDuration(t));
+  assert.equal(api.placeOverlays(t)[0].end, api.mainDuration(t));
+  item.element.src = "builtin:1f600";
+  assert.ok(api.timelineDuration(t) > api.mainDuration(t));
+});
+
+test("a freeze uses the main picture at a cut, preserves sound and sits below the backing", () => {
+  const base = timeline([clip("a", 7, 3.25, 4.25), clip("b", 8, 10.125, 13.125)]);
+  assert.equal(api.holdAtPlayhead(base, 59, 60, 3).material_id, 7);
+  const hold = api.holdAtPlayhead(base, 60, 60, 3);
+  assert.deepEqual(plain(hold), { material_id: 8, source_start: 10.125, start: 1, duration: 3 });
+  assert.equal(api.holdAtPlayhead(base, 180, 60, 3).duration, 1);
+  assert.equal(api.holdAtPlayhead(base, 238, 60, 3), null);
+  assert.equal(api.holdAtPlayhead(base, 240, 60, 3), null);
+  const frozen = api.addOverlay(base, { kind: "video", material_id: 8, source_start: hold.source_start,
+    playback_rate: 0, volume: 0, element: { x: 960, y: 540, width: 1920, rotation: 0 } }, 1, 3);
+  const tinted = api.addOverlay(frozen.timeline, { kind: "sticker", element: { src: "effect:backdrop" } }, 1, 3);
+  assert.deepEqual(plain(api.placeOverlays(tinted.timeline).map(p => p.item.id)), [frozen.id, tinted.id]);
+  assert.equal(api.overlaySourceAt(api.findOverlay(tinted.timeline, frozen.id), 2.7), 10.125);
+  assert.equal(tinted.timeline.clips, base.clips);
+  assert.equal(tinted.timeline.audio_tracks, base.audio_tracks);
+});
+
+test("backdrops reopen below artwork, move and trim over 10s, and split without a fade at either edge", () => {
+  const t = timeline([clip("a", 1, 4, 24), clip("b", 2, 0, 20)]);
+  t.tracks = [{ id: "title", items: [{ id: "text", kind: "text", clip_id: "a", start: 4, duration: 15 }] }];
+  const element = { kind: "sticker", id: 1, src: "effect:backdrop", x: 960, y: 540,
+    size: 1920, aspect: 16 / 9, rotation: 0, flip: false, effect: { fill: "#4288FF", opacity: 0.35 } };
+  const added = api.addOverlay(t, { kind: "sticker", element }, 5, 2);
+  const id = added.id;
+  const opened = api.parseTimeline(JSON.stringify(added.timeline));
+  const [backing, title] = api.placeOverlays(opened);
+  assert.equal(backing.item.id, id);
+  assert.equal(title.item.id, "text");
+  assert.equal(api.frameEffectLabel(backing.item), "全屏底色");
+  const pip = api.addOverlay(opened, { kind: "video", source_start: 0, material_id: 3 }, 5, 2);
+  assert.deepEqual(plain(api.placeOverlays(pip.timeline).map(p => p.item.id)), [id, pip.id, "text"]);
+  const tail = api.trimOverlay(opened, id, "end", 33);
+  assert.equal(api.findOverlay(tail, id).duration, 28);
+  const extended = api.trimOverlay(tail, id, "start", -1);
+  assert.equal(api.findOverlay(extended, id).duration, 33);
+  const moved = api.moveOverlay(extended, id, 99, { track: 0 });
+  const [placed] = api.placeOverlays(moved);
+  assert.deepEqual([placed.start, placed.end], [7, 40]);
+  const split = api.splitOverlay(moved, id, 22, 30);
+  const [left, right] = api.placeOverlays(split.timeline);
+  assert.deepEqual([left.end, right.start, right.item.clip_id, right.item.id], [22, 22, "b", split.id]);
+  assert.notEqual(left.item.element.effect, right.item.element.effect);
+  for (const p of [left, right]) {
+    assert.deepEqual(plain(p.item.element), element);
+    assert.equal(api.overlayActive(p, p.start, 30), true);
+    assert.equal(api.overlayActive(p, p.end, 30), false);
+    for (const at of [p.start, (p.start + p.end) / 2, p.end - 1 / 30]) {
+      assert.equal(api.artworkPoseAt(p, at, 30).opacity, 1);
+    }
+  }
+  assert.equal(api.findOverlay(api.trimOverlay(moved, id, "end", 60), id).duration, 33);
+  const flash = api.editOverlay(opened, id, item => ({ ...item, element: { src: "effect:flash" } }));
+  assert.equal(api.findOverlay(api.trimOverlay(flash, id, "end", 33), id).duration, 10);
+});
+
+test("artwork uses the original half-open project grid after a head trim, in any seek order", () => {
+  const fps = 30000 / 1001;
+  const t = timeline([clip("a", 1, 3 / fps, 5)]);
+  const item = { id: "t", kind: "text", clip_id: "a", start: 0, duration: 30 / fps, animation: "rise" };
+  t.tracks = [{ id: "track", items: [item] }];
+  const [placed] = api.placeOverlays(api.parseTimeline(JSON.stringify(t)));
+  const at = (frame) => plain(api.artworkPoseAt(placed, frame / fps, fps));
+  const still = { scale: 1, dx: 0, dy: 0, opacity: 1 };
+  assert.deepEqual(at(26), { scale: 1, dx: 0, dy: -20, opacity: 1 / 5 });
+  assert.deepEqual(at(3), still);
+  assert.deepEqual(at(0), { scale: 1, dx: 0, dy: 9, opacity: 4 / 7 });
+  assert.deepEqual(at(0.99), at(0));
+  assert.equal(api.overlayActive(placed, 26 / fps, fps), true);
+  assert.equal(api.overlayActive(placed, 27 / fps, fps), false);
+  placed.item.animation = "pop";
+  assert.ok(at(0).scale > 1 && at(0).scale < 1.04);
+  assert.deepEqual(at(3), still);
+  assert.equal(at(26).scale, 0.92);
+  placed.item.animation = "none";
+  assert.deepEqual(at(0), still);
+  delete placed.item.animation;
+  assert.deepEqual(at(26), still);
+});
+
+test("motion stickers use absolute frame boundaries and keep a reversible clip trim separate from permanent edits", () => {
+  const fps = 30000 / 1001;
+  const t = timeline([clip("a", 1, 0, 300 / fps)]);
+  const motion = { theme: "orbit", seconds: 1.3, delay: 0.4 };
+  const item = { id: "m", kind: "sticker", clip_id: "a", start: 0.7 / fps, duration: 90 / fps,
+    element: { kind: "sticker", src: "motion:flight", motion } };
+  t.tracks = [{ id: "track", items: [item] }];
+  const [p] = api.placeOverlays(t);
+  assert.equal(api.overlayActive(p, 0.9 / fps, fps), false);
+  assert.equal(api.overlayActive(p, 90.9 / fps, fps), true);
+  assert.equal(api.overlayActive(p, 91 / fps, fps), false);
+  for (const frame of [1, 60, 8, 90, 8]) {
+    assert.equal(api.motionElapsed(p, (frame + 0.1) / fps, fps), (frame - 1) / fps);
+  }
+  const trimmed = api.trimClip(t, "a", "start", 8 / fps, 300 / fps, fps);
+  const [visible] = api.placeOverlays(trimmed);
+  assert.equal(api.motionElapsed(visible, 0, fps), 7 / fps);
+  const restored = api.trimClip(trimmed, "a", "start", 0, 300 / fps, fps);
+  assert.equal(api.motionElapsed(api.placeOverlays(restored)[0], 1 / fps, fps), 0);
+
+  const delay = (timeline, id = "m") => api.findOverlay(timeline, id).element.motion.delay;
+  const cut = 9.4 / fps;
+  assert.equal(delay(api.trimOverlay(trimmed, "m", "start", cut, 0, fps)), 0.4 - 17 / fps);
+  assert.equal(delay(api.trimOverlay(trimmed, "m", "end", cut, 0, fps)), 0.4 - 7 / fps);
+  const split = api.splitOverlay(trimmed, "m", cut, fps);
+  assert.equal(delay(split.timeline), 0.4);
+  assert.equal(delay(split.timeline, split.id), 0.4 - 17 / fps);
+  const moved = api.moveOverlay(trimmed, "m", 2, { track: 0 }, fps);
+  assert.equal(delay(moved), 0.4 - 7 / fps);
+  assert.equal(delay(api.moveOverlay(moved, "m", 1, { track: 0 }, fps)), delay(moved));
+  assert.equal(delay(api.moveTimelineSelection(trimmed, selection({ overlays: ["m"] }), 2, undefined, fps)), delay(moved));
+  assert.equal(delay(api.moveOverlay(trimmed, "m", 2, { track: 0 })), 0.4 - visible.skip);
+  assert.equal(delay(t), 0.4);
+  assert.equal(delay(trimmed), 0.4);
+});
+
+test("short sticker motions always leave a full-strength frame", () => {
+  for (const fps of [24, 30, 60]) {
+    const item = { kind: "sticker", animation: "pop" };
+    const p = { item, start: 0, skip: 0, end: 3 / fps };
+    const at = (frame) => api.artworkPoseAt(p, frame / fps, fps);
+    assert.deepEqual([0, 1, 2].map((n) => at(n).scale), [0.8, 1, 0.92]);
+    assert.deepEqual([0, 1, 2].map((n) => at(n).opacity), [0.5, 1, 0.5]);
+    for (const frames of [1, 2]) {
+      p.end = frames / fps;
+      assert.deepEqual(plain(at(0)), { scale: 1, dx: 0, dy: 0, opacity: 1 });
+    }
+  }
+});
+
+test("artwork keyframes override presets, hold endpoints and stay on the original grid across clip edits", () => {
+  const fps = 30000 / 1001;
+  const t = timeline([clip("a", 1, 0, 60 / fps), clip("b", 2, 0, 60 / fps)]);
+  const keys = [
+    { frame: 2, dx: -160, dy: 80, scale: 0.5, opacity: 0, easing: "ease" },
+    { frame: 10 },
+    { frame: 14, dx: 40, dy: -20, scale: 2, opacity: 0.25 },
+  ];
+  t.tracks = [{ id: "track", items: [{ id: "s", kind: "sticker", clip_id: "a", start: 0, duration: 24 / fps, animation: "pop", keyframes: keys }] }];
+  const at = (timeline, frame) => plain(api.artworkPoseAt(api.placeOverlays(timeline)[0], frame / fps, fps));
+  assert.deepEqual(at(t, 0), { dx: -160, dy: 80, scale: 0.5, opacity: 0 });
+  assert.deepEqual(at(t, 4.99), { dx: -135, dy: 67.5, scale: 0.578125, opacity: 0.15625 });
+  assert.deepEqual(at(t, 12), { dx: 20, dy: -10, scale: 1.5, opacity: 0.625 });
+  assert.deepEqual(at(t, 23), at(t, 14));
+  const trimmed = api.trimClip(t, "a", "start", 4 / fps, 10, fps);
+  assert.deepEqual(at(trimmed, 0), at(t, 4));
+  const moved = api.moveClip(trimmed, "a", 1);
+  assert.deepEqual(at(moved, 60), at(t, 4));
+  assert.deepEqual(api.findOverlay(moved, "s").keyframes, keys);
+  assert.equal(api.overlayActive(api.placeOverlays(moved)[0], 80 / fps, fps), false);
+  assert.equal(api.slideKeyframes(1 / fps, fps), undefined);
+  assert.equal(api.slideKeyframes(2 / fps, fps)[1].frame, 1);
+});
+
+test("permanent trims and splits preserve poses and keep relative keys inside the new item", () => {
+  const fps = 30;
+  const t = timeline([clip("a", 1, 0, 10)]);
+  const keyframes = [{ frame: 0 }, { frame: 10, dx: 100 }, { frame: 20, dx: 200 }];
+  t.tracks = [{ id: "track", items: [{ id: "s", kind: "text", clip_id: "a", start: 0, duration: 1, keyframes }] }];
+  const trim = (edge, frame) => api.findOverlay(api.trimOverlay(t, "s", edge, frame / fps, 0, fps), "s").keyframes;
+  const pairs = (keys) => plain(keys.map((k) => [k.frame, k.dx ?? 0]));
+  assert.deepEqual(pairs(trim("start", 6)), [[0, 60], [4, 100], [14, 200]]);
+  assert.deepEqual(pairs(trim("start", 10)), [[0, 100], [10, 200]]);
+  assert.deepEqual(pairs(trim("end", 11)), [[0, 0], [10, 100]]);
+  assert.deepEqual(pairs(trim("start", 25)), [[0, 200], [4, 200]]);
+  assert.deepEqual(pairs(trim("end", 8)), [[0, 0], [7, 70]]);
+  const split = api.splitOverlay(t, "s", 15 / fps, fps);
+  assert.deepEqual(pairs(api.findOverlay(split.timeline, "s").keyframes), [[0, 0], [10, 100], [14, 140]]);
+  assert.deepEqual(pairs(api.findOverlay(split.timeline, split.id).keyframes), [[0, 150], [5, 200]]);
+  assert.deepEqual(pairs(keyframes), [[0, 0], [10, 100], [20, 200]]);
+});
+
+test("trimming, splitting and inserting keys retain every frame of an eased segment", () => {
+  const fps = 30000 / 1001;
+  const original = timeline([clip("a", 1, 0, 10)]);
+  const keys = [
+    { frame: 0, easing: "ease", opacity: 0, scale: 0.5 },
+    { frame: 20, dx: 100, dy: -80, scale: 1.5, easing: "ease" },
+    { frame: 30, dx: -40, dy: 50, opacity: 0.2 },
+  ];
+  original.tracks = [{ id: "t", items: [{ id: "s", kind: "text", clip_id: "a", start: 0, duration: 36 / fps, keyframes: keys }] }];
+  const check = (project, from, until) => {
+    const reopened = api.parseTimeline(JSON.stringify(project));
+    const layers = api.placeOverlays(reopened);
+    for (let frame = from; frame < until; frame++) {
+      const time = frame / fps;
+      const layer = layers.find(p => api.overlayActive(p, time, fps));
+      const actual = api.artworkPoseAt(layer, time, fps);
+      const expected = api.keyframePose(keys, frame);
+      for (const prop of ["dx", "dy", "scale", "opacity"]) {
+        assert.ok(Math.abs(actual[prop] - expected[prop]) < 1e-9, `frame ${frame}: ${prop}`);
+      }
+    }
+  };
+  const trim = (t, edge, frame) => api.trimOverlay(t, "s", edge, frame / fps, 0, fps);
+  const head = trim(original, "start", 5);
+  const shortened = api.findOverlay(head, "s").keyframes;
+  assert.equal(api.keyframePose(shortened, 5).dx, 50);
+  assert.deepEqual(plain(shortened[0].ease_range), [0.25, 1]);
+  check(head, 5, 36);
+  check(trim(original, "end", 14), 0, 14);
+  check(trim(trim(head, "end", 17), "start", 8), 8, 17);
+  const split = api.splitOverlay(head, "s", 13 / fps, fps);
+  assert.ok(split.id);
+  check(split.timeline, 5, 36);
+  const inserted = api.insertArtworkKeyframe(shortened, 4);
+  check(api.editOverlay(head, "s", item => ({ ...item, keyframes: inserted })), 5, 36);
+  assert.deepEqual(plain(api.removeArtworkKeyframe(inserted, 1)), plain(shortened));
+  assert.equal(api.removeArtworkKeyframe(shortened, 1)[0].ease_range, undefined);
+  assert.deepEqual(plain(api.findOverlay(original, "s").keyframes), keys);
+});
+
+test("one video placement eases about a fixed focus on the fractional project grid", () => {
+  const fps = 29.97;
+  const motion = { from_x: 960, from_y: 540, from_width: 1920, ease_in_frames: 8, ease_out_frames: 4 };
+  const element = { x: 720, y: 675, width: 2880, rotation: 0 };
+  const video = {
+    id: "zoom", kind: "video", clip_id: "a", material_id: 1, start: 10 / fps, duration: 15 / fps,
+    source_start: 10 / fps, volume: 0, element, motion,
+  };
+  const t = timeline([clip("a", 1, 0, 10)]);
+  t.tracks = [{ id: "v", kind: "video", items: [video] }];
+  const [p] = api.placeOverlays(api.parseTimeline(JSON.stringify(t)));
+  const at = (frame) => api.videoPlacementAt(p.item, p, frame / fps, fps);
+  assert.equal(api.overlayActive(p, 9.99 / fps, fps), false);
+  assert.equal(api.overlayActive(p, 10 / fps, fps), true);
+  assert.equal(api.overlayActive(p, 25 / fps, fps), false);
+  assert.deepEqual([10, 12, 14, 18, 20, 22, 24].map((f) => at(f).width), [1920, 2070, 2400, 2880, 2880, 2400, 1920]);
+  for (let frame = 10; frame < 25; frame++) {
+    const { x, y, width } = at(frame);
+    assert.equal(x + 0.25 * width, 1440);
+    assert.equal(y - 0.25 * width * 9 / 16, 270);
+  }
+  // The first four frames disappear with the head of the clip.
+  t.clips[0].start = 14 / fps;
+  const [trimmed] = api.placeOverlays(t);
+  assert.equal(api.videoPlacementAt(video, trimmed, 0, fps).width, 2400);
+  assert.deepEqual(plain(p.item.element), element);
+  assert.equal(api.videoPlacementAt({ ...video, motion: undefined }, p, 10 / fps, fps), element);
+  assert.equal(api.videoPlacementAt({ ...video, motion: { ...motion, ease_in_frames: 0 } }, p, 10 / fps, fps).width, 2880);
+});
+
 test("preview marks include both frames, follow the project grid and never extend past the timeline", () => {
   const frames = api.previewFrames(2.01, 60);
   assert.equal(frames.count, 121);
@@ -151,6 +424,28 @@ test("local ASR provenance survives split and save until the editor changes a li
   const edited = api.updateSubtitleText(unchanged, "s", "听清了吗");
   assert.deepEqual(plain(edited.subtitles[0]), sub("s", "a", 1, 3, "听清了吗"));
   assert.equal(edited.subtitles[1].local_asr, "unscored");
+});
+
+test("manual retiming protects local drafts, but no-ops and moving the parent clip do not", () => {
+  const draft = { ...sub("s", "a", 1, 3), local_asr: "token_filtered" };
+  const base = timeline([clip("a", 1, 0, 4), clip("b", 2, 0, 4)], [draft]);
+  assert.equal(api.moveSubtitle(base, "s", 1).subtitles[0].local_asr, "token_filtered");
+  assert.equal(api.resizeSubtitle(base, "s", "end", 3).subtitles[0].local_asr, "token_filtered");
+  const carried = api.moveTimelineSelection(base, selection({ clips: ["a"], subtitles: ["s"] }), 4, 1);
+  assert.equal(carried.subtitles[0].local_asr, "token_filtered");
+  for (const edited of [
+    api.moveSubtitle(base, "s", 5), // Same source seconds, different anchor.
+    api.resizeSubtitle(base, "s", "start", 2),
+    api.resizeSubtitle(base, "s", "end", 2),
+    api.moveTimelineSelection(base, selection({ subtitles: ["s"] }), 1),
+  ]) {
+    assert.equal("local_asr" in edited.subtitles[0], false);
+  }
+  // Another window moved the line and then put it back. The times now
+  // match, but its cleared draft marker must still reach this window.
+  const remote = api.moveSubtitle(api.moveSubtitle(base, "s", 2), "s", 1);
+  assert.equal(api.mergeSavedEdits(base, base, remote).subtitles[0].local_asr, undefined);
+  assert.equal(draft.local_asr, "token_filtered");
 });
 
 test("trimming stays within the material and keeps a minimum length", () => {
@@ -349,6 +644,46 @@ test("a video overlay moved or trimmed keeps showing the same material", () => {
   assert.equal(api.findOverlay(api.trimOverlay(shifted, "v", "end", 9, 22.5), "v").duration, 1.5);
   const shortest = api.findOverlay(api.trimOverlay(shifted, "v", "end", 0, 60), "v").duration;
   assert.ok(Math.abs(shortest - api.MIN_OVERLAY_DURATION) < 1e-9);
+});
+
+test("replay trim, split, drag and group reorder keep one scaled source clock, even for a hold", () => {
+  for (const rate of [0, 0.25, 0.5, 1, 2, 4]) {
+    const item = { ...pip("v", "a", 4, 5, 9, 1), playback_rate: rate, volume: 0 };
+    const t = withTracks(timeline([clip("a", 1, 5, 15)]), track("t", item));
+    const placed = api.placeOverlays(t)[0];
+    assert.equal(api.overlaySourceAt(item, placed.skip + 2), 1 + 3 * rate);
+    const moved = api.moveOverlay(t, "v", 10, { track: 0 });
+    assert.deepEqual(spans(moved), [["v", 0, 6, 10, 0]]);
+    assert.equal(api.findOverlay(moved, "v").source_start, 1 + rate);
+    const group = api.moveTimelineSelection(t, { clips: [], subtitles: [], overlays: ["v"], audio: [] }, 10);
+    assert.deepEqual(spans(group), spans(moved));
+    assert.equal(api.findOverlay(group, "v").source_start, 1 + rate);
+    const cut = api.trimOverlay(t, "v", "start", 1.5, 30);
+    assert.equal(api.findOverlay(cut, "v").source_start, 1 + 2.5 * rate);
+    const [left, right] = api.splitOverlay(t, "v", 2).timeline.tracks[0].items;
+    assert.equal(left.source_start, 1);
+    assert.equal(right.source_start, 1 + 3 * rate);
+    assert.equal(right.playback_rate, rate);
+    assert.equal(api.overlayToClip(t, "v", 0, 30).clipId, null);
+    const shorter = api.trimClip(t, "a", "end", 8, 15);
+    assert.equal(api.timelineDuration(shorter), 3);
+    assert.deepEqual(spans(shorter), [["v", 0, 0, 3, 1]]);
+  }
+});
+
+test("replay extension respects available source time, project end and crop proportions", () => {
+  for (const rate of [0, 0.25, 4]) {
+    const item = { ...pip("v", "a", 5, 1, 9, 1), playback_rate: rate, volume: 0 };
+    const t = withTracks(timeline([clip("a", 1, 0, 25)]), track("t", item));
+    const head = api.findOverlay(api.trimOverlay(t, "v", "start", 0, 5), "v");
+    assert.equal(head.start, rate ? 5 - 1 / rate : 0);
+    assert.equal(head.source_start, rate ? 0 : 1);
+    const tail = api.findOverlay(api.trimOverlay(t, "v", "end", 99, 5), "v");
+    assert.equal(tail.duration, rate ? 4 / rate : 20);
+  }
+  const crop = { left: 0.5, top: 0.25, right: 0.75, bottom: 0.75 };
+  assert.deepEqual(plain(api.videoWindow({ crop }, 16 / 9)),
+    { aspect: 8 / 9, left: -2, top: -0.5, width: 4, height: 2 });
 });
 
 test("splitting an overlay leaves two items that play on from each other", () => {
@@ -681,6 +1016,50 @@ test("sounds of deleted materials and audio files leave a timeline being edited"
   assert.equal(api.mergeRemoteTimeline(base, base, base), base);
 });
 
+test("ducking follows visible audible dialogue, merging overlaps and brief pauses once", () => {
+  const t = timeline(
+    [clip("a", 1, 10, 15), clip("b", 2, 0, 2), { ...clip("c", 1, 0, 2), volume: 0 }],
+    [sub("later", "a", 12.5, 13), sub("nested", "a", 11.5, 11.8), sub("first", "a", 11, 12),
+      sub("trim", "a", 14, 16), sub("hidden", "a", 8, 10), sub("silent", "b", 0, 2),
+      sub("muted", "c", 0, 2), sub("gone", "missing", 0, 99), sub("blank", "a", 10, 15, "  \n")],
+  );
+  const spans = api.dialogueSpans(api.visibleSubtitles(t), new Set([1]));
+  assert.deepEqual(plain(spans), [{ start: 1, end: 3 }, { start: 4, end: 5 }]);
+  const low = 10 ** (-12 / 20);
+  const item = music(0, 6, { duck_db: 12 });
+  const points = api.duckEnvelope({ item, start: 0.925, end: 3.225 }, spans);
+  assert.equal(points.length, 4);
+  assert.deepEqual(plain(points.slice(1, 3)), [[1, low], [3, low]]);
+  for (const i of [0, 3]) assert.ok(Math.abs(points[i][1] - (1 + low) / 2) < 1e-10);
+  assert.deepEqual(plain(api.duckEnvelope({ item, start: 1.5, end: 2.8 }, spans)), [[1.5, low], [2.8, low]]);
+  for (const [start, end] of [[0, 0.85], [5.45, 9], [2, 2]]) {
+    assert.equal(api.duckEnvelope({ item, start, end }, spans), undefined);
+  }
+  for (const duck_db of [undefined, 0, -1, 0.5, NaN, 25]) {
+    assert.equal(api.duckEnvelope({ item: { ...item, duck_db }, start: 0, end: 9 }, spans), undefined);
+  }
+  assert.equal(api.duckEnvelope({ item: { ...item, volume: 0 }, start: 0, end: 9 }, spans), undefined);
+  assert.equal(api.duckEnvelope({ item, start: 0, end: 9 }, []), undefined);
+});
+
+test("ducking survives save, trim and audio split without baking in gain or source time", () => {
+  const t = withAudio(timeline([clip("a", 1, 10, 15)], [sub("speech", "a", 9, 12)]), [
+    [{ clip_id: "a", ...music(9, 5, { duck_db: 24, fade_in: 1, fade_out: 1 }) }],
+  ]);
+  const restored = api.parseTimeline(JSON.stringify(t));
+  const spans = api.dialogueSpans(api.visibleSubtitles(restored), new Set([1]));
+  const [placed] = api.placeAudio(restored);
+  assert.equal(placed.skip, 1);
+  assert.deepEqual(plain(api.duckEnvelope(placed, spans)), [[0, 10 ** -1.2], [2, 10 ** -1.2], [2.45, 1], [4, 1]]);
+  const split = api.splitAudio(restored, placed.item.id, 1.5);
+  const [left, right] = api.placeAudio(split.timeline);
+  for (const part of [left, right]) {
+    assert.equal(part.item.duck_db, 24);
+    assert.equal(part.item.volume, 0.5);
+    assert.equal(api.duckEnvelope(part, spans)[0][1], 10 ** -1.2);
+  }
+});
+
 test("audio fades use the heard duration without changing the saved item", () => {
   for (const [fade_in, fade_out, length, expected] of [
     [undefined, undefined, 4, { fadeIn: 0, fadeOut: 0 }],
@@ -776,7 +1155,7 @@ test("a clip lifted off the main track shows on a video track and takes what is 
       ...withTracks(
         timeline([clip("a", 1, 0, 10), { ...clip("b", 2, 2, 8), volume: 0.5 }, clip("c", 3, 0, 10)], [
           sub("sa", "a", 1, 2),
-          sub("sb", "b", 3, 4),
+          { ...sub("sb", "b", 3, 4), local_asr: "unscored" },
           sub("hidden", "b", 0, 1),
         ]),
         kinded("s", "sticker", text("on-b", "b", 4, 1), text("on-c", "c", 1, 1)),
@@ -797,6 +1176,7 @@ test("a clip lifted off the main track shows on a video track and takes what is 
   );
   // Its subtitle and sticker show where they did over it; the hidden subtitle goes.
   assert.deepEqual(plain(api.visibleSubtitles(next).map((s) => [s.subtitle.id, s.start, s.end])), [["sa", 1, 2], ["sb", 4, 5]]);
+  assert.equal(next.subtitles.find((s) => s.id === "sb").local_asr, undefined);
   assert.deepEqual(spans(next).filter(([id]) => id !== result.id), [["on-b", 1, 5, 6, 0], ["on-c", 1, 11, 12, 0]]);
   assert.deepEqual(plain(api.placeAudio(next).map((p) => [p.start, p.end, p.item.source_start])), [[3, 6, 1]]);
   // The main track keeps a clip.
@@ -1010,8 +1390,11 @@ test("batch movement no-ops retain identity and ignore unknown or hidden IDs", (
   assert.equal(api.findOverlay(moved, "hidden-v"), api.findOverlay(t, "hidden-v"));
 });
 
-test("resolution presets use fixed landscape sizes for landscape, portrait and square sources", () => {
-  for (const [resolution, width, height] of [["4k", 3840, 2160], ["2k", 2560, 1440], ["1080p", 1920, 1080]]) {
+test("fixed output canvases are independent of source orientation and survive reopening", () => {
+  for (const [resolution, width, height] of [
+    ["4k", 3840, 2160], ["2k", 2560, 1440], ["1080p", 1920, 1080],
+    ["portrait", 1080, 1920], ["square", 1080, 1080],
+  ]) {
     for (const [sourceWidth, sourceHeight] of [[1280, 720], [720, 1280], [1080, 1080]]) {
       assert.deepEqual(plain(api.renderDimensions(resolution, sourceWidth, sourceHeight)), { width, height });
     }

@@ -157,8 +157,12 @@ test("editing encoding preserves remote danmaku and writes the complete encoding
   assert.deepEqual(f.alerts, []);
 });
 
-for (const [field, value] of [["codec", "h264"], ["priority", "quality"], ["bitrate_kbps", 16000], ["resolution", "1080p"], ["resolution", "4k"], ["resolution", "2k"]]) {
-  test(`changing only ${field} persists all encoding settings`, async () => {
+for (const [field, value] of [
+  ["codec", "h264"], ["priority", "quality"], ["bitrate_kbps", 16000],
+  ["resolution", "1080p"], ["resolution", "4k"], ["resolution", "2k"],
+  ["resolution", "portrait"], ["resolution", "square"],
+]) {
+  test(`changing only ${field} to ${value} persists all encoding settings`, async () => {
     const f = fixture();
     await f.state.openExportSettings();
     assert.deepEqual(plain(f.state.exportSettings), defaults());
@@ -216,13 +220,15 @@ test("web export saves explicit false and new settings without opening a file pi
 
 test("editor resolution previews immediately and persists through the output settings endpoint", async () => {
   const f = fixture({ danmu: true });
-  const changing = f.state.changeOutputResolution("1080p");
-  assert.equal(f.state.pendingResolution, "1080p");
-  await changing;
-  assert.deepEqual(f.patches, [{ id: 1, renderSettings: { ...defaults(), resolution: "1080p" } }]);
-  assert.equal(f.state.timeline.render_settings.resolution, "1080p");
-  assert.equal(f.saved.danmu, true);
-  assert.equal(f.state.pendingResolution, null);
+  for (const resolution of ["1080p", "portrait", "square", "original"]) {
+    const changing = f.state.changeOutputResolution(resolution);
+    assert.equal(f.state.pendingResolution, resolution);
+    await changing;
+    assert.deepEqual(f.patches.at(-1), { id: 1, renderSettings: { ...defaults(), resolution } });
+    assert.equal(f.state.timeline.render_settings.resolution, resolution);
+    assert.equal(f.saved.danmu, true);
+    assert.equal(f.state.pendingResolution, null);
+  }
   assert.ok(f.calls.indexOf("saveTimeline") < f.calls.indexOf("update_project_output_settings"));
   assert.deepEqual(f.alerts, []);
 });

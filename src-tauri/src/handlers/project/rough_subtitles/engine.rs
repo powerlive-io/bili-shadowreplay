@@ -76,12 +76,12 @@ impl Engine {
         let root = config.parent()?;
         let language = language_hint(language);
         let dir = root.join("models/whisper-small/sherpa-onnx-whisper-small");
-        if let Some(sherpa) = Self::sherpa(&dir, language.as_deref()) {
-            return Some(sherpa);
-        }
+        // Prefer the user's configured Whisper model over a bundled fallback.
+        Self::cpp(root, model, language.as_deref())
+            .or_else(|| Self::sherpa(&dir, language.as_deref()))
+    }
 
-        // Respect an installed whisper.cpp model even if a cloud service is
-        // selected. Use the native crate directly to avoid temporary WAVs.
+    fn cpp(root: &Path, model: &Path, language: Option<&str>) -> Option<Self> {
         let name = model.to_str()?;
         if !cpp_cpu_supported()
             || name.is_empty()
@@ -108,7 +108,7 @@ impl Engine {
         }
         let context = WhisperContext::new_cpu(path.to_str()?).ok()?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_language(language.as_deref());
+        params.set_language(language);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <pattern id="pp-rake" width="11" height="11" patternUnits="userSpaceOnUse" patternTransform="rotate(51)">
+      <path d="M3 0V11" stroke="#b83b27" stroke-width="4"/>
+    </pattern>
+    <g id="pp-eddy">
+      <path fill="#263c42" d="M0 0C83-16 99-107 168-88Q207-78 205-30Q195-69 161-57C134-42 152-1 197 1Z"/>
+      <path fill="#f7eacc" d="M32-4C70-15 125-119 185-68C120-101 93-11 32-4M68-6Q106-19 121-42T166-65Q134-54 128-38T68-6M100-4Q128-9 137-36Q141-7 160-4Z"/>
+      <path fill="#20373d" d="M211-35Q209-79 177-94Q212-87 211-35M188-39Q200-44 194-31L183-27ZM141-101Q150-120 164-106Z"/>
+    </g>
+    <path id="pp-swell" d="M70 514C169 512 181 498 219 428S272 461 309 508C355 568 389 371 433 262S497 321 513 488C539 767 571 863 628 666C669 519 670 392 704 391S745 585 792 556Q849 511 952 514"/>
+  </defs>
+  <g fill="none" transform="translate(512 510)">
+    <circle r="361" stroke="#9f663e" stroke-width="4" stroke-dasharray="46 7 7 7"/>
+    <circle r="322" stroke="#cd3c24" stroke-width="8"/>
+    <circle r="299" stroke="url(#pp-rake)" stroke-width="27"/>
+    <circle r="249" stroke="#d44329" stroke-width="19"/>
+    <circle r="216" stroke="#ae3825" stroke-width="4"/>
+    <circle r="173" stroke="#d44329" stroke-width="38"/>
+    <circle r="139" stroke="#d44329" stroke-width="5"/>
+    <circle r="108" fill="#d44329"/>
+    <path stroke="#21373b" stroke-width="6" d="M-270-273Q-156-384-6-381M245 290Q121 402-91 373"/>
+  </g>
+  <path fill="#f2ebdd" d="M85 510Q193 512 216 413C272 309 306 563 345 469C394 390 393 122 469 187C533 239 528 627 572 637C615 646 641 338 704 347C781 354 762 553 821 521L937 514 743 621 708 490C679 535 680 872 581 843S474 559 452 391C398 562 367 696 256 506L138 554Z"/>
+  <path fill="#21343a" d="M73 514Q180 501 209 430C271 299 288 546 336 487C379 439 402 209 452 207C529 206 520 638 572 701C601 725 648 371 704 371C755 367 751 562 799 535Q871 507 952 514Q818 538 796 580Q730 664 704 460C656 607 665 824 576 809C474 795 483 377 451 319C403 500 370 668 256 475Q216 548 73 514"/>
+  <use xlink:href="#pp-swell" stroke="#172e35" stroke-width="12" fill="none" stroke-linecap="round"/>
+  <g fill="#fff1cf">
+    <path d="M159 514Q215 491 226 442Q250 400 263 443Q241 414 229 466Q223 494 159 514M270 455Q324 586 374 460C345 560 297 526 270 455"/>
+    <path d="M365 506C394 429 414 259 448 240C483 201 483 359 507 504Q467 250 451 270Q427 290 407 397T365 506M401 460Q424 338 454 284Q434 335 401 460"/>
+    <path d="M505 537C561 945 602 719 641 586C639 656 610 783 577 777Q525 778 505 537M545 739Q592 811 617 699Q593 826 545 739M650 556Q683 362 709 404C739 443 733 589 790 558Q728 612 712 451Q697 364 650 556"/>
+  </g>
+  <use xlink:href="#pp-eddy" transform="translate(81 650) scale(1.12)"/>
+  <use xlink:href="#pp-eddy" transform="translate(938 470) scale(-.82 .82)"/>
+  <path fill="#21343a" d="M125 676L407 667 349 680H272L311 691 210 695 234 682ZM735 485L950 476 915 487 826 491Z"/>
+  <g fill="#cd4028">
+    <circle cx="161" cy="363" r="18"/><circle cx="201" cy="315" r="7"/>
+    <circle cx="822" cy="714" r="22"/><circle cx="788" cy="773" r="8"/><circle cx="860" cy="676" r="6"/>
+  </g>
+</svg>

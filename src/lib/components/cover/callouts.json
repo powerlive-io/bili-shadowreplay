@@ -1,0 +1,7 @@
+[
+  { "preset": "corners", "name": "四角标" },
+  { "preset": "circle", "name": "手绘圈" },
+  { "preset": "arrow", "name": "指示箭头" },
+  { "preset": "viewfinder", "name": "细线取景框" },
+  { "preset": "pointer", "name": "精准指针" }
+]

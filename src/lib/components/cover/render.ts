@@ -1,9 +1,13 @@
 // Draws cover elements onto a canvas; the editor and the saved cover share it.
 import {
   fitRect,
+  isShapeSticker,
+  layoutCard,
   layoutText,
   quoteFontFamily,
   stickerSize,
+  textEmphasisIndex,
+  validShape,
   type CoverElement,
   type Measure,
   type Rect,
@@ -22,9 +26,10 @@ export const STICKER_GROUPS: StickerGroup[] = stickerManifest.groups;
 
 let measureContext: CanvasRenderingContext2D | null = null;
 
-export const measure: Measure = (text, font) => {
+export const measure: Measure = (text, font, letterSpacing = 0) => {
   measureContext ??= document.createElement("canvas").getContext("2d");
   measureContext.font = font;
+  measureContext.letterSpacing = `${letterSpacing}px`;
   return measureContext.measureText(text).width;
 };
 
@@ -133,11 +138,47 @@ function clearShadow(ctx: CanvasRenderingContext2D) {
   ctx.shadowColor = "transparent";
 }
 
+function drawCard(ctx: CanvasRenderingContext2D, text: TextElement) {
+  const card = layoutCard(text, measure);
+  const { title, detail, mark, x, top, width, height } = card;
+  ctx.translate(-width / 2, -height / 2);
+  for (const plate of card.plates) {
+    roundedRect(ctx, plate.x, plate.y, plate.width, plate.height, plate.radius);
+    ctx.fillStyle = plate.fill;
+    ctx.fill();
+  }
+  if (mark) {
+    ctx.save();
+    ctx.translate(mark.x, mark.y);
+    ctx.scale(mark.size / 24, mark.size / 24);
+    ctx.fillStyle = mark.fill;
+    ctx.fill(new Path2D(mark.path));
+    ctx.restore();
+  }
+  ctx.fillStyle = text.fill;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.font = title.font;
+  ctx.letterSpacing = `${card.tracking}px`;
+  title.lines.forEach((line, i) => ctx.fillText(line, x, top + title.lineHeight * (i + 0.5)));
+  if (detail) {
+    ctx.font = card.detailFont;
+    ctx.letterSpacing = "0px";
+    ctx.fillStyle = card.detailFill;
+    ctx.fillText(detail, x, card.detailTop + card.detailHeight / 2);
+  }
+}
+
 export function drawText(ctx: CanvasRenderingContext2D, text: TextElement) {
-  const layout = layoutText(text, measure);
   ctx.save();
   ctx.translate(text.x, text.y);
   ctx.rotate((text.rotation * Math.PI) / 180);
+  if (text.card) {
+    drawCard(ctx, text);
+    ctx.restore();
+    return;
+  }
+  const layout = layoutText(text, measure);
   if (text.background) {
     roundedRect(ctx, -layout.width / 2, -layout.height / 2, layout.width, layout.height, text.fontSize * 0.18);
     ctx.fillStyle = text.background;
@@ -146,6 +187,7 @@ export function drawText(ctx: CanvasRenderingContext2D, text: TextElement) {
     clearShadow(ctx);
   }
   ctx.font = layout.font;
+  ctx.letterSpacing = `${layout.tracking}px`;
   ctx.textAlign = text.align;
   ctx.textBaseline = "middle";
   const x = text.align === "left" ? -layout.textWidth / 2 : text.align === "right" ? layout.textWidth / 2 : 0;
@@ -163,17 +205,48 @@ export function drawText(ctx: CanvasRenderingContext2D, text: TextElement) {
     setShadow(ctx, text.fontSize);
   }
   ctx.fillStyle = text.fill;
-  layout.lines.forEach((line, index) => ctx.fillText(line, x, lineY(index)));
+  const start = textEmphasisIndex(text.content, text.emphasis);
+  if (start < 0) {
+    layout.lines.forEach((line, index) => ctx.fillText(line, x, lineY(index)));
+  } else {
+    // Keep the full-line outline and alignment. Measure prefixes rather than
+    // accumulating independently rounded advances across the color changes.
+    const { phrase, color } = text.emphasis;
+    const end = start + phrase.length;
+    const width = layout.lineWidths[0];
+    const left = x - (text.align === "left" ? 0 : text.align === "right" ? width : width / 2);
+    ctx.textAlign = "left";
+    const run = (from: number, to: number, fill: string) => {
+      if (from === to) return;
+      const offset = from ? measure(text.content.slice(0, from), layout.font, layout.tracking) : 0;
+      ctx.fillStyle = fill;
+      ctx.fillText(text.content.slice(from, to), left + offset, lineY(0));
+    };
+    run(0, start, text.fill);
+    run(start, end, color);
+    run(end, text.content.length, text.fill);
+  }
   ctx.restore();
 }
 
-export function drawSticker(ctx: CanvasRenderingContext2D, sticker: StickerElement, image: CanvasImageSource) {
+export function drawSticker(ctx: CanvasRenderingContext2D, sticker: StickerElement, image: CanvasImageSource | null) {
   ctx.save();
   ctx.translate(sticker.x, sticker.y);
   ctx.rotate((sticker.rotation * Math.PI) / 180);
   if (sticker.flip) ctx.scale(-1, 1);
   const { width, height } = stickerSize(sticker);
-  ctx.drawImage(image, -width / 2, -height / 2, width, height);
+  if (image) {
+    ctx.drawImage(image, -width / 2, -height / 2, width, height);
+  } else if (validShape(sticker)) {
+    if (sticker.src === "shape:ellipse") {
+      ctx.beginPath();
+      ctx.ellipse(0, 0, width / 2, height / 2, 0, 0, Math.PI * 2);
+    } else {
+      roundedRect(ctx, -width / 2, -height / 2, width, height, sticker.shape.radius ?? 0);
+    }
+    ctx.fillStyle = sticker.shape.fill;
+    ctx.fill();
+  }
   ctx.restore();
 }
 
@@ -187,6 +260,8 @@ export function drawElements(ctx: CanvasRenderingContext2D, elements: CoverEleme
     if (element.id === skip) continue;
     if (element.kind === "text") {
       drawText(ctx, element);
+    } else if (isShapeSticker(element)) {
+      drawSticker(ctx, element, null);
     } else {
       const image = stickers.get(element.src)?.image;
       if (image) drawSticker(ctx, element, image);

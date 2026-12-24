@@ -15,9 +15,11 @@ before(async () => {
       import PageView from "/src/lib/components/PageView.svelte";
       import AI from "/src/page/AI.svelte";
       let visible = $state(true);
+      let titlebar = $state(null);
       export function show(value) { visible = value; }
     </script>
-    <PageView {visible}><AI /></PageView>
+    {@render titlebar?.actions?.()}
+    <PageView {visible} bind:titlebar><AI /></PageView>
   `, { generate: "client" }).js.code;
   const result = await build({
     configFile: false, publicDir: false, logLevel: "silent",
@@ -34,6 +36,7 @@ before(async () => {
         if (id === "\0virtual:shell") return shell;
         if (id === "\0api") return `
           export const agentChat = window.agentChat, invoke = window.invoke, TAURI_ENV = false;
+          export const get_static_url = async (base, path) => "/" + base + "/" + path;
           export const listen = async () => () => {};
           export const loadConversation = async () => [], saveConversation = window.save;
         `;
@@ -55,15 +58,23 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 const snapshot = value => JSON.parse(JSON.stringify(value));
 const operation = { id: "delete", name: "delete_video", args: { id: 7 }, executed: false };
 const cut = { id: "cut", name: "generate_materials", args: {}, executed: true, writeReceipt: { task_id: "task-9" } };
+const transcription = {
+  id: "voice", name: "transcribe_project_materials", executed: false,
+  args: { id: 17, service: "powerlive", material_ids: [31, 42], duration_seconds: 104, revision: "rev-1" },
+};
 
-async function page(t) {
+async function page(t, confirm) {
   const { window } = new JSDOM("", { url: "https://bsr.example", runScripts: "outside-only", pretendToBeVisual: true });
   t.after(async () => { try { await window.cleanup?.(); } finally { window.close(); } });
-  const runs = [], saves = [], commands = [];
+  const runs = [], saves = [], commands = [], approvals = [];
   window.ResizeObserver = class { observe() {} disconnect() {} };
   window.structuredClone = structuredClone;
-  window.invoke = async command => {
+  window.invoke = async (command, payload) => {
     commands.push(command);
+    if (command === "confirm_agent_tool") {
+      approvals.push(snapshot(payload));
+      return confirm();
+    }
     if (command === "get_llm_config") return { provider: "ollama", model: "local" };
     if (command === "get_project") return { id: 17, title: "高光" };
     throw new Error(`Unexpected command: ${command}`);
@@ -72,9 +83,9 @@ async function page(t) {
   window.agentChat = (history, progress, preference, ready) => new Promise((resolve, reject) => {
     const actions = [];
     runs.push({
-      history: snapshot(history), progress, actions, reject,
+      history: snapshot(history), preference: snapshot(preference), progress, actions, reject,
       ready: (control = () => true) => ready(async action => { actions.push(action); return control(action); }),
-      finish: result => resolve({ kind: "assistant", timestamp: "2026-01-01", toolCalls: [], ...result }),
+      finish: result => resolve({ kind: "assistant", timestamp: "2026-01-01", content: "", toolCalls: [], ...result }),
     });
   });
   window.eval(bundle);
@@ -94,8 +105,122 @@ async function page(t) {
   await settle();
   assert.equal(runs.length, 1);
   assert.equal(input.value, "");
-  return { window, doc, input, button, type, enter, runs, saves, commands };
+  const choice = label => [...doc.querySelectorAll(".approval button")].find(b => b.textContent === label);
+  return { window, doc, input, button, type, enter, runs, saves, commands, approvals, choice };
 }
+
+test("graphic template preference applies to new turns and can return to automatic layout", async t => {
+  const { window, doc, runs, type, enter, button } = await page(t);
+  assert.equal(runs[0].preference.graphicTemplate, undefined);
+  for (const [index, layout] of ["story", "auto"].entries()) {
+    runs[index].finish({ content: "完成" });
+    await settle();
+    button("助手设置").click();
+    await settle();
+    const option = label => [...doc.querySelectorAll('[aria-label="助手设置选项"] button')].find(b => b.textContent.includes(label));
+    option("剪辑风格").click();
+    await settle();
+    const select = doc.querySelector('select[aria-label="图文版式"]');
+    assert.equal(select.value, index === 0 ? "auto" : "story");
+    select.value = layout;
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    await settle();
+    option("应用").click();
+    await settle();
+    const saved = JSON.parse(window.localStorage.getItem("bsr-agent-clip-style"));
+    assert.equal(saved.graphicTemplate, layout === "auto" ? undefined : layout);
+    type("再剪一条");
+    enter();
+    await settle();
+    assert.equal(runs[index+1].preference.graphicTemplate, saved.graphicTemplate);
+  }
+  runs[2].finish({ content: "完成" });
+});
+
+test("only the offline button runs local ASR, preserving the cloud call ID but not granting cloud consent", async t => {
+  const local = { visible_cues: 8, local_cues: 7, missing_material_ids: [] };
+  let complete;
+  const { doc, input, runs, approvals, choice, saves } = await page(t, () => new Promise(resolve => { complete = resolve; }));
+  const call = { ...transcription, args: { ...transcription.args, offline: { name: "delete_video", args: { id: 42 } } } };
+  runs[0].finish({ content: "已同意转写", toolCalls: [call] });
+  await settle();
+  assert.equal(input.disabled, true);
+  assert.deepEqual(approvals, []);
+  assert.equal(runs.length, 1);
+  choice("仅用离线识别").click();
+  choice("同意转写").click();
+  await settle();
+  assert.ok(choice("同意转写").disabled);
+  assert.equal(runs.length, 1);
+  complete(local);
+  await settle();
+  assert.deepEqual(approvals, [{ name: "prepare_rough_subtitles", args: { id: 17 } }]);
+  const history = runs[1].history;
+  assert.deepEqual(history[1].toolCalls, [call]);
+  const result = history.at(-1);
+  assert.equal(result.toolCallId, call.id);
+  assert.equal(result.name, call.name);
+  assert.equal(result.resolution, "offline");
+  assert.deepEqual(JSON.parse(result.content), {
+    offline_only: true, cloud_declined: true, tool: "prepare_rough_subtitles", args: { id: 17 }, result: local,
+  });
+  assert.deepEqual(saves.at(-1), history);
+  assert.equal(doc.querySelector(".approval"), null);
+  assert.match(doc.querySelector(".trace").textContent, /仅用离线识别/);
+  assert.match(doc.body.textContent, /已拒绝云端转写/);
+  assert.doesNotMatch(doc.body.textContent, /已确认/);
+  assert.match(doc.querySelector('[aria-label="本次编辑"]').textContent, /本地识别 7 条/);
+  runs[1].finish({ content: "请校对" });
+});
+
+test("offline errors still decline cloud transcription and never fall back to a paid job", async t => {
+  const { runs, approvals, choice, doc } = await page(t, () => { throw new Error("识别失败"); });
+  runs[0].finish({ toolCalls: [transcription] });
+  await settle();
+  choice("仅用离线识别").click();
+  await settle();
+  assert.deepEqual(approvals, [{ name: "prepare_rough_subtitles", args: { id: 17 } }]);
+  const message = runs[1].history.at(-1);
+  assert.equal(message.status, "error");
+  const result = JSON.parse(message.content);
+  assert.equal(result.offline_only, true);
+  assert.equal(result.cloud_declined, true);
+  assert.match(result.message, /识别失败/);
+  assert.match(doc.body.textContent, /已拒绝云端转写.*执行失败/s);
+  runs[1].finish({ content: "识别失败" });
+});
+
+test("explicit cloud consent submits the exact batch once and passes the queued job back to the server", async t => {
+  const job = { task_id: "job-1", status: "pending" };
+  const { doc, runs, approvals, choice, commands } = await page(t, () => job);
+  runs[0].finish({ toolCalls: [transcription] });
+  await settle();
+  choice("同意转写").click();
+  choice("仅用离线识别").click();
+  await settle();
+  assert.deepEqual(approvals, [{ name: transcription.name, args: transcription.args }]);
+  assert.deepEqual(commands, ["get_llm_config", "confirm_agent_tool"]);
+  const message = runs[1].history.at(-1);
+  assert.equal(message.toolCallId, transcription.id);
+  assert.equal(message.resolution, "confirmed");
+  assert.deepEqual(JSON.parse(message.content), job);
+  assert.match(doc.body.textContent, /已提交后台任务/);
+  runs[1].finish({ content: "已导入" });
+});
+
+test("declining a batch executes neither local nor cloud transcription", async t => {
+  const { runs, approvals, choice } = await page(t);
+  runs[0].finish({ toolCalls: [transcription] });
+  await settle();
+  choice("拒绝").click();
+  await settle();
+  assert.deepEqual(approvals, []);
+  const message = runs[1].history.at(-1);
+  assert.equal(message.toolCallId, transcription.id);
+  assert.equal(message.resolution, "rejected");
+  assert.equal(JSON.parse(message.content).rejected, true);
+  runs[1].finish({ content: "已取消" });
+});
 
 test("early steering keeps text and attachments visible, then continues once with the authoritative tool history", async t => {
   const { window, doc, input, type, enter, button, runs, saves } = await page(t);

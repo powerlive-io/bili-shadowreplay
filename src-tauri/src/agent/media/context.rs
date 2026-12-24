@@ -70,6 +70,9 @@ fn reduce(
 ) {
     let rows = match name {
         "extract_video_frames"
+        | "plan_graphic_story"
+        | "inspect_material_story"
+        | "inspect_archive_range"
         | "preview_project_frames"
         | "get_recording_screenshot"
         | "get_video_cover" => {
@@ -136,12 +139,9 @@ fn sample_rows(key: &str, output: &mut Value) -> Option<()> {
     for row in rows {
         let fields = row.as_object_mut()?;
         if key == "candidates" {
-            // Keep every range, anchor and a subtitle sample. Full subtitle
-            // tools are never shortened, even across approval boundaries.
+            // Keep dialogue through the end of the passage, not just the
+            // opening line. Reaction counts suffice after the first read.
             fields.remove("comments");
-            if let Some(Value::Array(cues)) = fields.get_mut("subtitles") {
-                cues.truncate(1);
-            }
             continue;
         }
         fields.remove("sample_comments");
@@ -206,8 +206,14 @@ fn superseded(
         }
         _ => return None,
     };
-    // Leave revision, dry_run, edited_ids, comment_ids and quality checks in
-    // their original shape. Never suggest repeating a write to reload history.
+    // Keep receipts and quality counts, not dialogue from superseded cuts.
+    // Never suggest repeating a write to reload history.
+    if let Some(edit) = output
+        .pointer_mut("/quality_checks/editorial")
+        .and_then(Value::as_object_mut)
+    {
+        edit.remove("cut_dialogue");
+    }
     let fields = output.as_object_mut()?;
     for key in [
         "clips",
@@ -215,6 +221,7 @@ fn superseded(
         "comments",
         "strong_intervals",
         "quiet_intervals",
+        "audio_cuts",
     ] {
         fields.remove(key);
     }

@@ -21,6 +21,8 @@ use tauri::State as TauriState;
 /// Directory of the library's files, relative to the output directory.
 const AUDIO_DIR: &str = "audio";
 
+pub(crate) mod accent;
+
 async fn output_dir(state: &State) -> PathBuf {
     PathBuf::from(&state.config.read().await.output)
 }

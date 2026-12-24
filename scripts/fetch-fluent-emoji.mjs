@@ -10,7 +10,7 @@
 // Writes public/stickers/*.svg with the license beside them, and the manifest
 // the editor reads, src/lib/components/cover/stickers.json. Edit GROUPS to
 // change the selection; the default skin tone is used for people.
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -118,8 +118,11 @@ const wanted = GROUPS.flatMap((group) =>
 const missing = wanted.filter(({ glyph }) => !assets.has(bare(glyph)));
 if (missing.length) throw new Error(`Not in ${REPO}: ${missing.map((m) => m.glyph).join(' ')}`);
 
-rmSync(output, { recursive: true, force: true });
 mkdirSync(output, { recursive: true });
+// Only replace Unicode-named emoji; original callout SVGs live here too.
+for (const file of readdirSync(output)) {
+  if (/^[0-9a-f]+(?:-[0-9a-f]+)*\.svg$/i.test(file)) rmSync(join(output, file));
+}
 const groups = GROUPS.map((group) => ({ name: group.name, stickers: [] }));
 await each(wanted, 16, async ({ group, glyph }) => {
   const { folder, metadata } = assets.get(bare(glyph));

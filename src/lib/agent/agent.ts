@@ -104,7 +104,9 @@ export async function agentChat(
     const current = [...messages].reverse().find(m => m.role === "user");
     if (current) current.content += `\n\n剪辑偏好（仅剪辑时参考，本次明确要求优先）：${preference.note}`;
   }
-  const response = await streamAgentChat({ messages, supportsOpenUI: true, clipStyle: preference?.style }, onProgress, onControl);
+  const response = await streamAgentChat({
+    messages, supportsOpenUI: true, clipStyle: preference?.style, graphicTemplate: preference?.graphicTemplate,
+  }, onProgress, onControl);
 
   return {
     kind: "assistant",

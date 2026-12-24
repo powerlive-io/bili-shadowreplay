@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="om-rock" cx=".27" cy=".25" r=".74">
+      <stop stop-color="#fff9e8"/><stop offset=".48" stop-color="#e8f6ff"/>
+      <stop offset=".84" stop-color="#91d9ff"/><stop offset="1" stop-color="#5888ed"/>
+    </radialGradient>
+    <linearGradient id="om-shadow" x2=".85" y2=".35">
+      <stop stop-color="#3472e2"/><stop offset=".8" stop-color="#1d3178"/><stop offset="1" stop-color="#152358"/>
+    </linearGradient>
+    <pattern id="om-tone" width="11" height="11" patternUnits="userSpaceOnUse" patternTransform="rotate(30)">
+      <circle cx="5" cy="5" r="2.1" fill="#5992e5"/>
+    </pattern>
+    <clipPath id="om-edge"><circle cx="508" cy="515" r="367"/></clipPath>
+    <g id="om-pit">
+      <path fill="#f9fcff" d="M-60-12Q-51-55-9-60C24-68 65-35 62 1S26 63-3 59Q-69 49-60-12"/>
+      <path fill="#457bca" d="M-50-12C-37-68 46-60 51-4C57 30 21 53-5 49Q-58 43-50-12"/>
+      <path fill="#a2d5fc" d="M-41 20C-44-16-10-40 23-31L46-18Q65 20 17 46Q-21 57-41 20"/>
+      <path fill="#e1f7ff" d="M-29 31Q9 42 36 8L47 5Q33 58-29 31M-5 9L7-7 20 9Z"/>
+      <path stroke="#629ee6" stroke-width="4" fill="none" d="M-67 10Q-60 48-28 58M7 65Q52 62 66 19"/>
+    </g>
+  </defs>
+  <g fill="#fff9eb">
+    <path d="M214 146q5 44 36 48-31 3-36 48-4-45-36-48 32-4 36-48M847 735q4 34 27 37-23 3-27 37-3-34-26-37 23-3 26-37"/>
+    <circle cx="696" cy="139" r="6"/><circle cx="791" cy="201" r="4"/><circle cx="183" cy="802" r="6"/>
+    <circle cx="113" cy="363" r="4"/><circle cx="678" cy="894" r="4"/>
+  </g>
+  <g clip-path="url(#om-edge)">
+    <circle cx="508" cy="515" r="367" fill="url(#om-rock)"/>
+    <path fill="#9cccf5" d="M139 454Q199 369 230 373C282 378 253 344 317 314S385 326 422 313C499 274 564 362 531 425S446 451 423 497C392 539 347 488 307 513S274 625 199 602L145 591ZM386 149Q418 256 478 239C564 222 520 279 607 292L682 230 547 134Z"/>
+    <path fill="#6ea7e4" d="M160 477C217 420 253 448 285 408S313 351 366 354Q306 381 338 421C361 470 303 439 253 496S190 522 160 477M456 359C494 348 522 378 493 409S425 412 433 384Z"/>
+    <path fill="#75b5ef" d="M542 449C604 414 562 334 629 334Q697 344 657 452Q604 476 619 524C637 617 487 622 497 561Q477 496 542 449M160 658Q253 681 265 746C259 783 355 725 382 800L453 905 254 835Z"/>
+    <path fill="url(#om-tone)" d="M149 389Q321 245 408 321L353 356Q276 372 248 474L136 536ZM449 902C562 789 405 742 484 673S607 642 611 544L754 738 650 861Z"/>
+    <path fill="#fffbea" opacity=".8" d="M369 609L303 506 390 600 398 404 410 597 530 489 429 612 619 600 437 631 532 708 413 648 430 833 386 657 301 732 365 635 217 625Z"/>
+    <use xlink:href="#om-pit" transform="translate(397 626) scale(1.24 1.16)"/>
+    <use xlink:href="#om-pit" transform="translate(276 313) rotate(-40) scale(.94 .6)"/>
+    <use xlink:href="#om-pit" transform="translate(505 263) scale(.51 .39)"/>
+    <use xlink:href="#om-pit" transform="translate(561 387) scale(.73 .76)"/>
+    <use xlink:href="#om-pit" transform="translate(239 537) rotate(83) scale(.67 .47)"/>
+    <use xlink:href="#om-pit" transform="translate(479 530) scale(.31)"/>
+    <use xlink:href="#om-pit" transform="translate(505 744) scale(.84 .69)"/>
+    <use xlink:href="#om-pit" transform="translate(314 710) scale(.36)"/>
+    <use xlink:href="#om-pit" transform="translate(441 780) scale(.24)"/>
+    <path fill="url(#om-shadow)" d="M549 135C661 214 686 304 662 366Q686 404 653 429Q654 504 610 555Q632 615 570 617Q542 666 470 698C447 748 412 727 383 731Q322 761 201 737L405 934H918V139Z"/>
+    <path fill="url(#om-tone)" d="M649 169C843 428 613 749 316 787L481 907 268 825 212 735Q325 785 376 741C423 725 451 753 480 696Q556 654 574 621Q646 618 619 554Q663 495 660 432Q694 403 668 364Q701 253 552 135Z"/>
+    <g opacity=".29">
+      <use xlink:href="#om-pit" transform="translate(717 565) rotate(20) scale(.57 .72)"/>
+      <use xlink:href="#om-pit" transform="translate(756 479) scale(.24 .29)"/>
+      <use xlink:href="#om-pit" transform="translate(603 745) rotate(-28) scale(1.05 .7)"/>
+    </g>
+    <path fill="#5fe7ff" d="M699 191C934 377 890 736 603 872L910 817 901 282Z"/>
+  </g>
+  <circle cx="508" cy="515" r="367" stroke="#bcf7ff" stroke-width="4" fill="none"/>
+  <path fill="none" stroke="#64caff" stroke-width="3" d="M894 347C1016 621 751 938 408 924"/>
+  <circle cx="913" cy="594" r="24" fill="#ff7352"/>
+  <circle cx="906" cy="587" r="7" fill="#fff1d9"/>
+</svg>

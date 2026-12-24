@@ -1,0 +1,28 @@
+{
+  "material_ids": [],
+  "title": "折页：把便签放到最上面",
+  "story": {
+    "theme": "signal",
+    "resolution": "portrait",
+    "brand": { "name": "折页 · 便签指南" },
+    "scenes": [
+      {
+        "layout": "opening", "seconds": 4, "art": "none",
+        "label": "在便签列表里", "title": "长按卡片", "highlight": "长按",
+        "body": "找到要常看的那张，按住别松手。"
+      },
+      {
+        "layout": "focus", "seconds": 5, "motion_seconds": 1.5,
+        "label": "菜单出现后", "title": "选「置顶」",
+        "group": { "layers": [{ "sequence": { "style": "steps", "items": [
+          { "label": "点按", "detail": "菜单里的「置顶」" },
+          { "label": "看列表", "detail": "卡片移到列表顶部" }
+        ] } }] }
+      },
+      {
+        "layout": "closing", "seconds": 3, "art": "none",
+        "label": "置顶范围", "title": "只在本机生效", "highlight": "本机"
+      }
+    ]
+  }
+}

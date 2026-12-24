@@ -8,6 +8,7 @@
     Download,
     Eraser,
     Film,
+    Highlighter,
     Loader2,
     MessageSquareText,
     Music,
@@ -40,8 +41,15 @@
     clamp,
     ELEMENT_MIDDLE,
     ELEMENT_SPACE,
+    isMotionSticker,
+    isShapeSticker,
+    MOTIONS,
+    motionPreset,
     newSticker,
     newText,
+    SHAPES,
+    shapePreset,
+    shapeSize,
     styleOf,
     TEXT_STYLES,
     type CoverElement,
@@ -50,11 +58,17 @@
   import {
     generateEventId,
     generateVideoSubtitle,
+    type ArtworkAnimation,
+    type ArtworkKeyframe,
+    type BackdropEffect,
     type Config,
     type RecorderList,
     type AudioFile,
     type AudioItem,
     type ExportStarted,
+    type GraphicRole,
+    type GraphicTemplate,
+    type GraphicTextRole,
     type OverlayImage,
     type OverlayItem,
     type ProjectItem,
@@ -71,23 +85,32 @@
     addOverlay,
     addSubtitle,
     audioFades,
+    backdropEffect,
     canShiftOverlay,
     clipToOverlay,
     clipAt,
     defaultRenderSettings,
+    dialogueSpans,
+    duckEnvelope,
+    RENDER_PRESETS,
     renderDimensions,
     duplicateOverlay,
     editAudio,
     editOverlay,
     findAudio,
     findOverlay,
+    frameEffect,
+    frameEffectLabel,
     frameRateQuery,
+    holdAtPlayhead,
     idsAt,
     insertClips,
+    isTransition,
     mainDuration,
     markPreview,
     mergeRemoteTimeline,
     mergeSavedEdits,
+    moveVideoMotion,
     parseSrt,
     parseTimeline,
     placeAudio,
@@ -102,11 +125,15 @@
     setClipSubtitles,
     settleTracks,
     shiftOverlay,
+    slideKeyframes,
     snapClips,
     splitAudio,
     splitClip,
     splitOverlay,
+    spotlightAperture,
     timelineDuration,
+    updateSubtitleEmphasis,
+    videoWindow,
     updateSubtitleText,
     visibleSubtitles,
     withOverlayFrom,
@@ -140,7 +167,7 @@
   import { announceTask, openTaskCenter, settleTask } from "../../stores/tasks";
   import { isActiveTaskStatus } from "../../task-progress";
   import NativeSubtitlePreview from "../NativeSubtitlePreview.svelte";
-  import { stickerRefUrl } from "../cover/custom-stickers";
+  import { calloutName, stickerRefUrl } from "../cover/custom-stickers";
   import ElementToolbar from "../cover/ElementToolbar.svelte";
   import { loadStickerAspect, STICKER_GROUPS } from "../cover/render";
   import StickerPanel from "../cover/StickerPanel.svelte";
@@ -148,17 +175,25 @@
   import InspectorPanel from "../InspectorPanel.svelte";
   import ShortcutHelpModal from "../ShortcutHelpModal.svelte";
   import SubtitleStyleEditor from "../SubtitleStyleEditor.svelte";
+  import SubtitleEmphasisEditor from "./SubtitleEmphasisEditor.svelte";
   import TaskCenterButton from "../TaskCenterButton.svelte";
   import TitleBar from "../TitleBar.svelte";
   import UploadEditor from "../upload/UploadEditor.svelte";
   import { loadBilibiliAccountOptions, type AccountOption } from "../../account-options";
   import { draftFromRequest } from "../../uploads";
   import AudioPanel, { type AudioEntry } from "./AudioPanel.svelte";
+  import GraphicPanel from "./GraphicPanel.svelte";
+  import type { SavedGraphic } from "./graphic-library";
+  import { applyGraphicTemplate, changeElement, templates } from "./graphic-templates";
   import PowerLiveHotwords from "../PowerLiveHotwords.svelte";
   import PowerLiveSentenceLength from "../PowerLiveSentenceLength.svelte";
   import ItemInspector, { type InspectedItem } from "./ItemInspector.svelte";
+  import ArtworkKeyframes from "./ArtworkKeyframes.svelte";
   import MaterialBin, { type BinMaterial } from "./MaterialBin.svelte";
+  import MotionPanel from "./MotionPanel.svelte";
+  import type { MotionSpec } from "./motion";
   import { renderOverlayImages, StickerLoadError } from "./overlay-render";
+  import ShapePanel from "./ShapePanel.svelte";
   import OverlayStage, { type OverlayChanges } from "./OverlayStage.svelte";
   import ProjectTimelineView, { type AudioDrop, type MaterialInfo } from "./ProjectTimeline.svelte";
   import "./project-editor.css";
@@ -167,7 +202,7 @@
     projectId: number;
     /** Embedded playback of a supplied snapshot. Only the standalone editor
      * owns drafts, window shortcuts and writes to the project. */
-    preview?: { project: ProjectItem; timeline: ProjectTimeline; focus?: { id: string; manual: boolean } };
+    preview?: { project: ProjectItem; timeline: ProjectTimeline; focus?: { id: string; manual: boolean } | { seconds: number; manual: true } };
   }
 
   let { projectId, preview }: Props = $props();
@@ -204,6 +239,7 @@
   let audioEntries: AudioEntry[] = $state.raw([]);
   /** The frame rate export renders the project at, which edits land on; 0 until known. */
   let frameRate = $state(0);
+  let audioMaterials = $state.raw(new Set<number>());
 
   let time = $state(0);
   let playing = $state(false);
@@ -223,12 +259,15 @@
   let editSelectAll = $state(false);
   // What the edited text reads now, applied when editing ends.
   let editContent = "";
+  // IME composition can temporarily exceed the limit even when the final text fits.
+  let editRole: GraphicTextRole | undefined;
   // The timeline before a run of overlay changes still open as one undo step.
   let overlayEditBefore: ProjectTimeline | null = null;
   let overlayEditTimer: ReturnType<typeof setTimeout> | null = null;
   let lastStyle: TextStyle = styleOf(TEXT_STYLES[0]);
   let lastFont = "";
   let leftPanel: "materials" | "audio" | "text" | "sticker" = $state("materials");
+  let stickerPanel: HTMLDivElement = $state();
   let stickerGroup = $state(STICKER_GROUPS[0].name);
   /** URL of each sticker reference used. */
   let stickerUrls: Map<string, string> = $state.raw(new Map());
@@ -307,6 +346,8 @@
   let pastMain = $derived(time >= mainLength && duration > mainLength);
   let placed = $derived(placeClips(timeline));
   let subtitles = $derived(visibleSubtitles(timeline));
+  let emphasisId = $state<string | null>(null);
+  let emphasisCue = $derived(emphasisId && subtitles.find(({ subtitle }) => subtitle.id === emphasisId)?.subtitle);
   // The subtitle list draws only the rows in view, and the selected one so
   // that its text stays being edited: a row per subtitle, thousands of them,
   // cost style and layout every frame while playing.
@@ -357,10 +398,16 @@
   );
   let subtitleAss = $derived(buildSubtitleAss(projectCues(timeline, frameRate), subtitleStyle));
   let overlays = $derived(placeOverlays(timeline));
+  let graphicTemplate = $derived(timeline.graphic_template ?? "live");
   let selectedOverlay = $derived(findOverlay(timeline, selectedOverlayId));
   let selectedPlaced = $derived(overlays.find((entry) => entry.item.id === selectedOverlayId) ?? null);
   let materialUrls = $derived(new Map([...materials].map(([id, info]) => [id, info.url])));
   let audio = $derived(placeAudio(timeline));
+  let dialogue = $derived(
+    audio.some(({ item }) => item.volume > 0 && item.duck_db)
+      ? dialogueSpans(subtitles, audioMaterials)
+      : [],
+  );
   let selectedAudio = $derived(findAudio(timeline, selectedAudioId));
   let selectedSound = $derived(audio.find((entry) => entry.item.id === selectedAudioId) ?? null);
   let selectedClip = $derived(placed.find((entry) => entry.clip.id === selectedClipId) ?? null);
@@ -368,8 +415,10 @@
   // sticker selected, it lists the subtitles.
   let inspected: InspectedItem | null = $derived.by(() => {
     if (selectedOverlay?.kind === "video" && selectedPlaced) {
-      const aspect = aspects.get(selectedOverlay.material_id) ?? null;
-      return { kind: "overlay", item: selectedOverlay, start: selectedPlaced.start, end: selectedPlaced.end, aspect };
+      const sourceAspect = aspects.get(selectedOverlay.material_id);
+      const aspect = sourceAspect ? videoWindow(selectedOverlay, sourceAspect).aspect : null;
+      const sourceDuration = materials.get(selectedOverlay.material_id)?.duration ?? 0;
+      return { kind: "overlay", item: selectedOverlay, start: selectedPlaced.start, end: selectedPlaced.end, aspect, sourceDuration, frameRate, mainLength };
     }
     if (selectedAudio && selectedSound) {
       return { kind: "audio", item: selectedAudio, start: selectedSound.start, end: selectedSound.end };
@@ -393,7 +442,7 @@
     for (const entry of overlays) {
       const item = entry.item;
       const file = item.kind === "video" ? materials.get(item.material_id)?.file : undefined;
-      if (item.kind !== "video" || !file) continue;
+      if (item.kind !== "video" || item.playback_rate != null || !file) continue;
       result.push({ id: item.id, file, start: entry.start, end: entry.end, from: item.source_start + entry.skip, volume: item.volume });
     }
     for (const entry of audio) {
@@ -407,6 +456,7 @@
         end: entry.end,
         from: item.source_start + entry.skip,
         volume: item.volume,
+        duck: duckEnvelope(entry, dialogue),
         ...audioFades(entry),
       });
     }
@@ -465,11 +515,12 @@
     frameRateKey = source.key;
     try {
       // Older web servers return just the frame rate.
-      const timing = await invoke<number | { frame_rate: number; video_starts: Record<number, number> }>(
+      const timing = await invoke<number | { frame_rate: number; video_starts: Record<number, number>; audio_material_ids?: number[] }>(
         "get_project_frame_rate", { ...source.query, includeVideoStarts: true },
       );
       if (frameRateKey !== source.key) return;
       frameRate = typeof timing === "number" ? timing : timing.frame_rate;
+      audioMaterials = new Set(typeof timing === "number" ? [] : timing.audio_material_ids);
       resolvedRateKey = source.key;
       player?.setVideoStarts(typeof timing === "number" ? {} : timing.video_starts);
     } catch (error) {
@@ -782,6 +833,14 @@
       selection = null;
       return;
     }
+    if ("seconds" in focus) {
+      selection = null;
+      untrack(() => {
+        player.pause();
+        seek(focus.seconds);
+      });
+      return;
+    }
     const { id } = focus;
     const overlay = overlays.find(entry => entry.item.id === id);
     const sound = audio.find(entry => entry.item.id === id);
@@ -813,7 +872,7 @@
     if (player) previewAudio?.setVoices(next);
   });
 
-  // Use the first main-track material as the canvas, just as the encoder does.
+  // Original resolution uses the first main-track material, as the encoder does.
   $effect(() => {
     const id = firstMaterialId;
     const url = materials.get(id)?.url;
@@ -1000,7 +1059,7 @@
   /** Split the selected overlay or sound at the playhead, or else the clip there. */
   function splitAtPlayhead() {
     if (selectedPlaced && time > selectedPlaced.start && time < selectedPlaced.end) {
-      const result = splitOverlay(timeline, selectedPlaced.item.id, time);
+      const result = splitOverlay(timeline, selectedPlaced.item.id, time, frameRate);
       if (result.id) {
         commit(result.timeline);
         selectOverlay(result.id);
@@ -1081,6 +1140,12 @@
 
   function selectOverlay(id: string | null) {
     select("overlay", id);
+    if (selectedOverlay?.kind === "sticker" && isMotionSticker(selectedOverlay.element)) showMotionControls();
+  }
+
+  function showMotionControls() {
+    leftPanel = "sticker";
+    if (stickerPanel) stickerPanel.scrollTop = 0;
   }
 
   /** Close a run of overlay changes as one undo step. */
@@ -1106,8 +1171,34 @@
     if (id) editInRun(editOverlay(timeline, id, update));
   }
 
+  function changeAnimation(choice: ArtworkAnimation | "slide" | ArtworkKeyframe[]) {
+    const item = selectedOverlay;
+    if (!item || item.kind === "video" || frameEffect(item) || (item.kind === "sticker" && isMotionSticker(item.element))) return;
+    const next = { ...item };
+    if (choice === "slide" || Array.isArray(choice)) {
+      next.keyframes = choice === "slide" ? slideKeyframes(item.duration, frameRate) : choice;
+      if (!next.keyframes) return;
+      delete next.animation;
+    } else {
+      if (!item.keyframes?.length && (item.animation ?? "none") === choice) return;
+      delete next.keyframes;
+      next.animation = choice === "none" ? undefined : choice;
+    }
+    delete next.graphic_role;
+    commit(editOverlay(timeline, item.id, () => next));
+  }
+
   const withElement = (changes: OverlayChanges) => (item: OverlayItem) =>
-    ({ ...item, element: { ...item.element, ...changes } }) as OverlayItem;
+    changeElement(item, changes, graphicTemplate);
+
+  function applyLayout(template: GraphicTemplate, role?: GraphicRole) {
+    finishEditing();
+    if (role && !selectedOverlayId) return;
+    const target = role ? { id: selectedOverlayId, role } : undefined;
+    const next = applyGraphicTemplate(timeline, template, target);
+    if (typeof next === "string") return alert(next);
+    if (!sameTimeline(next, timeline)) commit(next);
+  }
 
   /** Drags on the preview: their changes make one undo step. */
   function beginOverlayDrag() {
@@ -1116,8 +1207,13 @@
     timelineGesture(true);
   }
 
-  function dragOverlay(id: string, changes: OverlayChanges) {
-    timeline = editOverlay(timeline, id, withElement(changes));
+  function dragOverlay(id: string, changes: OverlayChanges, motion?: VideoOverlay["motion"]) {
+    // Drag positions are absolute. Returning to the origin also restores the role.
+    const origin = overlayEditBefore && findOverlay(overlayEditBefore, id);
+    timeline = editOverlay(timeline, id, (item) => {
+      const next = changeElement(origin ?? item, changes, graphicTemplate);
+      return motion && next.kind === "video" ? { ...next, motion } : next;
+    });
   }
 
   function endOverlayDrag(id: string, cancelled: boolean) {
@@ -1153,7 +1249,7 @@
   /** Texts and stickers shown at `at`, which a new one is placed apart from. */
   function elementsAt(at: number): CoverElement[] {
     return overlays
-      .filter((entry) => at >= entry.start && at < entry.end && entry.item.kind !== "video")
+      .filter((entry) => at >= entry.start && at < entry.end && entry.item.kind !== "video" && !frameEffect(entry.item))
       .map((entry) => entry.item.element as CoverElement);
   }
 
@@ -1166,19 +1262,82 @@
     return result.id;
   }
 
-  function addText(style: TextStyle = lastStyle, font = lastFont) {
+  function addText(style: TextStyle = lastStyle, font = lastFont, role?: GraphicTextRole, preset?: SavedGraphic) {
     finishEditing();
     if (!canAddOverlay()) return;
     const start = overlayStart();
     const element = newText(elementsAt(start), ELEMENT_MIDDLE, style, font);
-    const result = addOverlay(timeline, { kind: "text", element }, start, OVERLAY_DURATION);
+    if (preset) Object.assign(element, preset.layout);
+    const result = addOverlay(timeline, { kind: "text", element, animation: preset?.animation }, start, OVERLAY_DURATION);
     if (!result.id) return;
+    const next = role ? applyGraphicTemplate(result.timeline, graphicTemplate, { id: result.id, role }) : result.timeline;
+    if (typeof next === "string") return alert(next);
     // Added and first typed as one undo step, as on a cover.
     if (overlayEditTimer) settleOverlayEdit();
     overlayEditBefore = timeline;
-    timeline = result.timeline;
+    timeline = next;
     scheduleSave();
     startEditing(result.id, true);
+  }
+
+  function addEffect(preset: "backdrop" | "spotlight" | "fade-to-black" | "flash") {
+    finishEditing();
+    if (!canAddOverlay() || !frameRate) return;
+    const transition = isTransition(preset);
+    const frames = transition ? Math.max(3, Math.round(frameRate * 0.4))
+      : Math.round(frameRate * (preset === "backdrop" ? OVERLAY_DURATION : 1));
+    const total = Math.floor(mainLength * frameRate + 1e-6);
+    if (total < Math.ceil(frameRate * MIN_OVERLAY_DURATION) || (transition && total < frames)) {
+      return alert("主轨太短，无法添加此效果。");
+    }
+    const length = Math.min(frames, total);
+    const at = Math.round(time * frameRate) - (transition ? Math.floor(length / 2) : 0);
+    const start = clamp(at, 0, total - length) / frameRate;
+    const { width, height } = outputDimensions;
+    const apertureHeight = Math.round(clamp(300 * width / height * 9 / 16, 16, 1080));
+    const aperture = preset === "spotlight" ? { width: 480, height: apertureHeight, opacity: 0.6 } : undefined;
+    const element = newSticker([], ELEMENT_MIDDLE, `effect:${preset}`, aperture ? aperture.width / aperture.height : 16 / 9,
+      aperture ? Math.max(aperture.width, aperture.height) : 1920);
+    const effect = preset === "backdrop" ? { fill: "#000000", opacity: 0.6 } : aperture;
+    insertOverlay({ kind: "sticker", element: { ...element, effect } }, start, length / frameRate);
+  }
+
+  function adjustBackdrop(change: Partial<BackdropEffect>) {
+    updateOverlay(item => {
+      const effect = backdropEffect(item);
+      if (item.kind !== "sticker" || !effect) return item;
+      return { ...item, element: { ...item.element, effect: { ...effect, ...change } } };
+    });
+  }
+
+  function adjustSpotlight(field: "width" | "height" | "opacity", value: number) {
+    updateOverlay(item => {
+      const aperture = spotlightAperture(item);
+      if (item.kind !== "sticker" || !aperture) return item;
+      const effect = { ...aperture, [field]: value };
+      const { width, height } = effect;
+      return { ...item, element: { ...item.element, effect, aspect: width / height, size: Math.max(width, height) } };
+    });
+  }
+
+  function addMotion({ preset, aspect }: typeof MOTIONS[number], group?: MotionSpec["group"]) {
+    finishEditing();
+    if (!canAddOverlay() || (preset === "group" && !group)) return;
+    const start = overlayStart();
+    const element = newSticker(elementsAt(start), ELEMENT_MIDDLE, `motion:${preset}`, aspect, 480);
+    const motion: MotionSpec = { theme: "orbit", seconds: 1.3, delay: 0.4 };
+    if (preset === "group") motion.group = group;
+    if (preset === "counter") Object.assign(motion, { from: 0, to: 1.3, decimals: 1, suffix: " 秒" });
+    insertOverlay({ kind: "sticker", element: { ...element, motion } }, start, OVERLAY_DURATION);
+  }
+
+  function addShape({ src, width, height, radius }: typeof SHAPES[number]) {
+    finishEditing();
+    if (!canAddOverlay()) return;
+    const start = overlayStart();
+    const { size, aspect } = shapeSize(width, height);
+    const element = newSticker(elementsAt(start), ELEMENT_MIDDLE, src, aspect, size);
+    insertOverlay({ kind: "sticker", element: { ...element, shape: { fill: "#85E3FF", radius } } }, start, OVERLAY_DURATION);
   }
 
   async function addSticker(sticker: { src: string; ref: string }, size?: number) {
@@ -1193,7 +1352,8 @@
     stickerUrls = new Map(stickerUrls).set(sticker.ref, sticker.src);
     const start = overlayStart();
     const element = newSticker(elementsAt(start), ELEMENT_MIDDLE, sticker.ref, aspect, size);
-    insertOverlay({ kind: "sticker", element }, start, OVERLAY_DURATION);
+    const animation = calloutName(sticker.ref) ? "pop" : undefined;
+    insertOverlay({ kind: "sticker", element, animation }, start, OVERLAY_DURATION);
   }
 
   function setAspect(materialId: number, aspect: number) {
@@ -1252,6 +1412,24 @@
     return { ...ELEMENT_MIDDLE, width, rotation: 0 };
   }
 
+  async function freezeMainPicture() {
+    finishEditing();
+    if (!frames || pastMain) return;
+    player?.pause();
+    const base = timeline;
+    const hold = holdAtPlayhead(base, currentFrame, frameRate, OVERLAY_DURATION);
+    if (!hold) return alert("请在主轨结束前至少 0.1 秒处定格。");
+    const { material_id, source_start, start, duration } = hold;
+    const info = materials.get(material_id);
+    if (!info?.url || source_start >= info.duration) return alert("当前帧没有可用的素材画面。");
+    const aspect = await probeAspect(material_id, info.url);
+    if (destroyed || base !== timeline || preview) return;
+    if (!sourceDimensions.has(material_id)) return alert("读取素材画面失败，请重试。");
+    const element = filledElement(aspect);
+    if (element.width < 16 || element.width > 7680) return alert("素材宽高比不适合全屏定格。");
+    insertOverlay({ kind: "video", material_id, source_start, playback_rate: 0, volume: 0, element }, start, duration);
+  }
+
   /**
    * Add a material at the playhead: onto the end of the main track when the
    * playhead is there, or else over the main track, filling the picture, on
@@ -1306,7 +1484,7 @@
     const aspect = url ? await probeAspect(clip.material_id, url) : (aspects.get(clip.material_id) ?? 16 / 9);
     if (destroyed) return;
     // As it is after the wait, which other edits may have changed.
-    const result = clipToOverlay(timeline, clipId, at, target, filledElement(aspect));
+    const result = clipToOverlay(timeline, clipId, at, target, filledElement(aspect), frameRate);
     if (!result) return;
     commit(result.timeline);
     selectOverlay(result.id);
@@ -1319,7 +1497,7 @@
     const url = materials.get(item.material_id)?.url;
     // Its real ratio, which a video not shown since opening has not reported.
     const aspect = url ? await probeAspect(item.material_id, url) : (aspects.get(item.material_id) ?? 16 / 9);
-    updateOverlay(withElement(filledElement(aspect)), item.id);
+    updateOverlay(withElement(filledElement(videoWindow(item, aspect).aspect)), item.id);
     settleOverlayEdit();
   }
 
@@ -1341,7 +1519,7 @@
     if (!selectedOverlayId) return;
     // Offset, as on a cover, so the copy shows.
     const offset = (item: OverlayItem) =>
-      withElement({
+      frameEffect(item) ? item : withElement({
         x: clamp(item.element.x + 40, 0, ELEMENT_SPACE.width),
         y: clamp(item.element.y + 40, 0, ELEMENT_SPACE.height),
       })(item);
@@ -1354,6 +1532,11 @@
   function nudgeOverlay(dx: number, dy: number) {
     const item = selectedOverlay;
     if (!item) return;
+    const moved = item.kind === "video" && moveVideoMotion(item, dx, dy, ELEMENT_SPACE);
+    if (moved) {
+      updateOverlay(() => ({ ...item, element: { ...item.element, ...moved.position }, motion: moved.motion }));
+      return;
+    }
     updateOverlay(
       withElement({
         x: clamp(item.element.x + dx, 0, ELEMENT_SPACE.width),
@@ -1371,6 +1554,7 @@
     overlayEditBefore ??= timeline;
     selectOverlay(id);
     editContent = item.element.content;
+    editRole = item.graphic_role;
     editSelectAll = selectAll;
     editingOverlayId = id;
     // The playhead within it, so it shows.
@@ -1378,12 +1562,18 @@
     if (placed && (time < placed.start || time >= placed.end)) seek(placed.start);
   }
 
+  function withEditedText(content: string) {
+    return (item: OverlayItem) => item.kind === "text"
+      ? changeElement({ ...item, graphic_role: editRole }, { content }, graphicTemplate)
+      : item;
+  }
+
   /** Saved as it is typed, like a subtitle; one undo step when editing ends. */
   function typeOverlayText(content: string) {
     editContent = content;
     const item = findOverlay(timeline, editingOverlayId);
     if (item?.kind !== "text" || item.element.content === content) return;
-    timeline = editOverlay(timeline, item.id, withElement({ content }));
+    timeline = editOverlay(timeline, item.id, withEditedText(content));
     scheduleSave();
   }
 
@@ -1400,7 +1590,7 @@
     const before = overlayEditBefore ?? timeline;
     overlayEditBefore = null;
     const next = content.trim()
-      ? editOverlay(timeline, id, withElement({ content }))
+      ? editOverlay(timeline, id, withEditedText(content))
       : removeOverlay(timeline, id);
     if (!content.trim() && selectedOverlayId === id) selection = null;
     commit(next, before);
@@ -1414,7 +1604,11 @@
   $effect(() => {
     const refs = new Set<string>();
     for (const track of timeline.tracks) {
-      for (const item of track.items) if (item.kind === "sticker") refs.add(item.element.src);
+      for (const item of track.items) {
+        if (item.kind === "sticker" && !frameEffect(item) && !isShapeSticker(item.element) && !isMotionSticker(item.element)) {
+          refs.add(item.element.src);
+        }
+      }
     }
     for (const ref of refs) {
       if (untrack(() => stickerUrls.has(ref)) || resolvingStickers.has(ref)) continue;
@@ -2177,14 +2371,46 @@
         <AudioPanel files={audioEntries} onAdd={(file) => void addSound({ kind: "file", id: file.id })} />
       </div>
       <div class="left-panel element-panel custom-scrollbar-light" class:hidden={leftPanel !== "text"}>
-        <TextPanel
-          selected={selectedOverlay?.kind === "text" ? selectedOverlay.element : null}
-          onAdd={() => addText()}
-          onStyle={pickStyle}
-          onFont={pickFont}
+        <GraphicPanel
+          template={graphicTemplate}
+          selected={selectedOverlay?.kind === "text" ? selectedOverlay : null}
+          onSwitch={applyLayout}
+          onAdd={(role) => addText(lastStyle, lastFont, role)}
+          onApply={(role) => applyLayout(graphicTemplate, role)}
+          onCard={(card) => updateOverlay(withElement({ card }))}
+          onInsert={(preset) => addText(lastStyle, lastFont, undefined, preset)}
         />
+        {#if !(selectedOverlay?.kind === "text" && selectedOverlay.element.card)}
+          <TextPanel
+            selected={selectedOverlay?.kind === "text" ? selectedOverlay.element : null}
+            onAdd={() => addText()}
+            onStyle={pickStyle}
+            onFont={pickFont}
+          />
+        {:else}
+          <button type="button" class="ui-btn w-full" onclick={() => addText()}>添加普通文字</button>
+        {/if}
       </div>
-      <div class="left-panel element-panel custom-scrollbar-light" class:hidden={leftPanel !== "sticker"}>
+      <div bind:this={stickerPanel} class="left-panel element-panel custom-scrollbar-light" class:hidden={leftPanel !== "sticker"}>
+        <MotionPanel
+          selected={selectedOverlay?.kind === "sticker" ? selectedOverlay.element : null}
+          onAdd={addMotion}
+          onUpdate={(changes) => updateOverlay(withElement(changes))}
+        />
+        <ShapePanel
+          selected={selectedOverlay?.kind === "sticker" ? selectedOverlay.element : null}
+          onAdd={addShape}
+          onUpdate={(changes) => updateOverlay(withElement(changes))}
+        />
+        <button type="button" class="tool-button mb-1 shrink-0" disabled={!frames || pastMain}
+          title="用播放头所在的主轨原画创建静音定格层，原声和字幕继续播放"
+          onclick={freezeMainPicture}>定格当前主轨画面</button>
+        <div class="mb-3 grid shrink-0 grid-cols-4 gap-1">
+          <button type="button" class="tool-button" disabled={!frameRate} title="在图层下方添加全屏底色，可调颜色和不透明度" onclick={() => addEffect("backdrop")}>底色</button>
+          <button type="button" class="tool-button" disabled={!frameRate} onclick={() => addEffect("spotlight")}>聚光灯</button>
+          <button type="button" class="tool-button" disabled={!frameRate} title="以播放头为中心淡入黑场再淡出" onclick={() => addEffect("fade-to-black")}>淡黑</button>
+          <button type="button" class="tool-button" disabled={!frameRate} title="以播放头为中心闪白" onclick={() => addEffect("flash")}>闪白</button>
+        </div>
         <StickerPanel active={leftPanel === "sticker"} bind:group={stickerGroup} onPick={addSticker} />
       </div>
       {/if}
@@ -2192,13 +2418,79 @@
       <div class="flex min-w-0 flex-1 flex-col">
         {#if !preview}
         <div class="overlay-toolbar">
-          {#if selectedOverlay?.kind === "text" || selectedOverlay?.kind === "sticker"}
-            <ElementToolbar
-              text={selectedOverlay.kind === "text" ? selectedOverlay.element : null}
-              sticker={selectedOverlay.kind === "sticker" ? selectedOverlay.element : null}
-              onUpdate={(changes) => updateOverlay(withElement(changes))}
-              onFont={pickFont}
-            />
+          {#if selectedOverlay && frameEffect(selectedOverlay)}
+            {@const backdrop = backdropEffect(selectedOverlay)}
+            {@const aperture = spotlightAperture(selectedOverlay)}
+            <span class="text-[11px] text-fg-muted">
+              {frameEffectLabel(selectedOverlay)}
+              {#if aperture} · 拖动画面中的亮区调整位置{/if}
+            </span>
+            {#if backdrop}
+              <input type="color" aria-label="全屏底色" class="h-6 w-6 shrink-0 cursor-pointer" value={backdrop.fill}
+                oninput={(event) => adjustBackdrop({ fill: event.currentTarget.value.toUpperCase() })} />
+              <label class="flex items-center gap-1 text-[11px] text-fg-muted">
+                不透明度
+                <input type="range" class="w-24" min="0" max="1" step="0.01" value={backdrop.opacity}
+                  oninput={(event) => adjustBackdrop({ opacity: event.currentTarget.valueAsNumber })} />
+                <span class="w-8 text-right tabular-nums">{Math.round(backdrop.opacity * 100)}%</span>
+              </label>
+            {:else if aperture}
+              {#each ["width", "height", "opacity"] as field}
+                {@const key = field as keyof typeof aperture}
+                <label class="flex items-center gap-1 text-[11px] text-fg-muted">
+                  {key === "width" ? "宽" : key === "height" ? "高" : "压暗"}
+                  <input type="range" class="w-20" min={key === "opacity" ? 0 : 16}
+                    max={key === "width" ? 1920 : key === "height" ? 1080 : 1}
+                    step={key === "opacity" ? 0.01 : 1} value={aperture[key]}
+                    oninput={(event) => adjustSpotlight(key, event.currentTarget.valueAsNumber)} />
+                </label>
+              {/each}
+            {/if}
+          {:else if selectedOverlay?.kind === "sticker" && isMotionSticker(selectedOverlay.element)}
+            <button type="button" class="tool-button" onclick={showMotionControls}>
+              {motionPreset(selectedOverlay.element)?.label ?? "动态贴纸"} · 动态参数
+            </button>
+          {:else if selectedOverlay?.kind === "text" || selectedOverlay?.kind === "sticker"}
+            {#if selectedOverlay.kind === "sticker" && isShapeSticker(selectedOverlay.element)}
+              <button type="button" class="tool-button" onclick={() => (leftPanel = "sticker")}>
+                {shapePreset(selectedOverlay.element)?.label ?? "图形"} · 尺寸与填色
+              </button>
+            {:else}
+              <ElementToolbar
+                text={selectedOverlay.kind === "text" ? selectedOverlay.element : null}
+                sticker={selectedOverlay.kind === "sticker" ? selectedOverlay.element : null}
+                onUpdate={(changes) => updateOverlay(withElement(changes))}
+                onFont={pickFont}
+              />
+            {/if}
+            {#if selectedOverlay.kind === "sticker" && !isShapeSticker(selectedOverlay.element) && !calloutName(selectedOverlay.element.src)}
+              <button
+                type="button"
+                class="tool-button"
+                class:active={selectedOverlay.graphic_role === "sticker"}
+                title="在左侧文字面板切换图文版式"
+                onclick={() => applyLayout(graphicTemplate, "sticker")}
+              >
+                {templates[graphicTemplate].label} · {selectedOverlay.graphic_role === "sticker" ? "已吸附" : "吸附装饰位"}
+              </button>
+            {/if}
+            <label class="flex items-center gap-1 text-[11px] text-fg-muted">
+              动效
+              <select
+                class="ui-input w-auto py-1 text-[11px]"
+                value={selectedOverlay.keyframes?.length ? "custom" : selectedOverlay.animation ?? "none"}
+                onchange={(event) => changeAnimation(event.currentTarget.value as ArtworkAnimation | "slide")}
+              >
+                <option value="none">无</option>
+                <option value="rise">上浮</option>
+                <option value="reveal">从左揭示</option>
+                <option value="pop">弹入</option>
+                <option value="slide" disabled={!frames || !slideKeyframes(selectedOverlay.duration, frameRate)}>滑入淡显 · 关键帧</option>
+                {#if selectedOverlay.keyframes?.length}
+                  <option value="custom" disabled>自定义 · {selectedOverlay.keyframes.length} 帧</option>
+                {/if}
+              </select>
+            </label>
           {:else if selectedOverlay?.kind === "video"}
             <span class="truncate text-[11px] text-fg-muted">画中画 · {materialName(selectedOverlay.material_id)}</span>
           {:else if selectedAudio}
@@ -2243,7 +2535,7 @@
                 title="上移一层"
                 aria-label="上移一层"
                 disabled={!canShiftOverlay(timeline, selectedOverlay.id, 1)}
-                onclick={() => commit(shiftOverlay(timeline, selectedOverlay.id, 1))}
+                onclick={() => commit(shiftOverlay(timeline, selectedOverlay.id, 1, frameRate))}
               >
                 <ArrowUp class="h-3.5 w-3.5" />
               </button>
@@ -2253,7 +2545,7 @@
                 title="下移一层"
                 aria-label="下移一层"
                 disabled={!canShiftOverlay(timeline, selectedOverlay.id, -1)}
-                onclick={() => commit(shiftOverlay(timeline, selectedOverlay.id, -1))}
+                onclick={() => commit(shiftOverlay(timeline, selectedOverlay.id, -1, frameRate))}
               >
                 <ArrowDown class="h-3.5 w-3.5" />
               </button>
@@ -2279,6 +2571,15 @@
           {/if}
         </div>
 
+        {#if frames && selectedPlaced && selectedOverlay && selectedOverlay.kind !== "video" && selectedOverlay.keyframes?.length
+          && !(selectedOverlay.kind === "sticker" && isMotionSticker(selectedOverlay.element))}
+          {#key selectedOverlay.id}
+            <ArtworkKeyframes
+              keys={selectedOverlay.keyframes} placed={selectedPlaced} fps={frameRate}
+              {time} onChange={changeAnimation} onSeek={seek}
+            />
+          {/key}
+        {/if}
         <div class="flex shrink-0 items-center gap-2 border-b border-line px-3 py-1.5 text-[11px]">
           <label for="project-resolution" class="text-fg-muted">输出分辨率</label>
           <select
@@ -2289,16 +2590,17 @@
             onchange={(event) => changeOutputResolution(event.currentTarget.value as RenderResolution)}
           >
             <option value="original">使用原分辨率</option>
-            <option value="4k">4K</option>
-            <option value="2k">2K</option>
-            <option value="1080p">1080p</option>
+            {#each Object.entries(RENDER_PRESETS) as [resolution, preset]}
+              <option value={resolution}>{preset.label}</option>
+            {/each}
           </select>
-          <span class="tabular-nums text-fg-muted" title="以主轨第一个素材确定画布方向，其他素材等比适应画布">
+          <span class="tabular-nums text-fg-muted" title="原分辨率取主轨首个素材尺寸，预设使用固定尺寸。主画面等比缩放，不裁切，可能留黑边。">
             {outputDimensions.width} × {outputDimensions.height}
           </span>
         </div>
         {/if}
-        <div class="relative min-h-0 flex-1 bg-black">
+        <!-- Distinguish the exported black bars from the space outside the canvas. -->
+        <div class="relative min-h-0 flex-1 {preview ? 'bg-black' : 'bg-[#11151c]'}">
           <div bind:this={previewContainer} class="absolute inset-0 flex items-center justify-center">
             <div class="relative bg-black" style:aspect-ratio={previewAspect} style:width="{previewFrameWidth}px">
               <!-- svelte-ignore a11y_media_has_caption -->
@@ -2311,6 +2613,7 @@
                 placed={overlays}
                 trackCount={timeline.tracks.length}
                 {time}
+                {frameRate}
                 {playing}
                 {waiting}
                 width={previewFrameWidth}
@@ -2432,6 +2735,20 @@
                       }
                     }}
                   />
+                  <button
+                    type="button"
+                    class="row-action"
+                    title={entry.subtitle.emphasis ? `修改高亮：${entry.subtitle.emphasis.phrase}` : "高亮关键词"}
+                    aria-label={`第 ${index + 1} 条字幕：高亮关键词`}
+                    style:color={entry.subtitle.emphasis?.color}
+                    disabled={!entry.subtitle.text.trim()}
+                    onclick={() => {
+                      selectSubtitle(entry.subtitle.id, true);
+                      emphasisId = entry.subtitle.id;
+                    }}
+                  >
+                    <Highlighter class="h-3.5 w-3.5" />
+                  </button>
                   <button type="button" class="row-action" title="在后面添加字幕" onclick={() => insertSubtitleAfter(entry.subtitle.id)}>
                     <Plus class="h-3.5 w-3.5" />
                   </button>
@@ -2605,6 +2922,17 @@
     />
   </div>
 </div>
+
+{#if emphasisCue}
+  <SubtitleEmphasisEditor
+    cue={emphasisCue}
+    onSave={(value) => {
+      commit(updateSubtitleEmphasis(timeline, emphasisCue.id, value));
+      emphasisId = null;
+    }}
+    onClose={() => (emphasisId = null)}
+  />
+{/if}
 
 {#if showExportSettings}
   <div class="ui-modal-backdrop z-[1100]">

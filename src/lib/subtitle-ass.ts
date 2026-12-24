@@ -1,9 +1,10 @@
-import type { SubtitleStyle } from "./interface";
+import type { SubtitleEmphasis, SubtitleStyle } from "./interface";
 
 export interface SubtitleCue {
   startTime: number;
   endTime: number;
   text: string;
+  emphasis?: SubtitleEmphasis;
   layerOrder?: number;
 }
 
@@ -261,13 +262,28 @@ function literalText(text: string): string {
     .replace(/\r\n?|\n/g, "\\N").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
 }
 
-function cueText(text: string): string {
+function cueText(text: string, emphasis?: SubtitleEmphasis): string {
   // SRT supports these simple formatting tags. Everything else remains text;
   // the same generated ASS is passed verbatim to the preview and export.
   let result = "";
   let offset = 0;
   let color: string | undefined;
   const colors: (string | undefined)[] = [];
+  const colorTag = (value?: string) => value ? `{\\c&H${value}&}` : "{\\c}";
+  if (emphasis && (typeof emphasis.phrase !== "string" || !emphasis.phrase.trim()
+    || [...emphasis.phrase].length > 1000 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(emphasis.phrase)
+    || typeof emphasis.color !== "string" || !/^#[0-9a-f]{6}$/i.test(emphasis.color))) emphasis = undefined;
+  // Match in literal runs, not tag attributes or generated ASS. Only the
+  // validated RGB value can contribute to an override; escape all cue text.
+  const literal = (part: string) => {
+    if (!emphasis) return literalText(part);
+    const { phrase, color: rgb } = emphasis;
+    const at = part.indexOf(phrase);
+    if (at < 0) return literalText(part);
+    emphasis = undefined;
+    return literalText(part.slice(0, at)) + colorTag(assColor(rgb).slice(4))
+      + literalText(phrase) + colorTag(color) + literalText(part.slice(at + phrase.length));
+  };
   const namedColors: Record<string, string> = {
     black: "#000000", silver: "#C0C0C0", gray: "#808080", white: "#FFFFFF",
     maroon: "#800000", red: "#FF0000", purple: "#800080", fuchsia: "#FF00FF",
@@ -277,7 +293,7 @@ function cueText(text: string): string {
   };
   const tags = /<\s*(\/?)\s*(b|i|u|s|br|font)\b([^<>]*)>/gi;
   for (const tag of text.matchAll(tags)) {
-    result += literalText(text.slice(offset, tag.index));
+    result += literal(text.slice(offset, tag.index));
     const name = tag[2].toLowerCase();
     if (name === "font") {
       let nextColor = color;
@@ -293,14 +309,14 @@ function cueText(text: string): string {
           if (/^#[0-9a-f]{6}$/i.test(html)) nextColor = assColor(html).slice(4);
         }
       }
-      if (nextColor !== color) result += nextColor ? `{\\c&H${nextColor}&}` : "{\\c}";
+      if (nextColor !== color) result += colorTag(nextColor);
       color = nextColor;
     } else {
       result += name === "br" ? "\\N" : `{\\${name}${tag[1] ? "0" : "1"}}`;
     }
     offset = tag.index + tag[0].length;
   }
-  return result + literalText(text.slice(offset));
+  return result + literal(text.slice(offset));
 }
 
 /** Build the generated subset shared by native preview/burn-in and portable ASS export. */
@@ -316,7 +332,7 @@ export function buildSubtitleAss(cues: readonly SubtitleCue[], style: SubtitleSt
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start) continue;
     // All cues share a layer for native subtitle collision avoidance. LayerOrder
     // only breaks ties in read order; distinct layers would overlap instead.
-    events.push(`Dialogue: 0,${assTime(start)},${assTime(end)},${values[ASS_FIELD.Name]},,0,0,0,,${cueText(cue.text)}`);
+    events.push(`Dialogue: 0,${assTime(start)},${assTime(end)},${values[ASS_FIELD.Name]},,0,0,0,,${cueText(cue.text, cue.emphasis)}`);
   }
   return `[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\nScaledBorderAndShadow: yes\nYCbCr Matrix: None\n\n${canonicalSource(values)}\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n${events.join("\n")}\n`;
 }

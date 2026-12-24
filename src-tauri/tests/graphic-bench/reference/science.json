@@ -1,0 +1,39 @@
+{
+  "material_ids": [],
+  "title": "闪电和雷声，谁跑得快？",
+  "story": {
+    "theme": "orbit",
+    "resolution": "1080p",
+    "scenes": [
+      {
+        "layout": "opening", "seconds": 3, "art": "pulse",
+        "label": "窗边的科学", "title": "闪电过后，雷呢？",
+        "body": "为什么先看见光，才听见雷声？"
+      },
+      {
+        "layout": "focus", "seconds": 4, "motion_seconds": 1.4,
+        "label": "同一次闪电", "title": "光跑得更快", "highlight": "更快",
+        "body": "光和声音一起出发，\n声音在路上花的时间更长。",
+        "group": { "layers": [{ "sequence": { "style": "compare", "items": [
+          { "label": "光", "detail": "几乎立刻到眼睛" },
+          { "label": "声音", "detail": "晚一点到耳朵" }
+        ] } }] }
+      },
+      {
+        "layout": "opening", "seconds": 5, "motion_seconds": 3,
+        "label": "举个例子", "title": "等了多久？",
+        "body": "看见闪电开始计时，\n听见雷声就停。",
+        "counter": { "from": 0, "to": 3, "decimals": 1, "suffix": "秒" },
+        "group": { "layers": [{ "route": { "marker": "dot", "curve": "straight", "points": [
+          { "x": 170, "y": 500, "label": "看见闪电" },
+          { "x": 830, "y": 500, "label": "听见雷声" }
+        ] } }] }
+      },
+      {
+        "layout": "closing", "seconds": 4, "art": "none",
+        "label": "粗略估算", "title": "大约一公里", "highlight": "大约",
+        "body": "声速约 340 米/秒。\n340 × 3 ≈ 1020 米。"
+      }
+    ]
+  }
+}

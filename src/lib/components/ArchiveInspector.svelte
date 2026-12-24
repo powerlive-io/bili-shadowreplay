@@ -623,15 +623,6 @@
           <article
             class="clip-card"
             class:selected={selectedVideo?.id === item.id}
-            role="button"
-            tabindex="0"
-            onclick={() => onVideoSelect?.(item.id)}
-            onkeydown={(event) => {
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                onVideoSelect?.(item.id);
-              }
-            }}
           >
             <div class="clip-preview">
               {#if item.cover}
@@ -641,12 +632,14 @@
               {/if}
             </div>
             <div class="clip-info">
-              <span class="clip-name" title={item.name}>{item.name}</span>
-              <div
-                class="clip-actions"
-                onclick={(event) => event.stopPropagation()}
-                onkeydown={(event) => event.stopPropagation()}
-              >
+              <button
+                type="button"
+                class="clip-name"
+                title={item.name}
+                aria-pressed={selectedVideo?.id === item.id}
+                onclick={() => onVideoSelect?.(item.id)}
+              >{item.name}</button>
+              <div class="clip-actions">
                 <button
                   type="button"
                   title="预览素材"
@@ -687,7 +680,6 @@
 
 <style>
   .range-actions button,
-  .range-actions label,
   .clip-actions button {
     display: inline-flex;
     align-items: center;
@@ -1304,6 +1296,7 @@
   }
 
   .clip-card {
+    position: relative;
     display: grid;
     overflow: hidden;
     grid-template-columns: 94px minmax(0, 1fr);
@@ -1350,13 +1343,27 @@
 
   .clip-name {
     overflow: hidden;
+    border: 0;
+    background: transparent;
+    padding: 0;
     color: #dce5f3;
+    text-align: left;
     font-size: 10px;
     text-overflow: ellipsis;
     white-space: nowrap;
+    cursor: pointer;
+  }
+
+  /* Extend the native selection button over the card, behind its actions. */
+  .clip-name::after {
+    content: "";
+    position: absolute;
+    inset: 0;
   }
 
   .clip-actions {
+    position: relative;
+    align-self: flex-end;
     display: flex;
     justify-content: flex-end;
     gap: 4px;

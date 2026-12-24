@@ -249,10 +249,10 @@ pub(super) mod encoding_tests {
     }
 
     #[tokio::test]
-    async fn selected_resolutions_use_fixed_landscape_sizes_for_portrait_sources() {
+    async fn selected_resolutions_use_fixed_canvases_for_portrait_sources() {
         use crate::project::RenderResolution;
         let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("portrait.mp4");
+        let source = dir.path().join("portrait-source.mp4");
         let generated = ffmpeg_command()
             .args([
                 "-f",
@@ -277,6 +277,8 @@ pub(super) mod encoding_tests {
             (RenderResolution::FullHd1080p, (1920, 1080)),
             (RenderResolution::Qhd2k, (2560, 1440)),
             (RenderResolution::Uhd4k, (3840, 2160)),
+            (RenderResolution::Portrait, (1080, 1920)),
+            (RenderResolution::Square, (1080, 1080)),
         ] {
             let settings = RenderSettings {
                 codec: VideoCodec::H264,

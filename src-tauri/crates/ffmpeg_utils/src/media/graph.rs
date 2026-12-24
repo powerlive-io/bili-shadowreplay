@@ -183,7 +183,7 @@ fn validate(plan: &MediaPlan, sources: &MediaBindings) -> Result<(), String> {
             MediaSource::RawVideo(s) => {
                 s.validate()?;
             }
-            MediaSource::File(_) => (),
+            MediaSource::File(_) | MediaSource::GainEnvelope(_) => (),
         }
     }
     let mut bound = BTreeSet::new();
@@ -597,6 +597,7 @@ struct Binding {
     input: usize,
     decoder: Option<usize>,
     raw: Option<RawVideoReader>,
+    gain_cursor: u64,
     template: Option<DecodedFrame>,
     rate: Rational,
     base: Rational,
@@ -874,6 +875,7 @@ impl Job {
                     input: binding.input,
                     decoder: None,
                     raw: None,
+                    gain_cursor: 0,
                     template: None,
                     rate: Rational(0, 1),
                     base: Rational(1, ffi::AV_TIME_BASE),
@@ -935,7 +937,7 @@ impl Job {
                         state.rate = Rational(s.frame_rate_num as i32, s.frame_rate_den as i32);
                         state.base = state.rate.invert();
                     }
-                    MediaSource::GeneratedAudio(_) => {
+                    MediaSource::GeneratedAudio(_) | MediaSource::GainEnvelope(_) => {
                         if !matches!(
                             binding.selector,
                             StreamSelector::FirstAudio
@@ -943,6 +945,10 @@ impl Job {
                                 | StreamSelector::Index(0)
                         ) {
                             return Err("生成音频输入只能选择音频0".into());
+                        }
+                        if let MediaSource::GainEnvelope(gain) = &input.source {
+                            state.base = Rational(1, gain.rate as i32);
+                            state.template = Some(DecodedFrame::Audio(gain.template()));
                         }
                     }
                 }
@@ -999,7 +1005,7 @@ impl Job {
             let name = format!("_native_source_{index}");
             let mut filters = Vec::new();
             match &source.source {
-                MediaSource::File(_) | MediaSource::RawVideo(_) => {
+                MediaSource::File(_) | MediaSource::RawVideo(_) | MediaSource::GainEnvelope(_) => {
                     let template = binding.template.as_ref().ok_or("图输入没有可用的格式帧")?;
                     let kind = match template {
                         DecodedFrame::Audio(_) => "abuffer",
@@ -1031,7 +1037,9 @@ impl Job {
                             output_seek: false,
                             output_duration: None,
                         };
-                        if let Some(trim) = limits.trim(false, true) {
+                        if let Some(trim) =
+                            limits.trim(matches!(template, DecodedFrame::Audio(_)), true)
+                        {
                             filters.push(trim);
                         }
                     }
@@ -1627,6 +1635,13 @@ impl Job {
                     None
                 }
             }
+        } else if let MediaSource::GainEnvelope(gain) =
+            &self.plan.inputs[self.bindings[index].input].source
+        {
+            let binding = &mut self.bindings[index];
+            let next = gain.next(&mut binding.gain_cursor)?;
+            binding.eof = next.is_none();
+            next.map(DecodedFrame::Audio)
         } else {
             return Ok(false);
         };
@@ -1757,6 +1772,14 @@ impl Job {
                             let failed = unsafe {
                                 ffi::av_buffersrc_get_nb_failed_requests(source.as_mut_ptr())
                             };
+                            // A future overlay may already have a frame waiting
+                            // in framesync. Do not queue speculative renders while
+                            // the graph is waiting on another input (e.g. audio).
+                            if failed == 0
+                                && binding.raw.as_ref().is_some_and(RawVideoReader::is_pull)
+                            {
+                                continue;
+                            }
                             requests.push((failed, index));
                         }
                         requests.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));

@@ -82,11 +82,13 @@ fn bind_overlay_with_handoff(
 pub(super) async fn run_overlay_plan<R: ProgressReporterTrait>(
     mut plan: MediaPlan,
     spec: OverlaySpec,
+    raw_video: Vec<(usize, ffmpeg_utils::RawVideoInput)>,
     progress: ProgressMode,
     context: impl Into<String>,
     reporter: Option<&R>,
 ) -> Result<ffmpeg_utils::MediaJobResult, String> {
-    let bindings = bind_overlay(&mut plan, spec)?;
+    let mut bindings = bind_overlay(&mut plan, spec)?;
+    bindings.raw_video = raw_video;
     run_native_media_with_sources(plan, bindings, progress, context, reporter).await
 }
 
@@ -1088,6 +1090,7 @@ mod tests {
                     start: 0.0,
                     duration,
                 },
+                Vec::new(),
                 super::ProgressMode::None,
                 "Moving GPU video regression",
                 None::<&Silent>,
@@ -1259,8 +1262,10 @@ mod tests {
     fn difference(left: &[u8], right: &[u8]) -> f64 {
         assert_eq!(left.len(), right.len());
         let sum: u64 = left
-            .chunks_exact(4)
-            .zip(right.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(right.as_chunks::<4>().0)
             .map(|(left, right)| {
                 (0..3)
                     .map(|channel| u64::from(left[channel].abs_diff(right[channel])))

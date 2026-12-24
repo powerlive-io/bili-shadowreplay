@@ -1,0 +1,31 @@
+{
+  "material_ids": [],
+  "title": "阿岚的星期六",
+  "story": {
+    "theme": "paper",
+    "resolution": "portrait",
+    "scenes": [
+      {
+        "layout": "opening", "seconds": 4, "motion_seconds": 1.2,
+        "label": "街坊小传 · 虚构人物", "title": "谁给街坊校时？",
+        "group": { "layers": [{ "sequence": { "style": "profile", "items": [
+          { "label": "阿岚", "detail": "修表师" }
+        ] } }] }
+      },
+      {
+        "layout": "focus", "seconds": 4, "art": "none",
+        "label": "那年", "title": "十二岁，跟着外婆",
+        "body": "阿岚从那时起学着修表。"
+      },
+      {
+        "layout": "quote", "seconds": 4, "art": "none",
+        "label": "阿岚说", "title": "我修的不是时间。"
+      },
+      {
+        "layout": "closing", "seconds": 6, "art": "none",
+        "label": "如今", "title": "每个星期六", "highlight": "每个",
+        "body": "阿岚替街坊把表一只只调准。\n校时，免费。"
+      }
+    ]
+  }
+}

@@ -493,6 +493,23 @@ fn default_clip_name_format() -> String {
     "[{room_id}][{note}][{live_id}][{title}][{created_at}].mp4".to_string()
 }
 
+// Truncating the formatted name as a whole can drop the extension (FFmpeg
+// then cannot choose a muxer). Reserve room for _N and .danmu.json too.
+fn clip_filename(name: &str) -> String {
+    let clean = sanitize_filename::sanitize_with_options(
+        name,
+        sanitize_filename::Options {
+            truncate: false,
+            ..Default::default()
+        },
+    );
+    let (stem, suffix) = match clean.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 12 => (stem, &clean[stem.len()..]),
+        _ => (clean.as_str(), ""),
+    };
+    format!("{}{suffix}", &stem[..stem.floor_char_boundary(230)])
+}
+
 fn default_auto_generate_config() -> AutoGenerateConfig {
     AutoGenerateConfig {
         enabled: false,
@@ -726,7 +743,7 @@ impl Config {
         if let Some(stem) = &params.output_stem {
             let stem = sanitize_filename::sanitize(stem.trim());
             if !stem.is_empty() {
-                return Path::new(&self.output).join(format!("{stem}.mp4"));
+                return Path::new(&self.output).join(clip_filename(&format!("{stem}.mp4")));
             }
         }
         // get format config
@@ -768,10 +785,7 @@ impl Config {
             format_config = format_config.replace("[]", "");
         }
 
-        let sanitized = sanitize_filename::sanitize(&format_config);
-        let output = self.output.clone();
-
-        Path::new(&output).join(&sanitized)
+        Path::new(&self.output).join(clip_filename(&format_config))
     }
 
     pub fn set_stream_ipv4_only(&mut self, enabled: bool) -> Result<(), String> {
@@ -800,6 +814,16 @@ impl Config {
 #[cfg(test)]
 mod recorder_settings_tests {
     use super::*;
+
+    #[test]
+    fn long_notes_leave_room_for_the_container_and_sidecars() {
+        assert_eq!(clip_filename("高光 1.2.mp4"), "高光 1.2.mp4");
+        for ext in ["mp4", "mkv"] {
+            let name = clip_filename(&format!("[{}][标题].{ext}", "整活高光".repeat(40)));
+            assert!(name.ends_with(&format!(".{ext}")));
+            assert!(name.len() + "_1234567890.danmu.json".len() <= 255);
+        }
+    }
 
     #[test]
     fn stream_ipv4_only_defaults_off_and_only_publishes_saved_changes() {

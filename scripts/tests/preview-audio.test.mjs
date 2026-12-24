@@ -58,8 +58,8 @@ class FakeParam {
 }
 
 class FakeNode {
-  connect() {}
-  disconnect() {}
+  connect(target) { this.target = target; }
+  disconnect() { this.target = undefined; }
 }
 
 /** An AudioContext whose time the test sets. */
@@ -122,6 +122,48 @@ async function prepared(voices = [voice()], at = 10, silent, failing) {
   await ready;
   return { context, chunks, audio };
 }
+
+test("ducking schedules separate gain in project time, including seeks, live edits and fades", async () => {
+  const duck = [[5, 1], [9.85, 1], [10, 0.25], [11, 0.25], [11.45, 1], [30, 1]];
+  const v = voice({ duck, fadeIn: 10 });
+  const { context, audio } = await prepared([v]);
+  audio.start(9.975); // first scheduled point at project 9.925 including the 50 ms start lead
+  const [master, volume, fade, attenuation] = context.gains;
+  assert.equal(context.sources[0].target, fade);
+  assert.equal(fade.target, attenuation);
+  assert.equal(attenuation.target, volume);
+  assert.equal(volume.target, master);
+  assert.equal(volume.gain.value, 0.5);
+  assert.deepEqual(fade.gain.events[0], ["set", 0.4925, 0]);
+  assert.deepEqual(attenuation.gain.events, [
+    ["set", 0.625, 0], ["ramp", 0.25, 0.075], ["ramp", 0.25, 1.075], ["ramp", 1, 1.525], ["ramp", 1, 20.075],
+  ]);
+  runIntervals();
+  audio.setVoices([{ ...v, volume: 0.75, duck: structuredClone(duck) }]);
+  assert.equal(context.sources.length, 1);
+  assert.equal(attenuation.gain.events.length, 5);
+  assert.equal(volume.gain.events.at(-1)[1], 0.75);
+  audio.start(11.275);
+  assert.deepEqual(context.gains.at(-1).gain.events[0], ["set", 0.625, 0]);
+  audio.setVoices([voice()]);
+  assert.equal(context.sources.at(-2).stopped, true);
+  assert.equal(context.sources.at(-1).target.target.target, master); // fade -> volume -> master
+  audio.dispose();
+});
+
+test("ducking on a long voice schedules only nearby ramps and resumes at the right gain", async () => {
+  const duck = Array.from({ length: 20001 }, (_, i) => [i, i % 2 ? 0.25 : 1]);
+  const { context, audio } = await prepared([voice({ start: 0, end: 20000, from: 0, duck })], 10001);
+  audio.start(10001);
+  const events = context.gains.at(-1).gain.events;
+  assert.equal(events.length, 5);
+  assert.deepEqual(events[1], ["ramp", 0.25, 0.05]);
+  context.currentTime = 1;
+  runIntervals();
+  assert.equal(events.length, 6);
+  assert.deepEqual(events.at(-1), ["ramp", 0.25, 4.05]);
+  audio.dispose();
+});
 
 test("the chunks of a span and the fades are those of export", () => {
   assert.deepEqual([...api.chunksOf(voice(), 0, 100)], [0, 1, 2, 3]);

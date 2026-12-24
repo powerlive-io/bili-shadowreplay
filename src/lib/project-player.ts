@@ -113,20 +113,21 @@ export class VideoFollower {
   }
 
   /** Play in step with the clock at media time `target`; at `last`, its last frame is held. */
-  play(target: number, last = Number.POSITIVE_INFINITY) {
+  play(target: number, last = Number.POSITIVE_INFINITY, baseRate = 1) {
     const element = this.element;
     if (element.readyState < 1) return;
     const to = Math.min(target, last);
-    if (to >= last) return this.rest(to);
-    const drift = Math.abs(element.currentTime - to);
+    if (baseRate === 0 || to >= last) return this.rest(to);
+    // Drift thresholds and seek latency are wall-clock seconds, not source seconds.
+    const drift = Math.abs(element.currentTime - to) / baseRate;
     if (drift > SEEK_DRIFT && !element.seeking) {
-      this.rate(1);
-      this.seek(Math.min(to + this.seekTime, last));
+      this.rate(baseRate);
+      this.seek(Math.min(to + this.seekTime * baseRate, last));
     } else if (drift > CATCH_UP_DRIFT || (this.catchingUp && drift > IN_STEP_DRIFT)) {
       const step = CATCH_UP_RATES[Math.min(CATCH_UP_RATES.length - 1, Math.floor(drift / CATCH_UP_STEP))];
-      this.rate(element.currentTime > to ? 1 - step : 1 + step);
+      this.rate(baseRate * (element.currentTime > to ? 1 - step : 1 + step), true);
     } else {
-      this.rate(1);
+      this.rate(baseRate);
     }
     if (element.paused) element.play().catch(() => {});
   }
@@ -151,8 +152,8 @@ export class VideoFollower {
     this.element.currentTime = to;
   }
 
-  private rate(value: number) {
-    this.catchingUp = value !== 1;
+  private rate(value: number, catchingUp = false) {
+    this.catchingUp = catchingUp;
     if (this.element.playbackRate !== value) this.element.playbackRate = value;
   }
 }

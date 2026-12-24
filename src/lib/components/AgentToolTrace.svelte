@@ -1,12 +1,12 @@
 <script lang="ts">
   import { ListTree, ChevronRight, LoaderCircle, Check, CircleAlert } from "lucide-svelte";
-  import type { ToolCall } from "../agent/messages";
-  import { toolLabel } from "../agent/tool-label";
+  import type { ToolCall, ToolMessage } from "../agent/messages";
+  import { subtitleImportLabel, toolLabel } from "../agent/tool-label";
 
   let { calls, runningIds = [], resolution = () => "none" }: {
     calls: ToolCall[];
     runningIds?: string[];
-    resolution?: (id: string) => "none" | "confirmed" | "rejected";
+    resolution?: (id: string) => "none" | ToolMessage["resolution"];
   } = $props();
   let running = $derived(calls.find(c => c.progress && runningIds.includes(c.id)) ?? calls.find(c => runningIds.includes(c.id)));
   let failed = $derived(calls.filter(c => c.error).length);
@@ -33,14 +33,21 @@
               <small>{call.error ? "失败" : runningIds.includes(call.id) ? call.progress || "运行中" :
                 call.writeReceipt?.status === "unknown" ? "结果待核实" :
                 call.writeReceipt?.status === "pending" || call.writeReceipt?.status === "processing" ? "已提交后台" :
-                call.executed ? "完成" : resolution(call.id) === "rejected" ? "已拒绝" : "已确认"}</small>
+                call.executed ? "完成" : resolution(call.id) === "rejected" ? "已拒绝" :
+                resolution(call.id) === "offline" ? "仅用离线识别" : "已确认"}</small>
             </summary>
             <code>{call.name} · {call.id}</code>
             {#if typeof call.writeReceipt?.task_id === "string"}
               <p class="break-all text-fg-muted">任务：{call.writeReceipt.task_id}</p>
             {/if}
+            {#if call.name === "import_project_subtitles" && typeof call.writeReceipt?.imported_cues === "number"}
+              <p class="text-fg-secondary">{subtitleImportLabel(call.writeReceipt)}</p>
+            {/if}
             {#if call.name === "prepare_rough_subtitles" && typeof call.writeReceipt?.visible_cues === "number"}
               <p class="text-fg-secondary">切片字幕：{call.writeReceipt.visible_cues} 条可见
+                {#if typeof call.writeReceipt.replaced_local_cues === "number" && call.writeReceipt.replaced_local_cues > 0}
+                  · 替换 {call.writeReceipt.replaced_local_cues} 条未修改的离线草稿
+                {/if}
                 {#if typeof call.writeReceipt.local_cues === "number" && call.writeReceipt.local_cues > 0}
                   · 本地识别 {call.writeReceipt.local_cues} 条，需校对
                 {/if}
@@ -53,6 +60,12 @@
               <p class="text-fg-secondary">
                 {call.inspection.page != null ? `自动抽查 ${call.inspection.page + 1}/${call.inspection.totalPages} 页` : "指定画面"} · {call.inspection.frames.length} 帧，不含声音
               </p>
+              {#if call.inspection.artworkFlagFrames?.length}
+                <p class="text-warning-fg">建议核对图层位置（工程帧）：{call.inspection.artworkFlagFrames.join("、")}</p>
+              {/if}
+              {#if call.inspection.darkCenterFrames?.length}
+                <p class="text-fg-muted">原画面中心近黑（抽样帧）：{call.inspection.darkCenterFrames.join("、")}</p>
+              {/if}
             {/if}
             <pre>{JSON.stringify(call.args, null, 2)}</pre>
             {#if call.error}<p class="text-danger-fg">{call.error}</p>{/if}

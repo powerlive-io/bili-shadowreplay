@@ -2,6 +2,55 @@ use super::*;
 fn spec(frames: u64) -> RawVideoSpec {
     RawVideoSpec::bgra(3, 2, 30.0, frames, RawVideoAlpha::Premultiplied).unwrap()
 }
+
+#[test]
+fn pull_is_lazy_finite_and_independent_across_inputs() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let input = |id, count| {
+        let calls = calls.clone();
+        RawVideoInput::pull(spec(count), move |index| {
+            calls.lock().unwrap().push((id, index));
+            Ok(vec![id; 24])
+        })
+        .unwrap()
+        .into_reader()
+    };
+    let (mut a, mut b) = (input(1, 2), input(2, 1));
+    let cancel = AtomicBool::new(false);
+    assert!(calls.lock().unwrap().is_empty());
+    for (reader, id, pts) in [(&mut a, 1, 0), (&mut b, 2, 0)] {
+        let frame = reader.next(&cancel).unwrap().unwrap();
+        assert_eq!(frame.pts(), Some(pts));
+        assert_eq!(frame.data(0)[0], id);
+    }
+    assert!(b.next(&cancel).unwrap().is_none());
+    assert_eq!(a.next(&cancel).unwrap().unwrap().pts(), Some(1));
+    assert!(a.next(&cancel).unwrap().is_none());
+    assert!(a.next(&cancel).unwrap().is_none());
+    assert_eq!(*calls.lock().unwrap(), [(1, 0), (2, 0), (1, 1)]);
+}
+
+#[test]
+fn pull_respects_cancellation_closure_and_frame_validation() {
+    for cancel in [true, false] {
+        let input = RawVideoInput::pull(spec(1), |_| panic!("rendered after close")).unwrap();
+        if !cancel {
+            input.cancel_handle().close();
+        }
+        assert!(input.into_reader().next(&AtomicBool::new(cancel)).is_err());
+    }
+    for (result, expected) in [
+        (Err("paint failed".into()), "paint failed"),
+        (Ok(vec![0; 23]), "size"),
+    ] {
+        let input = RawVideoInput::pull(spec(1), move |_| result.clone()).unwrap();
+        let mut reader = input.into_reader();
+        let cancel = AtomicBool::new(false);
+        assert!(reader.next(&cancel).err().unwrap().contains(expected));
+        assert!(reader.next(&cancel).unwrap().is_none());
+    }
+}
+
 #[test]
 fn copies_packed_rows_before_recycling_and_validates_finished() {
     let (sender, input) = raw_video_channel(spec(1), 1).unwrap();

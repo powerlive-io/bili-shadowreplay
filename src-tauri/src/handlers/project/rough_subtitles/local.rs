@@ -7,8 +7,8 @@ use tokio::sync::Semaphore;
 
 // Cap both PCM and inference calls: 300 s of stereo i16 is <20 MiB, but many
 // tiny speech islands can still take much longer than continuous dialogue.
-const MAX_CLIP: f64 = 180.;
-const MAX_TOTAL: f64 = 300.;
+pub(super) const MAX_CLIP: f64 = 180.;
+pub(super) const MAX_TOTAL: f64 = 300.;
 const MAX_WINDOWS: usize = 80;
 const HANDLE: f64 = 1.;
 const LIMIT: &str = "Local recognition budget reached; some audio was not transcribed.";

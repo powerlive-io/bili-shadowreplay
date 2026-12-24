@@ -21,15 +21,62 @@
 use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 
+use native_overlay::cover::FrameEffect;
 use recorder::danmu::DanmuEntry;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod artwork;
+mod dock;
+pub use artwork::{ArtworkEasing, ArtworkKeyframe};
+pub(crate) use dock::{subtitle_space, MotionDock};
+
 pub const TIMELINE_VERSION: u32 = 1;
+pub(crate) const MAX_FPS: f64 = 60.0;
 /// Overlay spans this short, from rounding, are empty.
 const EPSILON: f64 = 1e-6;
 /// Loudest a clip, picture in picture or sound is turned up to.
 pub const MAX_VOLUME: f64 = 1.5;
+pub const MAX_DUCK_DB: f64 = 24.0;
+
+/// Shared by the editor, material layout analysis and composition tools.
+/// Only the resolved elements (not this catalog) are used at playback.
+pub(crate) static GRAPHIC_TEMPLATES: std::sync::LazyLock<
+    std::collections::BTreeMap<String, GraphicTemplate>,
+> = std::sync::LazyLock::new(|| {
+    serde_json::from_str(include_str!(
+        "../crates/native-overlay/src/graphic-templates.json"
+    ))
+    .expect("bundled graphic templates")
+});
+
+#[derive(Deserialize)]
+pub(crate) struct GraphicTemplate {
+    pub label: String,
+    pub description: String,
+    #[serde(flatten)]
+    pub slots: std::collections::BTreeMap<String, GraphicSlot>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct GraphicSlot {
+    pub x: u32,
+    pub y: u32,
+    pub size: u32,
+    pub animation: ArtworkAnimation,
+    pub style: Option<String>,
+    pub accent: Option<String>,
+    pub limit: Option<usize>,
+}
+
+pub(crate) fn valid_duck_db(db: f64) -> bool {
+    db == 0.0 || (1.0..=MAX_DUCK_DB).contains(&db)
+}
+
+/// First frame at or after a time on the editor's frame grid (midFrame).
+pub(crate) fn timeline_frame(seconds: f64, fps: f64) -> u64 {
+    motion_frame(seconds, fps).max(0) as u64
+}
 
 /// A frame index is only meaningful for this exact timeline and output rate.
 pub(crate) fn timeline_revision(id: i64, saved: &str, fps: f64) -> String {
@@ -60,7 +107,7 @@ pub enum EncodingPriority {
     Quality,
 }
 
-/// Presets use fixed landscape sizes; original preserves source dimensions.
+/// Presets use fixed canvases; original preserves source dimensions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RenderResolution {
     #[default]
@@ -72,6 +119,10 @@ pub enum RenderResolution {
     Qhd2k,
     #[serde(rename = "1080p")]
     FullHd1080p,
+    #[serde(rename = "portrait")]
+    Portrait,
+    #[serde(rename = "square")]
+    Square,
 }
 
 impl RenderResolution {
@@ -86,6 +137,8 @@ impl RenderResolution {
             Self::Uhd4k => (3840, 2160),
             Self::Qhd2k => (2560, 1440),
             Self::FullHd1080p => (1920, 1080),
+            Self::Portrait => (1080, 1920),
+            Self::Square => (1080, 1080),
         }
     }
 }
@@ -167,11 +220,15 @@ pub struct Timeline {
     pub version: u32,
     #[serde(default)]
     pub clips: Vec<TimelineClip>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_subtitles")]
     pub subtitles: Vec<TimelineSubtitle>,
     /// Tracks drawn over the main track, the bottom one first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tracks: Vec<OverlayTrack>,
+    /// Authoring preset. Playback uses the resolved element fields, so saved
+    /// projects render unchanged even if a preset is revised in a later build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphic_template: Option<String>,
     /// The editor's `SubtitleStyle`, opaque to the backend: subtitles are burned
     /// from the ASS document the editor previews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +250,7 @@ impl Default for Timeline {
             clips: Vec::new(),
             subtitles: Vec::new(),
             tracks: Vec::new(),
+            graphic_template: None,
             subtitle_style: None,
             danmu: false,
             render_settings: RenderSettings::default(),
@@ -218,6 +276,11 @@ impl TimelineClip {
     pub fn duration(&self) -> f64 {
         (self.end - self.start).max(0.0)
     }
+
+    /// A split with no change of source or time is not an editorial cut.
+    pub(crate) fn continues_into(&self, next: &Self, fps: f64) -> bool {
+        self.material_id == next.material_id && (self.end - next.start).abs() <= 0.5 / fps
+    }
 }
 
 /// What the offline recognizer actually checked, not a claim that the
@@ -229,6 +292,40 @@ pub enum LocalAsr {
     TokenFiltered,
 }
 
+/// Match only literal text, never a tag name or attribute. Shared with the
+/// native SRT reader so an edit cannot split a formatting tag in two.
+pub(crate) static SUBTITLE_TAGS: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)<\s*(/?)\s*(b|i|u|s|br|font)\b([^<>]*)>").unwrap()
+    });
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubtitleEmphasis {
+    pub phrase: String,
+    pub color: String,
+}
+
+impl SubtitleEmphasis {
+    pub(crate) fn validate(&self, text: &str) -> Result<(), String> {
+        if self.color.len() != 7
+            || !self.color.starts_with('#')
+            || !self.color[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("Use a #RRGGBB emphasis color".into());
+        }
+        if self.phrase.trim().is_empty()
+            || self.phrase.chars().count() > 1000
+            || self.phrase.chars().any(char::is_control)
+            || self.phrase.contains(['\u{2028}', '\u{2029}'])
+            || !SUBTITLE_TAGS.split(text).any(|s| s.contains(&self.phrase))
+        {
+            return Err("emphasis.phrase must match 1–1000 non-blank characters on one line of the subtitle, without crossing formatting tags".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineSubtitle {
     pub id: String,
@@ -237,12 +334,36 @@ pub struct TimelineSubtitle {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emphasis: Option<SubtitleEmphasis>,
     /// Absent for editor text, imported SRTs and legacy timelines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_asr: Option<LocalAsr>,
 }
 
+// Both persisted projects and editor commands deserialize timelines. Do not
+// let stale metadata reappear if a later edit happens to restore the phrase.
+fn deserialize_subtitles<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Vec<TimelineSubtitle>, D::Error> {
+    let mut cues = Vec::<TimelineSubtitle>::deserialize(input)?;
+    for cue in &mut cues {
+        cue.clear_stale_emphasis();
+    }
+    Ok(cues)
+}
+
 impl TimelineSubtitle {
+    pub(crate) fn clear_stale_emphasis(&mut self) {
+        if self
+            .emphasis
+            .as_ref()
+            .is_some_and(|e| e.validate(&self.text).is_err())
+        {
+            self.emphasis = None;
+        }
+    }
+
     fn span_in(&self, placed: &PlacedClip<'_>) -> Option<(f64, f64)> {
         let start = self.start.max(placed.clip.start);
         let end = self.end.min(placed.clip.end);
@@ -256,6 +377,59 @@ impl TimelineSubtitle {
     /// Do not count the rounding difference as a missing word.
     pub(crate) fn truncated_by(&self, clip: &TimelineClip, fps: f64) -> bool {
         (clip.start - self.start).max(self.end - clip.end) * fps >= 1.0 - EPSILON
+    }
+
+    /// Compare in the caller's clock (project frames, source frames or seconds).
+    /// Either edge of a whole line is a legal cut, including for a removal.
+    pub(crate) fn guard_boundary<T: PartialOrd + std::fmt::Display>(
+        &self,
+        start: T,
+        end: T,
+        edge: T,
+        unit: &str,
+    ) -> Result<(), String> {
+        if start < edge && edge < end {
+            return Err(format!(
+                "{unit} {edge} cuts through cue {} [{start},{end}). Use {start} or {end}, or preview cut_project_ranges with snap_dialogue=true.",
+                self.id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Allow existing losses on each edge independently. A previously hidden
+    /// cue, like one on a new clip, must not be revealed in part.
+    pub(crate) fn guard_trim(
+        &self,
+        previous: Option<&TimelineClip>,
+        clip: &TimelineClip,
+        fps: Option<f64>,
+    ) -> Result<(), String> {
+        if self.text.trim().is_empty() || self.end <= clip.start || self.start >= clip.end {
+            return Ok(());
+        }
+        let visible = previous.filter(|old| self.start < old.end && self.end > old.start);
+        let check = |start, end, edge| {
+            if let Some(fps) = fps {
+                self.guard_boundary(
+                    timeline_frame(start, fps),
+                    timeline_frame(end, fps),
+                    timeline_frame(edge, fps),
+                    "Source frame",
+                )
+            } else {
+                // Replacement uses material seconds, not a probed frame grid.
+                // Ignore only round-off from persisted floating-point edits.
+                if (edge - start).abs() <= EPSILON || (end - edge).abs() <= EPSILON {
+                    return Ok(());
+                }
+                self.guard_boundary(start, end, edge, "Source second")
+            }
+        };
+        let start = visible.map_or(self.start, |old| self.start.max(old.start));
+        let end = visible.map_or(self.end, |old| self.end.min(old.end));
+        check(start, self.end, clip.start)?;
+        check(self.start, end, clip.end)
     }
 }
 
@@ -289,8 +463,114 @@ pub struct Overlay {
     pub start: f64,
     /// Length in project time.
     pub duration: f64,
+    /// Text/sticker motion belongs to the timed item, not the cover artwork.
+    #[serde(default, skip_serializing_if = "ArtworkAnimation::is_none")]
+    pub animation: ArtworkAnimation,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyframes: Vec<ArtworkKeyframe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphic_role: Option<String>,
     #[serde(flatten)]
     pub content: OverlayContent,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArtworkAnimation {
+    #[default]
+    None,
+    Pop,
+    Rise,
+    Reveal,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ArtworkMotion {
+    pub kind: ArtworkAnimation,
+    pub first: i64,
+    pub last: i64,
+    pub enter: i64,
+    pub exit: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ArtworkPose {
+    pub scale: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub opacity: f64,
+    pub reveal: f64,
+}
+
+impl ArtworkAnimation {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+
+    /// Keep at least one full-strength frame. One- and two-frame accents
+    /// stay static; head trims and render segments never restart the effect.
+    pub(crate) fn motion(self, origin: f64, end: f64, fps: f64) -> Option<ArtworkMotion> {
+        let first = motion_frame(origin, fps);
+        let last = motion_frame(end, fps) - 1;
+        let limit = last.saturating_sub(first) / 2;
+        if self.is_none() || limit < 1 {
+            return None;
+        }
+        let intervals = |seconds: f64| ((seconds * fps).round() as i64).clamp(1, limit);
+        Some(ArtworkMotion {
+            kind: self,
+            first,
+            last,
+            enter: intervals(if self == Self::Reveal { 0.55 } else { 0.20 }),
+            exit: intervals(0.13),
+        })
+    }
+}
+
+impl ArtworkPose {
+    pub const STILL: Self = Self {
+        scale: 1.,
+        dx: 0.,
+        dy: 0.,
+        opacity: 1.,
+        reveal: 1.,
+    };
+}
+
+impl ArtworkMotion {
+    /// Mirrors artworkPoseAt. The transparent endpoints lie just outside
+    /// the visible span, so even the first and last frames are selectable.
+    pub fn pose(self, frame: i64) -> ArtworkPose {
+        let into = frame - self.first;
+        let left = self.last - frame;
+        let a = 1. - (into as f64 / self.enter as f64).clamp(0., 1.);
+        let b = 1. - (left as f64 / self.exit as f64).clamp(0., 1.);
+        let opacity = ((into + 1) as f64 / (self.enter + 1) as f64)
+            .min((left + 1) as f64 / (self.exit + 1) as f64)
+            .clamp(0., 1.);
+        match self.kind {
+            ArtworkAnimation::Reveal => ArtworkPose {
+                reveal: ((into + 1) as f64 / (self.enter + 1) as f64).clamp(0., 1.),
+                opacity: ((left + 1) as f64 / (self.exit + 1) as f64).clamp(0., 1.),
+                ..ArtworkPose::STILL
+            },
+            ArtworkAnimation::Pop => ArtworkPose {
+                scale: 1. + a * a * (0.5 - 0.7 * a) - 0.08 * b * b,
+                dx: 0.,
+                dy: 0.,
+                opacity,
+                reveal: 1.,
+            },
+            ArtworkAnimation::Rise => ArtworkPose {
+                scale: 1.,
+                dx: 0.,
+                dy: 36. * a * a - 20. * b * b,
+                opacity,
+                reveal: 1.,
+            },
+            ArtworkAnimation::None => ArtworkPose::STILL,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -307,11 +587,45 @@ pub enum OverlayContent {
     Video(VideoOverlay),
 }
 
+/// Normalized source edges, after autorotation and before overlay placement.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoCrop {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+}
+
+impl VideoCrop {
+    pub(crate) fn fractions(self) -> (f64, f64) {
+        (self.right - self.left, self.bottom - self.top)
+    }
+
+    pub(crate) fn validate(self) -> Result<(), String> {
+        if !(0. <= self.left
+            && self.left < self.right
+            && self.right <= 1.
+            && 0. <= self.top
+            && self.top < self.bottom
+            && self.bottom <= 1.)
+        {
+            return Err("crop requires 0 <= left < right <= 1 and 0 <= top < bottom <= 1".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoOverlay {
     pub material_id: i64,
     /// Material time shown at the overlay's start.
     pub source_start: f64,
+    /// Present only for muted replays. Zero holds one source picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<VideoCrop>,
     /// 0 to [`MAX_VOLUME`].
     #[serde(default = "full_volume")]
     pub volume: f64,
@@ -319,6 +633,128 @@ pub struct VideoOverlay {
     #[serde(default = "full_volume", skip_serializing_if = "is_full_volume")]
     pub opacity: f64,
     pub element: VideoPlacement,
+    /// The editable element is the target. Old overlays are static.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<VideoMotion>,
+}
+
+impl VideoOverlay {
+    /// `elapsed` includes any hidden head and is always in project seconds.
+    pub(crate) fn source_at(&self, elapsed: f64) -> f64 {
+        self.source_start + elapsed * self.playback_rate.unwrap_or(1.)
+    }
+
+    pub(crate) fn validate_replay(&self, length: f64, limit: f64) -> Result<(), String> {
+        if let Some(crop) = self.crop {
+            if self.playback_rate.is_none() {
+                return Err("crop requires a muted replay with playback_rate".into());
+            }
+            crop.validate()?;
+        }
+        let Some(rate) = self.playback_rate else {
+            return Ok(());
+        };
+        if !(rate == 0. || (0.25..=4.).contains(&rate))
+            || self.volume != 0.
+            || self.motion.is_some()
+        {
+            return Err("回放必须静音，不能叠加推拉镜头，倍率为 0 或 0.25–4".into());
+        }
+        // A hold consumes no interval but still needs a real frame before EOF.
+        if !(self.source_start >= 0.
+            && self.source_start < limit
+            && length > 0.
+            && self.source_at(length) <= limit + EPSILON)
+        {
+            return Err("回放超出视频素材范围".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_crop(&self, (width, height): (u32, u32)) -> Result<(), String> {
+        if let Some(crop) = self.crop {
+            let (fw, fh) = crop.fractions();
+            let (w, h) = (fw * f64::from(width), fh * f64::from(height));
+            if w < 2. || h < 2. || self.element.width * h / w > 8192. {
+                return Err("回放裁剪需至少 2×2 像素，放大后高度不可超过 8192".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Interpolate center and width together, leaving rotation and opacity alone.
+/// Frame counts are intervals: a four-frame push reaches its target at +4.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VideoMotion {
+    pub from_x: f64,
+    pub from_y: f64,
+    pub from_width: f64,
+    pub ease_in_frames: u32,
+    pub ease_out_frames: u32,
+}
+
+/// First frame on or after a project boundary. The untrimmed start can be
+/// negative: a head trim advances the animation as well as the video source.
+pub(crate) fn motion_frame(seconds: f64, fps: f64) -> i64 {
+    (seconds * fps - EPSILON).ceil() as i64
+}
+
+/// A linear dip to black/white: a full-strength frame at the cut, or
+/// one on each side for an even duration. Transparent just outside [first,end).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TransitionFade {
+    pub first: i64,
+    pub end: i64,
+    pub ramp: i64,
+}
+
+impl TransitionFade {
+    pub fn new(origin: f64, end: f64, fps: f64) -> Self {
+        let first = motion_frame(origin, fps);
+        let end = motion_frame(end, fps);
+        Self {
+            first,
+            end,
+            ramp: ((end - first + 1) / 2).max(1),
+        }
+    }
+
+    pub fn opacity(self, frame: i64) -> f32 {
+        let distance = (frame - self.first + 1).min(self.end - frame);
+        (distance as f32 / self.ramp as f32).clamp(0., 1.)
+    }
+}
+
+impl VideoMotion {
+    pub(crate) fn placement(
+        self,
+        target: &VideoPlacement,
+        start: f64,
+        end: f64,
+        frame: u64,
+        fps: f64,
+    ) -> VideoPlacement {
+        // See also videoPlacementAt and the per-frame FFmpeg expressions.
+        let ramp = |elapsed: f64, frames: u32| {
+            if frames == 0 {
+                1.
+            } else {
+                (elapsed / f64::from(frames)).clamp(0., 1.)
+            }
+        };
+        let into = frame as f64 - motion_frame(start, fps) as f64;
+        let left = motion_frame(end, fps) as f64 - 1. - frame as f64;
+        let t = ramp(into, self.ease_in_frames).min(ramp(left, self.ease_out_frames));
+        let progress = t * t * (3. - 2. * t);
+        let mix = |from: f64, to: f64| from + (to - from) * progress;
+        VideoPlacement {
+            x: mix(self.from_x, target.x),
+            y: mix(self.from_y, target.y),
+            width: mix(self.from_width, target.width),
+            rotation: target.rotation,
+        }
+    }
 }
 
 fn full_volume() -> f64 {
@@ -334,7 +770,7 @@ fn is_zero(value: &f64) -> bool {
 }
 
 /// Where a video overlay sits on the 1920×1080 picture.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct VideoPlacement {
     /// Center.
     pub x: f64,
@@ -347,6 +783,119 @@ pub struct VideoPlacement {
 }
 
 impl Overlay {
+    pub(crate) fn is_motion(&self) -> bool {
+        matches!(&self.content, OverlayContent::Sticker { element }
+            if element.get("motion").is_some()
+                || element["src"].as_str().is_some_and(|s| s.starts_with("motion:")))
+    }
+
+    pub(crate) fn motion_element(
+        &self,
+    ) -> Result<Option<native_overlay::cover::MotionElement>, String> {
+        let OverlayContent::Sticker { element } = &self.content else {
+            return Ok(None);
+        };
+        if !self.is_motion() {
+            return Ok(None);
+        }
+        if self.graphic_role.is_some()
+            || !self.keyframes.is_empty()
+            || self.animation != ArtworkAnimation::None
+        {
+            return Err("动态组件不能同时使用模板位置、入场预设或额外关键帧".into());
+        }
+        let component = native_overlay::cover::MotionElement::deserialize(element)
+            .map_err(|e| e.to_string())?;
+        component.validate()?;
+        Ok(Some(component))
+    }
+
+    /// A permanent trim moves the animation's zero relative to the new item.
+    /// A non-destructive main-track trim instead uses PlacedOverlay::skip.
+    pub(crate) fn shift_motion(&mut self, frames: i64, fps: f64) -> Result<(), String> {
+        if frames != 0 {
+            if let Some(component) = self.motion_element()? {
+                if let OverlayContent::Sticker { element } = &mut self.content {
+                    element["motion"]["delay"] = serde_json::json!((component.motion.delay
+                        - frames as f64 / fps)
+                        .clamp(-86400., 60.));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bounded_by_main(&self) -> bool {
+        self.is_effect() || self.video().is_some_and(|v| v.playback_rate.is_some())
+    }
+
+    pub(crate) fn is_effect(&self) -> bool {
+        matches!(&self.content, OverlayContent::Sticker { element }
+            if element["src"].as_str().is_some_and(|s| s.starts_with("effect:")))
+    }
+
+    pub(crate) fn is_shape(&self) -> bool {
+        matches!(&self.content, OverlayContent::Sticker { element }
+            if element.get("shape").is_some()
+                || element["src"].as_str().is_some_and(|s| s.starts_with("shape:")))
+    }
+
+    pub(crate) fn validate_shape(&self) -> Result<(), String> {
+        if !self.is_shape() {
+            return Ok(());
+        }
+        if self.graphic_role.is_some() {
+            return Err("Shapes cannot occupy a template sticker slot".into());
+        }
+        if let OverlayContent::Sticker { element } = &self.content {
+            native_overlay::cover::Element::deserialize(element)
+                .map_err(|e| e.to_string())?
+                .validate_shape()?;
+        }
+        Ok(())
+    }
+
+    /// Reserved project stickers never fall back to an imported asset or
+    /// accept an ordinary sticker transform on top of the built-in effect.
+    pub(crate) fn frame_effect(&self) -> Result<Option<FrameEffect>, String> {
+        let OverlayContent::Sticker { element } = &self.content else {
+            return Ok(None);
+        };
+        if !self.is_effect() {
+            return Ok(None);
+        }
+        if element["kind"] != "sticker"
+            || element["rotation"].as_f64() != Some(0.)
+            || element["flip"] != false
+            || self.is_motion()
+            || self.is_shape()
+            || self.graphic_role.is_some()
+            || !self.keyframes.is_empty()
+            || self.animation != ArtworkAnimation::None
+        {
+            return Err("Frame effects cannot use sticker transforms, roles or animation".into());
+        }
+        let effect = FrameEffect::deserialize(element).map_err(|e| e.to_string())?;
+        effect.validate()?;
+        // Backdrops have no editable transform. Keep their saved sticker
+        // geometry in editor space, independent of the chosen output canvas.
+        if matches!(effect, FrameEffect::Backdrop { .. })
+            && (element["id"].as_u64().is_none_or(|id| id > u32::MAX as u64)
+                || element["x"].as_f64() != Some(960.)
+                || element["y"].as_f64() != Some(540.)
+                || element["size"].as_f64() != Some(1920.)
+                || element["aspect"]
+                    .as_f64()
+                    .is_none_or(|aspect| (aspect - 16. / 9.).abs() > EPSILON))
+        {
+            return Err("Backdrop needs a sticker id and full-frame 1920×1080 geometry".into());
+        }
+        if effect.is_transition() && !(0.0..=10. + EPSILON).contains(&self.duration) {
+            return Err("Transition duration cannot exceed 10 seconds".into());
+        }
+        Ok(Some(effect))
+    }
+
     pub fn video(&self) -> Option<&VideoOverlay> {
         match &self.content {
             OverlayContent::Video(video) => Some(video),
@@ -394,6 +943,9 @@ pub struct AudioItem {
     pub fade_in: f64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub fade_out: f64,
+    /// Positive attenuation during subtitled dialogue. Zero leaves the mix alone.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub duck_db: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -433,7 +985,7 @@ pub struct PlacedOverlay<'a> {
     pub start: f64,
     pub end: f64,
     /// How much is hidden before `start`, cut off with the head of its clip; a
-    /// video overlay skips as much of its material.
+    /// video overlay advances through its material at its own rate.
     pub skip: f64,
 }
 
@@ -445,6 +997,57 @@ pub struct PlacedAudio<'a> {
     /// How much is cut off before `start` with the head of its clip, which
     /// its source skips.
     pub skip: f64,
+}
+
+// Keep these project-time ramps in sync with project-timeline.ts. Join pauses
+// too short for a complete release and attack, rather than stacking ramps.
+const DUCK_ATTACK: f64 = 0.15;
+const DUCK_RELEASE: f64 = 0.45;
+
+#[derive(Default)]
+pub(crate) struct Dialogue(Vec<(f64, f64)>);
+
+impl Dialogue {
+    /// Linear gain knots in project seconds, clipped *after* adding the ramps.
+    /// An item starting mid-sentence or ending mid-ramp keeps the gain there.
+    pub(crate) fn envelope(&self, start: f64, end: f64, db: f64) -> Vec<(f64, f64)> {
+        if db == 0.0 || !valid_duck_db(db) || end <= start {
+            return Vec::new();
+        }
+        let low = 10_f64.powf(-db / 20.0);
+        let first = self.0.partition_point(|&(_, b)| b + DUCK_RELEASE <= start);
+        let mut points = Vec::new();
+        for &(a, b) in &self.0[first..] {
+            if a - DUCK_ATTACK >= end {
+                break;
+            }
+            let gain = |t: f64| {
+                let outside = ((a - t) / DUCK_ATTACK).max((t - b) / DUCK_RELEASE);
+                low + (1.0 - low) * outside.clamp(0.0, 1.0)
+            };
+            if points.is_empty() {
+                points.push((start, gain(start)));
+            }
+            for (t, g) in [
+                (a - DUCK_ATTACK, 1.0),
+                (a, low),
+                (b, low),
+                (b + DUCK_RELEASE, 1.0),
+            ] {
+                if start < t && t < end {
+                    points.push((t, g));
+                }
+            }
+            if b + DUCK_RELEASE >= end {
+                points.push((end, gain(end)));
+                return points;
+            }
+        }
+        if !points.is_empty() {
+            points.push((end, 1.0));
+        }
+        points
+    }
 }
 
 /// The visible part of something anchored at `start` of a clip and
@@ -499,6 +1102,18 @@ impl Timeline {
         self.placements().collect()
     }
 
+    /// Resolve the main image only. Use the same half-open frame grid for
+    /// inspection and saved freezes without rounding fractional source cuts.
+    pub(crate) fn main_picture(&self, fps: f64, frame: u64) -> Option<(&TimelineClip, f64)> {
+        let placed = self.placements().find(|p| {
+            let span =
+                timeline_frame(p.offset, fps)..timeline_frame(p.offset + p.clip.duration(), fps);
+            span.contains(&frame)
+        })?;
+        let at = placed.clip.start + (frame as f64 / fps - placed.offset).max(0.);
+        Some((placed.clip, at))
+    }
+
     fn placements(&self) -> impl Iterator<Item = PlacedClip<'_>> {
         let mut offset = 0.0;
         self.clips.iter().map(move |clip| {
@@ -538,11 +1153,38 @@ impl Timeline {
 
     /// Nonblank cues in saved order, trimmed to their anchors in project time.
     pub(crate) fn visible_subtitles(&self) -> impl Iterator<Item = (f64, f64, &TimelineSubtitle)> {
+        self.visible_subtitles_on(|_| true)
+    }
+
+    fn visible_subtitles_on<'a>(
+        &'a self,
+        include: impl Fn(&TimelineClip) -> bool + 'a,
+    ) -> impl Iterator<Item = (f64, f64, &'a TimelineSubtitle)> {
         let anchors = LazyCell::new(|| self.clip_anchors());
         self.subtitles.iter().filter_map(move |cue| {
-            let (start, end) = cue.span_in(anchors.get(cue.clip_id.as_str())?)?;
-            (!cue.text.trim().is_empty()).then_some((start, end, cue))
+            let placed = anchors.get(cue.clip_id.as_str())?;
+            let (start, end) = cue.span_in(placed)?;
+            (!cue.text.trim().is_empty() && include(placed.clip)).then_some((start, end, cue))
         })
+    }
+
+    pub(crate) fn dialogue(&self, has_audio: impl Fn(i64) -> bool) -> Dialogue {
+        let mut spans: Vec<_> = self
+            .visible_subtitles_on(|clip| clip.volume > 0.0 && has_audio(clip.material_id))
+            .map(|(a, b, _)| (a, b))
+            .collect();
+        spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged = Dialogue::default();
+        for (start, end) in spans {
+            if let Some((_, last)) = merged.0.last_mut() {
+                if start - *last <= DUCK_RELEASE + DUCK_ATTACK + EPSILON {
+                    *last = last.max(end);
+                    continue;
+                }
+            }
+            merged.0.push((start, end));
+        }
+        merged
     }
 
     pub fn has_visible_subtitles(&self) -> bool {
@@ -553,12 +1195,20 @@ impl Timeline {
     /// order, which is the order they are drawn in.
     pub fn placed_overlays(&self) -> Vec<PlacedOverlay<'_>> {
         let anchors = LazyCell::new(|| self.clip_anchors());
+        let main_end = LazyCell::new(|| self.main_duration());
         self.tracks
             .iter()
             .flat_map(|track| &track.items)
             .filter_map(|overlay| {
                 let clip = anchors.get(overlay.clip_id.as_str())?;
-                let (start, end, skip) = anchored_span(clip, overlay.start, overlay.duration)?;
+                let (start, mut end, skip) = anchored_span(clip, overlay.start, overlay.duration)?;
+                // Neither replays nor effects create a black tail after a main-track trim.
+                if overlay.bounded_by_main() {
+                    end = end.min(*main_end);
+                    if end - start <= EPSILON {
+                        return None;
+                    }
+                }
                 Some(PlacedOverlay {
                     overlay,
                     start,
@@ -591,6 +1241,7 @@ impl Timeline {
         self.version == other.version
             && self.clips == other.clips
             && self.tracks == other.tracks
+            && self.graphic_template == other.graphic_template
             && self.audio_tracks == other.audio_tracks
             && self.subtitle_style == other.subtitle_style
     }
@@ -821,6 +1472,7 @@ impl Timeline {
                 start,
                 end,
                 text,
+                emphasis: None,
                 local_asr: None,
             }));
     }
@@ -834,6 +1486,7 @@ impl Timeline {
         audio_duration: impl Fn(i64) -> Option<f64>,
     ) -> Result<(), String> {
         self.render_settings.validate()?;
+        self.validate_keyframes(MAX_FPS)?;
         if self.clips.is_empty() {
             return Err("时间轴上没有片段".to_string());
         }
@@ -851,6 +1504,9 @@ impl Timeline {
             if !valid {
                 return Err(format!("第 {} 个片段的范围无效", index + 1));
             }
+        }
+        if self.audio_items().any(|item| !valid_duck_db(item.duck_db)) {
+            return Err("对白避让必须为 0 或 1–24 dB".into());
         }
         for placed in self.placed_audio() {
             let item = placed.item;
@@ -882,23 +1538,41 @@ impl Timeline {
             return Err("轨道上有不属于该轨道类型的内容".to_string());
         }
         for placed in self.placed_overlays() {
+            placed.overlay.frame_effect()?;
+            placed.overlay.motion_element()?;
+            placed.overlay.validate_shape()?;
             let Some(video) = placed.overlay.video() else {
                 continue;
             };
             let Some(duration) = material_duration(video.material_id) else {
                 return Err("画中画的素材不存在".to_string());
             };
-            let start = video.source_start + placed.skip;
+            // Review intentionally leaves unsampled materials unprobed.
+            let limit = if duration == 0. {
+                f64::INFINITY
+            } else {
+                duration
+            };
+            video.validate_replay(placed.overlay.duration, limit)?;
+            let start = video.source_at(placed.skip);
             let placement = &video.element;
             let valid = start.is_finite()
                 && start >= 0.0
-                && (duration <= 0.0 || start + placed.end - placed.start <= duration + 0.5)
+                && (video.playback_rate.is_some()
+                    || duration <= 0.0
+                    || start + placed.end - placed.start <= duration + 0.5)
                 && is_volume(video.volume)
                 && [placement.x, placement.y, placement.rotation]
                     .iter()
                     .all(|value| value.is_finite())
                 && placement.width.is_finite()
                 && placement.width >= 1.0
+                && video.motion.is_none_or(|motion| {
+                    (0.0..=1920.).contains(&motion.from_x)
+                        && (0.0..=1080.).contains(&motion.from_y)
+                        && (1.0..=7680.).contains(&motion.from_width)
+                        && placement.width <= 7680.
+                })
                 && (0.0..=1.0).contains(&video.opacity);
             if !valid {
                 return Err("画中画的范围无效".to_string());
@@ -1032,6 +1706,7 @@ mod tests {
             start,
             end,
             text: "text".into(),
+            emphasis: None,
             local_asr: None,
         }
     }
@@ -1108,11 +1783,13 @@ mod tests {
     }
 
     #[test]
-    fn output_resolution_presets_use_fixed_landscape_sizes_and_roundtrip() {
+    fn output_resolution_presets_use_fixed_canvases_and_roundtrip() {
         for (resolution, name, dimensions) in [
             (RenderResolution::Uhd4k, "4k", (3840, 2160)),
             (RenderResolution::Qhd2k, "2k", (2560, 1440)),
             (RenderResolution::FullHd1080p, "1080p", (1920, 1080)),
+            (RenderResolution::Portrait, "portrait", (1080, 1920)),
+            (RenderResolution::Square, "square", (1080, 1080)),
         ] {
             for (width, height) in [(1280, 720), (720, 1280), (1080, 1080)] {
                 assert_eq!(resolution.dimensions(width, height), dimensions);
@@ -1165,14 +1842,17 @@ mod tests {
     #[test]
     fn changing_only_resolution_invalidates_render_cache() {
         let base = timeline();
+        let mut hashes = HashSet::from([base.render_hash("")]);
         for resolution in [
             RenderResolution::FullHd1080p,
             RenderResolution::Uhd4k,
             RenderResolution::Qhd2k,
+            RenderResolution::Portrait,
+            RenderResolution::Square,
         ] {
             let mut changed = base.clone();
             changed.render_settings.resolution = resolution;
-            assert_ne!(base.render_hash(""), changed.render_hash(""));
+            assert!(hashes.insert(changed.render_hash("")), "{resolution:?}");
             assert_eq!(Timeline::parse(&changed.to_json()).unwrap(), changed);
         }
     }
@@ -1261,9 +1941,12 @@ mod tests {
         reordered.clips.reverse();
         let mut styled = base.clone();
         styled.subtitle_style = Some(serde_json::json!({"fontSize": 48}));
+        let mut templated = base.clone();
+        templated.graphic_template = Some("story".into());
         for remote in [
             reordered,
             styled,
+            templated,
             with_tracks(vec![vec![text_overlay("text", "a", 11.0, 2.0)]]),
             with_audio(vec![vec![music("music", "a", 11.0, 2.0)]]),
         ] {
@@ -1415,6 +2098,9 @@ mod tests {
                 clip_id: "b".into(),
                 start: 0.0,
                 duration: 1.0,
+                animation: ArtworkAnimation::None,
+                keyframes: vec![],
+                graphic_role: None,
                 content: OverlayContent::Text {
                     element: serde_json::Value::Null,
                 },
@@ -1432,6 +2118,7 @@ mod tests {
                 volume: 1.0,
                 fade_in: 0.0,
                 fade_out: 0.0,
+                duck_db: 0.0,
             }],
         }];
         timeline.replace_clips(vec![clip("c", 3, 0.0, 4.0), clip("a", 1, 12.0, 15.0)]);
@@ -1483,6 +2170,9 @@ mod tests {
             clip_id: clip_id.into(),
             start,
             duration,
+            animation: ArtworkAnimation::None,
+            keyframes: vec![],
+            graphic_role: None,
             content: OverlayContent::Text {
                 element: serde_json::json!({ "content": id }),
             },
@@ -1495,11 +2185,17 @@ mod tests {
             clip_id: clip_id.into(),
             start,
             duration: 3.0,
+            animation: ArtworkAnimation::None,
+            keyframes: vec![],
+            graphic_role: None,
             content: OverlayContent::Video(VideoOverlay {
                 material_id,
                 source_start: 1.0,
+                playback_rate: None,
+                crop: None,
                 volume: 1.0,
                 opacity: 1.0,
+                motion: None,
                 element: VideoPlacement {
                     x: 1500.0,
                     y: 800.0,
@@ -1508,6 +2204,76 @@ mod tests {
                 },
             }),
         }
+    }
+
+    #[test]
+    fn long_backdrops_reopen_as_static_bounded_effects() {
+        use serde_json::json;
+        let mut item = text_overlay("backing", "a", 10., 30.);
+        let element = json!({
+            "id":1, "kind":"sticker", "src":"effect:backdrop", "rotation":0, "flip":false,
+            "x":960, "y":540, "size":1920, "aspect":16. / 9.,
+            "effect":{"fill":"#1234ab", "opacity":0.4}
+        });
+        item.content = OverlayContent::Sticker {
+            element: element.clone(),
+        };
+        let timeline = with_tracks(vec![vec![item.clone()]]);
+        let reopened: Timeline =
+            serde_json::from_str(&serde_json::to_string(&timeline).unwrap()).unwrap();
+        reopened.validate(|_| Some(30.), |_| None).unwrap();
+        let placed = reopened.placed_overlays();
+        assert_eq!((placed[0].start, placed[0].end), (0., 15.));
+        let effect = placed[0].overlay.frame_effect().unwrap().unwrap();
+        assert!(!effect.is_transition());
+
+        for (key, value) in [
+            ("effect", json!({"fill":"#fff", "opacity":0.5})),
+            ("effect", json!({"fill":"#11223344", "opacity":0.5})),
+            ("effect", json!({"fill":"#112233", "opacity":-0.1})),
+            ("effect", json!({"fill":"#112233", "opacity":1.1})),
+            ("effect", json!({"fill":"#112233", "opacity":1, "width":1})),
+            ("effect", json!({"fill":"#112233"})),
+            ("id", json!(1.5)),
+            ("size", json!(100)),
+            ("aspect", json!(1)),
+            ("x", json!(-1)),
+            ("rotation", json!(90)),
+            ("flip", json!(true)),
+            ("motion", json!({})),
+            ("shape", json!({})),
+            ("src", json!("effect:flash")),
+        ] {
+            let mut invalid = element.clone();
+            invalid[key] = value;
+            item.content = OverlayContent::Sticker { element: invalid };
+            assert!(item.frame_effect().is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn artwork_keys_are_not_accepted_on_video_or_special_effects() {
+        let keys: Vec<ArtworkKeyframe> = serde_json::from_value(serde_json::json!([
+            {"frame":0},{"frame":29}
+        ]))
+        .unwrap();
+        let mut item = video_overlay("v", "a", 0., 1);
+        item.keyframes = keys;
+        assert!(item.validate_keyframes(30.).is_err());
+        for src in ["effect:spotlight", "motion:counter"] {
+            item.content = OverlayContent::Sticker {
+                element: serde_json::json!({"src":src}),
+            };
+            assert!(item.validate_keyframes(30.).is_err());
+        }
+        item.content = OverlayContent::Sticker {
+            element: serde_json::json!({"src":"builtin:callout-circle"}),
+        };
+        item.duration = 1.;
+        assert!(item.validate_keyframes(30.).is_ok());
+        assert!(item.validate_keyframes(24.).is_err());
+        item.keyframes[0].scale = f64::NAN;
+        assert!(item.validate_keyframes(30.).is_err());
     }
 
     fn with_tracks(tracks: Vec<Vec<Overlay>>) -> Timeline {
@@ -1663,6 +2429,7 @@ mod tests {
             volume: 0.5,
             fade_in: 0.0,
             fade_out: 0.0,
+            duck_db: 0.0,
         }
     }
 
@@ -1674,6 +2441,71 @@ mod tests {
             duration,
             AudioSource::File { audio_id: 9 },
         )
+    }
+
+    #[test]
+    fn ducking_uses_only_visible_audible_dialogue_and_clips_ramps_last() {
+        let mut timeline = Timeline {
+            clips: vec![
+                clip("a", 1, 10.0, 15.0),
+                clip("b", 2, 0.0, 2.0),
+                clip("c", 1, 0.0, 2.0),
+            ],
+            subtitles: vec![
+                subtitle("a", 12.5, 13.0),
+                subtitle("a", 11.5, 11.8),
+                subtitle("a", 11.0, 12.0),
+                subtitle("a", 14.0, 16.0),
+                subtitle("a", 8.0, 10.0),
+                subtitle("b", 0.0, 2.0),
+                subtitle("c", 0.0, 2.0),
+                subtitle("missing", 0.0, 99.0),
+            ],
+            ..Default::default()
+        };
+        timeline.clips[2].volume = 0.0;
+        timeline.subtitles.push(TimelineSubtitle {
+            text: "  \n".into(),
+            ..subtitle("a", 10.0, 15.0)
+        });
+        let dialogue = timeline.dialogue(|id| id == 1);
+        assert_eq!(dialogue.0, [(1.0, 3.0), (4.0, 5.0)]);
+        let low = 10_f64.powf(-12.0 / 20.0);
+        let points = dialogue.envelope(0.925, 3.225, 12.0);
+        assert_eq!(points.len(), 4);
+        assert_eq!(points[1..3], [(1.0, low), (3.0, low)]);
+        for i in [0, 3] {
+            assert!((points[i].1 - (1.0 + low) / 2.0).abs() < 1e-10);
+        }
+        assert_eq!(dialogue.envelope(1.5, 2.8, 12.0), [(1.5, low), (2.8, low)]);
+        assert!(dialogue.envelope(0.0, 0.85, 12.0).is_empty());
+        assert!(dialogue.envelope(5.45, 9.0, 12.0).is_empty());
+        assert!(dialogue.envelope(2.0, 2.0, 12.0).is_empty());
+        assert!(timeline
+            .dialogue(|_| false)
+            .envelope(0.0, 9.0, 12.0)
+            .is_empty());
+        for db in [0.0, -1.0, 0.5, 25.0, f64::NAN] {
+            assert!(dialogue.envelope(0.0, 9.0, db).is_empty());
+        }
+        timeline.subtitles.clear();
+        assert!(timeline
+            .dialogue(|_| true)
+            .envelope(0.0, 9.0, 12.0)
+            .is_empty());
+    }
+
+    #[test]
+    fn ducking_validation_includes_hidden_audio_and_zero_is_backward_compatible() {
+        let mut t = with_audio(vec![vec![music("m", "a", 99.0, 2.0)]]);
+        assert!(!t.to_json().contains("duck_db"));
+        for db in [0.0, 1.0, 12.5, 24.0, -1.0, 0.5, 24.1, f64::NAN] {
+            t.audio_tracks[0].items[0].duck_db = db;
+            assert_eq!(
+                t.validate(|_| Some(100.0), |_| Some(10.0)).is_ok(),
+                valid_duck_db(db)
+            );
+        }
     }
 
     fn with_audio(tracks: Vec<Vec<AudioItem>>) -> Timeline {

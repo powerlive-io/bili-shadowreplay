@@ -20,8 +20,8 @@ use crate::database::video::VideoRow;
 use crate::database::Database;
 use crate::ffmpeg::hwaccel;
 use crate::ffmpeg::project::{
-    limit_segment_caches, project_frame_rate, render_project_with_resources, OverlayLayer,
-    ProjectRender, RenderClip, RenderOverlay, RenderSound, VideoLayer,
+    limit_segment_caches, output_fps, project_frame_rate, render_project_with_resources,
+    OverlayLayer, ProjectRender, RenderClip, RenderOverlay, RenderSound, VideoLayer,
 };
 use crate::ffmpeg::runner::TempArtifact;
 use crate::handlers::subtitle_fonts::prepare_subtitle_font_directory;
@@ -143,10 +143,12 @@ fn decode_overlay_images(
 
 /// Whether every visible text and sticker overlay has a picture to burn.
 fn has_overlay_images(timeline: &Timeline, images: &HashMap<String, DecodedOverlayImage>) -> bool {
-    timeline
-        .placed_overlays()
-        .iter()
-        .all(|placed| placed.overlay.video().is_some() || images.contains_key(&placed.overlay.id))
+    timeline.placed_overlays().iter().all(|placed| {
+        placed.overlay.video().is_some()
+            || placed.overlay.is_effect()
+            || placed.overlay.is_motion()
+            || images.contains_key(&placed.overlay.id)
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -377,9 +379,16 @@ pub async fn get_project(state: state_type!(), id: i64) -> Result<ProjectView, S
     single_project_view(&state, project).await
 }
 
+pub(crate) mod canvas;
+pub(crate) mod graphic_story;
+mod material_story;
 mod rough_subtitles;
 mod subtitle_import;
-pub(crate) use rough_subtitles::prepare_rough_subtitles;
+pub(crate) use material_story::material_dialogue;
+pub(crate) use review_frames::inspect_material_story;
+pub(crate) use rough_subtitles::{
+    approved_batch, prepare_agent_subtitles, prepare_rough_subtitles, TRANSCRIBE_BATCH,
+};
 pub(crate) use subtitle_import::import_project_subtitles;
 
 /// Anchor each clip to the cached subtitles of its material.
@@ -436,6 +445,16 @@ struct NewProject<'a> {
 
 async fn create_project_inner(state: &State, new: NewProject<'_>) -> Result<ProjectView, String> {
     let _operation = crate::material::output_operation().await;
+    save_new_project(state, new, true).await
+}
+
+/// Caller holds the output operation. Generated backings are not recordings:
+/// never import a caption sidecar left beside a reusable canvas.
+async fn save_new_project(
+    state: &State,
+    new: NewProject<'_>,
+    import_subtitles: bool,
+) -> Result<ProjectView, String> {
     let first = new.materials.first();
     let title = if !new.title.trim().is_empty() {
         new.title.trim().to_string()
@@ -465,7 +484,9 @@ async fn create_project_inner(state: &State, new: NewProject<'_>) -> Result<Proj
     let output = output_dir(state).await;
     let materials: HashMap<i64, VideoRow> =
         new.materials.iter().map(|m| (m.id, m.clone())).collect();
-    import_material_subtitles(&output, &mut timeline, &materials, None).await;
+    if import_subtitles {
+        import_material_subtitles(&output, &mut timeline, &materials, None).await;
+    }
     let now = Local::now().to_rfc3339();
     let mut project = state
         .db
@@ -587,6 +608,7 @@ pub(crate) async fn set_project_clips(
     state: &State,
     id: i64,
     clips: Vec<ClipRequest>,
+    guard_dialogue: bool,
 ) -> Result<ProjectView, String> {
     if clips.is_empty() {
         return Err("切片至少需要一个片段".to_string());
@@ -630,9 +652,9 @@ pub(crate) async fn set_project_clips(
             cues.insert(material.id, srt_cues(&content));
         }
     }
-    edit_project_timeline(&state.db, id, |timeline| {
+    try_edit_project_timeline(&state.db, id, |timeline| {
         let mut used = Vec::new();
-        let clips = requested
+        let clips: Vec<_> = requested
             .iter()
             .cloned()
             .map(|mut clip| {
@@ -647,22 +669,49 @@ pub(crate) async fn set_project_clips(
                 clip
             })
             .collect();
-        timeline.replace_clips(clips);
-        let bare: Vec<(String, i64)> = timeline
-            .clips
-            .iter()
-            .filter(|clip| !timeline.subtitles.iter().any(|s| s.clip_id == clip.id))
-            .map(|clip| (clip.id.clone(), clip.material_id))
-            .collect();
-        for (clip_id, material_id) in bare {
-            if let Some(cues) = cues.get(&material_id) {
-                timeline.set_clip_subtitles(&clip_id, cues.clone());
+        // Import before dropping old anchors: check both the new SRT and any
+        // saved dialogue that would disappear with a replaced clip id.
+        for clip in &clips {
+            if timeline.subtitles.iter().any(|s| s.clip_id == clip.id) {
+                continue;
+            }
+            if let Some(cues) = cues.get(&clip.material_id) {
+                timeline.set_clip_subtitles(&clip.id, cues.clone());
             }
         }
-        true
+        if guard_dialogue {
+            guard_clip_replacement(timeline, &clips)?;
+        }
+        timeline.replace_clips(clips);
+        Ok(true)
     })
     .await?;
     single_project_view(state, state.db.get_project(id).await?).await
+}
+
+fn guard_clip_replacement(timeline: &Timeline, clips: &[TimelineClip]) -> Result<(), String> {
+    let previous: HashMap<_, _> = timeline.clips.iter().map(|c| (&c.id, c)).collect();
+    let next: HashMap<_, _> = clips.iter().map(|c| (&c.id, c)).collect();
+    let mut added = HashMap::<_, Vec<_>>::new();
+    for clip in clips {
+        if !previous.contains_key(&clip.id) {
+            added.entry(clip.material_id).or_default().push(clip);
+        }
+    }
+    for cue in &timeline.subtitles {
+        let old = previous.get(&cue.clip_id).copied();
+        if let Some(clip) = next.get(&cue.clip_id) {
+            cue.guard_trim(old, clip, None)?;
+        }
+        // New ids don't inherit anchors, but saved material-time dialogue
+        // (notably local ASR with no SRT) still applies to the same footage.
+        if let Some(copies) = old.and_then(|c| added.get(&c.material_id)) {
+            for clip in copies {
+                cue.guard_trim(None, clip, None)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Patch output settings shared with uploads, independently of timeline edits.
@@ -718,6 +767,8 @@ async fn save_editor_timeline(
         // failed compare-and-swap never rebases a stale edit onto a new cut.
         let original = base.get_or_insert_with(|| current.clone());
         timeline.merge_saved_edits(original, &current)?;
+        // No media probing on autosave. Export and review check the actual grid.
+        timeline.validate_keyframes(crate::project::MAX_FPS)?;
         // An editor that has not heard of a deletion yet must not restore its
         // clips; checked on each attempt, as a deletion edits the timeline.
         for material_id in db.missing_project_materials(&timeline.material_ids()).await {
@@ -823,10 +874,18 @@ pub(crate) async fn edit_project_timeline(
     id: i64,
     mut edit: impl FnMut(&mut Timeline) -> bool,
 ) -> Result<(), String> {
+    try_edit_project_timeline(db, id, |timeline| Ok(edit(timeline))).await
+}
+
+async fn try_edit_project_timeline(
+    db: &Database,
+    id: i64,
+    mut edit: impl FnMut(&mut Timeline) -> Result<bool, String>,
+) -> Result<(), String> {
     for _ in 0..TIMELINE_EDIT_ATTEMPTS {
         let saved = db.get_project(id).await?.timeline;
         let mut timeline = Timeline::parse(&saved)?;
-        if !edit(&mut timeline) {
+        if !edit(&mut timeline)? {
             return Ok(());
         }
         let now = Local::now().to_rfc3339();
@@ -847,6 +906,7 @@ pub enum ProjectFrameRate {
     Preview {
         frame_rate: f64,
         video_starts: HashMap<i64, f64>,
+        audio_material_ids: Vec<i64>,
     },
 }
 
@@ -863,9 +923,13 @@ pub async fn get_project_frame_rate(
     let output = output_dir(&state).await;
     let mut rates = Vec::with_capacity(materials.len());
     let mut video_starts = HashMap::new();
+    let mut audio_material_ids = Vec::new();
     for material in materials.values() {
         let probe = ffmpeg_utils::probe_media(&output.join(&material.file)).await?;
         rates.push(probe.metadata.fps);
+        if !probe.metadata.audio_codec.is_empty() {
+            audio_material_ids.push(material.id);
+        }
         if let (Some(video), Some(origin)) = (probe.video_start_time, probe.container_start_time) {
             if video > origin {
                 video_starts.insert(material.id, video - origin);
@@ -877,6 +941,7 @@ pub async fn get_project_frame_rate(
         ProjectFrameRate::Preview {
             frame_rate,
             video_starts,
+            audio_material_ids,
         }
     } else {
         ProjectFrameRate::Rate(frame_rate)
@@ -1256,12 +1321,11 @@ pub(crate) async fn project_upload_video(
         metadata: json!({ "project_id": project.id, "title": project.title }),
         subtitle_ass: subtitle_ass.filter(|_| timeline.has_visible_subtitles()),
         overlay_images,
-        prepared_danmus: None,
         timeline,
         materials: &materials,
         audio: &audio,
         danmu_options: danmu_options(state).await,
-        project: Some(project.id),
+        origin: ExportOrigin::Project(project.id),
     };
     upload_render(state, event_id, source, directory).await
 }
@@ -1307,9 +1371,8 @@ pub(crate) async fn material_danmu_video(
         audio: &audio,
         subtitle_ass: None,
         overlay_images: Vec::new(),
-        prepared_danmus: None,
         danmu_options: danmu_options(state).await,
-        project: None,
+        origin: ExportOrigin::Material,
     };
     upload_render(state, event_id, source, directory).await
 }
@@ -1448,6 +1511,28 @@ impl ExportTarget {
     }
 }
 
+enum ExportOrigin {
+    /// Editor export or project upload.
+    Project(i64),
+    /// Local-only snapshot. Keep the frame grid used for its ASS and danmaku.
+    SavedProject {
+        id: i64,
+        fps: f64,
+        danmus: Vec<DanmuEntry>,
+    },
+    /// A single-material upload has no project frame grid to preserve.
+    Material,
+}
+
+impl ExportOrigin {
+    fn project_id(&self) -> Option<i64> {
+        match self {
+            Self::Project(id) | Self::SavedProject { id, .. } => Some(*id),
+            Self::Material => None,
+        }
+    }
+}
+
 /// A timeline to export over its materials, and how its task is listed.
 struct ExportSource<'a> {
     task_type: &'static str,
@@ -1462,11 +1547,8 @@ struct ExportSource<'a> {
     subtitle_ass: Option<String>,
     /// Pictures of the text and sticker overlays.
     overlay_images: Vec<OverlayImage>,
-    /// When rendering a saved snapshot, only local, pre-checked danmaku.
-    prepared_danmus: Option<Vec<DanmuEntry>>,
     danmu_options: Danmu2AssOptions,
-    /// The project rendered, whose segments are kept for its next render.
-    project: Option<i64>,
+    origin: ExportOrigin,
 }
 
 impl ExportSource<'_> {
@@ -1492,6 +1574,11 @@ impl ExportSource<'_> {
         extra.push('\0');
         extra.push_str(self.subtitle_ass.as_deref().unwrap_or_default());
         if self.timeline.danmu {
+            // Older complete project renders could use source fps when no
+            // messages survived trimming. Segment keys already include fps.
+            if self.origin.project_id().is_some() {
+                extra.push_str("project-danmu-timebase-v1\n");
+            }
             // Regenerate uploads burned with the old fixed landscape canvas.
             extra.push_str("danmaku-short-edge-v1\n");
             extra.push_str(&serde_json::to_string(&self.danmu_options).unwrap_or_default());
@@ -1520,7 +1607,7 @@ struct ExportJob {
     fonts: Option<ExportFonts>,
     /// The picture of each text and sticker overlay, by id.
     overlay_images: HashMap<String, DecodedOverlayImage>,
-    prepared_danmus: Option<Vec<DanmuEntry>>,
+    origin: ExportOrigin,
     danmu_options: Danmu2AssOptions,
     cache: PathBuf,
     /// Where the project's rendered segments are kept, if it is a project.
@@ -1533,8 +1620,10 @@ enum ExportFonts {
     Prepared(tempfile::TempDir),
 }
 
+mod export_audio;
 pub(crate) mod review_frames;
 mod saved_export;
+pub(crate) use export_audio::review_export_audio;
 pub(crate) use review_frames::preview_project_frames;
 pub(crate) use saved_export::export_saved_project;
 
@@ -1579,9 +1668,8 @@ pub async fn export_project(
         audio: &audio,
         subtitle_ass,
         overlay_images: overlays.unwrap_or_default(),
-        prepared_danmus: None,
         danmu_options: danmu_options(&state).await,
-        project: Some(project.id),
+        origin: ExportOrigin::Project(project.id),
     };
     let (task, _) =
         queue_export(&state, &event_id, source, ExportTarget::User(path.clone())).await?;
@@ -1623,9 +1711,8 @@ async fn queue_export(
         audio,
         subtitle_ass,
         overlay_images,
-        prepared_danmus,
         danmu_options,
-        project,
+        origin,
     } = source;
     let output = output_dir(state).await;
     if materials
@@ -1654,7 +1741,9 @@ async fn queue_export(
         Some(name) => Some(ExportFonts::System(name)),
         None => None,
     };
-    let segment_cache = project.map(|id| cache.join(segment_cache_dir(id)));
+    let segment_cache = origin
+        .project_id()
+        .map(|id| cache.join(segment_cache_dir(id)));
     // The export beside its target, and its segments in the project's cache,
     // or else beside the target too. Every project is encoded.
     let target_path = target.path();
@@ -1694,7 +1783,7 @@ async fn queue_export(
         subtitle_ass,
         fonts,
         overlay_images,
-        prepared_danmus,
+        origin,
         danmu_options,
         cache,
         segment_cache,
@@ -1788,27 +1877,19 @@ async fn export_project_inner(
     Ok(())
 }
 
-/// Whether the file has sound, its frame rate and the length of its video.
-async fn probe_material(
-    probed: &mut HashMap<PathBuf, (bool, f64, f64)>,
+async fn probe_material<'a>(
+    probed: &'a mut HashMap<PathBuf, ffmpeg_utils::MediaProbe>,
     path: &Path,
     local_only: bool,
-) -> Result<(bool, f64, f64), String> {
-    if let Some(found) = probed.get(path) {
-        return Ok(*found);
-    }
-    let metadata = if local_only {
-        ffmpeg_utils::probe_local_media(path).await?
-    } else {
-        ffmpeg_utils::extract_video_metadata(path).await?
-    };
-    let found = (
-        !metadata.audio_codec.is_empty(),
-        metadata.fps,
-        metadata.duration,
-    );
-    probed.insert(path.to_path_buf(), found);
-    Ok(found)
+) -> Result<&'a ffmpeg_utils::MediaProbe, String> {
+    Ok(match probed.entry(path.to_path_buf()) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(if local_only {
+            ffmpeg_utils::probe_local_media_details(path).await?
+        } else {
+            ffmpeg_utils::probe_media(path).await?
+        }),
+    })
 }
 
 async fn render_timeline(
@@ -1826,16 +1907,17 @@ async fn render_timeline(
     let mut probed = HashMap::new();
     let mut clips = Vec::with_capacity(job.timeline.clips.len());
     for clip in &job.timeline.clips {
-        let (has_audio, fps, file_duration) =
-            probe_material(&mut probed, file(clip.material_id)?, local_only).await?;
+        let metadata = &probe_material(&mut probed, file(clip.material_id)?, local_only)
+            .await?
+            .metadata;
         clips.push(RenderClip {
             id: clip.id.clone(),
             path: file(clip.material_id)?.clone(),
             start: clip.start,
             duration: clip.duration(),
-            has_audio,
-            fps,
-            file_duration,
+            has_audio: !metadata.audio_codec.is_empty(),
+            fps: metadata.fps,
+            file_duration: metadata.duration,
             volume: clip.volume,
         });
     }
@@ -1847,47 +1929,67 @@ async fn render_timeline(
     }
 
     let mut sounds = Vec::new();
-    for placed in job.timeline.placed_audio() {
+    let audio = job.timeline.placed_audio();
+    // Reuse the main-track probes. Never analyse the music or rendered ASS.
+    let dialogue = if audio
+        .iter()
+        .any(|p| p.item.duck_db > 0.0 && p.item.volume > 0.0)
+    {
+        job.timeline.dialogue(|id| {
+            job.files
+                .get(&id)
+                .and_then(|path| probed.get(path))
+                .is_some_and(|probe| !probe.metadata.audio_codec.is_empty())
+        })
+    } else {
+        Default::default()
+    };
+    for placed in audio {
         let item = placed.item;
-        let (path, seek) = match item.source {
-            AudioSource::File { audio_id } => (
-                job.audio_files
-                    .get(&audio_id)
-                    .ok_or_else(|| format!("声音文件 {audio_id} 不存在"))?,
-                false,
-            ),
-            AudioSource::Material { material_id } => (file(material_id)?, true),
+        let path = match item.source {
+            AudioSource::File { audio_id } => job
+                .audio_files
+                .get(&audio_id)
+                .ok_or_else(|| format!("声音文件 {audio_id} 不存在"))?,
+            AudioSource::Material { material_id } => file(material_id)?,
         };
-        let (has_audio, _, _) = probe_material(&mut probed, path, local_only).await?;
-        if has_audio {
-            sounds.push(RenderSound {
-                path: path.clone(),
-                start: placed.start,
-                end: placed.end,
-                source_start: item.source_start + placed.skip,
-                seek,
-                volume: item.volume,
-                fade_in: item.fade_in,
-                fade_out: item.fade_out,
-            });
+        let probe = probe_material(&mut probed, path, local_only).await?;
+        if !probe.metadata.audio_codec.is_empty() {
+            sounds.push(RenderSound::from_placed(path, &placed, &dialogue));
         }
     }
 
     let mut overlays = Vec::new();
     for placed in job.timeline.placed_overlays() {
         let layer = match &placed.overlay.content {
+            OverlayContent::Sticker { .. } if placed.overlay.is_motion() => OverlayLayer::Motion {
+                element: placed.overlay.motion_element()?.ok_or("缺少动态组件")?,
+                skip: placed.skip,
+            },
+            OverlayContent::Sticker { .. } if placed.overlay.is_effect() => OverlayLayer::Effect {
+                effect: placed.overlay.frame_effect()?.ok_or("缺少内置遮罩")?,
+                skip: placed.skip,
+            },
             OverlayContent::Video(video) => {
-                let (has_audio, _, duration) =
+                let probe =
                     probe_material(&mut probed, file(video.material_id)?, local_only).await?;
+                video.validate_replay(
+                    placed.overlay.duration,
+                    crate::ffmpeg::project::picture_end(probe),
+                )?;
+                video.validate_crop(probe.display_dimensions)?;
                 OverlayLayer::Video(VideoLayer {
                     path: file(video.material_id)?.clone(),
-                    source_start: video.source_start + placed.skip,
-                    duration,
-                    has_audio,
+                    source_start: video.source_at(placed.skip),
+                    playback_rate: video.playback_rate,
+                    crop: video.crop,
+                    duration: probe.metadata.duration,
+                    has_audio: !probe.metadata.audio_codec.is_empty(),
                     x: video.element.x,
                     y: video.element.y,
                     width: video.element.width,
                     rotation: video.element.rotation,
+                    motion: video.motion.map(|m| (m, placed.start - placed.skip)),
                     volume: video.volume,
                     opacity: video.opacity,
                 })
@@ -1901,6 +2003,9 @@ async fn render_timeline(
                     png: image.png.clone(),
                     x: image.x,
                     y: image.y,
+                    animation: placed.overlay.animation,
+                    keyframes: placed.overlay.keyframes.clone(),
+                    skip: placed.skip,
                 }
             }
         };
@@ -1911,8 +2016,8 @@ async fn render_timeline(
         });
     }
 
-    let danmus = if let Some(danmus) = job.prepared_danmus.take() {
-        danmus
+    let (fps, danmus) = if let ExportOrigin::SavedProject { fps, danmus, .. } = &mut job.origin {
+        (*fps, std::mem::take(danmus))
     } else if job.timeline.danmu {
         // Only the main track's danmaku is burned.
         let mut by_material = HashMap::new();
@@ -1921,14 +2026,20 @@ async fn render_timeline(
                 entry.insert(crate::material::load_danmus(file(clip.material_id)?).await);
             }
         }
-        // On the frames of the render, which burns danmaku.
-        let fps = project_frame_rate(clips.iter().map(|clip| clip.fps), true);
-        job.timeline
-            .map_danmus(fps, |id| by_material.get(&id).map(Vec::as_slice))
+        let fps = output_fps(&clips, true);
+        let danmus = job
+            .timeline
+            .map_danmus(fps, |id| by_material.get(&id).map(Vec::as_slice));
+        if matches!(job.origin, ExportOrigin::Material) && danmus.is_empty() {
+            (output_fps(&clips, false), danmus)
+        } else {
+            (fps, danmus)
+        }
     } else {
-        Vec::new()
+        (output_fps(&clips, false), Vec::new())
     };
 
+    job.timeline.validate_keyframes(fps)?;
     let fonts_directory = match job.fonts.take() {
         Some(ExportFonts::Prepared(directory)) => Some(directory),
         Some(ExportFonts::System(name)) => {
@@ -1947,6 +2058,7 @@ async fn render_timeline(
         reporter,
         ProjectRender {
             clips,
+            fps,
             overlays,
             sounds,
             subtitle_ass: job.subtitle_ass.clone(),
@@ -2487,6 +2599,7 @@ mod tests {
                     volume: 1.0,
                     fade_in: 0.0,
                     fade_out: 0.0,
+                    duck_db: 0.0,
                 }],
             })
             .collect();
@@ -2646,6 +2759,9 @@ mod tests {
             clip_id: clip_id.clone(),
             start: 1.0,
             duration: 2.0,
+            animation: Default::default(),
+            keyframes: vec![],
+            graphic_role: None,
             content,
         };
         timeline.tracks = vec![crate::project::OverlayTrack {
@@ -2658,8 +2774,11 @@ mod tests {
                     OverlayContent::Video(crate::project::VideoOverlay {
                         material_id: 1,
                         source_start: 0.0,
+                        playback_rate: None,
+                        crop: None,
                         volume: 1.0,
                         opacity: 1.0,
+                        motion: None,
                         element: crate::project::VideoPlacement {
                             x: 960.0,
                             y: 540.0,
@@ -2705,9 +2824,8 @@ mod tests {
             audio: &audio,
             subtitle_ass: None,
             overlay_images: images,
-            prepared_danmus: None,
             danmu_options: Danmu2AssOptions::default(),
-            project: None,
+            origin: ExportOrigin::Project(1),
         };
         let image = |data: &str, x: f64| OverlayImage {
             id: "text".into(),
@@ -2772,6 +2890,15 @@ mod tests {
         );
         let mut with_danmaku = source(Vec::new());
         with_danmaku.timeline.danmu = true;
+        let previous = format!(
+            "{extra}danmaku-short-edge-v1\n{}",
+            serde_json::to_string(&with_danmaku.danmu_options).unwrap()
+        );
+        let previous = with_danmaku.timeline.render_hash(&previous);
+        let pipeline = hwaccel::RenderPipeline::cpu("libx265");
+        assert_ne!(with_danmaku.render_hash(pipeline), previous);
+        with_danmaku.origin = ExportOrigin::Material;
+        assert_eq!(with_danmaku.render_hash(pipeline), previous);
         let legacy_danmaku = format!(
             "{extra}{}",
             serde_json::to_string(&with_danmaku.danmu_options).unwrap()

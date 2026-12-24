@@ -15,6 +15,9 @@ use tauri::Manager;
 use super::{jobs, workflow};
 use crate::{agent, handlers, state::State};
 
+mod preview;
+pub(crate) use preview::PreviewSlot;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Read,
@@ -37,6 +40,7 @@ enum Action {
     GetMaterialUsage,
     GetMaterialDanmu,
     GetAudioFiles,
+    PrepareSoundEffect,
     RenameAudioFile,
     GetAudioUsage,
     DeleteAudioFile,
@@ -66,6 +70,8 @@ enum Action {
     EncodeVideoSubtitle,
     ClipRange,
     GenerateArchiveSubtitle,
+    InspectMaterialStory,
+    ReviewExportAudio,
     ExtractVideoFrames,
     #[cfg(feature = "gui")]
     GetVideoMetadata,
@@ -79,6 +85,7 @@ enum Action {
     CancelTask,
     GenerateMaterials,
     GetProject,
+    PlanGraphicStory,
     CreateProject,
     SetProjectClips,
     ImportProjectSubtitles,
@@ -123,6 +130,7 @@ impl Action {
             | "get_archive_subtitle"
             | "get_danmu_record"
             | "find_clip_candidates"
+            | "inspect_archive_range"
             | "analyze_danmu_highlights"
             | "search_danmu_keywords" => Self::Read,
             "remove_account" => Self::RemoveAccount,
@@ -144,6 +152,7 @@ impl Action {
             "get_material_usage" => Self::GetMaterialUsage,
             "get_material_danmu" => Self::GetMaterialDanmu,
             "get_audio_files" => Self::GetAudioFiles,
+            "prepare_sound_effect" => Self::PrepareSoundEffect,
             "rename_audio_file" => Self::RenameAudioFile,
             "get_audio_usage" => Self::GetAudioUsage,
             "delete_audio_file" => Self::DeleteAudioFile,
@@ -174,6 +183,8 @@ impl Action {
             "clip_range" => Self::ClipRange,
             "generate_archive_subtitle" => Self::GenerateArchiveSubtitle,
             "extract_video_frames" => Self::ExtractVideoFrames,
+            "inspect_material_story" => Self::InspectMaterialStory,
+            "review_export_audio" => Self::ReviewExportAudio,
             #[cfg(feature = "gui")]
             "get_video_metadata" => Self::GetVideoMetadata,
             #[cfg(feature = "gui")]
@@ -186,6 +197,7 @@ impl Action {
             "cancel_task" => Self::CancelTask,
             "generate_materials" => Self::GenerateMaterials,
             "get_project" => Self::GetProject,
+            "plan_graphic_story" => Self::PlanGraphicStory,
             "create_project" => Self::CreateProject,
             "set_project_clips" => Self::SetProjectClips,
             "import_project_subtitles" => Self::ImportProjectSubtitles,
@@ -235,8 +247,11 @@ impl Action {
             | Self::GetVideoCover
             | Self::GetVideoSubtitle
             | Self::ExtractVideoFrames
+            | Self::InspectMaterialStory
+            | Self::ReviewExportAudio
             | Self::GetTask
             | Self::GetProject
+            | Self::PlanGraphicStory
             | Self::GetProjectComposition
             | Self::AnalyzeMaterialRhythm
             | Self::PreviewProjectFrames
@@ -335,12 +350,14 @@ pub(crate) fn write_receipt(name: &str, args: &Value, output: &Value) -> Option<
     for key in [
         "task_id",
         "status",
+        "audio_id",
         "video_id",
         "material_ids",
         "project_id",
         "edited_ids",
         "imported_clips",
         "imported_cues",
+        "replaced_local_cues",
         "visible_cues",
         "missing_material_ids",
         "local_cues",
@@ -368,6 +385,24 @@ pub(crate) fn write_receipt(name: &str, args: &Value, output: &Value) -> Option<
 /// the current mode and schema. Never expose confirmation as a model tool.
 pub(crate) async fn confirm_call(state: &State, name: &str, args: Value) -> Result<Value, String> {
     let readonly = readonly(state);
+    // A server-derived approval, not an action in the model or MCP catalog.
+    if name == handlers::project::TRANSCRIBE_BATCH {
+        if readonly {
+            return Err("Read-only mode cannot transcribe project materials".into());
+        }
+        let batch = handlers::project::approved_batch(state, args).await?;
+        let record = jobs::TaskRecord {
+            task_type: handlers::project::TRANSCRIBE_BATCH,
+            metadata: batch.metadata(),
+        };
+        let background = state.clone();
+        let task = jobs::new_task_id();
+        let id = task.clone();
+        return jobs::start(state, task, record.task_type, Some(record), async move {
+            batch.run(&background, &id).await
+        })
+        .await;
+    }
     if matches!(
         resolve_action(name, readonly)?,
         Action::Read | Action::GetTask | Action::GetProject
@@ -408,7 +443,12 @@ fn catalog(readonly: bool) -> impl Iterator<Item = (Action, ToolDefinition)> {
 }
 
 pub(crate) fn agent_definitions(readonly: bool) -> impl Iterator<Item = ToolDefinition> {
-    catalog(readonly).map(|(_, tool)| tool)
+    catalog(readonly).map(move |(action, mut tool)| {
+        if !readonly && action == Action::PreviewProjectFrames {
+            tool.parameters = workflow::preview_project_frames_schema(true);
+        }
+        tool
+    })
 }
 
 pub(super) fn definitions(readonly: bool) -> Vec<Value> {
@@ -421,7 +461,7 @@ pub(super) fn definitions(readonly: bool) -> Vec<Value> {
                 "annotations": {
                     "readOnlyHint": action.readonly(),
                     "destructiveHint": action.destructive(),
-                    "idempotentHint": action.readonly() || action == Action::ImportProjectSubtitles,
+                    "idempotentHint": action.readonly() || matches!(action, Action::ImportProjectSubtitles | Action::PrepareSoundEffect),
                     "openWorldHint": matches!(
                         action,
                         Action::AddRecorder
@@ -442,6 +482,20 @@ pub(super) fn definitions(readonly: bool) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// Shared by the material tools and the project/upload workflow.
+pub(crate) fn render_resolution_schema() -> Value {
+    use crate::project::RenderResolution;
+    json!({
+        "type": "string",
+        "enum": [
+            RenderResolution::Original, RenderResolution::Uhd4k, RenderResolution::Qhd2k,
+            RenderResolution::FullHd1080p, RenderResolution::Portrait, RenderResolution::Square
+        ],
+        "default": RenderResolution::default(),
+        "description": "Original keeps source dimensions. Fixed canvases: 4k 3840×2160, 2k 2560×1440, 1080p 1920×1080, portrait 1080×1920, square 1080×1080. Fit without cropping; black bars may appear."
+    })
 }
 
 fn include_supported_platforms(schema: &mut Value) {
@@ -745,11 +799,8 @@ fn validate_arguments(name: &str, args: &Value) -> Result<(), String> {
             }
         }
         "preview_project_frames" => {
-            if args.get("frames").is_some() && args.get("page").is_some() {
-                return Err("Choose either automatic page or detail frames, not both".into());
-            }
             super::protocol::validate_arguments(
-                &workflow::preview_project_frames_schema(),
+                &workflow::preview_project_frames_schema(true),
                 args,
                 "arguments",
             )?;
@@ -873,17 +924,17 @@ pub struct ProjectPreview {
     pub edited_ids: Vec<String>,
 }
 
-/// Only the in-process assistant shares its archive cache and defers automatic
+/// Only the in-process assistant has request-local caches and defers automatic
 /// material transcription when creating a project. Not selectable in tool JSON.
 pub(crate) enum Caller<'a> {
     External,
-    Assistant(&'a agent::DanmuCache),
+    Assistant(&'a agent::DanmuCache, &'a PreviewSlot),
 }
 
 impl Caller<'_> {
     fn danmu_cache(&self) -> Option<agent::DanmuCache> {
         match self {
-            Self::Assistant(cache) => Some((*cache).clone()),
+            Self::Assistant(cache, _) => Some((*cache).clone()),
             Self::External => None,
         }
     }
@@ -903,7 +954,7 @@ pub(crate) async fn call_with_preview(
     validate_arguments(name, &args)?;
     if action == Action::Read {
         let output = match caller {
-            Caller::Assistant(cache) => {
+            Caller::Assistant(cache, _) => {
                 agent::execute_cached_read(state, name, args, cache).await?
             }
             Caller::External => agent::execute_bsr_read_tool(state, name, args).await?,
@@ -916,6 +967,7 @@ pub(crate) async fn call_with_preview(
     #[cfg(feature = "headless")]
     let command_state = state.clone();
 
+    let guard_dialogue = matches!(caller, Caller::Assistant(..));
     let output = match action {
         Action::Read => unreachable!("read operations return before handler dispatch"),
         Action::RemoveAccount => {
@@ -975,6 +1027,11 @@ pub(crate) async fn call_with_preview(
         Action::GetMaterialUsage => workflow::library::get_material_usage(state, &args).await,
         Action::GetMaterialDanmu => workflow::library::get_material_danmu(state, &args).await,
         Action::GetAudioFiles => workflow::library::get_audio_files(state, &args).await,
+        Action::PrepareSoundEffect => {
+            let effect =
+                handlers::audio::accent::prepare(state, argument(&args, "preset")?).await?;
+            Ok(json!({"audio_id":effect.id,"duration":effect.duration,"preset":args["preset"]}))
+        }
         Action::RenameAudioFile => workflow::library::rename_audio_file(state, &args).await,
         Action::GetAudioUsage => workflow::library::get_audio_usage(state, &args).await,
         Action::DeleteAudioFile => workflow::library::delete_audio_file(state, &args).await,
@@ -1054,9 +1111,13 @@ pub(crate) async fn call_with_preview(
             video_cover_result(Path::new(&output_dir), id, &cover).await
         }
         Action::GetVideoSubtitle => {
-            let subtitle =
-                handlers::video::get_video_subtitle(command_state, argument(&args, "id")?).await?;
-            Ok(json!({ "subtitle": subtitle }))
+            let id = argument(&args, "id")?;
+            if args.get("ranges").is_some() {
+                handlers::project::material_dialogue(state, id, argument(&args, "ranges")?).await
+            } else {
+                let subtitle = handlers::video::get_video_subtitle(command_state, id).await?;
+                Ok(json!({ "subtitle": subtitle }))
+            }
         }
         Action::DeleteVideo => {
             handlers::video::delete_video(command_state, argument(&args, "id")?).await?;
@@ -1123,7 +1184,7 @@ pub(crate) async fn call_with_preview(
                 merge: args["merge"].as_bool().unwrap_or(false),
                 create_project: args["create_project"].as_bool().unwrap_or(false),
                 align_project: args["align_project"].as_bool().unwrap_or(false),
-                defer_subtitles: matches!(caller, Caller::Assistant(_))
+                defer_subtitles: matches!(caller, Caller::Assistant(..))
                     && creates_rough_cut(name, &args),
                 danmu_cache: caller.danmu_cache(),
             };
@@ -1193,41 +1254,38 @@ pub(crate) async fn call_with_preview(
             jobs::task(state, &id).await
         }
         Action::GetProject => workflow::get_project(state, &args).await,
+        Action::PlanGraphicStory => {
+            handlers::project::graphic_story::plan(
+                argument(&args, "story")?,
+                args.get("target_seconds")
+                    .map(|_| argument(&args, "target_seconds"))
+                    .transpose()?,
+            )
+            .await
+        }
         Action::CreateProject => workflow::create_project(state, &args).await,
-        Action::SetProjectClips => workflow::set_project_clips(state, &args).await,
+        Action::SetProjectClips => workflow::set_project_clips(state, &args, guard_dialogue).await,
         Action::ImportProjectSubtitles => workflow::import_project_subtitles(state, &args).await,
         Action::PrepareRoughSubtitles => {
-            handlers::project::prepare_rough_subtitles(state, argument(&args, "id")?).await
+            let id = argument(&args, "id")?;
+            if matches!(caller, Caller::Assistant(..)) && args["offline_only"] != true {
+                handlers::project::prepare_agent_subtitles(state, id).await
+            } else {
+                handlers::project::prepare_rough_subtitles(state, id).await
+            }
         }
         Action::GetProjectComposition => workflow::composition::get(state, &args).await,
-        Action::EditProjectComposition => return workflow::composition::edit(state, &args).await,
+        Action::EditProjectComposition => {
+            return workflow::composition::edit(state, &args, guard_dialogue).await
+        }
         Action::CutProjectRanges => {
-            return workflow::composition::cut(state, &args, matches!(caller, Caller::Assistant(_)))
-                .await
+            return workflow::composition::cut(state, &args, guard_dialogue).await
         }
         Action::AnalyzeMaterialRhythm => workflow::composition::rhythm::analyze(state, &args).await,
         Action::HighlightDanmu => {
             return workflow::composition::rhythm::highlight(state, &args).await
         }
-        Action::PreviewProjectFrames if args.get("frames").is_none() => {
-            handlers::project::review_frames::auto_preview(
-                state,
-                argument(&args, "id")?,
-                args.get("page")
-                    .map(|_| argument(&args, "page"))
-                    .transpose()?
-                    .unwrap_or(0),
-            )
-            .await
-        }
-        Action::PreviewProjectFrames => {
-            handlers::project::preview_project_frames(
-                state,
-                argument(&args, "id")?,
-                argument(&args, "frames")?,
-            )
-            .await
-        }
+        Action::PreviewProjectFrames => preview::review(state, &args, caller).await,
         Action::UpdateProjectInfo => workflow::update_project_info(state, &args).await,
         Action::UpdateProjectOutputSettings => {
             workflow::update_project_output_settings(state, &args).await
@@ -1276,6 +1334,13 @@ pub(crate) async fn call_with_preview(
                 .map_err(|_| format!("Upload {id} not found"))?;
             handlers::upload::delete_upload(command_state, id).await?;
             Ok(json!({ "success": true }))
+        }
+        Action::InspectMaterialStory => {
+            handlers::project::inspect_material_story(state, argument(&args, "video_id")?).await
+        }
+        Action::ReviewExportAudio => {
+            handlers::project::review_export_audio(state, &argument::<String>(&args, "task_id")?)
+                .await
         }
         Action::ExtractVideoFrames => {
             let timestamps = args
@@ -1615,14 +1680,53 @@ mod tests {
     }
 
     #[test]
+    fn material_and_project_tools_share_the_output_canvas_choices() {
+        let tools: Vec<_> = agent_definitions(false).collect();
+        for name in [
+            "clip_range",
+            "generate_materials",
+            "generate_whole_clip",
+            "encode_video_subtitle",
+            "update_project_output_settings",
+            "update_upload_render_settings",
+            "update_auto_generate",
+        ] {
+            let tool = tools.iter().find(|t| t.name == name).unwrap();
+            let mut fields = &tool.parameters["properties"];
+            if matches!(name, "clip_range" | "generate_materials") {
+                fields = &fields["clip_range_params"]["properties"];
+            }
+            assert_eq!(
+                fields["render_settings"]["properties"]["resolution"],
+                render_resolution_schema(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn both_clients_share_the_catalog_and_readonly_filter() {
         for readonly in [false, true] {
             let mcp = definitions(readonly);
             let assistant: Vec<_> = agent_definitions(readonly).collect();
             assert_eq!(mcp.len(), assistant.len());
-            for (external, tool) in mcp.iter().zip(assistant) {
+            for (external, mut tool) in mcp.iter().zip(assistant) {
                 assert_eq!(external["name"], tool.name);
                 assert_eq!(external["description"], tool.description);
+                if !readonly && tool.name == "preview_project_frames" {
+                    let args = json!({"id":1, "preview_id":"trial", "frames":[0]});
+                    validate_agent_args(&tool, &args).unwrap();
+                    assert!(super::super::protocol::validate_arguments(
+                        &external["inputSchema"],
+                        &args,
+                        "arguments"
+                    )
+                    .is_err());
+                    tool.parameters["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("preview_id");
+                }
                 assert_eq!(external["inputSchema"], tool.parameters);
                 assert_eq!(
                     external["annotations"]["readOnlyHint"],
@@ -1761,6 +1865,15 @@ mod tests {
 
     #[test]
     fn validates_frames_with_defaults_and_limits() {
+        for invalid in [
+            json!({"id":1,"preview_id":null}),
+            json!({"id":1,"preview_id":""}),
+            json!({"id":1,"preview_id":"x".repeat(129)}),
+            json!({"id":1,"preview_id":"x","timeline":"{}"}),
+            json!({"id":1,"preview_id":"x","page":0,"frames":[2]}),
+        ] {
+            assert!(validate_arguments("preview_project_frames", &invalid).is_err());
+        }
         assert!(validate_arguments("preview_project_frames", &json!({"id":1})).is_ok());
         assert!(validate_arguments("preview_project_frames", &json!({"id":1, "page":0})).is_ok());
         assert!(validate_arguments(
@@ -1794,6 +1907,57 @@ mod tests {
             &json!({ "timestamps": [0, 2.5], "max_frames": 2 })
         )
         .is_ok());
+    }
+
+    #[test]
+    fn window_arguments_are_strict_for_mcp_assistant_and_direct_calls() {
+        let name = "preview_project_frames";
+        let schema = workflow::preview_project_frames_schema(false);
+        let mcp =
+            |args: &Value| super::super::protocol::validate_arguments(&schema, args, "arguments");
+        let tool = agent_definitions(false).find(|t| t.name == name).unwrap();
+        let window = json!({"from_frame":0,"duration_frames":240});
+        for args in [
+            json!({"id":1,"window":window}),
+            json!({"id":1,"window":{"from_frame":8,"duration_frames":2,"max_frames":2}}),
+        ] {
+            mcp(&args).unwrap();
+            validate_agent_args(&tool, &args).unwrap();
+            validate_arguments(name, &args).unwrap();
+        }
+        let draft = json!({"id":1,"window":window,"preview_id":"trial"});
+        assert!(mcp(&draft).is_err());
+        validate_agent_args(&tool, &draft).unwrap();
+        validate_arguments(name, &draft).unwrap();
+
+        let reject = |args: Value| {
+            assert!(mcp(&args).is_err(), "{args}");
+            assert!(validate_agent_args(&tool, &args).is_err(), "{args}");
+            assert!(validate_arguments(name, &args).is_err(), "{args}");
+        };
+        reject(json!({"id":1,"window":window,"page":0}));
+        reject(json!({"id":1,"window":window,"frames":[0]}));
+        reject(json!({"id":1,"frames":[0],"page":0}));
+        reject(json!({"id":1,"window":window,"max_frames":2}));
+        for invalid in [
+            Value::Null,
+            json!([]),
+            json!({}),
+            json!({"from_frame":0}),
+            json!({"duration_frames":3}),
+            json!({"from_frame":-1,"duration_frames":3}),
+            json!({"from_frame":0.5,"duration_frames":3}),
+            json!({"from_frame":0,"duration_frames":"3"}),
+            json!({"from_frame":0,"duration_frames":1}),
+            json!({"from_frame":0,"duration_frames":241}),
+            json!({"from_frame":0,"duration_frames":3,"fps":60}),
+            json!({"from_frame":0,"duration_frames":3,"max_frames":null}),
+            json!({"from_frame":0,"duration_frames":3,"max_frames":1}),
+            json!({"from_frame":0,"duration_frames":3,"max_frames":25}),
+            json!({"from_frame":0,"duration_frames":3,"max_frames":2.5}),
+        ] {
+            reject(json!({"id":1,"window":invalid}));
+        }
     }
 
     #[test]

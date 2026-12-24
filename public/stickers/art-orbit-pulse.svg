@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="op-field" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#f7ffff"/><stop offset=".18" stop-color="#55e4ff"/>
+      <stop offset=".51" stop-color="#2a8dff"/><stop offset=".81" stop-color="#2540b7"/>
+      <stop offset="1" stop-color="#60caff"/>
+    </linearGradient>
+    <linearGradient id="op-trace">
+      <stop stop-color="#399dff"/><stop offset=".3" stop-color="#c3faff"/>
+      <stop offset=".57" stop-color="#fffbe9"/><stop offset="1" stop-color="#61dfff"/>
+    </linearGradient>
+    <radialGradient id="op-halo">
+      <stop stop-color="#5fe6ff" stop-opacity=".47"/><stop offset="1" stop-color="#3354fd" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="op-tone" width="12" height="12" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="2.1" fill="#c7fcff"/>
+    </pattern>
+    <path id="op-wave" d="M-444 0C-345 0-354-110-302-110S-269 99-207 99S-151-309-59-309S11 295 99 295S145-139 224-139S260 70 322 70S358 0 444 0"/>
+    <path id="op-sheet" d="M-444 0C-345 0-354-110-302-110S-269 99-207 99S-151-309-59-309S11 295 99 295S145-139 224-139S260 70 322 70S358 0 444 0C338 0 319 13 274-34S227-106 195 38S130 224 97 128S42-221-83-127S-185 158-282 0Q-298-48-335-20T-444 0"/>
+  </defs>
+  <g transform="translate(512 512) rotate(-9)">
+    <circle r="392" fill="url(#op-halo)"/>
+    <g fill="none" stroke="#5498ff">
+      <circle r="362" stroke-width="3" stroke-dasharray="3 14"/>
+      <circle r="299" stroke-width="3"/>
+      <circle r="231" stroke-width="5" stroke-dasharray="2 11" stroke-linecap="round"/>
+      <circle r="172" stroke-width="2"/>
+      <path d="M-334-135A360 360 0 0 1-130-336M331 141A360 360 0 0 1 147 329" stroke="#99eaff" stroke-width="5"/>
+    </g>
+    <use xlink:href="#op-sheet" transform="rotate(180) scale(1 .73)" fill="url(#op-field)" opacity=".66"/>
+    <g fill="none" stroke="#6695ff" stroke-width="3">
+      <use xlink:href="#op-wave" transform="scale(1 -1)"/>
+      <use xlink:href="#op-wave" transform="scale(1 -.86)"/>
+      <use xlink:href="#op-wave" transform="scale(1 -.72)"/>
+      <use xlink:href="#op-wave" transform="scale(1 -.58)"/>
+      <use xlink:href="#op-wave" transform="scale(1 -.44)"/>
+    </g>
+    <use xlink:href="#op-sheet" fill="url(#op-field)"/>
+    <use xlink:href="#op-sheet" fill="url(#op-tone)" opacity=".46"/>
+    <g fill="none" stroke="url(#op-trace)" stroke-width="3">
+      <use xlink:href="#op-wave" transform="scale(1 .9)"/>
+      <use xlink:href="#op-wave" transform="scale(1 .8)"/>
+      <use xlink:href="#op-wave" transform="scale(1 .7)"/>
+      <use xlink:href="#op-wave" transform="scale(1 .6)"/>
+      <use xlink:href="#op-wave" transform="scale(1 .5)"/>
+      <use xlink:href="#op-wave" transform="scale(1 .4)"/>
+      <use xlink:href="#op-wave" transform="scale(1 .3)"/>
+      <use xlink:href="#op-wave" stroke-width="11"/>
+    </g>
+    <path d="M-450 0H450" stroke="#acf5ff" stroke-width="3" stroke-dasharray="10 8"/>
+    <g fill="#ff714a">
+      <circle cx="-59" cy="-309" r="24"/><circle cx="99" cy="295" r="17"/><circle cx="300" cy="-202" r="11"/>
+    </g>
+    <g fill="#fff9e6">
+      <circle cx="-59" cy="-309" r="9"/><circle cx="-444" r="11"/><circle cx="444" r="11"/>
+      <path d="M17-86Q24-9 71 0 23 6 17 86 10 6-37 0 10-9 17-86M-309 126Q-305 164-279 168-305 172-309 210-313 172-339 168-313 164-309 126"/>
+      <circle cx="-291" cy="-250" r="6"/><circle cx="246" cy="246" r="7"/><circle cx="141" cy="-272" r="5"/>
+    </g>
+  </g>
+</svg>

@@ -3,7 +3,8 @@
   import { clipStyles, type ClipPreference } from "../agent/clip-style";
   import { tick } from "svelte";
   import { clickOutside } from "../actions/clickOutside";
-  import type { LlmConfig } from "../interface";
+  import type { GraphicTemplate, LlmConfig } from "../interface";
+  import templates from "../../../src-tauri/crates/native-overlay/src/graphic-templates.json";
   import { invoke, TAURI_ENV } from "../invoker";
   import { llmConnectionArgs, llmConnectionReady } from "../llm";
 
@@ -21,6 +22,8 @@
   const id = $props.id();
   let view = $state<"menu" | "model" | "style" | "clear" | null>(null);
   const styles = Object.keys(clipStyles) as ClipPreference["style"][];
+  const layouts = Object.keys(templates) as GraphicTemplate[];
+  let layout = $state<GraphicTemplate | "auto">("auto");
   let selected = $state<ClipPreference["style"]>("highlight");
   let note = $state("");
   let trigger = $state<HTMLButtonElement>();
@@ -52,7 +55,7 @@
   function applyStyle() {
     if (busy || (selected === "custom" && !note.trim())) return;
     try {
-      onStyleChange({ style: selected, note: note.trim() });
+      onStyleChange({ style: selected, note: note.trim(), graphicTemplate: layout === "auto" ? undefined : layout });
       close(true);
     } catch {
       error = "无法保存偏好，请检查本地存储设置。";
@@ -123,11 +126,13 @@
           <ChevronRight size={13} class="shrink-0" />
         </button>
         <button type="button" class="ui-menu-item" onclick={() => {
-          selected = preference.style; note = preference.note; error = ""; void show("style");
+          selected = preference.style; note = preference.note;
+          layout = preference.graphicTemplate ?? "auto";
+          error = ""; void show("style");
         }}>
           <Scissors size={15} class="shrink-0" />
           <span>剪辑风格</span>
-          <span class="ml-auto text-[11px] text-fg-muted">{clipStyles[preference.style][0]}</span>
+          <span class="ml-auto truncate text-[11px] text-fg-muted">{clipStyles[preference.style][0]}{preference.graphicTemplate ? ` · ${templates[preference.graphicTemplate].label}` : ""}</span>
           <ChevronRight size={13} class="shrink-0" />
         </button>
         <button type="button" class="ui-menu-item danger" disabled={!canClear || saving} onclick={() => show("clear")}>
@@ -156,6 +161,19 @@
                   placeholder="例如：保留笑声，不加音效，每段只强调一句弹幕" disabled={busy} bind:value={note}></textarea>
                 <p class="text-[11px] text-fg-muted">启用后，偏好会随每条请求发给模型。</p>
               {/if}
+              <label class="flex items-center justify-between gap-2 border-t border-line pt-2 text-xs">
+                图文版式
+                <select class="ui-input w-auto text-xs" aria-label="图文版式" bind:value={layout} disabled={busy}>
+                  <option value="auto">自动选版</option>
+                  {#each layouts as key}
+                    <option value={key}>{templates[key].label}</option>
+                  {/each}
+                </select>
+              </label>
+              <p class="text-[11px] leading-4 text-fg-muted">
+                {layout === "auto" ? "按画面选择版式，已有工程沿用原版式。" : `${templates[layout].description}。新工程包装时优先使用。`}
+                {selected === "original" ? "原味切片默认不加包装。" : ""}
+              </p>
               <div class="flex items-center justify-between gap-2">
                 <span class="text-[11px] text-fg-muted">{busy ? "当前操作结束后可更改" : "保存在本机，对话要求优先"}</span>
                 <button class="ui-btn ui-btn-sm ui-btn-primary" disabled={busy || (selected === "custom" && !note.trim())}>应用</button>

@@ -133,6 +133,7 @@ pub(super) fn progress_total(
                 spec.frame_count as f64 * f64::from(spec.frame_rate_den)
                     / f64::from(spec.frame_rate_num),
             ),
+            MediaSource::GainEnvelope(gain) => Some(gain.samples() as f64 / f64::from(gain.rate)),
             MediaSource::GeneratedVideo(_) | MediaSource::GeneratedAudio(_) => source.duration,
         };
         if let Some(seek) = source.seek {

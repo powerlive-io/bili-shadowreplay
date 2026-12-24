@@ -35,6 +35,32 @@ test("empty text keeps a width so it can still be grabbed", () => {
   assert.equal(layout.textWidth, 40);
 });
 
+test("tracking follows font size across lines and hit boxes; twins never retain unmatched emphasis", () => {
+  const tracked = (s, font, spacing = 0) => measure(s, font) + s.length * spacing;
+  const t = text({ content: "ab\nabcd", fontSize: 100, stroke: null, tracking: 0.25 });
+  assert.equal(api.layoutText(t, tracked).textWidth, 300);
+  assert.equal(api.elementAt([t], t.x + 150, t.y, tracked), t);
+  assert.equal(api.elementAt([{ ...t, tracking: undefined }], t.x + 150, t.y, tracked), null);
+  assert.equal(api.layoutText({ ...t, fontSize: 40 }, tracked).tracking, 10);
+  const original = text({ content: "甲乙" });
+  const twin = text({ content: "乙丙" });
+  Object.assign(twin, api.twinChanges(original, { emphasis: { phrase: "甲", color: "#abcdef" } }, twin));
+  api.clearStaleEmphasis(twin);
+  assert.equal(twin.emphasis, undefined);
+});
+
+test("plain emphasis matches the first exact literal on single-line text", () => {
+  const match = (content, phrase, color = "#abCDeF") => api.textEmphasisIndex(content, { phrase, color });
+  assert.equal(match("🎬ABC.ABC.", "ABC."), 2);
+  assert.equal(match("x x ", "x "), 0);
+  assert.equal(match("ABC", "abc"), -1);
+  assert.equal(match("A B", " "), -1);
+  assert.equal(match("A\nB", "B"), -1);
+  assert.equal(match("A\u2028B", "A"), -1);
+  assert.equal(match("ABC", "A", "#abc"), -1);
+  assert.equal(match("ABC", "A", "#abCDeF00"), -1);
+});
+
 test("a chosen font comes first with the default stack behind it", () => {
   assert.equal(api.fontFamily(""), api.DEFAULT_FONT_STACK);
   assert.equal(api.fontFamily('Odd "Name"'), `"Odd \\"Name\\"", ${api.DEFAULT_FONT_STACK}`);

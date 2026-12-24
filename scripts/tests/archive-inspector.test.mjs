@@ -34,8 +34,10 @@ test("preview follows the breakpoint until the user chooses an inspector state",
   });
   t.after(async () => { try { await w.cleanup?.(); } finally { w.close(); } });
   w.localStorage.setItem("endpoint", w.location.origin);
+  const videos = [{ id: 12, file: "clip.mp4", cover: "cover.jpg" }];
   w.fetch = async url => ({
-    ok: true, json: async () => ({ code: 0, data: url.endsWith("/get_archive") ? { title: "Preview" } : [] }),
+    ok: true, json: async () => ({ code: 0, data: url.endsWith("/get_archive") ? { title: "Preview" }
+      : url.endsWith("/get_videos") ? videos : [] }),
   });
   const media = Object.assign(new w.EventTarget(), { matches: false });
   w.matchMedia = () => media;
@@ -63,4 +65,19 @@ test("preview follows the breakpoint until the user chooses an inspector state",
   toggle.click(); // Open in a narrow window, then maximize and restore it.
   await resize(false, true);
   await resize(true, true);
+
+  const clips = [...w.document.querySelectorAll('[role="tab"]')].find(tab => tab.textContent.trim() === "素材");
+  clips.click();
+  await settle();
+  const select = w.document.querySelector(".clip-card button[aria-pressed]");
+  assert.equal(select.textContent.trim(), "clip.mp4");
+  let opened;
+  w.open = url => { opened = url; };
+  w.document.querySelector('.clip-actions button[title="预览素材"]').click();
+  await settle();
+  assert.equal(opened, "index_clip.html?material=12");
+  assert.equal(select.getAttribute("aria-pressed"), "false");
+  select.click();
+  await settle();
+  assert.equal(select.getAttribute("aria-pressed"), "true");
 });

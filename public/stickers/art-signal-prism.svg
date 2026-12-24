@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="sr-wedge" x1=".12" y1=".32" x2=".83" y2=".83">
+      <stop stop-color="#47f4ba"/><stop offset=".44" stop-color="#0f8574"/>
+      <stop offset="1" stop-color="#075052"/>
+    </linearGradient>
+    <linearGradient id="sr-side" x1=".8" y1=".1" x2=".2" y2=".86">
+      <stop stop-color="#dcff8c"/><stop offset=".45" stop-color="#31dead"/>
+      <stop offset="1" stop-color="#14897a"/>
+    </linearGradient>
+    <pattern id="sr-etch" width="15" height="15" patternUnits="userSpaceOnUse" patternTransform="rotate(-29)">
+      <path d="M4 0V15" stroke="#113f39" stroke-width="5"/>
+    </pattern>
+    <pattern id="sr-dot" width="13" height="13" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="2.1" fill="#79ffbb"/>
+    </pattern>
+  </defs>
+  <g fill="none" stroke="#25caa1">
+    <circle cx="508" cy="515" r="349" stroke-width="4" stroke-dasharray="5 17"/>
+    <path d="M152 410A373 373 0 0 1 280 219M582 151A373 373 0 0 1 815 310M690 840A373 373 0 0 1 326 840" stroke-width="13"/>
+    <path d="M506 829V922M128 514H82M142 244V175H211M813 175H882V244M882 760V829H813" stroke-width="6"/>
+    <path d="M171 212H191M181 202V222M830 212H850M840 202V222" stroke="#e2ffdf" stroke-width="7"/>
+  </g>
+  <g stroke="#c8ffe4" stroke-linejoin="round" stroke-width="6">
+    <path fill="url(#sr-side)" d="M398 136L498 203 202 777 102 710Z"/>
+    <path fill="url(#sr-wedge)" d="M498 203L794 777H202Z"/>
+    <path fill="#30bd95" d="M102 710H694L794 777H202Z"/>
+  </g>
+  <path fill="url(#sr-etch)" d="M408 152L464 190 170 747 113 706ZM114 714H689L767 766H194Z"/>
+  <path fill="#084a47" d="M498 278L714 710H276Z"/>
+  <path fill="url(#sr-dot)" d="M498 278L507 648 290 699Z"/>
+  <path fill="#25be93" d="M498 278L507 648 714 710Z" opacity=".55"/>
+  <path d="M498 203L102 710M398 136L694 710M498 278L507 648 276 710 498 278 714 710 507 648" stroke="#b4ffdb" stroke-width="3" fill="none" stroke-dasharray="14 10"/>
+  <path d="M202 777L498 203 794 777ZM398 136L498 203" stroke="#cdffe6" stroke-width="7" stroke-linejoin="round" fill="none"/>
+  <path d="M65 586L224 544 341 507 620 441 878 304M65 610L224 544 341 507 688 573 880 737" stroke="#56edb8" stroke-width="3" stroke-dasharray="11 8" fill="none"/>
+  <path fill="#ddff53" d="M67 546L216 521 342 494 624 438 891 327 902 357 627 457 342 513 222 546 70 571Z"/>
+  <path fill="#b4fa61" d="M341 507L635 466 920 403 926 435 642 486Z"/>
+  <path fill="#d8ffe1" d="M341 507L649 494 949 484V518L655 514Z"/>
+  <path fill="#5bffc3" d="M341 507L662 523 936 569 929 603 669 544Z"/>
+  <path fill="#22d5ac" d="M341 507L675 552 904 649 891 682 684 575Z"/>
+  <path d="M68 558L219 533 341 503" fill="none" stroke="#f7ffe1" stroke-width="7"/>
+  <g fill="#e3fff0" stroke="#0b473d" stroke-width="6">
+    <circle cx="222" cy="533" r="15"/>
+    <circle cx="341" cy="507" r="26"/>
+    <circle cx="625" cy="448" r="13"/><circle cx="640" cy="475" r="13"/>
+    <circle cx="653" cy="503" r="13"/><circle cx="668" cy="533" r="13"/>
+    <circle cx="682" cy="563" r="13"/>
+  </g>
+  <path d="M341 442V478M341 537V573M278 507H312M372 507H405" stroke="#e3ffdb" stroke-width="8"/>
+  <circle cx="498" cy="203" r="17" fill="#d9ff52" stroke="#0b473d" stroke-width="6"/>
+  <path fill="#d9ff52" d="M459 808H536L498 848Z"/>
+</svg>

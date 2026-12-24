@@ -3,6 +3,7 @@
   import { clamp, type ElementChanges, type StickerElement, type TextElement } from "../../cover-elements";
   import ColorPicker from "./ColorPicker.svelte";
   import CoverFontSelect from "./CoverFontSelect.svelte";
+  import TextTypography from "./TextTypography.svelte";
 
   // Controls for the selected text or sticker, shared by the cover and
   // project editors.
@@ -30,14 +31,14 @@
   <input
     type="number"
     min="12"
-    max="800"
+    max={text.card ? 240 : 800}
     value={text.fontSize}
     class="ui-input h-[26px] w-[66px] pr-1 tabular-nums"
     title="字号"
     aria-label="字号"
     onchange={(event) => {
       const size = Math.round(Number(event.currentTarget.value));
-      onUpdate({ fontSize: clamp(size || text.fontSize, 12, 800) });
+      onUpdate({ fontSize: clamp(size || text.fontSize, 12, text.card ? 240 : 800) });
       event.currentTarget.value = String(text.fontSize);
     }}
   />
@@ -53,6 +54,10 @@
     <Bold class="h-3.5 w-3.5" />
   </button>
   <ColorPicker kind="fill" label="文字颜色" value={text.fill} onchange={(fill) => onUpdate({ fill })} />
+  {#if !text.card}
+  {#key text.id}
+    <TextTypography {text} {onUpdate} />
+  {/key}
   <ColorPicker kind="stroke" label="描边" allowNone value={text.stroke} onchange={(stroke) => onUpdate({ stroke })}>
     <label class="flex items-center gap-2 text-[11px] text-fg-muted">
       粗细
@@ -68,6 +73,7 @@
       />
     </label>
   </ColorPicker>
+  {/if}
   <ColorPicker
     kind="background"
     label="背景色"
@@ -75,6 +81,7 @@
     value={text.background}
     onchange={(background) => onUpdate({ background })}
   />
+  {#if !text.card}
   <button
     type="button"
     class="ui-btn ui-btn-sm ui-btn-icon ui-btn-ghost {text.shadow ? 'ui-btn-active' : ''}"
@@ -97,6 +104,7 @@
   >
     <alignment.icon class="h-3.5 w-3.5" />
   </button>
+  {/if}
 {:else if sticker}
   <button
     type="button"

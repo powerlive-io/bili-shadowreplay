@@ -1,3 +1,6 @@
+import type { GraphicTemplate } from "../interface";
+import templates from "../../../src-tauri/crates/native-overlay/src/graphic-templates.json";
+
 export const clipStyles = {
   original: ["原味切片", "保持完整语境，只修整必要的头尾"],
   highlight: ["高光精剪", "压缩过场，突出互动与反应"],
@@ -9,6 +12,7 @@ export const clipStyles = {
 export interface ClipPreference {
   style: keyof typeof clipStyles;
   note: string;
+  graphicTemplate?: GraphicTemplate;
 }
 
 const key = "bsr-agent-clip-style";
@@ -18,7 +22,9 @@ export function loadClipPreference(): ClipPreference {
     const saved = JSON.parse(localStorage.getItem(key) ?? "null");
     if (typeof saved?.style === "string" && Object.prototype.hasOwnProperty.call(clipStyles, saved.style)) {
       const note = typeof saved.note === "string" ? saved.note.slice(0, 300).trim() : "";
-      if (saved.style !== "custom" || note) return { style: saved.style, note };
+      const graphicTemplate = typeof saved.graphicTemplate === "string" &&
+        Object.prototype.hasOwnProperty.call(templates, saved.graphicTemplate) ? saved.graphicTemplate : undefined;
+      if (saved.style !== "custom" || note) return { style: saved.style, note, graphicTemplate };
     }
   } catch { /* Storage may be unavailable in a private WebView. */ }
   return { style: "highlight", note: "" };

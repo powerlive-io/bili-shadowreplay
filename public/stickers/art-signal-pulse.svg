@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <radialGradient id="sp-screen">
+      <stop stop-color="#14695c"/><stop offset="1" stop-color="#063836"/>
+    </radialGradient>
+    <linearGradient id="sp-sweep" x1=".1" y1=".89" x2=".83" y2=".1">
+      <stop stop-color="#1fe29d" stop-opacity="0"/><stop offset="1" stop-color="#99fe62" stop-opacity=".82"/>
+    </linearGradient>
+    <pattern id="sp-grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M0 24H48M24 0V48" stroke="#3ee0ab" stroke-width="1.8"/>
+      <path d="M19 24H29M24 19V29" stroke="#6ceac5" stroke-width="4"/>
+    </pattern>
+    <pattern id="sp-bars" width="22" height="15" patternUnits="userSpaceOnUse">
+      <path fill="#51f7bd" d="M4 1H18V12H4Z"/>
+    </pattern>
+    <path id="sp-meter" d="M-346-101A361 361 0 0 1-100-347M-79-352A361 361 0 0 1-40-359"/>
+    <path id="sp-pulse" d="M-436 0H-326L-287-62-241 63-178-110-123 48-53-255 41 244 105-85 164 97 218-37 258 0H436"/>
+  </defs>
+  <g transform="translate(512 512)">
+    <circle r="322" fill="url(#sp-screen)" stroke="#54c7a6" stroke-width="5"/>
+    <circle r="319" fill="url(#sp-grid)" opacity=".38"/>
+    <g fill="none" stroke="#29a991">
+      <circle r="240" stroke-width="4"/>
+      <circle r="160" stroke-width="4" stroke-dasharray="6 9"/>
+      <circle r="80" stroke-width="4"/>
+      <circle r="397" stroke-width="19" stroke-dasharray="4 18"/>
+      <path d="M-412-48V48M412-48V48M0-430V-334M0 430V334" stroke="#e0ffec" stroke-width="8"/>
+      <g stroke-width="24" stroke="#bfffe7">
+        <use xlink:href="#sp-meter"/>
+        <use xlink:href="#sp-meter" transform="rotate(90)" stroke="#daff51"/>
+        <use xlink:href="#sp-meter" transform="rotate(180)"/>
+        <use xlink:href="#sp-meter" transform="rotate(270)" stroke="#30dca4"/>
+      </g>
+      <path d="M-263-249A362 362 0 0 1-100-347M54 358A362 362 0 0 0 278 232" stroke-width="26" stroke-dasharray="5 19" stroke="#093936"/>
+    </g>
+    <path fill="url(#sp-sweep)" d="M0 0L284 144A319 319 0 0 0 217-234Z"/>
+    <path d="M0 0L217-234" stroke="#b6ff70" stroke-width="6"/>
+    <path fill="url(#sp-bars)" d="M-392-24L-338-45-288-121-247-95-181-183-141-130-72-222-30-280 34-135 100-210 167-114 214-158 270-61 383-12V12L265 68 214 129 164 96 91 211 31 277-48 143-115 202-176 123-226 160-314 67-392 24Z"/>
+    <g fill="none" stroke-linejoin="round">
+      <use xlink:href="#sp-pulse" stroke="#073531" stroke-width="41"/>
+      <use xlink:href="#sp-pulse" stroke="#d8ff40" stroke-width="24"/>
+      <use xlink:href="#sp-pulse" stroke="#fcffe4" stroke-width="7"/>
+    </g>
+    <g fill="#dcff58" stroke="#073532" stroke-width="7">
+      <circle cx="-53" cy="-255" r="22"/><circle cx="41" cy="244" r="22"/>
+      <circle cx="-436" r="19"/><circle cx="436" r="19"/>
+    </g>
+    <path fill="#d8ff50" d="M248-335L304-290 246-277ZM-248 335L-304 290-246 277Z"/>
+    <g fill="#daffed">
+      <circle cx="184" cy="-200" r="12"/><circle cx="-135" cy="230" r="7"/>
+      <path d="M-318-296H-302V-312H-293V-296H-277V-287H-293V-271H-302V-287H-318ZM277 287H293V271H302V287H318V296H302V312H293V296H277Z"/>
+    </g>
+  </g>
+</svg>

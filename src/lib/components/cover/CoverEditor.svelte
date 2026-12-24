@@ -22,6 +22,7 @@
     aspectOf,
     clamp,
     clampFrame,
+    clearStaleEmphasis,
     COVER_SIZES,
     defaultFrame,
     dragChanges,
@@ -439,8 +440,12 @@
   /** Applies `changes` to `element` and, while synced, to its twin. */
   function change(element: CoverElement, changes: ElementChanges) {
     const twin = twinOf(element.id);
-    if (twin) Object.assign(twin, twinChanges(element, changes, twin));
+    if (twin) {
+      Object.assign(twin, twinChanges(element, changes, twin));
+      clearStaleEmphasis(twin);
+    }
     Object.assign(element, changes);
+    clearStaleEmphasis(element);
   }
 
   function addText(style: TextStyle = lastStyle, font = lastFont) {
