@@ -425,6 +425,31 @@ mod tests {
     use super::*;
     use crate::platforms::douyin::response;
 
+    #[test]
+    fn parses_h5_room_fixtures() {
+        let load = |name: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(name);
+            let response: response::DouyinH5RoomInfoResponse =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(response.status_code, 0);
+            response.data.room
+        };
+        let room = load("douyin_room_info.json");
+        let offline = load("douyin_room_offline.json");
+        assert_eq!(room.id_str, room.id.to_string());
+        assert_eq!(room.id, offline.id);
+        assert_eq!(room.owner.sec_uid, offline.owner.sec_uid);
+        assert!(offline.stream_url.is_none());
+        let stream = room.stream_url.expect("room fixture should have pull URLs");
+        assert!(!super::super::stream_candidates(
+            &stream.live_core_sdk_data.pull_data.stream_data,
+            stream.hls_pull_url
+        )
+        .is_empty());
+    }
+
     #[tokio::test]
     async fn signs_room_params_offline() {
         danmu_stream::init_douyin_signing();

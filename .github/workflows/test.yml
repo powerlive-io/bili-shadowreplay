@@ -100,6 +100,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Test recorder fixture collectors offline
+        run: PYTHONPATH=scripts python3 -B -m unittest discover -s scripts/tests -p 'test_*fixtures.py'
+
       # Use one pinned SDK for native linking and CLI parity tests.
       - name: Setup FFmpeg and system dependencies
         uses: ./.github/actions/setup-ffmpeg
