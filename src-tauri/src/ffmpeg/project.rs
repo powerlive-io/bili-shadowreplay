@@ -24,7 +24,7 @@
 //! however many segments it spans, so music plays on across them without a
 //! seam, and editing them renders no segment again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1260,14 +1260,20 @@ fn is_digest(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Whether `name` is a segment's video or sound file, named by its key.
-fn is_segment_file(name: &std::ffi::OsStr) -> bool {
+/// The key a segment's video or sound file is named by, `None` for any other
+/// name.
+fn segment_key(name: &std::ffi::OsStr) -> Option<&str> {
     name.to_str()
         .and_then(|name| {
             name.strip_suffix(".mp4")
                 .or_else(|| name.strip_suffix(".wav"))
         })
-        .is_some_and(is_digest)
+        .filter(|key| is_digest(key))
+}
+
+/// Whether `name` is a segment's video or sound file, named by its key.
+fn is_segment_file(name: &std::ffi::OsStr) -> bool {
+    segment_key(name).is_some()
 }
 
 /// Whether `name` is a decoded danmaku image, named by its URL.
@@ -2361,9 +2367,10 @@ async fn render_with_pipeline_and_resources<R: ProgressReporterTrait>(
         .collect();
     let total = segments.iter().map(|segment| segment.frames).sum::<u64>() as f64 / fps;
     let progress = SegmentProgress::new(reporter, segments.len(), total);
-    // Each segment not rendered yet, once however often it is shown.
+    // Each segment not rendered yet, once however often it is shown; every
+    // key of this render is `seen`, the segments the cache keeps.
     let mut pending = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for (index, (segment, key)) in segments.iter().zip(&keys).enumerate() {
         let rendered = tokio::fs::try_exists(directory.join(segment_video_name(key)))
             .await
@@ -2371,7 +2378,8 @@ async fn render_with_pipeline_and_resources<R: ProgressReporterTrait>(
             && tokio::fs::try_exists(directory.join(segment_sound_name(key)))
                 .await
                 .unwrap_or(false);
-        if rendered || !seen.insert(key) {
+        let first = seen.insert(key.as_str());
+        if rendered || !first {
             progress
                 .segment(index, segment.frames as f64 / fps)
                 .finished()
@@ -2392,7 +2400,7 @@ async fn render_with_pipeline_and_resources<R: ProgressReporterTrait>(
     if job.segment_cache.is_some() {
         // Segments of other renders go before this one writes its own, so
         // that the cache never needs room for both.
-        remove_other_segments(&directory, &keys).await;
+        clean_cache(&directory, &seen, CacheKeep::BeforeRender).await;
     }
     stream::iter(pending.into_iter().map(Ok::<_, String>))
         .try_for_each_concurrent(PARALLEL_SEGMENTS, |(index, segment, key)| {
@@ -2421,48 +2429,58 @@ async fn render_with_pipeline_and_resources<R: ProgressReporterTrait>(
     if job.segment_cache.is_some() {
         // The cache keeps what this render is made of: its segments, and the
         // danmaku images it would need to render them again.
-        let used: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
-        let images: std::collections::HashSet<&std::ffi::OsStr> = render
+        let images: HashSet<&std::ffi::OsStr> = render
             .danmaku
             .iter()
             .flat_map(|danmaku| &danmaku.images)
             .filter_map(|image| image.image.path.file_name())
             .collect();
-        if let Ok(mut entries) = tokio::fs::read_dir(&directory).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let name = entry.file_name();
-                let key = name.to_str().and_then(|name| name.split('.').next());
-                let kept = if is_segment_file(&name) {
-                    key.is_some_and(|key| used.contains(key))
-                } else if is_image_file(&name) {
-                    images.contains(name.as_os_str())
-                } else {
-                    continue;
-                };
-                if kept {
-                    // Used now, though maybe rendered long ago: the cache
-                    // limit goes by when segments were last used.
-                    mark_used(&entry.path());
-                } else {
-                    let _ = tokio::fs::remove_file(entry.path()).await;
-                }
-            }
-        }
+        clean_cache(&directory, &seen, CacheKeep::AfterRender(&images)).await;
     }
     Ok(stats)
 }
 
-/// Remove the segments in `directory` other than those of `keys`.
-async fn remove_other_segments(directory: &Path, keys: &[String]) {
-    let used: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
+/// How much of the cache a cleanup keeps; `segments` are kept either way.
+#[derive(Clone, Copy)]
+enum CacheKeep<'a> {
+    /// Before rendering: only this render's segments stay, so the cache never
+    /// needs room for other renders' segments and its own at once. Images and
+    /// modification times are left alone.
+    BeforeRender,
+    /// After a render joined: the danmaku images the render used stay too, and
+    /// everything kept is marked used.
+    AfterRender(&'a HashSet<&'a std::ffi::OsStr>),
+}
+
+/// Bring `directory` in line with `segments` and `keep`: remove the cache
+/// files it leaves out, and mark the ones it keeps as used when they are.
+///
+/// Files that are neither segments nor danmaku images are not the cache
+/// cleanup's: the render workspace removes them when it is dropped.
+async fn clean_cache(directory: &Path, segments: &HashSet<&str>, keep: CacheKeep<'_>) {
     let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
         return;
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name();
-        let key = name.to_str().and_then(|name| name.split('.').next());
-        if is_segment_file(&name) && !key.is_some_and(|key| used.contains(key)) {
+        let (kept, mark) = match segment_key(&name) {
+            Some(key) => (
+                segments.contains(key),
+                !matches!(keep, CacheKeep::BeforeRender),
+            ),
+            None => match keep {
+                CacheKeep::AfterRender(images) if is_image_file(&name) => {
+                    (images.contains(name.as_os_str()), true)
+                }
+                _ => continue,
+            },
+        };
+        if !kept {
             let _ = tokio::fs::remove_file(entry.path()).await;
+        } else if mark {
+            // Used now, though maybe rendered long ago: the cache limit goes
+            // by when segments were last used.
+            mark_used(&entry.path());
         }
     }
 }
@@ -4709,7 +4727,8 @@ mod tests {
         ] {
             std::fs::write(directory.path().join(name), b"x").unwrap();
         }
-        remove_other_segments(directory.path(), std::slice::from_ref(&kept)).await;
+        let segments: HashSet<&str> = [kept.as_str()].into_iter().collect();
+        clean_cache(directory.path(), &segments, CacheKeep::BeforeRender).await;
         let mut left: Vec<_> = std::fs::read_dir(directory.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -4726,6 +4745,61 @@ mod tests {
                 "segment0.txt".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_cache_cleanup_after_a_render_keeps_and_marks_only_what_it_used() {
+        let directory = tempfile::tempdir().unwrap();
+        let (used, other, kept_image, other_image) = (
+            "a".repeat(32),
+            "b".repeat(32),
+            format!("image-{}.png", "c".repeat(32)),
+            format!("image-{}.png", "d".repeat(32)),
+        );
+        let old = UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        // (name, stays, marked used), covering names that only look like cache
+        // files: a key of another length or not hex, and other extensions.
+        let files = [
+            (format!("{used}.mp4"), true, true),
+            (format!("{used}.wav"), true, true),
+            (kept_image.clone(), true, true),
+            (format!("{other}.mp4"), false, false),
+            (format!("{other}.wav"), false, false),
+            (other_image, false, false),
+            ("e".repeat(31) + ".mp4", true, false),
+            ("z".repeat(32) + ".mp4", true, false),
+            (format!("{used}.mkv"), true, false),
+            (format!("image-{}.jpg", "c".repeat(32)), true, false),
+            ("segment0.txt".to_string(), true, false),
+        ];
+        for (name, _, _) in &files {
+            let path = directory.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let segments: HashSet<&str> = [used.as_str()].into_iter().collect();
+        let images: HashSet<&std::ffi::OsStr> =
+            [std::ffi::OsStr::new(&kept_image)].into_iter().collect();
+        clean_cache(directory.path(), &segments, CacheKeep::AfterRender(&images)).await;
+        for (name, stays, marked) in files {
+            let path = directory.path().join(&name);
+            assert_eq!(path.exists(), stays, "{name}");
+            if stays {
+                // The filesystem may round the old time, so only a change far
+                // larger than that counts as marking the file used.
+                let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+                assert_eq!(
+                    modified > old + std::time::Duration::from_secs(60),
+                    marked,
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

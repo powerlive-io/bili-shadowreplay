@@ -557,19 +557,73 @@ fn find_stream_url(value: &Value) -> Option<SigiStreamUrl> {
     }
 }
 
-/// Get room information from TikTok page
-pub async fn get_room_info(
-    client: &Client,
-    account: &Account,
-    room_id: &str,
-) -> Result<RoomInfo, RecorderError> {
-    let headers = page_headers(media_headers(), account)?;
+const PAGE_ATTEMPTS: u32 = 3;
 
+#[derive(Clone, Copy)]
+enum PageKind {
+    RoomInfo,
+    Stream,
+}
+
+impl PageKind {
+    fn rejects_region_block(self) -> bool {
+        matches!(self, Self::RoomInfo)
+    }
+
+    fn missing_state_error(self) -> &'static str {
+        match self {
+            Self::RoomInfo => "Please check if your network can access TikTok normally. Failed to extract page state JSON.",
+            Self::Stream => "Failed to extract page state JSON",
+        }
+    }
+}
+
+/// Returns `Ok(Some(state))` when the page is usable, `Ok(None)` to retry, or an error.
+fn page_outcome(html: &str, kind: PageKind, attempt: u32) -> Result<Option<Value>, RecorderError> {
+    if kind.rejects_region_block()
+        && html.contains("We regret to inform you that we have discontinued operating TikTok")
+    {
+        return Err(RecorderError::ApiError {
+            error: "TikTok is not available in this region. Please use a different proxy."
+                .to_string(),
+        });
+    }
+
+    if html.contains("UNEXPECTED_EOF_WHILE_READING") {
+        return if attempt + 1 < PAGE_ATTEMPTS {
+            Ok(None)
+        } else {
+            Err(RecorderError::ApiError {
+                error: format!("Failed to load page after {PAGE_ATTEMPTS} attempts"),
+            })
+        };
+    }
+
+    match extract_state_value("SIGI_STATE", html) {
+        Some(state) => Ok(Some(state)),
+        None if attempt + 1 < PAGE_ATTEMPTS => {
+            if matches!(kind, PageKind::RoomInfo) {
+                log::debug!("Attempt {} failed to extract page state JSON", attempt);
+            }
+            Ok(None)
+        }
+        None => Err(RecorderError::ApiError {
+            error: kind.missing_state_error().to_string(),
+        }),
+    }
+}
+
+/// Fetch the TikTok live page and return its SIGI_STATE together with the page HTML.
+async fn fetch_page_state(
+    client: &Client,
+    headers: HeaderMap,
+    room_id: &str,
+    kind: PageKind,
+) -> Result<(Value, String), RecorderError> {
     // TikTok URLs are typically like: https://www.tiktok.com/@username/live
     let url = format!("https://www.tiktok.com/{room_id}/live");
 
-    // Retry up to 3 times
-    for attempt in 0..3 {
+    for attempt in 0..PAGE_ATTEMPTS {
         let response = client.get(&url).headers(headers.clone()).send().await?;
         let status = response.status();
         let html_str = response.text().await?;
@@ -579,87 +633,62 @@ pub async fn get_room_info(
             });
         }
 
-        // Check for region block
-        if html_str.contains("We regret to inform you that we have discontinued operating TikTok") {
-            return Err(RecorderError::ApiError {
-                error: "TikTok is not available in this region. Please use a different proxy."
-                    .to_string(),
-            });
+        if let Some(state) = page_outcome(&html_str, kind, attempt)? {
+            return Ok((state, html_str));
         }
-
-        // Check for unexpected EOF
-        if html_str.contains("UNEXPECTED_EOF_WHILE_READING") {
-            if attempt < 2 {
-                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                continue;
-            } else {
-                return Err(RecorderError::ApiError {
-                    error: "Failed to load page after 3 attempts".to_string(),
-                });
-            }
-        }
-
-        let sigi_value = match extract_state_value("SIGI_STATE", &html_str) {
-            Some(value) => value,
-            None => {
-                if attempt < 2 {
-                    log::debug!("Attempt {} failed to extract page state JSON", attempt);
-                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                    continue;
-                }
-                return Err(RecorderError::ApiError {
-                    error: "Please check if your network can access TikTok normally. Failed to extract page state JSON.".to_string(),
-                });
-            }
-        };
-
-        let extracted_room_info = serde_json::from_value::<SigiStateResponse>(sigi_value.clone())
-            .ok()
-            .and_then(|state| state.live_room);
-
-        if extracted_room_info.is_none() {
-            log::warn!("Failed to extract room info from page data");
-            return Ok(RoomInfo {
-                live_status: false,
-                room_title: "TikTok Live Not Started".to_string(),
-                room_cover_url: "".to_string(),
-                user_id: "".to_string(),
-                user_name: "TikTok Live Not Started".to_string(),
-                user_avatar: "".to_string(),
-            });
-        }
-
-        if let Some(room_info) = extracted_room_info {
-            let user_id = room_info.live_room_user_info.user.id.clone();
-            let user_name = room_info.live_room_user_info.user.nickname.clone();
-            let mut user_avatar = room_info.live_room_user_info.user.avatar_thumb.clone();
-            if user_avatar.is_empty() {
-                if let Some(found) = find_avatar_url(&sigi_value) {
-                    user_avatar = found;
-                }
-            }
-            let mut room_cover_url = find_cover_url(&sigi_value).unwrap_or_default();
-            if room_cover_url.is_empty() {
-                room_cover_url = user_avatar.clone();
-            }
-
-            return Ok(RoomInfo {
-                live_status: true,
-                room_title: room_info.live_room_user_info.live_room.title.clone(),
-                room_cover_url,
-                user_id,
-                user_name,
-                user_avatar,
-            });
-        }
-
-        return Err(RecorderError::ApiError {
-            error: "Failed to extract room info from page data".to_string(),
-        });
+        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
     }
 
     Err(RecorderError::ApiError {
         error: "Failed to fetch TikTok page after retries".to_string(),
+    })
+}
+
+/// Get room information from TikTok page
+pub async fn get_room_info(
+    client: &Client,
+    account: &Account,
+    room_id: &str,
+) -> Result<RoomInfo, RecorderError> {
+    let headers = page_headers(media_headers(), account)?;
+    let (sigi_value, _) = fetch_page_state(client, headers, room_id, PageKind::RoomInfo).await?;
+
+    let room_info = serde_json::from_value::<SigiStateResponse>(sigi_value.clone())
+        .ok()
+        .and_then(|state| state.live_room);
+
+    let Some(room_info) = room_info else {
+        log::warn!("Failed to extract room info from page data");
+        return Ok(RoomInfo {
+            live_status: false,
+            room_title: "TikTok Live Not Started".to_string(),
+            room_cover_url: "".to_string(),
+            user_id: "".to_string(),
+            user_name: "TikTok Live Not Started".to_string(),
+            user_avatar: "".to_string(),
+        });
+    };
+
+    let user_id = room_info.live_room_user_info.user.id.clone();
+    let user_name = room_info.live_room_user_info.user.nickname.clone();
+    let mut user_avatar = room_info.live_room_user_info.user.avatar_thumb.clone();
+    if user_avatar.is_empty() {
+        if let Some(found) = find_avatar_url(&sigi_value) {
+            user_avatar = found;
+        }
+    }
+    let mut room_cover_url = find_cover_url(&sigi_value).unwrap_or_default();
+    if room_cover_url.is_empty() {
+        room_cover_url = user_avatar.clone();
+    }
+
+    Ok(RoomInfo {
+        live_status: true,
+        room_title: room_info.live_room_user_info.live_room.title.clone(),
+        room_cover_url,
+        user_id,
+        user_name,
+        user_avatar,
     })
 }
 
@@ -726,58 +755,15 @@ pub(super) async fn get_stream_sources(
 ) -> Result<StreamSources, RecorderError> {
     let headers = media_headers();
     let page = page_headers(headers.clone(), account)?;
+    let (sigi_value, html_str) = fetch_page_state(client, page, room_id, PageKind::Stream).await?;
 
-    // TikTok URLs are typically like: https://www.tiktok.com/@username/live
-    let url = format!("https://www.tiktok.com/{room_id}/live");
-
-    // Retry up to 3 times
-    for attempt in 0..3 {
-        let response = client.get(&url).headers(page.clone()).send().await?;
-        let status = response.status();
-        let html_str = response.text().await?;
-        if !status.is_success() {
-            return Err(RecorderError::ApiError {
-                error: format!("TikTok response status: {}", status),
-            });
-        }
-
-        // Check for unexpected EOF
-        if html_str.contains("UNEXPECTED_EOF_WHILE_READING") {
-            if attempt < 2 {
-                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                continue;
-            } else {
-                return Err(RecorderError::ApiError {
-                    error: "Failed to load page after 3 attempts".to_string(),
-                });
-            }
-        }
-
-        let sigi_value = match extract_state_value("SIGI_STATE", &html_str) {
-            Some(value) => value,
-            None => {
-                if attempt < 2 {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-                    continue;
-                }
-                return Err(RecorderError::ApiError {
-                    error: "Failed to extract page state JSON".to_string(),
-                });
-            }
-        };
-
-        let candidates = extract_stream_candidates(&sigi_value, &html_str);
-        if candidates.is_empty() {
-            return Err(RecorderError::NoStreamAvailable);
-        }
-        return Ok(StreamSources {
-            candidates,
-            headers,
-        });
+    let candidates = extract_stream_candidates(&sigi_value, &html_str);
+    if candidates.is_empty() {
+        return Err(RecorderError::NoStreamAvailable);
     }
-
-    Err(RecorderError::ApiError {
-        error: "Failed to fetch TikTok page after retries".to_string(),
+    Ok(StreamSources {
+        candidates,
+        headers,
     })
 }
 
@@ -1147,6 +1133,74 @@ mod tests {
             assert_eq!(info.hls_url.is_some(), format == Format::HLS);
             assert_eq!(info.rtmp_url.is_some(), format != Format::HLS);
         }
+    }
+
+    fn state_page() -> String {
+        r#"<html><script id="SIGI_STATE" type="application/json">{"App":{}}</script></html>"#
+            .to_string()
+    }
+
+    fn error_of(result: Result<Option<Value>, RecorderError>) -> String {
+        match result {
+            Err(RecorderError::ApiError { error }) => error,
+            other => panic!("expected ApiError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn region_block_is_only_rejected_for_room_info() {
+        let html = format!(
+            "We regret to inform you that we have discontinued operating TikTok{}",
+            state_page()
+        );
+        assert_eq!(
+            error_of(page_outcome(&html, PageKind::RoomInfo, 0)),
+            "TikTok is not available in this region. Please use a different proxy."
+        );
+        assert!(matches!(
+            page_outcome(&html, PageKind::Stream, 0),
+            Ok(Some(_))
+        ));
+    }
+
+    #[test]
+    fn eof_retries_twice_then_reports_attempt_count() {
+        let html = "UNEXPECTED_EOF_WHILE_READING";
+        for kind in [PageKind::RoomInfo, PageKind::Stream] {
+            for attempt in 0..2 {
+                assert!(matches!(page_outcome(html, kind, attempt), Ok(None)));
+            }
+            assert_eq!(
+                error_of(page_outcome(html, kind, 2)),
+                "Failed to load page after 3 attempts"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_state_retries_then_reports_kind_specific_error() {
+        let html = "<html></html>";
+        for kind in [PageKind::RoomInfo, PageKind::Stream] {
+            for attempt in 0..2 {
+                assert!(matches!(page_outcome(html, kind, attempt), Ok(None)));
+            }
+        }
+        assert_eq!(
+            error_of(page_outcome(html, PageKind::RoomInfo, 2)),
+            "Please check if your network can access TikTok normally. Failed to extract page state JSON."
+        );
+        assert_eq!(
+            error_of(page_outcome(html, PageKind::Stream, 2)),
+            "Failed to extract page state JSON"
+        );
+    }
+
+    #[test]
+    fn parsed_state_is_ready_even_on_the_last_attempt() {
+        assert!(matches!(
+            page_outcome(&state_page(), PageKind::RoomInfo, 2),
+            Ok(Some(_))
+        ));
     }
 
     #[test]

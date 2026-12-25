@@ -123,9 +123,9 @@ test("player offsets stay precise during playback and restore by live ID in whol
 });
 
 test("the first A press disables an implicitly active merged range and the second restores it", async () => {
-  const { isRangeActive } = await loadLibModule("archive-ranges");
+  const { isRangeActive, mergeOverlappingRanges } = await loadLibModule("archive-ranges");
   const helpers = parsed.statements.filter(node => ts.isFunctionDeclaration(node) &&
-    ["mergeRanges", "getCurrentRange", "toggleRangeActivation", "saveRanges"].includes(node.name?.text));
+    ["getCurrentRange", "toggleRangeActivation", "saveRanges"].includes(node.name?.text));
   const saved = new Map();
   const state = vm.createContext({
     isRangeActive, live_id: "live", selected_range_index: 0,
@@ -134,7 +134,7 @@ test("the first A press disables an implicitly active merged range and the secon
   vm.runInContext(ts.transpileModule(helpers.map(node => node.getText(parsed)).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText, state);
-  const merged = state.mergeRanges({ start: 1, end: 4 }, { start: 3, end: 8 });
+  const merged = mergeOverlappingRanges([{ start: 1, end: 4 }, { start: 3, end: 8 }])[0];
   state.ranges = [merged];
   assert.equal(isRangeActive(merged), true);
   const keydown = playerKeydown(state);

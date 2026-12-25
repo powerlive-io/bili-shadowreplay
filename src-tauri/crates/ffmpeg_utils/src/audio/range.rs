@@ -9,11 +9,11 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
 };
 
-use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, frame, Packet};
+use ffmpeg_next::{self as ffmpeg, ffi, filter, frame, Packet};
 
 use super::{
-    again, audio_stream, check_cancelled, decode_frames, native_error, AudioDecodeOptions,
-    AudioDecodeResult, AudioFormat, AudioSink,
+    again, audio_stream, check_cancelled, decode_frames, native_error, open_audio_decoder,
+    AudioDecodeOptions, AudioDecodeResult, AudioFormat, AudioSink,
 };
 use crate::metadata::{open_input, open_local_input, run_media};
 
@@ -213,17 +213,7 @@ fn decode_range_sync<S: AudioSink>(
     }
     check_cancelled(&cancelled)?;
     let stream = input.stream(index).ok_or("找不到音轨")?;
-    let packet_time_base: ffi::AVRational = stream.time_base().into();
-    if packet_time_base.num <= 0 || packet_time_base.den <= 0 {
-        return Err("音频流时基无效".into());
-    }
-    let context = codec::context::Context::from_parameters(stream.parameters())
-        .map_err(|error| native_error("初始化音频解码器失败", error))?;
-    let mut decoder = context.decoder();
-    decoder.set_packet_time_base(stream.time_base());
-    let mut decoder = decoder
-        .audio()
-        .map_err(|error| native_error("打开音频解码器失败", error))?;
+    let (packet_time_base, mut decoder) = open_audio_decoder(&stream)?;
     let offset = unsafe {
         ffi::av_rescale_q(
             target.checked_neg().ok_or("音频定位时间溢出")?,

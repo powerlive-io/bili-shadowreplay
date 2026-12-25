@@ -132,6 +132,25 @@ pub(crate) fn audio_stream(input: &format::context::Input) -> Option<usize> {
     selected
 }
 
+/// Validate the stream's packet clock and open an audio decoder bound to it.
+/// Callers normalize decoded frames against the returned base.
+fn open_audio_decoder(
+    stream: &format::stream::Stream<'_>,
+) -> Result<(ffi::AVRational, codec::decoder::Audio), String> {
+    let packet_base: ffi::AVRational = stream.time_base().into();
+    if packet_base.num <= 0 || packet_base.den <= 0 {
+        return Err("音频流时基无效".into());
+    }
+    let context = codec::context::Context::from_parameters(stream.parameters())
+        .map_err(|error| native_error("初始化音频解码器失败", error))?;
+    let mut decoder = context.decoder();
+    decoder.set_packet_time_base(stream.time_base());
+    let decoder = decoder
+        .audio()
+        .map_err(|error| native_error("打开音频解码器失败", error))?;
+    Ok((packet_base, decoder))
+}
+
 fn decode_sync<S: AudioSink>(
     path: &Path,
     options: AudioDecodeOptions,

@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
-  import { trapFocus } from "../lib/focus-trap";
   import {
     Calendar,
     ExternalLink,
@@ -16,7 +15,7 @@
   } from "lucide-svelte";
   import PageTitlebar from "../lib/components/PageTitlebar.svelte";
   import BatchActionLayout from "../lib/components/BatchActionLayout.svelte";
-  import DeleteConfirmActions from "../lib/components/DeleteConfirmActions.svelte";
+  import DeleteConfirmModal from "../lib/components/DeleteConfirmModal.svelte";
   import UploadEditor from "../lib/components/upload/UploadEditor.svelte";
   import UploadSourceDialog from "../lib/components/upload/UploadSourceDialog.svelte";
   import { invoke, withOutputCovers } from "../lib/invoker";
@@ -482,46 +481,32 @@
 {/if}
 
 {#if uploadsToDelete}
-  <div class="ui-modal-backdrop">
-    <div
-      use:trapFocus
-      class="ui-modal w-[400px] max-w-full"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="upload-delete-title"
-      tabindex="-1"
-    >
-      <div class="space-y-4 p-6">
-        <div class="space-y-2 text-center">
-          <h3 id="upload-delete-title" class="text-[14px] font-semibold text-fg">确认删除</h3>
-          <p class="text-[12px] text-fg-muted">
-            {#if uploadsToDelete.length === 1}
-              确定要删除投稿「{uploadsToDelete[0].title}」吗？
-            {:else}
-              确定要删除选中的 {uploadsToDelete.length} 条投稿记录吗？
-            {/if}
-          </p>
-          {#if uploadsToDelete.length > 1}
-            <ul class="max-h-32 overflow-auto rounded-[7px] bg-sunken px-3 py-2 text-left text-[12px] text-fg-secondary custom-scrollbar-light">
-              {#each uploadsToDelete as upload (upload.id)}
-                <li class="truncate" title={upload.title}>{upload.title}</li>
-              {/each}
-            </ul>
-          {/if}
-          <p class="text-[11px] text-fg-muted">
-            删除投稿记录和自定义封面，素材、切片、视频文件及已发布到 B 站的视频不受影响。
-          </p>
-          {#if uploadsToDelete.some((upload) => upload.status === "unconfirmed")}
-            <p class="text-[12px] text-warning-fg">删除待确认的记录会解除重复投稿保护，请先到 B 站创作中心核实。</p>
-          {/if}
-        </div>
-        <DeleteConfirmActions
-          oncancel={() => (uploadsToDelete = null)}
-          onconfirm={deleteUploads}
-        />
-      </div>
-    </div>
-  </div>
+  <DeleteConfirmModal
+    titleId="upload-delete-title"
+    oncancel={() => (uploadsToDelete = null)}
+    onconfirm={deleteUploads}
+  >
+    <p class="text-[12px] text-fg-muted">
+      {#if uploadsToDelete.length === 1}
+        确定要删除投稿「{uploadsToDelete[0].title}」吗？
+      {:else}
+        确定要删除选中的 {uploadsToDelete.length} 条投稿记录吗？
+      {/if}
+    </p>
+    {#if uploadsToDelete.length > 1}
+      <ul class="max-h-32 overflow-auto rounded-[7px] bg-sunken px-3 py-2 text-left text-[12px] text-fg-secondary custom-scrollbar-light">
+        {#each uploadsToDelete as upload (upload.id)}
+          <li class="truncate" title={upload.title}>{upload.title}</li>
+        {/each}
+      </ul>
+    {/if}
+    <p class="text-[11px] text-fg-muted">
+      删除投稿记录和自定义封面，素材、切片、视频文件及已发布到 B 站的视频不受影响。
+    </p>
+    {#if uploadsToDelete.some((upload) => upload.status === "unconfirmed")}
+      <p class="text-[12px] text-warning-fg">删除待确认的记录会解除重复投稿保护，请先到 B 站创作中心核实。</p>
+    {/if}
+  </DeleteConfirmModal>
 {/if}
 
 <style>

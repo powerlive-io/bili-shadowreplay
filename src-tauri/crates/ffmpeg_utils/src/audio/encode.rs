@@ -12,8 +12,8 @@ use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, Dictionary,
 use tempfile::NamedTempFile;
 
 use super::{
-    again, audio_stream, check_cancelled, decode_frames, native_error, range::AudioClock,
-    AudioFormat, AudioFrameQueue,
+    again, audio_stream, check_cancelled, decode_frames, native_error, open_audio_decoder,
+    range::AudioClock, AudioFormat, AudioFrameQueue,
 };
 use crate::metadata::{open_input, run_media};
 use crate::output::NativeOutput;
@@ -118,18 +118,8 @@ fn encode_sync(
     .ok_or("音频提取失败: 输入没有音轨")?;
     let origin = unsafe { (*input.as_ptr()).start_time };
     let stream = input.stream(index).ok_or("找不到音轨")?;
-    let packet_base: ffi::AVRational = stream.time_base().into();
-    if packet_base.num <= 0 || packet_base.den <= 0 {
-        return Err("音频流时基无效".into());
-    }
+    let (packet_base, mut decoder) = open_audio_decoder(&stream)?;
     let (global, metadata) = input_metadata(&input, index)?;
-    let context = codec::context::Context::from_parameters(stream.parameters())
-        .map_err(|error| native_error("初始化音频解码器失败", error))?;
-    let mut decoder = context.decoder();
-    decoder.set_packet_time_base(stream.time_base());
-    let mut decoder = decoder
-        .audio()
-        .map_err(|error| native_error("打开音频解码器失败", error))?;
     // Empty audio streams still negotiate an encoder and write headers, but
     // must not invent a silent frame. Keep only the decoder's format hints.
     let mut empty_frame = frame::Audio::empty();

@@ -17,17 +17,12 @@
   import { TAURI_ENV } from "../invoker";
   import { clickOutside } from "../actions/clickOutside";
   import { virtualListWindow } from "../live-preview-perf";
+  import type { DanmuPeak } from "../danmu-peaks";
   import { formatScPrice, getScColors, isSuperChat } from "../superchat";
   import { danmuContent } from "../danmu-content";
   import { formatPlaybackTime as formatTime } from "../time-format";
 
   type InspectorTab = "ranges" | "danmu" | "markers" | "clips";
-  type DanmuPeak = {
-    start: number;
-    end: number;
-    count: number;
-    exists: boolean;
-  };
   type GeneratedVideo = {
     id: number;
     value: number;

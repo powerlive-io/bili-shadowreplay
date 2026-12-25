@@ -9,7 +9,7 @@
   import ImportVideoDialog from "../lib/components/ImportVideoDialog.svelte";
   import PageTitlebar from "../lib/components/PageTitlebar.svelte";
   import BatchActionLayout from "../lib/components/BatchActionLayout.svelte";
-  import DeleteConfirmActions from "../lib/components/DeleteConfirmActions.svelte";
+  import DeleteConfirmModal from "../lib/components/DeleteConfirmModal.svelte";
   import ScreenshotGallery from "../lib/components/ScreenshotGallery.svelte";
   import { pageVisibility } from "../lib/page-visibility";
   import { onMount } from "svelte";
@@ -715,39 +715,30 @@
 
 <!-- Delete Confirmation Modal -->
 {#if pendingDelete}
-  <div class="ui-modal-backdrop">
-    <div class="ui-modal w-[400px] max-w-full">
-      <div class="space-y-4 p-6">
-        <div class="space-y-2 text-center">
-          <h3 class="text-[14px] font-semibold text-fg">
-            确认删除
-          </h3>
-          <p class="text-[12px] text-fg-muted">
-            {#if pendingDelete.video}
-              确定要删除素材 "{pendingDelete.video.title || pendingDelete.video.file}" 吗？
-            {:else}
-              确定要删除选中的 {pendingDelete.targets.length} 个素材吗？
-            {/if}
-          </p>
-          {#if affectedProjects.length > 0}
-            <p class="text-[12px] text-fg-secondary">
-              以下切片使用了这些素材，删除后会从中移除对应片段：
-            </p>
-            <ul class="max-h-28 overflow-y-auto text-[12px] text-fg custom-scrollbar-light">
-              {#each affectedProjects as project (project.id)}
-                <li class="truncate">「{project.title}」</li>
-              {/each}
-            </ul>
-          {/if}
-          <p class="text-[11px] text-danger-fg">此操作无法撤销。</p>
-        </div>
-        <DeleteConfirmActions
-          oncancel={() => (pendingDelete = null)}
-          onconfirm={deleteConfirmedVideos}
-        />
-      </div>
-    </div>
-  </div>
+  <DeleteConfirmModal
+    titleId="material-delete-title"
+    oncancel={() => (pendingDelete = null)}
+    onconfirm={deleteConfirmedVideos}
+  >
+    <p class="text-[12px] text-fg-muted">
+      {#if pendingDelete.video}
+        确定要删除素材 "{pendingDelete.video.title || pendingDelete.video.file}" 吗？
+      {:else}
+        确定要删除选中的 {pendingDelete.targets.length} 个素材吗？
+      {/if}
+    </p>
+    {#if affectedProjects.length > 0}
+      <p class="text-[12px] text-fg-secondary">
+        以下切片使用了这些素材，删除后会从中移除对应片段：
+      </p>
+      <ul class="max-h-28 overflow-y-auto text-[12px] text-fg custom-scrollbar-light">
+        {#each affectedProjects as project (project.id)}
+          <li class="truncate">「{project.title}」</li>
+        {/each}
+      </ul>
+    {/if}
+    <p class="text-[11px] text-danger-fg">此操作无法撤销。</p>
+  </DeleteConfirmModal>
 {/if}
 
 <!-- Edit Note Dialog -->

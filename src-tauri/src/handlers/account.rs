@@ -4,6 +4,7 @@ use crate::database::account::AccountRow;
 use crate::state::State;
 use crate::state_type;
 use chrono::Utc;
+use recorder::account::Account;
 use recorder::platforms::bilibili::api::UserInfoCache;
 use recorder::platforms::bilibili::api::{QrInfo, QrStatus};
 use recorder::platforms::{bilibili, douyin, huya, kuaishou, tiktok, PlatformType};
@@ -30,6 +31,26 @@ fn get_item_from_cookies(name: &str, cookies: &str) -> Result<String, String> {
         .to_string())
 }
 
+/// Builds the account used for platform user-info lookups. Only Bilibili and
+/// Huya need a cookie-derived id; missing cookies keep their platform errors.
+fn lookup_account(platform: PlatformType, cookies: &str) -> Result<Account, String> {
+    let mut account = Account {
+        platform: platform.as_str().to_string(),
+        cookies: cookies.to_string(),
+        ..Default::default()
+    };
+    match platform {
+        PlatformType::BiliBili => {
+            account.csrf = get_item_from_cookies("bili_jct", cookies)
+                .map_err(|_| "Invalid bilibili cookies".to_string())?;
+            account.id = get_item_from_cookies("DedeUserID", cookies)?;
+        }
+        PlatformType::Huya => account.id = get_item_from_cookies("yyuid", cookies)?,
+        _ => {}
+    }
+    Ok(account)
+}
+
 #[cfg_attr(feature = "gui", tauri::command)]
 pub async fn add_account(
     state: state_type!(),
@@ -43,113 +64,39 @@ pub async fn add_account(
 
     let platform = PlatformType::from_str(&platform).map_err(|_| "Invalid platform".to_string())?;
 
-    let csrf = match platform {
-        PlatformType::BiliBili => {
-            cookies
-                .split(';')
-                .map(str::trim)
-                .find_map(|cookie| -> Option<String> {
-                    if cookie.starts_with("bili_jct=") {
-                        let var_name = &"bili_jct=";
-                        Some(cookie[var_name.len()..].to_string())
-                    } else {
-                        None
-                    }
-                })
-        }
-        _ => Some(String::new()),
-    };
+    let account = lookup_account(platform, cookies)?;
 
     // fetch basic account user info
     let client = reqwest::Client::new();
     let user_info = match platform {
-        PlatformType::BiliBili => {
-            // For Bilibili, extract numeric uid from cookies
-            if csrf.is_none() {
-                return Err("Invalid bilibili cookies".to_string());
-            }
-            let uid = get_item_from_cookies("DedeUserID", cookies)?;
-            let tmp_account = AccountRow {
-                platform: platform.as_str().to_string(),
-                uid,
-                name: String::new(),
-                avatar: String::new(),
-                csrf: csrf.clone().unwrap_or_default(),
-                cookies: cookies.into(),
-                created_at: Utc::now().to_rfc3339(),
-            };
-            match bilibili::api::get_user_info(&client, &tmp_account.to_account(), &tmp_account.uid)
-                .await
-            {
-                Ok(user_info) => UserInfo {
-                    user_id: user_info.user_id,
-                    user_name: user_info.user_name,
-                    user_avatar: user_info.user_avatar_url,
-                },
-                Err(e) => {
-                    return Err(e.to_string());
-                }
-            }
-        }
-        PlatformType::Douyin => {
-            let tmp_account = AccountRow {
-                platform: platform.as_str().to_string(),
-                uid: "".into(),
-                name: String::new(),
-                avatar: String::new(),
-                csrf: "".into(),
-                cookies: cookies.into(),
-                created_at: Utc::now().to_rfc3339(),
-            };
-
-            match douyin::api::get_user_info(&client, &tmp_account.to_account()).await {
-                Ok(user_info) => {
-                    // For Douyin, use sec_uid as the primary identifier in id_str field
-                    let avatar_url = user_info
-                        .avatar_thumb
-                        .url_list
-                        .first()
-                        .cloned()
-                        .unwrap_or_default();
-
-                    UserInfo {
-                        user_id: user_info.sec_uid,
-                        user_name: user_info.nickname,
-                        user_avatar: avatar_url,
-                    }
-                }
-                Err(e) => {
-                    return Err(format!("Failed to get Douyin user info: {e}"));
-                }
-            }
-        }
+        PlatformType::BiliBili => bilibili::api::get_user_info(&client, &account, &account.id)
+            .await
+            .map(|info| UserInfo {
+                user_id: info.user_id,
+                user_name: info.user_name,
+                user_avatar: info.user_avatar_url,
+            })
+            .map_err(|e| e.to_string())?,
+        PlatformType::Douyin => douyin::api::get_user_info(&client, &account)
+            .await
+            .map(|info| UserInfo {
+                // For Douyin, use sec_uid as the primary identifier in id_str field
+                user_id: info.sec_uid,
+                user_name: info.nickname,
+                user_avatar: info
+                    .avatar_thumb
+                    .url_list
+                    .first()
+                    .cloned()
+                    .unwrap_or_default(),
+            })
+            .map_err(|e| format!("Failed to get Douyin user info: {e}"))?,
         PlatformType::Douyu => {
             return Err("斗鱼录制和弹幕不需要登录账号".to_string());
         }
-        PlatformType::Huya => {
-            let user_id = get_item_from_cookies("yyuid", cookies)?;
-
-            let tmp_account = AccountRow {
-                platform: platform.as_str().to_string(),
-                uid: user_id,
-                name: String::new(),
-                avatar: String::new(),
-                csrf: "".into(),
-                cookies: cookies.into(),
-                created_at: Utc::now().to_rfc3339(),
-            };
-
-            match huya::api::get_user_info(&client, &tmp_account.to_account()).await {
-                Ok(user_info) => UserInfo {
-                    user_id: user_info.user_id,
-                    user_name: user_info.user_name,
-                    user_avatar: user_info.user_avatar,
-                },
-                Err(e) => {
-                    return Err(format!("Failed to get Huya user info: {e}"));
-                }
-            }
-        }
+        PlatformType::Huya => huya::api::get_user_info(&client, &account)
+            .await
+            .map_err(|e| format!("Failed to get Huya user info: {e}"))?,
         PlatformType::Youtube => UserInfo {
             // YouTube recording only needs the supplied browser cookies; it
             // does not require a Google API user lookup to save the account.
@@ -157,54 +104,18 @@ pub async fn add_account(
             user_name: "YouTube Cookie".to_string(),
             user_avatar: String::new(),
         },
-        PlatformType::Kuaishou => {
-            let tmp_account = AccountRow {
-                platform: platform.as_str().to_string(),
-                uid: "".into(),
-                name: String::new(),
-                avatar: String::new(),
-                csrf: "".into(),
-                cookies: cookies.into(),
-                created_at: Utc::now().to_rfc3339(),
-            };
-            match kuaishou::api::get_user_info(&client, &tmp_account.to_account()).await {
-                Ok(user_info) => UserInfo {
-                    user_id: user_info.user_id,
-                    user_name: user_info.user_name,
-                    user_avatar: user_info.user_avatar,
-                },
-                Err(e) => {
-                    return Err(format!("Failed to get Kuaishou user info: {e}"));
-                }
-            }
-        }
+        PlatformType::Kuaishou => kuaishou::api::get_user_info(&client, &account)
+            .await
+            .map_err(|e| format!("Failed to get Kuaishou user info: {e}"))?,
         PlatformType::Xiaohongshu => {
             return Err("Unsupported platform".to_string());
         }
         PlatformType::Twitch => {
             return Err("Twitch 不需要账号 Cookie".to_string());
         }
-        PlatformType::TikTok => {
-            let tmp_account = AccountRow {
-                platform: platform.as_str().to_string(),
-                uid: "".into(),
-                name: String::new(),
-                avatar: String::new(),
-                csrf: "".into(),
-                cookies: cookies.into(),
-                created_at: Utc::now().to_rfc3339(),
-            };
-            match tiktok::api::get_user_info(&client, &tmp_account.to_account()).await {
-                Ok(user_info) => UserInfo {
-                    user_id: user_info.user_id,
-                    user_name: user_info.user_name,
-                    user_avatar: user_info.user_avatar,
-                },
-                Err(e) => {
-                    return Err(format!("Failed to get TikTok user info: {e}"));
-                }
-            }
-        }
+        PlatformType::TikTok => tiktok::api::get_user_info(&client, &account)
+            .await
+            .map_err(|e| format!("Failed to get TikTok user info: {e}"))?,
         PlatformType::Weibo | PlatformType::Rtmp => {
             return Err("Unsupported platform".to_string());
         }
@@ -216,16 +127,16 @@ pub async fn add_account(
         }
     }
 
-    let account = AccountRow {
-        platform: platform.as_str().to_string(),
+    let row = AccountRow {
+        platform: account.platform,
         uid: user_info.user_id,
         name: user_info.user_name,
         avatar: user_info.user_avatar,
-        csrf: csrf.unwrap_or_default(),
-        cookies: cookies.into(),
+        csrf: account.csrf,
+        cookies: account.cookies,
         created_at: Utc::now().to_rfc3339(),
     };
-    state.db.add_account(&account).await?;
+    state.db.add_account(&row).await?;
     Ok(())
 }
 
@@ -269,6 +180,68 @@ pub async fn get_qr(_state: state_type!()) -> Result<QrInfo, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_account_for_bilibili_fills_id_and_csrf() {
+        let account =
+            lookup_account(PlatformType::BiliBili, "DedeUserID=42; bili_jct=csrf-token").unwrap();
+        assert_eq!(account.platform, "bilibili");
+        assert_eq!(account.id, "42");
+        assert_eq!(account.csrf, "csrf-token");
+        assert_eq!(account.cookies, "DedeUserID=42; bili_jct=csrf-token");
+        assert!(account.name.is_empty());
+        assert!(account.avatar.is_empty());
+    }
+
+    #[test]
+    fn lookup_account_accepts_empty_bilibili_csrf_value() {
+        let account = lookup_account(PlatformType::BiliBili, "bili_jct=; DedeUserID=42").unwrap();
+        assert_eq!(account.csrf, "");
+        assert_eq!(account.id, "42");
+    }
+
+    #[test]
+    fn lookup_account_reports_missing_bilibili_csrf_before_uid() {
+        let error = lookup_account(PlatformType::BiliBili, "SESSDATA=x").unwrap_err();
+        assert_eq!(error, "Invalid bilibili cookies");
+        // Even with no DedeUserID, the csrf check runs first and keeps its wording.
+        let error = lookup_account(PlatformType::BiliBili, "DedeUserID=42").unwrap_err();
+        assert_eq!(error, "Invalid bilibili cookies");
+    }
+
+    #[test]
+    fn lookup_account_reports_missing_bilibili_uid_after_csrf() {
+        let error = lookup_account(PlatformType::BiliBili, "bili_jct=csrf-token").unwrap_err();
+        assert_eq!(error, "Invalid cookies: missing DedeUserID");
+    }
+
+    #[test]
+    fn lookup_account_for_huya_only_fills_id() {
+        let account = lookup_account(PlatformType::Huya, "yyuid=7; other=x").unwrap();
+        assert_eq!(account.platform, "huya");
+        assert_eq!(account.id, "7");
+        assert!(account.csrf.is_empty());
+        assert!(account.name.is_empty());
+        let error = lookup_account(PlatformType::Huya, "other=x").unwrap_err();
+        assert_eq!(error, "Invalid cookies: missing yyuid");
+    }
+
+    #[test]
+    fn lookup_account_leaves_other_platforms_without_cookie_fields() {
+        for platform in [
+            PlatformType::Douyin,
+            PlatformType::Kuaishou,
+            PlatformType::TikTok,
+        ] {
+            let account = lookup_account(platform, "session=abc").unwrap();
+            assert_eq!(account.platform, platform.as_str());
+            assert!(account.id.is_empty());
+            assert!(account.csrf.is_empty());
+            assert_eq!(account.cookies, "session=abc");
+            assert!(account.name.is_empty());
+            assert!(account.avatar.is_empty());
+        }
+    }
 
     #[tokio::test]
     async fn test_get_item_from_cookies() {

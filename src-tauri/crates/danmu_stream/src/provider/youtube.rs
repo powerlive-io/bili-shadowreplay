@@ -336,71 +336,22 @@ fn parse_error(message: &str) -> DanmuStreamError {
     }
 }
 
-/// Extract the first balanced JSON value following a JavaScript marker.
-/// YouTube changes whether these assignments are prefixed with `var`,
+/// Extract every JSON object or array following a JavaScript marker, in page
+/// order. YouTube changes whether these assignments are prefixed with `var`,
 /// `window.` or whitespace, so looking for the first object/array is more
-/// resilient than matching one exact assignment string.
-#[cfg(test)]
-fn extract_json_after_marker(html: &str, marker: &str) -> Option<Value> {
-    extract_json_values_after_marker(html, marker)
-        .into_iter()
-        .next()
-}
-
-fn extract_json_values_after_marker(html: &str, marker: &str) -> Vec<Value> {
-    let mut values = Vec::new();
-    for (offset, _) in html.match_indices(marker) {
-        let rest = &html[offset + marker.len()..];
-        let Some(start) = rest.find(['{', '[']) else {
-            continue;
-        };
-        let Some(json) = balanced_json(&rest[start..]) else {
-            continue;
-        };
-        if let Ok(value) = serde_json::from_str(json) {
-            values.push(value);
-        }
-    }
-    values
-}
-
-/// Return a leading balanced JSON object or array, respecting escaped quotes.
-fn balanced_json(value: &str) -> Option<&str> {
-    let first = value.chars().next()?;
-    if first != '{' && first != '[' {
-        return None;
-    }
-    let mut stack = vec![first];
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (index, ch) in value.char_indices().skip(1) {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' | '[' => stack.push(ch),
-            '}' | ']' => {
-                let expected = if ch == '}' { '{' } else { '[' };
-                if stack.pop()? != expected {
-                    return None;
-                }
-                if stack.is_empty() {
-                    return Some(&value[..index + ch.len_utf8()]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+/// resilient than matching one exact assignment string. Invalid JSON is
+/// skipped without hiding later marker occurrences.
+pub fn extract_json_values_after_marker(html: &str, marker: &str) -> Vec<Value> {
+    html.match_indices(marker)
+        .filter_map(|(offset, _)| {
+            let rest = &html[offset + marker.len()..];
+            let start = rest.find(['{', '['])?;
+            serde_json::Deserializer::from_str(&rest[start..])
+                .into_iter::<Value>()
+                .next()?
+                .ok()
+        })
+        .collect()
 }
 
 fn find_live_chat_continuation(value: &Value) -> Option<NextContinuation> {
@@ -654,9 +605,28 @@ mod tests {
     #[test]
     fn extracts_balanced_json_with_braces_inside_strings() {
         let html = r#"<script>var ytInitialData = {"text":"{not json}","items":[1,2]};</script>"#;
-        let value = extract_json_after_marker(html, "ytInitialData").unwrap();
-        assert_eq!(value["items"][1], 2);
-        assert_eq!(value["text"], "{not json}");
+        let values = extract_json_values_after_marker(html, "ytInitialData");
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0]["items"][1], 2);
+        assert_eq!(values[0]["text"], "{not json}");
+    }
+
+    #[test]
+    fn extracts_escaped_nested_json_and_skips_invalid_markers_in_order() {
+        let html = concat!(
+            r#"<script>window.ytcfg.set({"quote":"}\"{","nested":[{"ok":true}]});</script>"#,
+            r#"<script>ytcfg.set({"broken":[});</script>"#,
+            r#"<script>var ytcfg.set({"second":"trailing } in string"});tail();</script>"#,
+            r#"<script>ytcfg.set([1,{"a":[2,"\\"]}])</script>"#,
+            r#"<script>ytcfg.set([1,]);</script>"#,
+        );
+
+        let values = extract_json_values_after_marker(html, "ytcfg.set");
+        assert_eq!(values.len(), 3);
+        assert_eq!(values[0]["quote"], "}\"{");
+        assert_eq!(values[0]["nested"][0]["ok"], true);
+        assert_eq!(values[1]["second"], "trailing } in string");
+        assert_eq!(values[2][1]["a"][1], "\\");
     }
 
     #[test]

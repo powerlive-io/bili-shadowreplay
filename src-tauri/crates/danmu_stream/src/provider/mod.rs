@@ -15,6 +15,7 @@ use self::douyu::DouyuDanmu;
 use self::huya::HuyaDanmu;
 use self::kuaishou::KuaishouDanmu;
 use self::twitch::TwitchDanmu;
+pub use self::youtube::extract_json_values_after_marker;
 use self::youtube::YoutubeDanmu;
 
 use crate::{DanmuMessageType, DanmuStreamError};
