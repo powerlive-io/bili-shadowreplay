@@ -1,14 +1,48 @@
 {
   "result": 1,
   "data": {
-    "liveStream": {},
-    "author": {},
-    "isLiving": false,
-    "errorType": {
-      "type": 22,
-      "title": "错误代码22",
-      "content": "浏览其他内容",
-      "url": "/"
-    }
+    "author": {
+      "id": "3x6y58h5maafhds",
+      "name": "空洞",
+      "headUrl": "https://p66.a.yximgs.com/uhead/AB/2025/10/07/16/BMjAyNTEwMDcxNjMwMTVfNTA3NzM1MDA5N18xX2hkNDUyXzE3_s.jpg"
+    },
+    "liveStream": {
+      "hlsPlayUrl": "https://ali-origin.hlspull.yximgs.com/gifshow/AWCyzlxvJEs_GameAvcSdL0.m3u8",
+      "poster": "https://live3.static.yximgs.com/live/game/screenshot/AWCyzlxvJEs~1798218854733~1",
+      "playUrls": {
+        "h264": {
+          "adaptationSet": {
+            "representation": [
+              {
+                "url": "https://tx-origin.pull.yximgs.com/gifshow/AWCyzlxvJEs_GameAvcSdL0.flv",
+                "name": "高清",
+                "qualityType": "STANDARD",
+                "bitrate": 1000
+              },
+              {
+                "url": "https://tx-origin.pull.yximgs.com/gifshow/AWCyzlxvJEs_GameAvcHdL0.flv",
+                "name": "超清",
+                "qualityType": "HIGH",
+                "bitrate": 2000
+              },
+              {
+                "url": "https://tx-origin.pull.yximgs.com/gifshow/AWCyzlxvJEs_GameAvcFhdL0.flv",
+                "name": "蓝光 4M",
+                "qualityType": "SUPER",
+                "bitrate": 4000
+              },
+              {
+                "url": "https://tx-origin.pull.yximgs.com/gifshow/AWCyzlxvJEs_GameAvcFhdL3.flv",
+                "name": "蓝光 质臻",
+                "qualityType": "BLUE_RAY",
+                "bitrate": 8000
+              }
+            ]
+          }
+        }
+      }
+    },
+    "isLiving": true,
+    "config": {}
   }
 }
