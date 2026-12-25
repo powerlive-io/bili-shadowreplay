@@ -152,6 +152,35 @@ async fn local_stereo_timeline_keeps_pairs_and_counts_frames_after_seeking() {
     assert_eq!(mono.sink.samples, vec![0; 4_000]);
 }
 
+#[test]
+fn audio_decoder_uses_the_stream_time_base_and_rejects_an_invalid_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("time-base.wav");
+    write_pcm_wav(&source, 16_000, 1, &[1; 100]);
+    let mut input = open_input(&source, Arc::new(AtomicBool::new(false))).unwrap();
+    let index = audio_stream(&input).unwrap();
+    {
+        let stream = input.stream(index).unwrap();
+        let (base, decoder) = open_audio_decoder(&stream).unwrap();
+        assert_eq!(
+            (base.num, base.den),
+            (
+                stream.time_base().numerator(),
+                stream.time_base().denominator()
+            )
+        );
+        assert_eq!(decoder.packet_time_base(), stream.time_base());
+        assert_eq!(decoder.rate(), 16_000);
+    }
+    input.stream_mut(index).unwrap().set_time_base((0, 0));
+    let stream = input.stream(index).unwrap();
+    let error = match open_audio_decoder(&stream) {
+        Ok(_) => panic!("an invalid stream time base must be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(error, "音频流时基无效");
+}
+
 #[tokio::test]
 async fn missing_audio_is_distinct_from_invalid_media() {
     let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/video/test.mp4");

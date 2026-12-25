@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use danmu_stream::provider::ProviderType;
+use danmu_stream::provider::{extract_json_values_after_marker, ProviderType};
 use reqwest::header::HeaderValue;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
@@ -505,11 +505,12 @@ fn parse_page(html: &str, final_url: &Url) -> Result<YoutubePage, RecorderError>
         return parse_player_page(&player, final_url);
     }
 
-    let initial_data = extract_json_after_marker(html, "ytInitialData").ok_or_else(|| {
-        RecorderError::ApiError {
+    let initial_data = extract_json_values_after_marker(html, "ytInitialData")
+        .into_iter()
+        .next()
+        .ok_or_else(|| RecorderError::ApiError {
             error: "YouTube page data not found".to_string(),
-        }
-    })?;
+        })?;
     parse_channel_live_page(&initial_data, final_url)
 }
 
@@ -791,66 +792,6 @@ fn extract_player_response(html: &str) -> Option<Value> {
         })
 }
 
-fn extract_json_after_marker(html: &str, marker: &str) -> Option<Value> {
-    extract_json_values_after_marker(html, marker)
-        .into_iter()
-        .next()
-}
-
-fn extract_json_values_after_marker(html: &str, marker: &str) -> Vec<Value> {
-    let mut values = Vec::new();
-    for (offset, _) in html.match_indices(marker) {
-        let rest = &html[offset + marker.len()..];
-        let Some(start) = rest.find(['{', '[']) else {
-            continue;
-        };
-        let Some(json) = balanced_json(&rest[start..]) else {
-            continue;
-        };
-        if let Ok(value) = serde_json::from_str(json) {
-            values.push(value);
-        }
-    }
-    values
-}
-
-fn balanced_json(value: &str) -> Option<&str> {
-    let first = value.chars().next()?;
-    if first != '{' && first != '[' {
-        return None;
-    }
-    let mut stack = vec![first];
-    let mut in_string = false;
-    let mut escaped = false;
-    for (index, ch) in value.char_indices().skip(1) {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' | '[' => stack.push(ch),
-            '}' | ']' => {
-                let expected = if ch == '}' { '{' } else { '[' };
-                if stack.pop()? != expected {
-                    return None;
-                }
-                if stack.is_empty() {
-                    return Some(&value[..index + ch.len_utf8()]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1024,8 +965,14 @@ mod tests {
     }
 
     #[test]
-    fn balanced_json_ignores_braces_in_strings() {
-        let value = balanced_json(r#"{"message":"{not json}","ok":true} trailing"#).unwrap();
-        assert_eq!(value, r#"{"message":"{not json}","ok":true}"#);
+    fn extracts_player_response_with_braces_in_strings_and_trailing_script() {
+        let html = r#"
+            <script>var ytInitialPlayerResponse = {"message":"{not json}"}; tail();</script>
+            <script>window.ytInitialPlayerResponse = {"second":true};</script>
+        "#;
+        let values = extract_json_values_after_marker(html, "ytInitialPlayerResponse");
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0]["message"], "{not json}");
+        assert_eq!(values[1]["second"], true);
     }
 }

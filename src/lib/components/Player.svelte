@@ -19,7 +19,16 @@
   import { PLAYBACK_RATES } from "../playback-rates";
   import { saveRecordingScreenshot } from "../recording-screenshot";
   import { estimateFrameDuration, frameStepSeconds, tsFrameDuration } from "../archive-frame-step";
-  import { isRangeActive } from "../archive-ranges";
+  import {
+    cycleRangeIndex,
+    isRangeActive,
+    mergeOverlappingRanges,
+    rangeEndingAt,
+    rangeFromTimeToEnd,
+    rangeStartingAt,
+    removeRangeAt,
+    snapRangeTime,
+  } from "../archive-ranges";
   import { createFloatingOverlay, observeResize } from "../floating-overlay";
   import { createDanmakuFeed, startDanmakuRendering } from "../danmaku-feed";
   import {
@@ -320,48 +329,12 @@
     return null;
   }
 
-  // 检测两个区间是否重叠或相邻（允许小误差）
-  function rangesOverlap(range1: Range, range2: Range): boolean {
-    // 允许 0.1 秒的误差，认为是相邻的区间
-    return !(
-      range1.end < range2.start - 0.1 || range1.start > range2.end + 0.1
-    );
-  }
-
-  // 合并两个重叠的区间
-  function mergeRanges(range1: Range, range2: Range): Range {
-    return {
-      start: Math.min(range1.start, range2.start),
-      end: Math.max(range1.end, range2.end),
-    };
-  }
-
   // 合并所有重叠的区间
-  function mergeOverlappingRanges(): void {
+  function mergeSelectionRanges(): void {
     if (ranges.length <= 1) return;
 
     const beforeCount = ranges.length;
-
-    // 按开始时间排序
-    ranges.sort((a, b) => a.start - b.start);
-
-    const merged: Range[] = [];
-    let current = ranges[0];
-
-    for (let i = 1; i < ranges.length; i++) {
-      const next = ranges[i];
-
-      // 如果当前区间与下一个区间重叠或相邻，合并它们
-      if (rangesOverlap(current, next)) {
-        current = mergeRanges(current, next);
-      } else {
-        merged.push(current);
-        current = next;
-      }
-    }
-    merged.push(current);
-
-    ranges = merged;
+    ranges = mergeOverlappingRanges(ranges);
 
     const afterCount = ranges.length;
     if (beforeCount > afterCount) {
@@ -389,6 +362,13 @@
       "current index:",
       selected_range_index
     );
+  }
+
+  function appendRange(range: Range, label: string) {
+    ranges = [...ranges, range];
+    selected_range_index = ranges.length - 1;
+    saveRanges();
+    console.log(label, range, "Total ranges:", ranges.length);
   }
 
   function toggleRangeActivation(range: Range) {
@@ -1235,58 +1215,28 @@ ${mediaPlaylistUrl}`;
         case "【":
           e.preventDefault();
           {
-            const currentTime = parseFloat(video.currentTime.toFixed(2));
+            const currentTime = snapRangeTime(video.currentTime);
             const current = getCurrentRange();
             if (current && currentTime <= current.end) {
               current.start = currentTime;
               saveRanges();
               break;
             }
-            const total = get_total();
-            const end = Math.min(total, currentTime + 10);
-            const start = end - currentTime > 0 ? currentTime : Math.max(0, total - 10);
-            const newRange: Range = {
-              start,
-              end: Math.max(start, end),
-              activated: true,
-            };
-            ranges = [...ranges, newRange];
-            selected_range_index = ranges.length - 1;
-            saveRanges();
-            console.log(
-              "Range updated:",
-              ranges[selected_range_index],
-              "Total ranges:",
-              ranges.length
-            );
+            appendRange(rangeStartingAt(currentTime, get_total()), "Range updated:");
           }
           break;
         case "]":
         case "】":
           e.preventDefault();
           {
-            const currentTime = parseFloat(video.currentTime.toFixed(2));
+            const currentTime = snapRangeTime(video.currentTime);
             const current = getCurrentRange();
             if (current && currentTime >= current.start) {
               current.end = currentTime;
               saveRanges();
               break;
             }
-            const start = Math.max(0, currentTime - 10);
-            const newRange: Range = {
-              start,
-              end: Math.max(start, currentTime),
-              activated: true,
-            };
-            ranges = [...ranges, newRange];
-            selected_range_index = ranges.length - 1;
-            saveRanges();
-            console.log(
-              "Range updated:",
-              ranges[selected_range_index],
-              "Total ranges:",
-              ranges.length
-            );
+            appendRange(rangeEndingAt(currentTime), "Range updated:");
           }
           break;
         case "Escape":
@@ -1299,7 +1249,7 @@ ${mediaPlaylistUrl}`;
           e.preventDefault();
           {
             // 合并重叠区间
-            mergeOverlappingRanges();
+            mergeSelectionRanges();
             // 取消选中，进入创建模式
             selected_range_index = -1;
             saveRanges();
@@ -1311,21 +1261,11 @@ ${mediaPlaylistUrl}`;
           e.preventDefault();
           {
             // 创建新区间，从当前播放位置开始
-            const currentTime = parseFloat(video.currentTime.toFixed(2));
-            const newRange: Range = {
-              start: currentTime,
-              end: get_total(),
-              activated: true, // 新建区间默认为激活
-            };
-            ranges = [...ranges, newRange];
-            selected_range_index = ranges.length - 1;
-            saveRanges();
-            console.log(
-              "New range created:",
-              newRange,
-              "Total ranges:",
-              ranges.length
+            const newRange = rangeFromTimeToEnd(
+              snapRangeTime(video.currentTime),
+              get_total()
             );
+            appendRange(newRange, "New range created:");
           }
           break;
         case "d":
@@ -1334,13 +1274,9 @@ ${mediaPlaylistUrl}`;
           e.preventDefault();
           {
             if (selected_range_index >= 0 && selected_range_index < ranges.length) {
-              ranges = ranges.filter((_, i) => i !== selected_range_index);
-              // 调整当前索引
-              if (ranges.length === 0) {
-                selected_range_index = -1;
-              } else if (selected_range_index >= ranges.length) {
-                selected_range_index = ranges.length - 1;
-              }
+              const next = removeRangeAt(ranges, selected_range_index);
+              ranges = next.ranges;
+              selected_range_index = next.selectedIndex;
               saveRanges();
               console.log("Range deleted, remaining:", ranges.length);
             }
@@ -1352,16 +1288,11 @@ ${mediaPlaylistUrl}`;
           e.preventDefault();
           {
             if (ranges.length > 0) {
-              if (e.shiftKey) {
-                // Shift+Tab or Shift+t: 切换到上一个区间
-                selected_range_index =
-                  selected_range_index <= 0
-                    ? ranges.length - 1
-                    : selected_range_index - 1;
-              } else {
-                // Tab or t: 切换到下一个区间
-                selected_range_index = (selected_range_index + 1) % ranges.length;
-              }
+              selected_range_index = cycleRangeIndex(
+                selected_range_index,
+                ranges.length,
+                e.shiftKey
+              );
               saveRanges();
               const current = ranges[selected_range_index];
               console.log("Switched to range:", selected_range_index, current);

@@ -42,8 +42,14 @@
   import {
     createThrottledRunner,
     filterDanmuByKeywords,
+    type HeatPoint,
     PEAK_DETECT_INTERVAL_MS,
   } from "./lib/live-preview-perf";
+  import {
+    detectDanmuPeaks,
+    isRangeSimilar,
+    type DanmuPeak,
+  } from "./lib/danmu-peaks";
 
   interface PlayerHandle {
     seek(offset: number): void;
@@ -80,22 +86,10 @@
   let danmu_records: DanmuEntry[] = $state([]);
 
   // 弹幕峰值检测相关变量
-  interface DanmuPeak {
-    start: number; // 秒
-    end: number; // 秒
-    count: number;
-    exists: boolean; // 是否已存在于选区列表
-  }
-  interface DanmuHeatPoint {
-    time: number;
-    count: number;
-    level: "normal" | "extension" | "core";
-  }
   let danmu_peaks: DanmuPeak[] = $state([]);
-  let danmu_heat_points: DanmuHeatPoint[] = $state([]);
+  let danmu_heat_points: HeatPoint[] = $state([]);
   let danmu_heat_threshold = $state(0);
   let peak_threshold = $state(80); // 阈值百分比
-  const DENSITY_WINDOW_SEC = 30; // 内部固定密度计算窗口
   const keywords_storage_key = `danmu_keywords:${room_id}`;
   let danmu_keywords: string[] = $state(
     (() => {
@@ -112,212 +106,24 @@
     })(),
   );
 
-  // 辅助函数：判断两个时间范围是否相似（容差 tolerance 秒）
-  function is_range_similar(
-    r1: { start: number; end: number },
-    r2: { start: number; end: number },
-    tolerance: number = 5,
-  ): boolean {
-    return (
-      Math.abs(r1.start - r2.start) < tolerance &&
-      Math.abs(r1.end - r2.end) < tolerance
-    );
-  }
-
   const keywordMatches = $derived(filterDanmuByKeywords(danmu_records, danmu_keywords));
 
   // 检测弹幕峰值区间
   function detect_danmu_peaks(threshold_percent = peak_threshold) {
-    const records = keywordMatches;
-    if (records.length === 0) {
-      danmu_peaks = [];
-      danmu_heat_points = [];
-      danmu_heat_threshold = 0;
-      return;
-    }
-
-    const window_ms = DENSITY_WINDOW_SEC * 1000;
-    const step_ms = 5000; // 5秒滑动步长
-    const bucket_ms = step_ms; // 桶大小与步长一致
-
-    let min_ts = records[0].ts;
-    let max_ts = records[0].ts;
-    for (const record of records) {
-      if (record.ts < min_ts) min_ts = record.ts;
-      if (record.ts > max_ts) max_ts = record.ts;
-    }
-
-    // 1. 构建弹幕直方图 (O(N))
-    const total_buckets = Math.ceil((max_ts - min_ts) / bucket_ms) + 1;
-    const histogram = new Array(total_buckets).fill(0);
-    for (const d of records) {
-      const bucket_idx = Math.floor((d.ts - min_ts) / bucket_ms);
-      if (bucket_idx >= 0 && bucket_idx < total_buckets) {
-        histogram[bucket_idx]++;
-      }
-    }
-
-    // 2. 使用滑动窗口计算密度 (O(W))
-    const density: { center: number; count: number }[] = [];
-    const counts: number[] = [];
-    const window_buckets = Math.ceil(window_ms / bucket_ms);
-
-    // 初始化第一个窗口的和
-    let window_sum = 0;
-    for (let i = 0; i < window_buckets && i < total_buckets; i++) {
-      window_sum += histogram[i];
-    }
-
-    // 滑动窗口遍历
-    for (let i = 0; i + window_buckets <= total_buckets; i++) {
-      const center = min_ts + (i + window_buckets / 2) * bucket_ms;
-      density.push({ center, count: window_sum });
-      counts.push(window_sum);
-
-      // 滑动：移除左边，添加右边
-      if (i + window_buckets < total_buckets) {
-        window_sum -= histogram[i];
-        window_sum += histogram[i + window_buckets];
-      }
-    }
-
-    if (density.length === 0) {
-      danmu_peaks = [];
-      danmu_heat_points = [];
-      danmu_heat_threshold = 0;
-      return;
-    }
-
-    // 2. 计算统计特征 (Mean & StdDev)
-    const n = counts.length;
-    const mean = counts.reduce((a, b) => a + b, 0) / n;
-    const variance = counts.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / n;
-    const stdDev = Math.sqrt(variance);
-
-    // 3. 将滑块百分比直接映射到当前录播的最大窗口热度。
-    // 不再叠加固定弹幕数下限，避免下限覆盖滑块导致阈值不变化。
-    const max_density = counts.reduce(
-      (maximum, count) => Math.max(maximum, count),
-      0,
-    );
-    const effective_threshold =
-      max_density * (Math.min(100, Math.max(0, threshold_percent)) / 100);
-    const recording_offset_ms =
-      global_offset > 0 ? global_offset * 1000 : min_ts;
-
-    danmu_heat_threshold = effective_threshold;
-
-    // 先将连续超过阈值的柱子聚合为核心区间。
-    const core_runs: { start: number; end: number }[] = [];
-    let run_start_index = -1;
-    for (let i = 0; i <= density.length; i++) {
-      const is_above_threshold =
-        i < density.length &&
-        density[i].count > 0 &&
-        density[i].count >= effective_threshold;
-
-      if (is_above_threshold && run_start_index === -1) {
-        run_start_index = i;
-        continue;
-      }
-      if (is_above_threshold || run_start_index === -1) {
-        continue;
-      }
-
-      const run_end_index = i - 1;
-      core_runs.push({ start: run_start_index, end: run_end_index });
-      run_start_index = -1;
-    }
-
-    // 核心区间向两侧扩展至较低的内容完整性基准。相交的扩展区间
-    // 合并为一条推荐，避免多个核心峰生成相同或高度重叠的结果。
-    const expansion_baseline = Math.min(
-      mean + 0.5 * stdDev,
-      effective_threshold * 0.8,
-    );
-    const expanded_runs = core_runs.map((run) => {
-      let start = run.start;
-      let end = run.end;
-      while (
-        start > 0 &&
-        density[start - 1].count > expansion_baseline
-      ) {
-        start -= 1;
-      }
-      while (
-        end < density.length - 1 &&
-        density[end + 1].count > expansion_baseline
-      ) {
-        end += 1;
-      }
-      return { start, end };
+    const result = detectDanmuPeaks(keywordMatches, {
+      thresholdPercent: threshold_percent,
+      globalOffsetSec: global_offset,
+      ranges,
     });
-    const merged_runs: { start: number; end: number }[] = [];
-    for (const run of expanded_runs) {
-      const previous = merged_runs[merged_runs.length - 1];
-      if (previous && run.start <= previous.end + 1) {
-        previous.end = Math.max(previous.end, run.end);
-      } else {
-        merged_runs.push({ ...run });
-      }
-    }
-
-    const extension_flags = Array.from(
-      { length: density.length },
-      () => false,
-    );
-    for (const run of merged_runs) {
-      for (let i = run.start; i <= run.end; i++) {
-        extension_flags[i] = true;
-      }
-    }
-
-    // 时间线与推荐算法共用同一份窗口数据，并区分核心与扩展部分。
-    danmu_heat_points = density.map((point, index) => ({
-      time: (point.center - recording_offset_ms) / 1000,
-      count: point.count,
-      level:
-        point.count > 0 && point.count >= effective_threshold
-          ? "core"
-          : extension_flags[index]
-            ? "extension"
-            : "normal",
-    }));
-
-    const half_step_ms = step_ms / 2;
-    const final_peaks = merged_runs.flatMap((run): DanmuPeak[] => {
-      const final_start = Math.max(
-        0,
-        (density[run.start].center - half_step_ms - recording_offset_ms) /
-          1000,
-      );
-      const final_end =
-        (density[run.end].center + half_step_ms - recording_offset_ms) /
-        1000;
-      if (final_end <= final_start) return [];
-
-      const peak_count = density
-        .slice(run.start, run.end + 1)
-        .reduce((maximum, point) => Math.max(maximum, point.count), 0);
-      const exists = ranges.some((range) =>
-        is_range_similar(range, { start: final_start, end: final_end }),
-      );
-      return [{
-        start: final_start,
-        end: final_end,
-        count: peak_count,
-        exists,
-      }];
-    });
-
-    // 与时间线顺序保持一致，按推荐区间起始时间升序排列。
-    danmu_peaks = final_peaks.sort((a, b) => a.start - b.start);
+    danmu_peaks = result.peaks;
+    danmu_heat_points = result.heatPoints;
+    danmu_heat_threshold = result.heatThreshold;
   }
 
   // 将峰值添加到选区
   function add_peak_to_ranges(peak: DanmuPeak) {
     // 检查是否已存在类似选区
-    const exists = ranges.some((r) => is_range_similar(r, peak));
+    const exists = ranges.some((r) => isRangeSimilar(r, peak));
     if (exists) {
       return;
     }
@@ -340,7 +146,7 @@
   function update_peak_exists_status() {
     let changed = false;
     for (const peak of danmu_peaks) {
-      const exists = ranges.some((range) => is_range_similar(range, peak));
+      const exists = ranges.some((range) => isRangeSimilar(range, peak));
       if (peak.exists !== exists) {
         peak.exists = exists;
         changed = true;

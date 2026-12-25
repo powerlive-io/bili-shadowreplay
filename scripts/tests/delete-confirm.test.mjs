@@ -119,11 +119,37 @@ test("the UI exposes a spinner, live status, inline errors and disabled actions"
   assert.match(source, /aria-busy=\{busy\}/);
 });
 
-test("all destructive confirmation modals await their action through the shared component", async () => {
-  for (const page of ["Material", "Clip", "Upload", "Room"]) {
+test("the shared confirmation dialog owns the modal shell, title and actions", async () => {
+  const modal = await read("src/lib/components/DeleteConfirmModal.svelte");
+  assert.match(modal, /use:trapFocus/);
+  assert.match(modal, /role="dialog"/);
+  assert.match(modal, /aria-modal="true"/);
+  assert.match(modal, /aria-labelledby=\{titleId\}/);
+  assert.match(modal, /<h3 id=\{titleId\}[^>]*>确认删除<\/h3>/);
+  assert.match(
+    modal,
+    /<DeleteConfirmActions\b(?=[^>]*\bonconfirm\b)(?=[^>]*\boncancel\b)[^>]*\/>/,
+  );
+});
+
+test("each page wires its own targets into the shared confirmation dialog", async () => {
+  const expected = {
+    Material: { titleId: "material-delete-title", handler: "deleteConfirmedVideos" },
+    Clip: { titleId: "project-delete-title", handler: "deleteProjects" },
+    Upload: { titleId: "upload-delete-title", handler: "deleteUploads" },
+  };
+  for (const [page, { titleId, handler }] of Object.entries(expected)) {
     const text = await read(`src/page/${page}.svelte`);
-    assert.match(text, /<DeleteConfirmActions[\s\S]*?onconfirm=/, page);
+    const block = text.match(/<DeleteConfirmModal\b[\s\S]*?<\/DeleteConfirmModal>/)?.[0];
+    assert.ok(block, `${page} opens the shared confirmation dialog`);
+    assert.ok(block.includes(`titleId="${titleId}"`), `${page} labels its dialog`);
+    assert.ok(block.includes(`onconfirm={${handler}}`), `${page} awaits ${handler}`);
+    assert.ok(block.includes("oncancel="), `${page} closes its dialog`);
   }
+});
+
+test("all destructive confirmation modals await their action through the shared component", async () => {
+  assert.match(await read("src/page/Room.svelte"), /<DeleteConfirmActions[\s\S]*?onconfirm=/);
   assert.match(await read("src/lib/components/ArchiveList.svelte"), /<DeleteConfirmActions[\s\S]*?onconfirm=/);
   const room = await read("src/page/Room.svelte");
   assert.match(room, /bind:busy=\{deletingRoom\}/);

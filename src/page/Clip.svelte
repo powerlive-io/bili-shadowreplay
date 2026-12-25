@@ -1,13 +1,12 @@
 <script lang="ts">
   import { formatTimecode } from "../lib/time-format";
-  import { trapFocus } from "../lib/focus-trap";
   import { createStateRefresh, watchStateChanges } from "../lib/state-refresh";
   import { createNoteEditor } from "../lib/note-editor.svelte";
   import { invoke, withOutputCovers } from "../lib/invoker";
   import type { ProjectItem } from "../lib/interface";
   import PageTitlebar from "../lib/components/PageTitlebar.svelte";
   import BatchActionLayout from "../lib/components/BatchActionLayout.svelte";
-  import DeleteConfirmActions from "../lib/components/DeleteConfirmActions.svelte";
+  import DeleteConfirmModal from "../lib/components/DeleteConfirmModal.svelte";
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import {
@@ -385,43 +384,29 @@
 </BatchActionLayout>
 
 {#if projectsToDelete}
-  <div class="ui-modal-backdrop">
-    <div
-      use:trapFocus
-      class="ui-modal w-[400px] max-w-full"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="project-delete-title"
-      tabindex="-1"
-    >
-      <div class="space-y-4 p-6">
-        <div class="space-y-2 text-center">
-          <h3 id="project-delete-title" class="text-[14px] font-semibold text-fg">确认删除</h3>
-          <p class="text-[12px] text-fg-muted">
-            {#if projectsToDelete.length === 0}
-              切片已删除，正在刷新列表…
-            {:else if projectsToDelete.length === 1}
-              确定要删除切片「{projectsToDelete[0].title || "未命名切片"}」吗？
-            {:else}
-              确定要删除选中的 {projectsToDelete.length} 个切片吗？
-            {/if}
-          </p>
-          {#if projectsToDelete.length > 1}
-            <ul class="max-h-28 overflow-y-auto text-[12px] text-fg custom-scrollbar-light">
-              {#each projectsToDelete as project (project.id)}
-                <li class="truncate" title={project.title || "未命名切片"}>「{project.title || "未命名切片"}」</li>
-              {/each}
-            </ul>
-          {/if}
-          <p class="text-[11px] text-fg-muted">素材不会被删除，切片的导出文件和封面会一并删除。</p>
-        </div>
-        <DeleteConfirmActions
-          oncancel={() => (projectsToDelete = null)}
-          onconfirm={deleteProjects}
-        />
-      </div>
-    </div>
-  </div>
+  <DeleteConfirmModal
+    titleId="project-delete-title"
+    oncancel={() => (projectsToDelete = null)}
+    onconfirm={deleteProjects}
+  >
+    <p class="text-[12px] text-fg-muted">
+      {#if projectsToDelete.length === 0}
+        切片已删除，正在刷新列表…
+      {:else if projectsToDelete.length === 1}
+        确定要删除切片「{projectsToDelete[0].title || "未命名切片"}」吗？
+      {:else}
+        确定要删除选中的 {projectsToDelete.length} 个切片吗？
+      {/if}
+    </p>
+    {#if projectsToDelete.length > 1}
+      <ul class="max-h-28 overflow-y-auto text-[12px] text-fg custom-scrollbar-light">
+        {#each projectsToDelete as project (project.id)}
+          <li class="truncate" title={project.title || "未命名切片"}>「{project.title || "未命名切片"}」</li>
+        {/each}
+      </ul>
+    {/if}
+    <p class="text-[11px] text-fg-muted">素材不会被删除，切片的导出文件和封面会一并删除。</p>
+  </DeleteConfirmModal>
 {/if}
 
 {#if notes.draft}

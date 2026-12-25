@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { Check, ChevronDown } from "lucide-svelte";
+  import { handleFontPickerKeydown } from "../font-picker";
   import { chineseFontsFirst, filterFontFamilies, loadSubtitleFontFamilies, type SubtitleFontFamily } from "../subtitle-fonts";
 
   interface Props {
@@ -73,25 +74,6 @@
     if (font.family !== value) onSelect(font.family);
   }
 
-  function keydown(event: KeyboardEvent) {
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      if (!open) return show();
-      const step = event.key === "ArrowDown" ? 1 : -1;
-      active = Math.min(Math.max(active + step, 0), Math.max(filtered.length - 1, 0));
-      reveal();
-    } else if (event.key === "Enter" && open && filtered[active]) {
-      event.preventDefault();
-      choose(filtered[active]);
-    } else if (event.key === "Escape" && open) {
-      // Close only the list, not the surrounding style dialog.
-      event.preventDefault();
-      event.stopPropagation();
-      close();
-    } else if (event.key === "Tab") {
-      close();
-    }
-  }
 
   $effect(() => {
     if (!open) return;
@@ -127,7 +109,19 @@
       active = 0;
       if (!open) show();
     }}
-    onkeydown={keydown}
+    onkeydown={(event) =>
+      handleFontPickerKeydown(event, {
+        open,
+        active,
+        filtered,
+        show,
+        close,
+        choose,
+        move(index) {
+          active = index;
+          reveal();
+        },
+      })}
   />
   <div class="pointer-events-none absolute inset-y-0 right-2 flex items-center gap-1 text-gray-500">
     {#if families && !current && !open}

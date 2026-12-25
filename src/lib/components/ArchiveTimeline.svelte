@@ -21,13 +21,8 @@
     downsampleHeatPoints,
     layoutHeatBars,
     timelinePercent,
+    type HeatPoint,
   } from "../live-preview-perf";
-
-  type HeatPoint = {
-    time: number;
-    count: number;
-    level: "normal" | "extension" | "core";
-  };
 
   interface Props {
     ranges?: Range[];

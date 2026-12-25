@@ -12,8 +12,8 @@ use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, media, Dict
 use tempfile::NamedTempFile;
 
 use super::{
-    again, check_cancelled, decode_frames, native_error, range::AudioClock, AudioFormat,
-    AudioFrameQueue, AudioRange,
+    again, check_cancelled, decode_frames, input_metadata, native_error, open_audio_decoder,
+    range::AudioClock, AudioFormat, AudioFrameQueue, AudioRange,
 };
 use crate::metadata::{open_input, run_media};
 use crate::output::NativeOutput;
@@ -174,32 +174,8 @@ fn encode_sync(
     }
     check_cancelled(&cancelled)?;
     let stream = input.stream(index).ok_or("找不到音轨")?;
-    let packet_base: ffi::AVRational = stream.time_base().into();
-    if packet_base.num <= 0 || packet_base.den <= 0 {
-        return Err("音频流时基无效".into());
-    }
-    let global: Dictionary = input
-        .metadata()
-        .iter()
-        .filter(|(key, _)| {
-            ![
-                "creation_time",
-                "company_name",
-                "product_name",
-                "product_version",
-            ]
-            .iter()
-            .any(|removed| key.eq_ignore_ascii_case(removed))
-        })
-        .collect();
-    let metadata: Dictionary = stream.metadata().iter().collect();
-    let context = codec::context::Context::from_parameters(stream.parameters())
-        .map_err(|error| native_error("初始化音频解码器失败", error))?;
-    let mut decoder = context.decoder();
-    decoder.set_packet_time_base(stream.time_base());
-    let mut decoder = decoder
-        .audio()
-        .map_err(|error| native_error("打开音频解码器失败", error))?;
+    let (packet_base, mut decoder) = open_audio_decoder(&stream)?;
+    let (global, metadata) = input_metadata(&input, index)?;
     let parent = output_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
