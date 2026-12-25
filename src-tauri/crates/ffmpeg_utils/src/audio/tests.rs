@@ -542,3 +542,28 @@ async fn full_audio_keeps_samples_with_shifted_container_and_delayed_audio_when_
         );
     }
 }
+
+#[test]
+fn unspecified_frame_layout_adopts_the_format_layout_once() {
+    let mut frame = frame::Audio::empty();
+    frame.set_rate(48_000);
+    // An empty frame has zero channels; give it a raw channel count so
+    // AudioFormat::from_frame can guess its default stereo layout.
+    unsafe {
+        (*frame.as_mut_ptr()).ch_layout.nb_channels = 2;
+    }
+    assert_ne!(frame.channel_layout(), ffmpeg::ChannelLayout::STEREO);
+    let format = AudioFormat::from_frame(&frame).unwrap();
+    format.adopt_unspecified_layout(&mut frame).unwrap();
+    assert_eq!(frame.channel_layout(), ffmpeg::ChannelLayout::STEREO);
+    assert_eq!(frame.channel_layout().channels(), 2);
+    // A concrete layout is left untouched on repeated submissions.
+    format.adopt_unspecified_layout(&mut frame).unwrap();
+    assert_eq!(frame.channel_layout(), ffmpeg::ChannelLayout::STEREO);
+
+    // A different concrete layout must survive even though the format is stereo.
+    frame.set_channel_layout(ffmpeg::ChannelLayout::MONO);
+    format.adopt_unspecified_layout(&mut frame).unwrap();
+    assert_eq!(frame.channel_layout(), ffmpeg::ChannelLayout::MONO);
+    assert_eq!(frame.channel_layout().channels(), 1);
+}

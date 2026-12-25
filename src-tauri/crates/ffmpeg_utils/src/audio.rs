@@ -371,6 +371,31 @@ impl AudioFormat {
         })
     }
 
+    /// Replace an unspecified frame layout with this format's concrete layout
+    /// before submitting the frame to a filter graph. libavfilter rejects
+    /// AV_CHANNEL_ORDER_UNSPEC even when the channel count is known. A concrete
+    /// frame layout is left untouched. Callers supply their own error context.
+    pub(crate) fn adopt_unspecified_layout(
+        &self,
+        frame: &mut frame::Audio,
+    ) -> Result<(), ffmpeg::Error> {
+        // SAFETY: the frame is live and owned by the caller; its ch_layout is
+        // valid for uninit/copy, and self.layout stays initialized for self's
+        // lifetime.
+        unsafe {
+            if (*frame.as_ptr()).ch_layout.order != ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC {
+                return Ok(());
+            }
+            ffi::av_channel_layout_uninit(&mut (*frame.as_mut_ptr()).ch_layout);
+            let result =
+                ffi::av_channel_layout_copy(&mut (*frame.as_mut_ptr()).ch_layout, &self.layout);
+            if result < 0 {
+                return Err(ffmpeg::Error::from(result));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn matches(&self, other: &Self) -> bool {
         self.sample_format == other.sample_format
             && self.sample_rate == other.sample_rate

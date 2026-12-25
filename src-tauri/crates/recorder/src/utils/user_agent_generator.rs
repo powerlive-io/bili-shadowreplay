@@ -1,4 +1,27 @@
 use rand::prelude::*;
+use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
+
+use crate::errors::RecorderError;
+
+/// A freshly generated random `User-Agent` header value for one request.
+///
+/// `mobile` selects the mobile pool, matching what each platform's web player
+/// sends. Generated values are always ASCII, but the fallible signature lets
+/// callers that propagate header errors keep doing so.
+pub(crate) fn random_user_agent_value(mobile: bool) -> Result<HeaderValue, RecorderError> {
+    let user_agent = UserAgentGenerator::new().generate(mobile);
+    crate::utils::header_value(USER_AGENT.as_str(), &user_agent)
+}
+
+/// Headers carrying only a freshly generated random `User-Agent`.
+pub(crate) fn random_user_agent_headers(mobile: bool) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        USER_AGENT,
+        random_user_agent_value(mobile).expect("generated user agent is a valid header value"),
+    );
+    headers
+}
 
 pub struct UserAgentGenerator {
     rng: ThreadRng,
@@ -217,6 +240,34 @@ mod tests {
         assert!(ua.contains("Chrome"));
         assert!(ua.contains("Safari"));
         assert!(ua.contains("AppleWebKit"));
+    }
+
+    #[test]
+    fn random_user_agent_headers_use_the_requested_pool() {
+        let desktop = random_user_agent_headers(false);
+        let desktop_ua = desktop
+            .get(USER_AGENT)
+            .expect("desktop headers carry a user agent")
+            .to_str()
+            .unwrap();
+        assert_eq!(desktop.len(), 1);
+        assert!(desktop_ua.starts_with("Mozilla/5.0"));
+
+        let mobile = random_user_agent_headers(true);
+        let mobile_ua = mobile
+            .get(USER_AGENT)
+            .expect("mobile headers carry a user agent")
+            .to_str()
+            .unwrap();
+        assert_eq!(mobile.len(), 1);
+        assert!(
+            mobile_ua.contains("Android")
+                || mobile_ua.contains("iPhone")
+                || mobile_ua.contains("iPad")
+        );
+
+        let value = random_user_agent_value(false).expect("generated user agent is a header value");
+        assert!(value.to_str().unwrap().starts_with("Mozilla/5.0"));
     }
 
     #[test]

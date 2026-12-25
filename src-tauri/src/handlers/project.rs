@@ -2242,14 +2242,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_video_whose_migration_fails_is_left_for_the_next_start() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         sqlx::raw_sql(
             "INSERT INTO videos (room_id, cover, file, note, length, size, status, bvid, title, desc, tags, area, created_at, platform, needs_project)
              VALUES ('1', 'a.jpg', 'a.mp4', '', 30, 1, 1, 'BV1xx', 'Posted', '', '', 21, '2026-01-01T00:00:00+08:00', 'bilibili', 1);
@@ -2273,14 +2266,7 @@ mod tests {
     }
 
     async fn output_settings_project() -> (Database, ProjectRow) {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         let db = Database::new(
             pool,
             CredentialCipher::new(&[0; 32]).unwrap(),
@@ -2478,14 +2464,7 @@ mod tests {
 
     #[tokio::test]
     async fn editor_saves_keep_output_settings_switched_elsewhere() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         sqlx::raw_sql(
             "INSERT INTO videos (id, room_id, cover, file, note, length, size, status, bvid, title, desc, tags, area, created_at, platform)
              VALUES (1, '1', '', 'a.mp4', '', 10, 1, 0, '', '', '', '', 0, '', 'bilibili');",
@@ -2548,14 +2527,7 @@ mod tests {
 
     #[tokio::test]
     async fn editor_saves_drop_audio_files_deleted_since_the_editor_last_heard() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         sqlx::raw_sql(
             "INSERT INTO videos (id, room_id, cover, file, note, length, size, status, bvid, title, desc, tags, area, created_at, platform)
              VALUES (1, '1', '', 'a.mp4', '', 10, 1, 0, '', '', '', '', 0, '', 'bilibili');",
@@ -2634,14 +2606,7 @@ mod tests {
 
     #[tokio::test]
     async fn editor_saves_keep_subtitles_recognized_since_the_editor_last_heard() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         sqlx::raw_sql(
             "INSERT INTO videos (id, room_id, cover, file, note, length, size, status, bvid, title, desc, tags, area, created_at, platform)
              VALUES (1, '1', '', 'a.mp4', '', 10, 1, 0, '', '', '', '', 0, '', 'bilibili'),
@@ -2701,14 +2666,7 @@ mod tests {
 
     #[tokio::test]
     async fn editor_saves_drop_clips_of_deleted_materials() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         sqlx::raw_sql(
             "INSERT INTO videos (id, room_id, cover, file, note, length, size, status, bvid, title, desc, tags, area, created_at, platform)
              VALUES (1, '1', '', 'a.mp4', '', 10, 1, 0, '', '', '', '', 0, '', 'bilibili');",

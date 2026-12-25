@@ -248,14 +248,7 @@ mod tests {
     };
 
     async fn signed_in_db(access_token: &str) -> crate::database::Database {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         let db = crate::database::Database::new(
             pool,
             crate::database::credentials::CredentialCipher::new(&[0; 32]).unwrap(),

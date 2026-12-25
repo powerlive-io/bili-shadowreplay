@@ -138,14 +138,7 @@ fn only_accepted_whole_lines_replace_visible_drafts_on_their_own_anchor() {
 
 // No application State, HTTP client, system proxy, media probe or transcription.
 async fn fixture(timeline: Value) -> (Database, ProjectRow) {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    for migration in crate::get_migrations() {
-        sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-    }
+    let pool = crate::database::memory_pool().await;
     sqlx::raw_sql(
         "INSERT INTO videos (id, room_id, cover, file, note, length, size, status, bvid, title, desc, tags, area, created_at, platform)
          VALUES (1, '1', '', 'cut.mp4', '', 10, 1, 0, '', '', '', '', 0, '', 'bilibili'),

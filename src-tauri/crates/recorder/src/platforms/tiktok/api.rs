@@ -8,7 +8,7 @@ use crate::platforms::fallback::{probe_candidates, Candidate, PullUrl};
 use crate::platforms::PlatformType;
 use crate::utils::user_agent_generator;
 use regex::Regex;
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_LANGUAGE, COOKIE, REFERER, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_LANGUAGE, COOKIE, REFERER};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -36,14 +36,7 @@ pub(super) struct StreamSources {
 }
 
 fn media_headers() -> HeaderMap {
-    let user_agent = user_agent_generator::UserAgentGenerator::new().generate(false);
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        USER_AGENT,
-        user_agent
-            .parse()
-            .expect("generated user agent is a valid header value"),
-    );
+    let mut headers = user_agent_generator::random_user_agent_headers(false);
     headers.insert(REFERER, HeaderValue::from_static("https://www.tiktok.com/"));
     headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
     headers
@@ -1011,6 +1004,7 @@ impl PlatformStreamInfo for StreamInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::header::USER_AGENT;
     use serde_json::json;
 
     fn state_with_streams(data: Value) -> Value {

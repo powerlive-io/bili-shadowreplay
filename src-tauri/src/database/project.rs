@@ -330,14 +330,7 @@ mod tests {
     use crate::events::EventBus;
 
     async fn database() -> Database {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         Database::new(
             pool,
             CredentialCipher::new(&[0; 32]).unwrap(),

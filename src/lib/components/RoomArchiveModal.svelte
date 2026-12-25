@@ -1,9 +1,8 @@
 <script lang="ts">
   import { History, RefreshCw, X } from "lucide-svelte";
-  import { loadRoomArchives } from "../archives";
+  import { loadArchiveList } from "../archives";
   import { createArchiveListRefresh } from "../archive-list-refresh";
   import { archiveViewMode, type ArchiveViewMode } from "../stores/archive-view";
-  import { getStorageInitializationStatus } from "../storage-initialization";
   import type { RecordItem } from "../db";
   import type { RecorderInfo } from "../interface";
   import { trapFocus } from "../focus-trap";
@@ -13,36 +12,12 @@
 
   interface Props { room: RecorderInfo; onclose: () => void; }
   let { room, onclose }: Props = $props();
-  let archives: RecordItem[] = $state([]);
-  let loading = $state(true);
-  let loadError = $state("");
+  let archiveList = $state({ archives: [] as RecordItem[], loading: true, loadError: "" });
   let dialogOpen = $state(false);
   const pageVisible = pageVisibility();
 
   async function refreshArchives(view: ArchiveViewMode, active: () => boolean) {
-    loading = true;
-    let initializing = false;
-    try {
-      const status = await getStorageInitializationStatus();
-      if (!active()) return;
-      initializing = status.loading;
-      if (status.error) {
-        loadError = `存储元数据加载失败：${status.error}，请重启应用重试。`;
-        return;
-      }
-      const result = await loadRoomArchives(room.room_info, {
-        active,
-        includeTiming: view === "calendar" && !initializing,
-        onProgress: archives.length ? undefined : records => { archives = records; },
-      });
-      if (!active()) return;
-      archives = result;
-      loadError = "";
-    } catch (error) {
-      if (active()) loadError = `录播记录加载失败：${String(error)}`;
-    } finally {
-      if (active()) loading = initializing;
-    }
+    await loadArchiveList(archiveList, view, active, () => room.room_info);
   }
 
   const archiveRefresh = createArchiveListRefresh(refreshArchives, ["records-changed"], 1000);
@@ -70,13 +45,13 @@
         </span>
       </div>
       <div class="flex shrink-0 items-center gap-1.5">
-        <button class="ui-btn ui-btn-ghost ui-btn-sm" type="button" onclick={refresh} disabled={loading}>
-          <RefreshCw class={`h-3.5 w-3.5 ${loading ? "animate-spin motion-reduce:animate-none" : ""}`} />刷新
+        <button class="ui-btn ui-btn-ghost ui-btn-sm" type="button" onclick={refresh} disabled={archiveList.loading}>
+          <RefreshCw class={`h-3.5 w-3.5 ${archiveList.loading ? "animate-spin motion-reduce:animate-none" : ""}`} />刷新
         </button>
         <button class="ui-btn ui-btn-ghost ui-btn-sm ui-btn-icon -mr-1.5" type="button" aria-label="关闭直播间录播历史窗口" onclick={onclose}><X class="h-4 w-4" /></button>
       </div>
     </div>
 
-    <ArchiveList {archives} rooms={[room]} {loading} error={loadError} compact bind:dialogOpen onrefresh={refresh} />
+    <ArchiveList archives={archiveList.archives} rooms={[room]} loading={archiveList.loading} error={archiveList.loadError} compact bind:dialogOpen onrefresh={refresh} />
   </div>
 </div>

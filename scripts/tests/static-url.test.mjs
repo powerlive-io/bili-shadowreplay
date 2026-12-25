@@ -1,61 +1,34 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import vm from "node:vm";
-import ts from "typescript";
+import { loadInvokerModule } from "./invoker-fixture.mjs";
 
-async function loadInvoker({ tauri, endpoint = "", getStaticPort = async () => 41234 }) {
+async function loadInvoker(t, { tauri, endpoint = "", getStaticPort = async () => 41234 }) {
   const tauriCalls = [];
   const fetches = [];
   const encodedSegments = [];
-  const context = vm.createContext({
-    encodeURIComponent: (segment) => {
-      encodedSegments.push(segment);
-      return encodeURIComponent(segment);
-    },
-    fetch: async (url) => {
-      fetches.push(url);
-      throw new Error("static URLs must not need an HTTP request");
+  const encode = globalThis.encodeURIComponent;
+  t.mock.method(globalThis, "encodeURIComponent", (segment) => {
+    encodedSegments.push(segment);
+    return encode(segment);
+  });
+  t.mock.method(globalThis, "fetch", async (url) => {
+    fetches.push(url);
+    throw new Error("static URLs must not need an HTTP request");
+  });
+  const invoker = await loadInvokerModule({
+    tauri,
+    endpoint,
+    invoke: async (command) => {
+      tauriCalls.push(command);
+      if (command === "get_static_port") return getStaticPort();
+      throw new Error(`unexpected command ${command}`);
     },
   });
-  const dependencies = {
-    "./web-endpoint": { ENDPOINT: endpoint, TAURI_ENV: tauri },
-    "@tauri-apps/api/core": {
-      invoke: async (command) => {
-        tauriCalls.push(command);
-        if (command === "get_static_port") return getStaticPort();
-        throw new Error(`unexpected command ${command}`);
-      },
-    },
-    "@tauri-apps/plugin-http": { fetch: async () => {} },
-    "@tauri-apps/plugin-shell": { open: async () => {} },
-    "@tauri-apps/plugin-deep-link": { onOpenUrl: async () => {} },
-    "./events": { createEventClient: () => ({ listen: async () => () => {} }) },
-  };
-  const source = await readFile(new URL("../../src/lib/invoker.ts", import.meta.url), "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
-  });
-  const module = new vm.SourceTextModule(outputText, { context });
-  // Keep each synthetic module referenced until evaluation finishes; see
-  // updater.test.mjs.
-  const linked = new Map();
-  await module.link((name) => {
-    const exports = dependencies[name];
-    if (!exports) throw new Error(`unexpected import ${name}`);
-    if (!linked.has(name)) {
-      linked.set(name, new vm.SyntheticModule(Object.keys(exports), function () {
-        for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
-      }, { context }));
-    }
-    return linked.get(name);
-  });
-  await module.evaluate();
-  return { invoker: module.namespace, tauriCalls, fetches, encodedSegments };
+  return { invoker, tauriCalls, fetches, encodedSegments };
 }
 
-test("desktop static URLs ask only for the static port, once", async () => {
-  const { invoker, tauriCalls } = await loadInvoker({ tauri: true });
+test("desktop static URLs ask only for the static port, once", async (t) => {
+  const { invoker, tauriCalls } = await loadInvoker(t, { tauri: true });
   assert.equal(
     await invoker.get_static_url("cache", "bilibili/1/L1/cover.jpg"),
     "http://localhost:41234/cache/bilibili/1/L1/cover.jpg",
@@ -67,8 +40,8 @@ test("desktop static URLs ask only for the static port, once", async () => {
   assert.deepEqual(tauriCalls, ["get_static_port"]);
 });
 
-test("concurrent desktop assets and preview audio share the port lookup", async () => {
-  const { invoker, tauriCalls } = await loadInvoker({ tauri: true });
+test("concurrent desktop assets and preview audio share the port lookup", async (t) => {
+  const { invoker, tauriCalls } = await loadInvoker(t, { tauri: true });
   const urls = await Promise.all([
     invoker.get_static_url("output", "clip.mp4"),
     invoker.get_preview_audio_url("clip #1.mp4", 2),
@@ -82,9 +55,9 @@ test("concurrent desktop assets and preview audio share the port lookup", async 
   assert.deepEqual(tauriCalls, ["get_static_port"]);
 });
 
-test("a failed shared port lookup is retried on the next request", async () => {
+test("a failed shared port lookup is retried on the next request", async (t) => {
   let attempts = 0;
-  const { invoker, tauriCalls } = await loadInvoker({ tauri: true, getStaticPort: async () => {
+  const { invoker, tauriCalls } = await loadInvoker(t, { tauri: true, getStaticPort: async () => {
     if (attempts++ === 0) throw new Error("port unavailable");
     return 41234;
   } });
@@ -102,8 +75,8 @@ test("a failed shared port lookup is retried on the next request", async () => {
   assert.deepEqual(tauriCalls, ["get_static_port", "get_static_port"]);
 });
 
-test("web static URLs follow the configured endpoint without a request", async () => {
-  const { invoker, fetches } = await loadInvoker({ tauri: false, endpoint: "https://bsr.example/base" });
+test("web static URLs follow the configured endpoint without a request", async (t) => {
+  const { invoker, fetches } = await loadInvoker(t, { tauri: false, endpoint: "https://bsr.example/base" });
   assert.equal(
     await invoker.get_static_url("cache", "youtube/UCx/L1/cover.jpg"),
     "https://bsr.example/base/cache/youtube/UCx/L1/cover.jpg",
@@ -111,16 +84,16 @@ test("web static URLs follow the configured endpoint without a request", async (
   assert.deepEqual(fetches, []);
 });
 
-test("each path segment is URL-encoded but the separators are kept", async () => {
-  const { invoker } = await loadInvoker({ tauri: false, endpoint: "http://host:3000" });
+test("each path segment is URL-encoded but the separators are kept", async (t) => {
+  const { invoker } = await loadInvoker(t, { tauri: false, endpoint: "http://host:3000" });
   assert.equal(
     await invoker.get_static_url("output", "直播 #1/a?b.mp4"),
     "http://host:3000/output/%E7%9B%B4%E6%92%AD%20%231/a%3Fb.mp4",
   );
 });
 
-test("material and project lists share output covers by path, not row ID", async () => {
-  const { invoker, fetches, encodedSegments } = await loadInvoker({ tauri: false, endpoint: "https://bsr.example/base" });
+test("material and project lists share output covers by path, not row ID", async (t) => {
+  const { invoker, fetches, encodedSegments } = await loadInvoker(t, { tauri: false, endpoint: "https://bsr.example/base" });
   const covers = new Map();
   const shared = "直播 #1/a?b.jpg";
   const material = Object.freeze({ id: 1, cover: shared });
@@ -142,9 +115,9 @@ test("material and project lists share output covers by path, not row ID", async
   assert.deepEqual(fetches, []);
 });
 
-test("coverless lists skip desktop port discovery and failures remain retryable", async () => {
+test("coverless lists skip desktop port discovery and failures remain retryable", async (t) => {
   let attempts = 0;
-  const { invoker, tauriCalls } = await loadInvoker({ tauri: true, getStaticPort: async () => {
+  const { invoker, tauriCalls } = await loadInvoker(t, { tauri: true, getStaticPort: async () => {
     if (attempts++ === 0) throw new Error("port unavailable");
     return 41234;
   } });

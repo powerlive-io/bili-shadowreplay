@@ -3,10 +3,15 @@ import test from "node:test";
 import { recordingStorage } from "./recording-storage-fixture.mjs";
 import { loadLibModule } from "./ts-module-fixture.mjs";
 
-function loadModule(invoke = async () => [], get_static_url = async (base, path) => `/${base}/${path}`) {
+function loadModule(
+  invoke = async () => [],
+  get_static_url = async (base, path) => `/${base}/${path}`,
+  getStorageInitializationStatus = async () => ({ loading: false, error: null }),
+) {
   return loadLibModule("archives", [], {
     "./invoker": { invoke, get_static_url },
     "./recording-storage": recordingStorage,
+    "./storage-initialization": { getStorageInitializationStatus },
   });
 }
 
@@ -146,4 +151,79 @@ test("room totals scope by platform and room, recover current recordings missing
   assert.deepEqual({ ...api.summarizeRoomArchives(rows, room, record(4, { platform: "douyin" })) }, { count: 1, length: 1, size: 1_000 });
   assert.deepEqual({ ...api.summarizeRoomArchives([], room) }, { count: 0, length: 0, size: 0 });
   assert.deepEqual({ ...api.summarizeRoomArchives([record(1, { length: NaN, size: -1 })], room) }, { count: 1, length: 0, size: 0 });
+});
+
+test("archive list lifecycle gates timing, streams only the first snapshot, and settles loading through initialization", async () => {
+  let status = { loading: true, error: null };
+  const requests = [];
+  const rows = Array.from({ length: 101 }, (_, index) => record(index));
+  let release;
+  let secondPage = new Promise(resolve => { release = resolve; });
+  const api = await loadModule(async (_command, args) => {
+    requests.push({ includeTiming: Boolean(args.includeTiming), offset: args.offset });
+    if (args.offset === 100) return secondPage;
+    return rows.slice(args.offset, args.offset + args.limit);
+  }, undefined, async () => status);
+  const state = { archives: [], loading: false, loadError: "stale error" };
+  const pending = api.loadArchiveList(state, "calendar", () => true, room);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, [{ includeTiming: false, offset: 0 }, { includeTiming: false, offset: 100 }]);
+  assert.equal(state.archives.length, 100, "the first complete page is visible while the rest is pending");
+  assert.equal(state.loadError, "stale error", "errors clear only after the full snapshot arrives");
+  release(rows.slice(100));
+  await pending;
+  assert.equal(state.archives.length, 101);
+  assert.equal(state.loading, true, "loading follows the in-progress startup catalog");
+  assert.equal(state.loadError, "");
+
+  status = { loading: false, error: null };
+  secondPage = new Promise(resolve => { release = resolve; });
+  const ready = api.loadArchiveList(state, "calendar", () => true, room);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, [
+    { includeTiming: false, offset: 0 }, { includeTiming: false, offset: 100 },
+    { includeTiming: true, offset: 0 }, { includeTiming: true, offset: 100 },
+  ]);
+  assert.equal(state.loading, true, "keep loading through the actual archive snapshot");
+  assert.equal(state.archives.length, 101, "an existing list is not replaced by partial pages");
+  release(rows.slice(100, 101));
+  await ready;
+  assert.equal(state.loading, false, "loading settles once the ready snapshot arrives");
+  assert.equal(state.archives.length, 101);
+});
+
+test("archive list lifecycle ignores stale work and reports storage errors without loading records", async () => {
+  let status = { loading: false, error: null };
+  let release;
+  let requestStarted;
+  let archiveReads = 0;
+  const started = new Promise(resolve => { requestStarted = resolve; });
+  const firstResponse = new Promise(resolve => { release = resolve; });
+  const api = await loadModule(async () => {
+    archiveReads++;
+    if (archiveReads === 1) {
+      requestStarted();
+      return await firstResponse;
+    }
+    return [record(3)];
+  }, undefined, async () => status);
+  const state = { archives: [record(1)], loading: false, loadError: "previous error" };
+  let active = true;
+  const stale = api.loadArchiveList(state, "list", () => active, room);
+  await started;
+  active = false;
+  const beforeRelease = { ...state, archives: [...state.archives] };
+  release([record(2)]);
+  await stale;
+  assert.deepEqual(state, beforeRelease, "a stale response cannot touch archives, loading or the last error");
+  assert.equal(state.loading, true, "loading was raised for the request and kept because it is no longer active");
+  assert.match(state.loadError, /previous error/);
+  assert.deepEqual(state.archives.map(item => item.live_id), ["0001"]);
+
+  status = { loading: false, error: "catalog unavailable" };
+  const readsBeforeError = archiveReads;
+  await api.loadArchiveList(state, "list", () => true, room);
+  assert.equal(archiveReads, readsBeforeError, "failed storage status must not read archives");
+  assert.equal(state.loading, false);
+  assert.match(state.loadError, /catalog unavailable/);
 });

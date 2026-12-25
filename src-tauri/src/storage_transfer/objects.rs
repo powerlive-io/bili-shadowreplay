@@ -171,53 +171,11 @@ impl ArchiveStorage {
             .storage_transfer_estimates(source, target)
             .await
             .map_err(database_error)?;
-        let mut preview = StorageTransferPreview {
-            source_backend_id: source.into(),
-            target_backend_id: target.into(),
-            recording_count: 0,
-            total_bytes: 0,
-            required_bytes: 0,
-            available_bytes: route.target.capacity().await?,
-            cleanup_count: 0,
-            transfer_mode: "object",
-            can_transfer: false,
-            blockers: Vec::new(),
-        };
-        let mut fresh_bytes = 0u64;
-        for record in records {
-            let key = format!("{}/{}/{}", record.platform, record.room_id, record.live_id);
-            let matching = record.source_id.as_deref() == Some(source)
-                && record.target_id.as_deref() == Some(target);
-            if record.phase.is_some() && (!matching || record.mode.as_deref() != Some("object")) {
-                preview
-                    .blockers
-                    .push(format!("{key} 有另一项未完成的转移，请先重试原来源与目标"));
-            }
-            if matching && record.phase.as_deref() != Some("copying") {
-                preview.cleanup_count += 1;
-            } else {
-                preview.recording_count += 1;
-                let bytes = u64::try_from(record.size).unwrap_or(0);
-                preview.total_bytes = preview
-                    .total_bytes
-                    .checked_add(bytes)
-                    .ok_or_else(|| io::Error::other("转移数据量溢出"))?;
-                if !matching {
-                    fresh_bytes = fresh_bytes
-                        .checked_add(bytes)
-                        .ok_or_else(|| io::Error::other("转移数据量溢出"))?;
-                }
-            }
-            if let Err(error) = self.try_lock_recording_for_transfer(
-                &record.platform,
-                &record.room_id,
-                &record.live_id,
-            ) {
-                preview.blockers.push(format!("{key}: {error}"));
-            }
-        }
-        preview.required_bytes = preview.total_bytes;
-        if let Some(available) = preview.available_bytes {
+        let available = route.target.capacity().await?;
+        let (mut preview, fresh_bytes) =
+            self.estimate_preview(source, target, records, PreviewKind::Object)?;
+        preview.available_bytes = available;
+        if let Some(available) = available {
             if fresh_bytes > available {
                 preview.blockers.push(format!(
                     "目标空间不足：预计需要 {fresh_bytes} 字节，可用 {available} 字节"
@@ -499,6 +457,96 @@ mod tests {
         );
         sqlx::query("INSERT INTO recording_storage_transfers VALUES ('bilibili', 'room', 'other', 'a', 'cloud', 'object-token', '{}', 'copying', 'object')")
             .execute(&pool).await.unwrap();
+    }
+
+    fn object_journal(live: &str, mode: &str) -> TransferJournal {
+        TransferJournal {
+            platform: "bilibili".into(),
+            room_id: "123".into(),
+            live_id: live.into(),
+            source_id: "a".into(),
+            target_id: "b".into(),
+            token: format!("token-{live}"),
+            manifest: "{}".into(),
+            phase: "copying".into(),
+            mode: mode.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn object_preview_counts_cleanup_journals_and_keeps_conflict_wording() {
+        let (dir, storage, pool, _reporter) = fixture().await;
+        for live in ["fresh", "retry", "done"] {
+            add(&storage, &pool, dir.path(), live).await;
+        }
+        storage
+            .db
+            .begin_storage_transfer(&object_journal("retry", "object"))
+            .await
+            .unwrap();
+        let done = object_journal("done", "object");
+        storage.db.begin_storage_transfer(&done).await.unwrap();
+        storage.db.commit_storage_transfer(&done).await.unwrap();
+        let preview = storage
+            .preview_object_transfer("a", "b", storage.reserve_transfer().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                preview.recording_count,
+                preview.cleanup_count,
+                preview.total_bytes,
+                preview.required_bytes
+            ),
+            (2, 1, 14, 14)
+        );
+        assert!(preview.can_transfer, "{preview:?}");
+
+        storage
+            .db
+            .begin_storage_transfer(&object_journal("fresh", "rename"))
+            .await
+            .unwrap();
+        add(&storage, &pool, dir.path(), "conflict").await;
+        sqlx::query(
+            "INSERT INTO recording_storage_transfers \
+             (platform, room_id, live_id, source_id, target_id, token, manifest, phase, mode) \
+             VALUES ('bilibili', '123', 'conflict', 'a', 'other', 'other-route', '{}', 'copying', 'object')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let preview = storage
+            .preview_object_transfer("a", "b", storage.reserve_transfer().unwrap())
+            .await
+            .unwrap();
+        assert!(!preview.can_transfer);
+        assert_eq!(preview.blockers.len(), 2, "{preview:?}");
+        assert!(preview
+            .blockers
+            .iter()
+            .all(|blocker| blocker.contains("有另一项未完成的转移，请先重试原来源与目标")));
+    }
+
+    #[tokio::test]
+    async fn object_preview_rejects_size_overflow() {
+        let (_dir, storage, pool, _reporter) = fixture().await;
+        for live in ["one", "two", "three"] {
+            sqlx::query(
+                "INSERT INTO records(platform, room_id, live_id, size) VALUES ('bilibili', '123', ?, ?)",
+            )
+            .bind(live)
+            .bind(i64::MAX)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        assert!(storage
+            .preview_object_transfer("a", "b", storage.reserve_transfer().unwrap())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("溢出"));
     }
 
     #[tokio::test]

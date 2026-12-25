@@ -269,14 +269,7 @@ mod tests {
     }
 
     async fn database() -> (Arc<Database>, sqlx::SqlitePool) {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         let db = Arc::new(Database::new(
             pool.clone(),
             CredentialCipher::new(&[0; 32]).unwrap(),
