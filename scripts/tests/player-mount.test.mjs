@@ -128,24 +128,25 @@ test("unmount revokes only the owning player's fMP4 master playlist URL", async 
   assert.equal(resolveObjectURL(replacement), undefined);
 });
 
-test("outside clicks stop closing the old playback menu after unmount", () => {
+test("the playback settings menu closes with the player's lifetime", () => {
   const { state } = fixture();
-  const click = fn("init").body.statements.find(node =>
+  const statement = fn("init").body.statements.find(node =>
     ts.isExpressionStatement(node) && ts.isCallExpression(node.expression) &&
-    node.expression.expression.getText(parsed) === "document.addEventListener" &&
-    node.expression.arguments[0].text === "click");
-  state.document = new EventTarget();
-  state.playbackRateButton = { contains: () => false };
-  state.SettingMenu = { contains: () => false, style: { display: "block" } };
-  vm.runInContext(ts.transpileModule(click.getText(parsed), {
+    node.expression.expression.getText(parsed) === "createPlayerSettingsMenu");
+  state.setPlaybackRate = () => {};
+  state.setDanmuOffset = () => {};
+  state.shakaSpacer = {};
+  state.createPlayerSettingsMenu = (parent, options) => {
+    state.menuParent = parent;
+    state.menuOptions = options;
+  };
+  vm.runInContext(ts.transpileModule(statement.getText(parsed), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText, state);
-  state.document.dispatchEvent(new Event("click"));
-  assert.equal(state.SettingMenu.style.display, "none");
-  state.dispose();
-  state.SettingMenu.style.display = "block";
-  state.document.dispatchEvent(new Event("click"));
-  assert.equal(state.SettingMenu.style.display, "block");
+  assert.equal(state.menuParent, state.shakaSpacer);
+  assert.equal(state.menuOptions.signal, state.lifetime.signal);
+  assert.equal(state.menuOptions.onRateChange, state.setPlaybackRate);
+  assert.equal(state.menuOptions.onOffsetChange, state.setDanmuOffset);
 });
 
 test("delayed reloads belong to the player that scheduled them", () => {

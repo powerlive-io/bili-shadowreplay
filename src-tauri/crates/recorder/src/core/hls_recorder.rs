@@ -447,15 +447,7 @@ impl HlsRecorder {
             .await?;
 
         // set user agent
-        let user_agent =
-            crate::utils::user_agent_generator::UserAgentGenerator::new().generate(false);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            "user-agent",
-            user_agent
-                .parse()
-                .expect("generated user agent is a valid header value"),
-        );
+        let mut headers = crate::utils::user_agent_generator::random_user_agent_headers(false);
         if let Some(cookies) = cookies {
             headers.insert("cookie", crate::utils::header_value("cookie", &cookies)?);
         }

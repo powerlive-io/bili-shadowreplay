@@ -1,6 +1,8 @@
 import type { RecordItem } from "./db";
 import { get_static_url, invoke } from "./invoker";
 import { archiveCoverUrl } from "./recording-storage";
+import { getStorageInitializationStatus } from "./storage-initialization";
+import type { ArchiveViewMode } from "./stores/archive-view";
 
 export type ArchiveSortField = "created_at" | "title" | "length" | "size" | "room_id";
 export type ArchiveSortOrder = "asc" | "desc";
@@ -90,4 +92,47 @@ export async function loadRoomArchives(
     onProgress?.([...records.values()]);
   }
   return [...records.values()];
+}
+
+export type ArchiveListState = {
+  archives: RecordItem[];
+  loading: boolean;
+  loadError: string;
+};
+
+/** Run one archive list refresh: gate on storage initialization, stream the first
+ * snapshot, and ignore results from a view that is no longer active. */
+export async function loadArchiveList(
+  state: ArchiveListState,
+  view: ArchiveViewMode,
+  active: () => boolean,
+  room: ArchiveRoom | null | (() => ArchiveRoom | null),
+  onRooms?: () => Promise<void> | void,
+): Promise<void> {
+  state.loading = true;
+  let initializing = false;
+  try {
+    const status = await getStorageInitializationStatus();
+    if (!active()) return;
+    initializing = status.loading;
+    if (status.error) {
+      state.loadError = `存储元数据加载失败：${status.error}，请重启应用重试。`;
+      return;
+    }
+    if (onRooms) await onRooms();
+    if (!active()) return;
+    const scope = typeof room === "function" ? room() : room;
+    const records = await loadRoomArchives(scope, {
+      active,
+      includeTiming: view === "calendar" && !initializing,
+      onProgress: state.archives.length ? undefined : rows => { state.archives = rows; },
+    });
+    if (!active()) return;
+    state.archives = records;
+    state.loadError = "";
+  } catch (error) {
+    if (active()) state.loadError = `录播记录加载失败：${String(error)}`;
+  } finally {
+    if (active()) state.loading = initializing;
+  }
 }

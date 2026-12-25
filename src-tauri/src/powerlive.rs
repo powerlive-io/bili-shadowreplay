@@ -608,14 +608,7 @@ mod tests {
                 Arc,
             },
         };
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         let db = Database::new(
             pool,
             crate::database::credentials::CredentialCipher::new(&[0; 32]).unwrap(),
@@ -672,14 +665,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
             Arc,
         };
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         let db = Database::new(
             pool,
             crate::database::credentials::CredentialCipher::new(&[0; 32]).unwrap(),
@@ -722,14 +708,7 @@ mod tests {
     }
 
     async fn valid_session_db() -> Database {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         let db = Database::new(
             pool,
             crate::database::credentials::CredentialCipher::new(&[0; 32]).unwrap(),

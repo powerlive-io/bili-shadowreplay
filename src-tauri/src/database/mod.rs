@@ -74,6 +74,20 @@ impl From<DatabaseError> for String {
 #[cfg(test)]
 mod event_tests;
 
+/// An in-memory database with every embedded migration applied.
+#[cfg(test)]
+pub(crate) async fn memory_pool() -> SqlitePool {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    for migration in crate::get_migrations() {
+        sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
+    }
+    pool
+}
+
 impl Database {
     /// The desktop accepts commands while legacy scans/cutover are running.
     /// Keep user changes from starting a producer or changing its source then.

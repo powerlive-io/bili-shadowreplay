@@ -17,6 +17,7 @@
   import { createDanmuHistoryLoader, type DanmuHistoryState } from "../danmu-history";
   import { readDanmuOffset, saveDanmuOffset } from "../danmu-offset";
   import { PLAYBACK_RATES } from "../playback-rates";
+  import { createPlayerSettingsMenu } from "../player-settings-menu";
   import { saveRecordingScreenshot } from "../recording-screenshot";
   import { estimateFrameDuration, frameStepSeconds, tsFrameDuration } from "../archive-frame-step";
   import {
@@ -1018,125 +1019,12 @@ ${mediaPlaylistUrl}`;
 
     shakaSpacer.appendChild(danmakuToggle);
 
-    // create a playback rate button and menu
-    const playbackRateButton = document.createElement("button");
-    playbackRateButton.style.height = "30px";
-    playbackRateButton.style.minWidth = "30px";
-    playbackRateButton.style.backgroundColor = "rgba(0, 0, 0, 0.5)";
-    playbackRateButton.style.color = "white";
-    playbackRateButton.style.border = "1px solid gray";
-    playbackRateButton.style.padding = "0 10px";
-    playbackRateButton.style.boxSizing = "border-box";
-    playbackRateButton.style.fontSize = "1em";
-    playbackRateButton.style.right = "10px";
-    playbackRateButton.style.position = "absolute";
-    playbackRateButton.innerText = "⚙️";
-
-    const SettingMenu = document.createElement("div");
-    SettingMenu.style.position = "absolute";
-    SettingMenu.style.bottom = "40px";
-    SettingMenu.style.right = "10px";
-    SettingMenu.style.backgroundColor = "rgba(0, 0, 0, 0.8)";
-    SettingMenu.style.border = "1px solid gray";
-    SettingMenu.style.padding = "8px";
-    SettingMenu.style.display = "none";
-    SettingMenu.style.zIndex = "1000";
-
-    // Add danmaku offset input
-    const offsetContainer = document.createElement("div");
-    offsetContainer.style.marginBottom = "8px";
-
-    const offsetLabel = document.createElement("label");
-    offsetLabel.innerText = "弹幕偏移(秒):";
-    offsetLabel.style.color = "white";
-    offsetLabel.style.marginRight = "8px";
-
-    const offsetInput = document.createElement("input");
-    offsetInput.type = "number";
-    offsetInput.value = "0";
-    offsetInput.style.width = "60px";
-    offsetInput.style.backgroundColor = "rgba(0, 0, 0, 0.5)";
-    offsetInput.style.color = "white";
-    offsetInput.style.border = "1px solid gray";
-    offsetInput.style.padding = "2px 4px";
-    offsetInput.style.boxSizing = "border-box";
-
-    offsetContainer.appendChild(offsetLabel);
-    offsetContainer.appendChild(offsetInput);
-    SettingMenu.appendChild(offsetContainer);
-
-    // Add divider
-    const divider = document.createElement("hr");
-    divider.style.border = "none";
-    divider.style.borderTop = "1px solid gray";
-    divider.style.margin = "8px 0";
-    SettingMenu.appendChild(divider);
-
-    // Add playback rate options
-    const rates = PLAYBACK_RATES;
-    rates.forEach((rate) => {
-      const rateButton = document.createElement("button");
-      rateButton.innerText = `${rate}x`;
-      rateButton.style.display = "block";
-      rateButton.style.width = "100%";
-      rateButton.style.padding = "4px 8px";
-      rateButton.style.margin = "2px 0";
-      rateButton.style.backgroundColor = "rgba(0, 0, 0, 0.5)";
-      rateButton.style.color = "white";
-      rateButton.style.border = "1px solid gray";
-      rateButton.style.cursor = "pointer";
-      rateButton.style.textAlign = "left";
-
-      if (rate === 1) {
-        rateButton.style.backgroundColor = "rgba(0, 128, 255, 0.5)";
-      }
-
-      rateButton.addEventListener("click", () => {
-        setPlaybackRate(rate);
-        // Update active state
-        rates.forEach((r) => {
-          const btn = SettingMenu.querySelector(
-            `button[data-rate="${r}"]`
-          ) as HTMLButtonElement;
-          if (btn) {
-            btn.style.backgroundColor =
-              r === rate ? "rgba(0, 128, 255, 0.5)" : "rgba(0, 0, 0, 0.5)";
-          }
-        });
-      });
-      rateButton.setAttribute("data-rate", rate.toString());
-      SettingMenu.appendChild(rateButton);
+    // create a playback rate and danmaku offset menu
+    createPlayerSettingsMenu(shakaSpacer, {
+      onRateChange: setPlaybackRate,
+      onOffsetChange: setDanmuOffset,
+      signal: lifetime.signal,
     });
-
-    // Handle offset input changes
-    offsetInput.addEventListener("change", () => {
-      setDanmuOffset(parseFloat(offsetInput.value));
-    });
-
-    // Toggle menu visibility
-    playbackRateButton.addEventListener("click", () => {
-      SettingMenu.style.display =
-        SettingMenu.style.display === "none" ? "block" : "none";
-      // if display is block, button background color should be red
-      if (SettingMenu.style.display === "block") {
-        playbackRateButton.style.backgroundColor = "rgba(0, 128, 255, 0.5)";
-      } else {
-        playbackRateButton.style.backgroundColor = "rgba(0, 0, 0, 0.5)";
-      }
-    });
-
-    // Close menu when clicking outside
-    document.addEventListener("click", (e) => {
-      if (
-        !playbackRateButton.contains(e.target as Node) &&
-        !SettingMenu.contains(e.target as Node)
-      ) {
-        SettingMenu.style.display = "none";
-      }
-    }, { signal: lifetime.signal });
-
-    shakaSpacer.appendChild(playbackRateButton);
-    shakaSpacer.appendChild(SettingMenu);
 
     let danmu_statistics: { ts: number; count: number }[] = [];
     let statsDataSignature = "";

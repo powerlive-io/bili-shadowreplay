@@ -184,6 +184,9 @@ test("the AI dialog loads both dictionaries and sends their current merged value
   };
   const { generateVideoSubtitle } = await loadLibModule("interface", [], { "../lib/invoker": { invoke: state.invoke } });
   state.generateVideoSubtitle = generateVideoSubtitle;
+  Object.assign(state, await loadLibModule("project-subtitle-generation", [], {
+    "./project-timeline": await loadLibModule("project-timeline"),
+  }));
   Object.defineProperty(state, "aiMergedHotwords", { get: () => helpers.mergeHotwords(state.aiRoomHotwords, state.aiGlobalHotwords) });
   vm.runInContext(outputText, vm.createContext(state));
   await state.openAiModal();

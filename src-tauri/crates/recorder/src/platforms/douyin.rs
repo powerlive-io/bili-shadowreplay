@@ -135,10 +135,9 @@ impl PlatformApi for DouyinRecorder {
     async fn open_pull(&self, live_id: &str) -> Result<StreamPull, RecorderError> {
         let candidates = self.extra.live_stream.read().await.clone();
         let mut headers = reqwest::header::HeaderMap::new();
-        let agent = crate::utils::user_agent_generator::UserAgentGenerator::new().generate(false);
         headers.insert(
             "user-agent",
-            crate::utils::header_value("user-agent", &agent)?,
+            crate::utils::user_agent_generator::random_user_agent_value(false)?,
         );
         headers.insert(
             "referer",

@@ -159,6 +159,7 @@
     SENTENCE_MAX_LENGTH,
     type HotwordRoom,
   } from "../../powerlive-subtitle";
+  import { mergeMaterialSubtitles, recognizeMaterialSubtitles } from "../../project-subtitle-generation";
   import { createStateRefresh, watchStateChanges } from "../../state-refresh";
   import { announceTask, openTaskCenter, settleTask } from "../../stores/tasks";
   import { isActiveTaskStatus } from "../../task-progress";
@@ -1902,42 +1903,33 @@
           sentenceMaxLength: clampSentenceLength(aiSentenceLength),
         }
       : undefined;
-    const wanted = (clipId: string) =>
-      overwrite || !timeline.subtitles.some((subtitle) => subtitle.clip_id === clipId);
-    const cuesByMaterial = new Map<number, ReturnType<typeof parseSrt>>();
-    try {
-      for (const materialId of new Set(timeline.clips.map((clip) => clip.material_id))) {
-        if (!timeline.clips.some((clip) => clip.material_id === materialId && wanted(clip.id))) continue;
-        let srt = regenerate ? "" : await invoke<string>("get_video_subtitle", { id: materialId });
-        if (!srt) {
-          const eventId = generateEventId();
-          announceTask({
-            id: eventId,
-            task_type: "generate_video_subtitle",
-            metadata: JSON.stringify({ video_id: materialId }),
-          });
-          openTaskCenter(eventId);
-          try {
-            srt = await generateVideoSubtitle({ eventId, id: materialId, powerlive });
-          } finally {
-            settleTask(eventId);
-          }
-        }
-        cuesByMaterial.set(materialId, parseSrt(srt));
+    const recognize = async (materialId: number) => {
+      const eventId = generateEventId();
+      announceTask({
+        id: eventId,
+        task_type: "generate_video_subtitle",
+        metadata: JSON.stringify({ video_id: materialId }),
+      });
+      openTaskCenter(eventId);
+      try {
+        return await generateVideoSubtitle({ eventId, id: materialId, powerlive });
+      } finally {
+        settleTask(eventId);
       }
+    };
+    try {
+      const cues = await recognizeMaterialSubtitles({
+        overwrite,
+        regenerate,
+        getTimeline: () => timeline,
+        loadSubtitle: (id) => invoke<string>("get_video_subtitle", { id }),
+        recognize,
+      });
       // Recognizing can take minutes of other edits: fill the clips as they
       // are now, as one undo step, keeping subtitles typed in the meantime.
-      let next = timeline;
-      for (const clip of timeline.clips) {
-        const cues = cuesByMaterial.get(clip.material_id);
-        if (!cues || !wanted(clip.id)) continue;
-        next = setClipSubtitles(
-          next,
-          clip.id,
-          cues.filter((cue) => cue.end > clip.start && cue.start < clip.end),
-        );
-      }
-      commit(next);
+      // Merging and committing in one step, after the last await, so no edit
+      // made while this continuation was queued is overwritten.
+      commit(mergeMaterialSubtitles(timeline, cues, overwrite));
     } catch (error) {
       alert("生成字幕失败：" + error);
     } finally {

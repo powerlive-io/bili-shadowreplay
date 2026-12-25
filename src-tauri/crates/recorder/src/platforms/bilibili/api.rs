@@ -227,15 +227,7 @@ impl BiliStream {
 }
 
 fn generate_user_agent_header() -> reqwest::header::HeaderMap {
-    let user_agent = user_agent_generator::UserAgentGenerator::new().generate(false);
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        "user-agent",
-        user_agent
-            .parse()
-            .expect("generated user agent is a valid header value"),
-    );
-    headers
+    user_agent_generator::random_user_agent_headers(false)
 }
 
 pub async fn get_qr(client: &Client) -> Result<QrInfo, RecorderError> {

@@ -183,14 +183,7 @@ mod tests {
 
     #[tokio::test]
     async fn powerlive_session_is_encrypted_replaced_and_hidden_from_account_lists() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         let db = Database::new(
             pool.clone(),
             CredentialCipher::new(&[0; 32]).unwrap(),
@@ -306,14 +299,7 @@ mod tests {
 
     #[tokio::test]
     async fn stores_accounts_in_the_selected_mode() {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        for migration in crate::get_migrations() {
-            sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-        }
+        let pool = crate::database::memory_pool().await;
         sqlx::query("INSERT INTO accounts VALUES ('123', 'bilibili', 'test', '', 'test-csrf', 'test-cookies', '', 0)")
             .execute(&pool).await.unwrap();
         let db = Database::new(

@@ -1,59 +1,33 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import vm from "node:vm";
-import ts from "typescript";
+import { loadInvokerModule } from "./invoker-fixture.mjs";
 
-async function loadInvoker({ tauri = false } = {}) {
+async function loadInvoker(t, { tauri = false } = {}) {
   const fetches = [];
   const tauriCalls = [];
   const nativeFetches = [];
   const response = { content: "Hello", toolCalls: [] };
-  const context = vm.createContext({
-    URL,
-    fetch: async (url, options) => {
-      fetches.push({ url, ...options });
-      return { ok: true, status: 200, json: async () => ({ code: 0, data: response }) };
-    },
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    fetches.push({ url, ...options });
+    return { ok: true, status: 200, json: async () => ({ code: 0, data: response }) };
   });
-  const dependencies = {
-    "./web-endpoint": { ENDPOINT: "https://bsr.example/base", TAURI_ENV: tauri },
-    "@tauri-apps/api/core": {
-      invoke: async (command, args) => {
-        tauriCalls.push({ command, args });
-        return response;
-      },
+  const invoker = await loadInvokerModule({
+    tauri,
+    endpoint: "https://bsr.example/base",
+    invoke: async (command, args) => {
+      tauriCalls.push({ command, args });
+      return response;
     },
-    "@tauri-apps/plugin-http": { fetch: async (url) => {
+    nativeFetch: async (url) => {
       nativeFetches.push(url);
       return new Response(new Blob(["image"]));
-    } },
-    "@tauri-apps/plugin-shell": { open: async () => {} },
-    "@tauri-apps/plugin-deep-link": { onOpenUrl: async () => {} },
-    "./events": { createEventClient: () => ({ listen: async () => () => {} }) },
-  };
-  const source = await readFile(new URL("../../src/lib/invoker.ts", import.meta.url), "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+    },
   });
-  const module = new vm.SourceTextModule(outputText, { context });
-  const linked = new Map();
-  await module.link((name) => {
-    const exports = dependencies[name];
-    if (!exports) throw new Error(`unexpected import ${name}`);
-    if (!linked.has(name)) {
-      linked.set(name, new vm.SyntheticModule(Object.keys(exports), function () {
-        for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
-      }, { context }));
-    }
-    return linked.get(name);
-  });
-  await module.evaluate();
-  return { ...module.namespace, fetches, nativeFetches, tauriCalls, response };
+  return { ...invoker, fetches, nativeFetches, tauriCalls, response };
 }
 
-test("web platform images use img URLs without calling the API or reading cross-origin bytes", async () => {
-  const { platformImageSrc, fetches, nativeFetches } = await loadInvoker();
+test("web platform images use img URLs without calling the API or reading cross-origin bytes", async (t) => {
+  const { platformImageSrc, fetches, nativeFetches } = await loadInvoker(t);
   assert.equal(await platformImageSrc("//cdn.example/avatar.jpg"), "https://cdn.example/avatar.jpg");
   for (const invalid of ["not a URL", "file:///avatar", "https://u:p@cdn.example/cover"]) {
     assert.equal(await platformImageSrc(invalid), "");
@@ -62,8 +36,8 @@ test("web platform images use img URLs without calling the API or reading cross-
   assert.deepEqual(nativeFetches, []);
 });
 
-test("desktop platform images still use native HTTP", async () => {
-  const { platformImageSrc, fetches, nativeFetches } = await loadInvoker({ tauri: true });
+test("desktop platform images still use native HTTP", async (t) => {
+  const { platformImageSrc, fetches, nativeFetches } = await loadInvoker(t, { tauri: true });
   const src = await platformImageSrc("https://cdn.example/avatar.jpg");
   assert.match(src, /^blob:/);
   URL.revokeObjectURL(src);
@@ -71,8 +45,8 @@ test("desktop platform images still use native HTTP", async () => {
   assert.deepEqual(fetches, []);
 });
 
-test("web agent_chat sends the AgentRequest at the HTTP body root", async () => {
-  const { invoke, fetches, tauriCalls, response } = await loadInvoker();
+test("web agent_chat sends the AgentRequest at the HTTP body root", async (t) => {
+  const { invoke, fetches, tauriCalls, response } = await loadInvoker(t);
   const request = {
     messages: [
       { role: "user", content: "Describe this", parts: [{ type: "text", text: "Details" }] },
@@ -92,8 +66,8 @@ test("web agent_chat sends the AgentRequest at the HTTP body root", async () => 
   assert.deepEqual(tauriCalls, []);
 });
 
-test("desktop agent_chat keeps the request argument wrapper", async () => {
-  const { invoke, fetches, tauriCalls, response } = await loadInvoker({ tauri: true });
+test("desktop agent_chat keeps the request argument wrapper", async (t) => {
+  const { invoke, fetches, tauriCalls, response } = await loadInvoker(t, { tauri: true });
   const args = { request: { messages: [{ role: "user", content: "Hello" }] } };
   assert.equal(await invoke("agent_chat", args), response);
   assert.deepEqual(tauriCalls, [{ command: "agent_chat", args }]);
@@ -101,16 +75,16 @@ test("desktop agent_chat keeps the request argument wrapper", async () => {
   assert.deepEqual(fetches, []);
 });
 
-test("other HTTP commands preserve their complete arguments, including request", async () => {
-  const { invoke, fetches } = await loadInvoker();
+test("other HTTP commands preserve their complete arguments, including request", async (t) => {
+  const { invoke, fetches } = await loadInvoker(t);
   const args = { request: { path: "clip.mp4" }, enabled: true };
   await invoke("other_command", args);
   assert.equal(fetches[0].url, "https://bsr.example/base/api/other_command");
   assert.deepEqual(JSON.parse(fetches[0].body), args);
 });
 
-test("HTTP commands without arguments still send an empty object", async () => {
-  const { invoke, fetches } = await loadInvoker();
+test("HTTP commands without arguments still send an empty object", async (t) => {
+  const { invoke, fetches } = await loadInvoker(t);
   await invoke("get_settings");
   assert.deepEqual(JSON.parse(fetches[0].body), {});
 });

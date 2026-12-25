@@ -377,24 +377,9 @@ impl GraphDecoder {
                         self.eof = true;
                     }
                     clock.normalize(f, self.base.into())?;
-                    let layout = AudioFormat::from_frame(f)?;
-                    unsafe {
-                        if (*f.as_ptr()).ch_layout.order
-                            == ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC
-                        {
-                            ffi::av_channel_layout_uninit(&mut (*f.as_mut_ptr()).ch_layout);
-                            let code = ffi::av_channel_layout_copy(
-                                &mut (*f.as_mut_ptr()).ch_layout,
-                                &layout.layout,
-                            );
-                            if code < 0 {
-                                return Err(util::error(
-                                    "设置图输入声道失败",
-                                    ffmpeg::Error::from(code),
-                                ));
-                            }
-                        }
-                    }
+                    AudioFormat::from_frame(f)?
+                        .adopt_unspecified_layout(f)
+                        .map_err(|error| util::error("设置图输入声道失败", error))?;
                 }
                 (Decoder::Video(d, clock), DecodedFrame::Video(f)) => {
                     clock.set_decoder_rate(d.frame_rate().unwrap_or(Rational(0, 1)));

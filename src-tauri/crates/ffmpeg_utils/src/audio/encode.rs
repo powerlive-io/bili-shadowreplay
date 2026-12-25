@@ -354,21 +354,11 @@ impl AudioEncoder {
         if self.graph.is_none() {
             self.configure(frame, format)?;
         }
-        unsafe {
-            if (*frame.as_ptr()).ch_layout.order == ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC {
-                ffi::av_channel_layout_uninit(&mut (*frame.as_mut_ptr()).ch_layout);
-                let result = ffi::av_channel_layout_copy(
-                    &mut (*frame.as_mut_ptr()).ch_layout,
-                    &self.format.as_ref().unwrap().layout,
-                );
-                if result < 0 {
-                    return Err(native_error(
-                        "复制音频声道失败",
-                        ffmpeg::Error::from(result),
-                    ));
-                }
-            }
-        }
+        self.format
+            .as_ref()
+            .unwrap()
+            .adopt_unspecified_layout(frame)
+            .map_err(|error| native_error("复制音频声道失败", error))?;
         let mut source = self
             .graph
             .as_mut()

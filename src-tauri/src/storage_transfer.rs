@@ -2,7 +2,7 @@
 //! Filesystem operations belong to recording_storage; this module owns leases,
 //! durable recovery state, task progress and fail-stop orchestration.
 use super::{database_error, ArchiveStorage};
-use crate::database::storage_transfer::TransferJournal;
+use crate::database::storage_transfer::{TransferEstimate, TransferJournal};
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
 use recording_storage::{is_cross_device_error, LocalTransfer, RenameManifest, TransferManifest};
 use serde::Serialize;
@@ -55,6 +55,18 @@ struct Plan {
 enum TransferPlan {
     Copy(TransferManifest),
     Rename(RenameManifest),
+}
+
+#[derive(Clone, Copy)]
+enum PreviewKind {
+    Local { rename: bool },
+    Object,
+}
+
+fn add_estimate(total: u64, bytes: u64) -> io::Result<u64> {
+    total
+        .checked_add(bytes)
+        .ok_or_else(|| io::Error::other("转移数据量溢出"))
 }
 
 impl TransferPlan {
@@ -213,86 +225,10 @@ impl ArchiveStorage {
             .storage_transfer_estimates(source, target)
             .await
             .map_err(database_error)?;
-        let mut preview = StorageTransferPreview {
-            source_backend_id: source.into(),
-            target_backend_id: target.into(),
-            recording_count: 0,
-            total_bytes: 0,
-            required_bytes: 0,
-            available_bytes: None,
-            cleanup_count: 0,
-            transfer_mode: if rename { "rename" } else { "copy" },
-            can_transfer: false,
-            blockers: Vec::new(),
-        };
-        let mut fresh_bytes = 0u64;
-        let mut has_copy = false;
-        let mut has_rename = false;
-        for record in records {
-            let key = format!("{}/{}/{}", record.platform, record.room_id, record.live_id);
-            let matching_journal = record.source_id.as_deref() == Some(source)
-                && record.target_id.as_deref() == Some(target);
-            let copies = if matching_journal {
-                record.mode.as_deref() != Some("rename")
-            } else {
-                !rename
-            };
-            has_copy |= copies;
-            has_rename |= !copies;
-            if record.phase.is_some() && !matching_journal {
-                preview.blockers.push(format!(
-                    "{key} 有另一项未完成的转移，请先重试 {} → {}",
-                    record.source_id.as_deref().unwrap_or_default(),
-                    record.target_id.as_deref().unwrap_or_default(),
-                ));
-            }
-            if matching_journal && record.phase.as_deref() != Some("copying") {
-                // Cleanup/finalizing already committed the binding. Neither
-                // charge another copy nor credit space not yet reclaimed.
-                preview.cleanup_count += 1;
-            } else {
-                preview.recording_count += 1;
-                let bytes = u64::try_from(record.size).unwrap_or(0);
-                preview.total_bytes = preview
-                    .total_bytes
-                    .checked_add(bytes)
-                    .ok_or_else(|| io::Error::other("转移数据量溢出"))?;
-                if copies {
-                    preview.required_bytes = preview
-                        .required_bytes
-                        .checked_add(bytes)
-                        .ok_or_else(|| io::Error::other("转移数据量溢出"))?;
-                }
-                if copies && !matching_journal {
-                    fresh_bytes = fresh_bytes
-                        .checked_add(bytes)
-                        .ok_or_else(|| io::Error::other("转移数据量溢出"))?;
-                }
-            }
-            if let Err(error) = self.try_lock_recording_for_transfer(
-                &record.platform,
-                &record.room_id,
-                &record.live_id,
-            ) {
-                preview.blockers.push(format!("{key}: {error}"));
-            }
-        }
+        let (mut preview, fresh_bytes) =
+            self.estimate_preview(source, target, records, PreviewKind::Local { rename })?;
         // Ordinary reads are transient, not mutation blockers. Preview cannot
         // reserve their absence; execution queues behind readers per archive.
-        // A copying retry conservatively estimates a full copy: determining
-        // reusable destination bytes would require reading archive objects.
-        preview.transfer_mode = match (has_copy, has_rename) {
-            (true, true) => "mixed",
-            (true, false) => "copy",
-            (false, true) => "rename",
-            (false, false) => {
-                if rename {
-                    "rename"
-                } else {
-                    "copy"
-                }
-            }
-        };
         let available = blocking((), move || transfer.available_bytes()).await?;
         #[cfg(test)]
         let available = self
@@ -315,6 +251,106 @@ impl ArchiveStorage {
         // Preview does not reserve a task or create/reconcile a durable journal.
         drop(reservation);
         Ok(preview)
+    }
+
+    /// Counts DB estimates shared by local and object previews. Local previews
+    /// predict rename/copy per record; object previews always copy. Copying
+    /// retries may already own destination bytes, so callers charge only
+    /// `fresh_bytes` against capacity at their own timing and with their own
+    /// blocker wording.
+    fn estimate_preview(
+        &self,
+        source: &str,
+        target: &str,
+        records: Vec<TransferEstimate>,
+        kind: PreviewKind,
+    ) -> io::Result<(StorageTransferPreview, u64)> {
+        let mut preview = StorageTransferPreview {
+            source_backend_id: source.into(),
+            target_backend_id: target.into(),
+            recording_count: 0,
+            total_bytes: 0,
+            required_bytes: 0,
+            available_bytes: None,
+            cleanup_count: 0,
+            transfer_mode: match kind {
+                PreviewKind::Local { rename: true } => "rename",
+                PreviewKind::Local { rename: false } => "copy",
+                PreviewKind::Object => "object",
+            },
+            can_transfer: false,
+            blockers: Vec::new(),
+        };
+        let mut fresh_bytes = 0u64;
+        let mut has_copy = false;
+        let mut has_rename = false;
+        for record in records {
+            let key = format!("{}/{}/{}", record.platform, record.room_id, record.live_id);
+            let matching = record.source_id.as_deref() == Some(source)
+                && record.target_id.as_deref() == Some(target);
+            let copies = match kind {
+                PreviewKind::Local { rename } => {
+                    if matching {
+                        record.mode.as_deref() != Some("rename")
+                    } else {
+                        !rename
+                    }
+                }
+                PreviewKind::Object => true,
+            };
+            if matches!(kind, PreviewKind::Local { .. }) {
+                has_copy |= copies;
+                has_rename |= !copies;
+            }
+            if record.phase.is_some() {
+                match kind {
+                    PreviewKind::Local { .. } if !matching => preview.blockers.push(format!(
+                        "{key} 有另一项未完成的转移，请先重试 {} → {}",
+                        record.source_id.as_deref().unwrap_or_default(),
+                        record.target_id.as_deref().unwrap_or_default(),
+                    )),
+                    PreviewKind::Object
+                        if !matching || record.mode.as_deref() != Some("object") =>
+                    {
+                        preview
+                            .blockers
+                            .push(format!("{key} 有另一项未完成的转移，请先重试原来源与目标"));
+                    }
+                    _ => {}
+                }
+            }
+            if matching && record.phase.as_deref() != Some("copying") {
+                // Cleanup/finalizing already committed the binding. Neither
+                // charge another copy nor credit space not yet reclaimed.
+                preview.cleanup_count += 1;
+            } else {
+                preview.recording_count += 1;
+                let bytes = u64::try_from(record.size).unwrap_or(0);
+                preview.total_bytes = add_estimate(preview.total_bytes, bytes)?;
+                if copies {
+                    preview.required_bytes = add_estimate(preview.required_bytes, bytes)?;
+                    if !matching {
+                        fresh_bytes = add_estimate(fresh_bytes, bytes)?;
+                    }
+                }
+            }
+            if let Err(error) = self.try_lock_recording_for_transfer(
+                &record.platform,
+                &record.room_id,
+                &record.live_id,
+            ) {
+                preview.blockers.push(format!("{key}: {error}"));
+            }
+        }
+        // A copying retry conservatively estimates a full copy: determining
+        // reusable destination bytes would require reading archive objects.
+        preview.transfer_mode = match (kind, has_copy, has_rename) {
+            (PreviewKind::Local { .. }, true, true) => "mixed",
+            (PreviewKind::Local { .. }, true, false) => "copy",
+            (PreviewKind::Local { .. }, false, true) => "rename",
+            _ => preview.transfer_mode,
+        };
+        Ok((preview, fresh_bytes))
     }
 
     /// A journal records progress, not write authority. Keep the checked mounts

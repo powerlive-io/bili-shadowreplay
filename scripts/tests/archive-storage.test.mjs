@@ -6,6 +6,7 @@ import ts from "typescript";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import { recordingStorage } from "./recording-storage-fixture.mjs";
+import { loadLibModule } from "./ts-module-fixture.mjs";
 
 const { archiveFilesAvailable, archiveStorageReason } = recordingStorage;
 const read = path => readFile(new URL(`../../src/${path}`, import.meta.url), "utf8");
@@ -34,6 +35,17 @@ async function handlers(path, state) {
   const script = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
   const parsed = ts.createSourceFile("component.ts", script, ts.ScriptTarget.Latest, true);
   const functions = parsed.statements.filter(ts.isFunctionDeclaration).map(node => node.getText(parsed)).join("\n");
+  const archives = await loadLibModule("archives", [], {
+    "./invoker": {
+      invoke: (...args) => state.invoke?.(...args),
+      get_static_url: (...args) => state.get_static_url?.(...args),
+    },
+    "./recording-storage": recordingStorage,
+    "./storage-initialization": {
+      getStorageInitializationStatus: (...args) => state.getStorageInitializationStatus(...args),
+    },
+  });
+  state.loadArchiveList = archives.loadArchiveList;
   const context = vm.createContext(Object.assign(state, recordingStorage));
   vm.runInContext(ts.transpileModule(functions, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
@@ -372,44 +384,60 @@ for (const [path, refresh] of [
 ]) {
   test(`${path} shows remote scan progress during initialization, refreshes when ready, and settles errors`, { timeout: 2000 }, async () => {
     let status = { loading: true, error: null };
-    let archiveReads = 0;
+    const calls = [];
     let release;
     const state = await handlers(path, {
-      loading: true, loadError: "", disposed: false, archives: [], rooms: [],
+      archiveList: { archives: [], loading: true, loadError: "" },
+      rooms: [],
       room: { room_info: { platform: "bilibili", room_id: "room" } },
       getStorageInitializationStatus: async () => status,
-      invoke: async () => ({ recorders: [] }),
-      loadRoomArchives: async (_room, { includeTiming }) => {
-        assert.equal(includeTiming, !status.loading, "a calendar needs precise timing only after initialization");
-        archiveReads++;
+      get_static_url: async (base, url) => `/${base}/${url}`,
+      invoke: async (command, args) => {
+        calls.push({ command, args: args === undefined ? undefined : plain(args) });
+        if (command === "get_recorder_list") {
+          return { recorders: [{ room_info: { platform: "bilibili", room_id: "configured" } }] };
+        }
         if (status.loading) return [row("from-remote", false)];
         return await new Promise(resolve => { release = resolve; });
       },
     });
+    const archiveCalls = () => calls.filter(call => call.command === "get_archives");
     const refreshCalendar = () => state[refresh]("calendar", () => true);
     await refreshCalendar();
-    assert.equal(state.loading, true, "loading must outlive the fast local status request");
-    assert.equal(archiveReads, 1);
-    assert.equal(state.archives[0].live_id, "from-remote");
+    assert.equal(state.archiveList.loading, true, "loading must outlive the fast local status request");
+    assert.equal(archiveCalls().length, 1);
+    assert.equal(state.archiveList.archives[0].live_id, "from-remote");
+    const firstCall = archiveCalls()[0].args;
+    assert.equal(firstCall.includeTiming, undefined, "a calendar needs precise timing only after initialization");
+    if (path === "page/Archive.svelte") {
+      assert.equal(calls.filter(call => call.command === "get_recorder_list").length, 1);
+      assert.equal(state.rooms[0].room_info.room_id, "configured");
+      assert.deepEqual({ platform: firstCall.platform, roomId: firstCall.roomId }, { platform: undefined, roomId: "" }, "the full archive page reads every room");
+    } else {
+      assert.equal(calls.filter(call => call.command === "get_recorder_list").length, 0);
+      assert.deepEqual(state.rooms, []);
+      assert.deepEqual({ platform: firstCall.platform, roomId: firstCall.roomId }, { platform: "bilibili", roomId: "room" }, "the modal keeps its single-room scope");
+    }
 
     status = { loading: false, error: null };
     const pending = refreshCalendar();
     for (let i = 0; i < 10; i++) await Promise.resolve();
-    assert.equal(state.loading, true, "keep loading through the actual archive snapshot");
+    assert.equal(state.archiveList.loading, true, "keep loading through the actual archive snapshot");
+    assert.equal(archiveCalls()[1].args.includeTiming, true, "a ready calendar opts in on precise timing");
     release([row("loaded")]);
     await pending;
-    assert.equal(state.loading, false);
-    assert.equal(state.archives[0].live_id, "loaded");
+    assert.equal(state.archiveList.loading, false);
+    assert.equal(state.archiveList.archives[0].live_id, "loaded");
 
     status = { loading: false, error: "catalog unavailable" };
     await refreshCalendar();
-    assert.equal(state.loading, false);
-    assert.match(state.loadError, /catalog unavailable/);
-    assert.equal(archiveReads, 2);
+    assert.equal(state.archiveList.loading, false);
+    assert.match(state.archiveList.loadError, /catalog unavailable/);
+    assert.equal(archiveCalls().length, 2);
 
     state.getStorageInitializationStatus = async () => { throw new Error("connection lost"); };
     await refreshCalendar();
-    assert.equal(state.loading, false);
-    assert.match(state.loadError, /connection lost/);
+    assert.equal(state.archiveList.loading, false);
+    assert.match(state.archiveList.loadError, /connection lost/);
   });
 }

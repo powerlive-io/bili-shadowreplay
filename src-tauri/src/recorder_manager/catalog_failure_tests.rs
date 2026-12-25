@@ -4,14 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 async fn manager(dir: &Path) -> (RecorderManager, RecorderEventReceiver) {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
-    for migration in crate::get_migrations() {
-        sqlx::raw_sql(migration.sql).execute(&pool).await.unwrap();
-    }
+    let pool = crate::database::memory_pool().await;
     let events = EventBus::new();
     let db = Arc::new(Database::new(
         pool,
