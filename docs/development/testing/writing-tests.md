@@ -95,7 +95,7 @@ python3 scripts/fetch_test_fixtures.py
 
 例如在定时任务中设置每周一 20:00 运行，替换仓库和 Python 的绝对路径，避免多个任务同时写同一目录：
 
-```cron
+```text
 0 20 * * 1 cd /path/to/bili-shadowreplay && /usr/bin/python3 scripts/fetch_test_fixtures.py
 ```
 
