@@ -9,6 +9,45 @@ use crate::video_frame::{display_matrix, filter_has_option, rotation_filters};
 use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, Packet, Rational};
 use std::sync::{atomic::AtomicBool, Arc};
 
+pub(super) fn buffer_args(
+    frame: &frame::Video,
+    base: Rational,
+    rate: Rational,
+    source: &filter::Filter,
+) -> String {
+    let sar = frame.aspect_ratio();
+    let sar = if sar.numerator() > 0 && sar.denominator() > 0 {
+        sar
+    } else {
+        Rational(1, 1)
+    };
+    let raw = unsafe { &*frame.as_ptr() };
+    let mut args = format!(
+        "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={}/{}",
+        frame.width(),
+        frame.height(),
+        raw.format,
+        base.numerator(),
+        base.denominator(),
+        sar.numerator(),
+        sar.denominator()
+    );
+    if rate.numerator() > 0 && rate.denominator() > 0 {
+        args.push_str(&format!(
+            ":frame_rate={}/{}",
+            rate.numerator(),
+            rate.denominator()
+        ));
+    }
+    if filter_has_option(source, c"colorspace") {
+        args.push_str(&format!(":colorspace={}", raw.colorspace as i32));
+    }
+    if filter_has_option(source, c"range") {
+        args.push_str(&format!(":range={}", raw.color_range as i32));
+    }
+    args
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct InputFormat {
     width: u32,
@@ -168,39 +207,7 @@ impl VideoStage {
             (*graph.as_mut_ptr()).nb_threads = 1;
         }
         let source = filter::find("buffer").ok_or("缺少 buffer 滤镜")?;
-        let sar = if frame.aspect_ratio().numerator() > 0 && frame.aspect_ratio().denominator() > 0
-        {
-            frame.aspect_ratio()
-        } else {
-            Rational(1, 1)
-        };
-        let mut args = format!(
-            "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={}/{}",
-            frame.width(),
-            frame.height(),
-            unsafe { (*frame.as_ptr()).format },
-            self.base.numerator(),
-            self.base.denominator(),
-            sar.numerator(),
-            sar.denominator()
-        );
-        if self.rate.numerator() > 0 && self.rate.denominator() > 0 {
-            args.push_str(&format!(
-                ":frame_rate={}/{}",
-                self.rate.numerator(),
-                self.rate.denominator()
-            ));
-        }
-        if filter_has_option(&source, c"colorspace") {
-            args.push_str(&format!(":colorspace={}", unsafe {
-                (*frame.as_ptr()).colorspace as i32
-            }));
-        }
-        if filter_has_option(&source, c"range") {
-            args.push_str(&format!(":range={}", unsafe {
-                (*frame.as_ptr()).color_range as i32
-            }));
-        }
+        let args = buffer_args(frame, self.base, self.rate, &source);
         graph
             .add(&source, "in", &args)
             .map_err(|e| util::error("创建视频滤镜输入失败", e))?;

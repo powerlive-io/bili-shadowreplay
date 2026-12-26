@@ -831,20 +831,36 @@ impl HlsRecorder {
                         content: "No variants found".to_string(),
                     })?;
                 let variant_url = resolve_variant_url(&self.stream.index(), &variant.uri)?;
-                let selected_key = variant_identity(&variant_url);
-                let selected_stream = construct_stream_from_variant(
-                    &self.stream.id,
-                    &variant_url,
-                    self.stream.format.clone(),
-                    self.stream.codec.clone(),
-                )
-                .await?;
-                let media_playlist = self.read_media_playlist(&selected_stream).await?;
-                *self.selected_variant_key.write().await = Some(selected_key);
-                *self.selected_stream.write().await = Some(selected_stream);
-                Ok(media_playlist)
+                let stream = self.variant_stream(&variant_url).await?;
+                self.read_and_select_variant(variant_identity(&variant_url), stream)
+                    .await
             }
         }
+    }
+
+    async fn variant_stream(&self, url: &str) -> Result<HlsStream, RecorderError> {
+        construct_stream_from_variant(
+            &self.stream.id,
+            url,
+            self.stream.format.clone(),
+            self.stream.codec.clone(),
+        )
+        .await
+    }
+
+    async fn read_and_select_variant(
+        &self,
+        key: String,
+        stream: HlsStream,
+    ) -> Result<MediaPlaylist, RecorderError> {
+        let playlist = self.read_media_playlist(&stream).await?;
+        self.publish_variant(key, stream).await;
+        Ok(playlist)
+    }
+
+    async fn publish_variant(&self, key: String, stream: HlsStream) {
+        *self.selected_variant_key.write().await = Some(key);
+        *self.selected_stream.write().await = Some(stream);
     }
 
     async fn open_highest_available(
@@ -864,21 +880,14 @@ impl HlsRecorder {
         );
         let mut last_error = RecorderError::NoStreamAvailable;
         for (key, url) in routes {
-            let stream = construct_stream_from_variant(
-                &self.stream.id,
-                &url,
-                self.stream.format.clone(),
-                self.stream.codec.clone(),
-            )
-            .await?;
+            let stream = self.variant_stream(&url).await?;
             match tokio::time::timeout(CDN_OPEN_TIMEOUT, self.read_media_playlist(&stream)).await {
                 Ok(Ok(playlist)) if !playlist.segments.is_empty() => {
                     self.pinned_fallback
                         .store(best.as_ref() != Some(&key), Ordering::Relaxed);
                     self.sources
                         .select(key.clone(), &url, Some(std::time::Instant::now()));
-                    *self.selected_variant_key.write().await = Some(key);
-                    *self.selected_stream.write().await = Some(stream);
+                    self.publish_variant(key, stream).await;
                     self.updated_at
                         .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
                     return Ok(playlist);
@@ -944,19 +953,12 @@ impl HlsRecorder {
             });
         }
 
-        let updated_stream = construct_stream_from_variant(
-            &self.stream.id,
-            &variant_url,
-            self.stream.format.clone(),
-            self.stream.codec.clone(),
-        )
-        .await?;
-        match self.read_media_playlist(&updated_stream).await {
-            Ok(playlist) => {
-                *self.selected_variant_key.write().await = Some(selected_key);
-                *self.selected_stream.write().await = Some(updated_stream);
-                Ok(playlist)
-            }
+        let updated_stream = self.variant_stream(&variant_url).await?;
+        match self
+            .read_and_select_variant(selected_key, updated_stream)
+            .await
+        {
+            Ok(playlist) => Ok(playlist),
             Err(_error) => {
                 log::warn!(
                     "Refreshed HLS variant is unavailable; continuing with the pinned media variant"
@@ -991,17 +993,9 @@ impl HlsRecorder {
             log::warn!("Pinned HLS variant disappeared; selecting the best available variant");
         }
         let variant_url = resolve_variant_url(&master_url, &variant.uri)?;
-        let selected_stream = construct_stream_from_variant(
-            &self.stream.id,
-            &variant_url,
-            self.stream.format.clone(),
-            self.stream.codec.clone(),
-        )
-        .await?;
-        let media_playlist = self.read_media_playlist(&selected_stream).await?;
-        *self.selected_variant_key.write().await = Some(variant_identity(&variant_url));
-        *self.selected_stream.write().await = Some(selected_stream);
-        Ok(media_playlist)
+        let stream = self.variant_stream(&variant_url).await?;
+        self.read_and_select_variant(variant_identity(&variant_url), stream)
+            .await
     }
 
     async fn read_media_playlist(
@@ -3172,6 +3166,41 @@ low-10.ts
         assert_eq!(master_requests.load(Ordering::Relaxed), 1);
         server.verify().await;
         let _ = tokio::fs::remove_dir_all(work_dir).await;
+    }
+
+    #[tokio::test]
+    async fn failed_variant_refresh_keeps_selection_and_original_error() {
+        let server = MockServer::start().await;
+        let (recorder, _dir, _) = native_probe_recorder(&server).await;
+        let pinned_url = format!("{}/old.m3u8?sig=abc", server.uri());
+        let pinned = recorder.variant_stream(&pinned_url).await.unwrap();
+        recorder.publish_variant("/old.m3u8".into(), pinned).await;
+
+        Mock::given(path("/master.m3u8"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nnew.m3u8\n"),
+            )
+            .mount(&server)
+            .await;
+        for (uri, status) in [("/old.m3u8", 403u16), ("/new.m3u8", 502)] {
+            Mock::given(path(uri))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        assert!(matches!(
+            recorder.query_media_playlist().await,
+            Err(RecorderError::InvalidResponseStatus { status }) if status.as_u16() == 403
+        ));
+        assert_eq!(
+            recorder.selected_variant_key.read().await.as_deref(),
+            Some("/old.m3u8")
+        );
+        let selected = recorder.selected_stream.read().await;
+        assert_eq!(selected.as_ref().unwrap().index(), pinned_url);
     }
 
     #[tokio::test]

@@ -1,8 +1,6 @@
 //! Demand-fed decoders for complex graphs. Only requested inputs are read;
 //! pending frames from other streams of the same demuxer have a fixed bound.
-use super::{
-    audio_encoder::layout_name, util, video_clock::VideoClock, video_sar::VideoSar, MediaInput,
-};
+use super::{audio, util, video, video_clock::VideoClock, video_sar::VideoSar, MediaInput};
 use crate::audio::{AudioClock, AudioFormat, FinalFlacFrame};
 use crate::profiling as perf;
 use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, media, Packet, Rational};
@@ -89,57 +87,18 @@ impl DecodedFrame {
     }
     pub(super) fn buffer_args(&self, base: Rational, rate: Rational) -> Result<String, String> {
         match self {
-            Self::Audio(f) => {
-                let fmt = AudioFormat::from_frame(f)?;
-                Ok(format!(
-                    "time_base=1/{}:sample_rate={}:sample_fmt={}:channel_layout={}",
-                    f.rate(),
-                    f.rate(),
-                    f.format().name(),
-                    layout_name(&fmt.layout)?
-                ))
-            }
+            Self::Audio(f) => audio::buffer_args(f).map(|(_, args)| args),
             Self::Video(f) => {
-                let sar = if f.aspect_ratio().numerator() > 0 && f.aspect_ratio().denominator() > 0
-                {
-                    f.aspect_ratio()
-                } else {
-                    Rational(1, 1)
-                };
-                let mut args = format!(
-                    "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={}/{}",
-                    f.width(),
-                    f.height(),
-                    unsafe { (*f.as_ptr()).format },
-                    base.numerator(),
-                    base.denominator(),
-                    sar.numerator(),
-                    sar.denominator()
-                );
-                if rate.numerator() > 0 && rate.denominator() > 0 {
-                    args.push_str(&format!(
-                        ":frame_rate={}/{}",
-                        rate.numerator(),
-                        rate.denominator()
-                    ));
-                }
                 let buffer = filter::find("buffer").ok_or("缺少 buffer 滤镜")?;
-                for (option, value) in [
-                    (c"colorspace", unsafe { (*f.as_ptr()).colorspace as i32 }),
-                    (c"range", unsafe { (*f.as_ptr()).color_range as i32 }),
-                ] {
-                    if crate::video_frame::filter_has_option(&buffer, option) {
-                        args.push_str(&format!(
-                            ":{}={value}",
-                            option.to_str().map_err(|e| e.to_string())?
-                        ));
-                    }
-                }
+                let args = video::buffer_args(f, base, rate, &buffer);
+                // Only complex graphs pass alpha mode to the buffer source.
                 #[cfg(bsr_ffmpeg_9_0)]
                 if crate::video_frame::filter_has_option(&buffer, c"alpha_mode") {
+                    let mut args = args;
                     args.push_str(&format!(":alpha_mode={}", unsafe {
                         (*f.as_ptr()).alpha_mode as i32
                     }));
+                    return Ok(args);
                 }
                 Ok(args)
             }
@@ -446,5 +405,108 @@ impl GraphDecoder {
         let f = self.pending.pop_front()?;
         self.pending_bytes -= f.bytes();
         Some(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video_frame::filter_has_option;
+
+    #[test]
+    fn audio_buffer_uses_sample_clock_and_resolves_unspecified_layout() {
+        let mut frame = frame::Audio::empty();
+        frame.set_format(format::Sample::F32(format::sample::Type::Planar));
+        frame.set_rate(44_100);
+        assert!(audio::buffer_args(&frame).is_err());
+        unsafe { (*frame.as_mut_ptr()).ch_layout.nb_channels = 2 };
+        let expected = "time_base=1/44100:sample_rate=44100:sample_fmt=fltp:channel_layout=stereo";
+        assert_eq!(audio::buffer_args(&frame).unwrap().1, expected);
+        assert_eq!(
+            DecodedFrame::Audio(frame)
+                .buffer_args(Rational(1, 1000), Rational(25, 1))
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn audio_buffer_requires_a_rate_and_preserves_packed_format() {
+        let mut frame = frame::Audio::empty();
+        frame.set_format(format::Sample::I16(format::sample::Type::Packed));
+        frame.set_channel_layout(ffmpeg::ChannelLayout::MONO);
+        assert!(audio::buffer_args(&frame).is_err());
+        frame.set_rate(48_000);
+        assert_eq!(
+            audio::buffer_args(&frame).unwrap().1,
+            "time_base=1/48000:sample_rate=48000:sample_fmt=s16:channel_layout=mono"
+        );
+    }
+
+    #[test]
+    fn video_buffer_preserves_metadata_and_only_complex_graphs_pass_alpha() {
+        crate::metadata::initialize().unwrap();
+        let buffer = filter::find("buffer").unwrap();
+        let mut frame = frame::Video::empty();
+        frame.set_width(720);
+        frame.set_height(576);
+        frame.set_format(format::Pixel::BGRA);
+        unsafe {
+            let raw = &mut *frame.as_mut_ptr();
+            raw.sample_aspect_ratio = Rational(16, 15).into();
+            raw.colorspace = ffi::AVColorSpace::AVCOL_SPC_BT709;
+            raw.color_range = ffi::AVColorRange::AVCOL_RANGE_JPEG;
+            #[cfg(bsr_ffmpeg_9_0)]
+            {
+                raw.alpha_mode = ffi::AVAlphaMode::AVALPHA_MODE_PREMULTIPLIED;
+            }
+        }
+        let base = Rational(1, 90_000);
+        let rate = Rational(30_000, 1001);
+        let mut expected = format!(
+            "video_size=720x576:pix_fmt={}:time_base=1/90000:pixel_aspect=16/15:frame_rate=30000/1001",
+            ffi::AVPixelFormat::AV_PIX_FMT_BGRA as i32
+        );
+        if filter_has_option(&buffer, c"colorspace") {
+            expected.push_str(":colorspace=1");
+        }
+        if filter_has_option(&buffer, c"range") {
+            expected.push_str(":range=2");
+        }
+        assert_eq!(video::buffer_args(&frame, base, rate, &buffer), expected);
+        #[cfg(bsr_ffmpeg_9_0)]
+        if filter_has_option(&buffer, c"alpha_mode") {
+            expected.push_str(&format!(
+                ":alpha_mode={}",
+                ffi::AVAlphaMode::AVALPHA_MODE_PREMULTIPLIED as i32
+            ));
+        }
+        assert_eq!(
+            DecodedFrame::Video(frame).buffer_args(base, rate).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn video_buffer_defaults_invalid_sar_and_omits_invalid_rate() {
+        crate::metadata::initialize().unwrap();
+        let buffer = filter::find("buffer").unwrap();
+        let mut frame = frame::Video::empty();
+        let base = Rational(1, 1000);
+        for invalid in [
+            Rational(0, 1),
+            Rational(1, 0),
+            Rational(-1, 2),
+            Rational(2, -1),
+        ] {
+            unsafe { (*frame.as_mut_ptr()).sample_aspect_ratio = invalid.into() };
+            let args = video::buffer_args(&frame, base, Rational(25, 1), &buffer);
+            assert!(args.contains(":pixel_aspect=1/1:frame_rate=25/1"));
+
+            unsafe { (*frame.as_mut_ptr()).sample_aspect_ratio = Rational(4, 3).into() };
+            let args = video::buffer_args(&frame, base, invalid, &buffer);
+            assert!(args.split(':').any(|arg| arg == "pixel_aspect=4/3"));
+            assert!(!args.contains("frame_rate="));
+        }
     }
 }
