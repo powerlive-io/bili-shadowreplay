@@ -186,9 +186,7 @@ pub(super) fn progress_total(
 ) -> Result<Option<f64>, String> {
     use super::{MediaProgressTotal, MediaSource};
     if let MediaProgressTotal::Known(value) = plan.progress_total {
-        if !value.is_finite() || value < 0.0 {
-            return Err("媒体进度总时长无效".into());
-        }
+        super::validation::progress_total(plan.progress_total)?;
         return Ok(Some(value));
     }
     let mut durations = Vec::new();
