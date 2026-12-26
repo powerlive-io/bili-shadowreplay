@@ -6,8 +6,11 @@ mod kuaishou;
 mod twitch;
 mod youtube;
 
+use std::{future::Future, time::Duration};
+
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use log::{error, info};
+use tokio::sync::{mpsc, RwLock};
 
 use self::bilibili::BiliDanmu;
 use self::douyin::DouyinDanmu;
@@ -43,6 +46,54 @@ pub trait DanmuProvider: Send + Sync {
     ) -> Result<(), DanmuStreamError>;
 
     async fn stop(&self) -> Result<(), DanmuStreamError>;
+}
+
+async fn run_with_retries<Fut>(
+    log_target: &str,
+    platform: &str,
+    room_id: &str,
+    stop: &RwLock<bool>,
+    tx: mpsc::UnboundedSender<DanmuMessageType>,
+    mut connect: impl FnMut(mpsc::UnboundedSender<DanmuMessageType>) -> Fut,
+) -> Result<(), DanmuStreamError>
+where
+    Fut: Future<Output = Result<(), DanmuStreamError>>,
+{
+    const RETRY_DELAY: Duration = Duration::from_secs(5);
+    let mut retry_count = 0;
+    info!(target: log_target, "{platform} WebSocket connection started, room_id: {room_id}");
+
+    loop {
+        // Check stop only at loop entry, never interrupting the retry delay.
+        if *stop.read().await {
+            info!(target: log_target, "{platform} WebSocket connection stopped, room_id: {room_id}");
+            return Ok(());
+        }
+
+        match connect(tx.clone()).await {
+            Ok(()) => {
+                info!(
+                    target: log_target,
+                    "{platform} WebSocket connection closed normally, room_id: {room_id}"
+                );
+                retry_count = 0;
+            }
+            Err(e) => {
+                error!(
+                    target: log_target,
+                    "{platform} WebSocket connection error, room_id: {room_id}, error: {e}"
+                );
+                retry_count += 1;
+            }
+        }
+
+        info!(
+            target: log_target,
+            "Retrying connection in {} seconds... (Attempt {retry_count}), room_id: {room_id}",
+            RETRY_DELAY.as_secs(),
+        );
+        tokio::time::sleep(RETRY_DELAY).await;
+    }
 }
 
 /// Normalize a Twitch channel name or URL for use by the recorder and chat provider.
@@ -113,5 +164,56 @@ pub async fn new(
             let youtube = YoutubeDanmu::new(identifier, room_id).await?;
             Ok(Box::new(youtube))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::poll;
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn already_stopped_skips_connection_and_delay() {
+        let stop = RwLock::new(true);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let started = Instant::now();
+        run_with_retries(module_path!(), "Fake", "1", &stop, tx, |_| async {
+            panic!("unexpected connection")
+        })
+        .await
+        .unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(rx.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_five_seconds_after_error_or_normal_close_even_when_stopping() {
+        let stop = RwLock::new(false);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let started = Instant::now();
+        let mut attempts = Vec::new();
+        let connect = |tx: mpsc::UnboundedSender<DanmuMessageType>| {
+            assert_eq!(tx.strong_count(), 2);
+            attempts.push(started.elapsed());
+            std::future::ready(match attempts.len() {
+                1 => Err(DanmuStreamError::WebsocketError { err: "fake".into() }),
+                2 => Ok(()),
+                3 => {
+                    *stop.try_write().unwrap() = true;
+                    Ok(())
+                }
+                _ => panic!("unexpected connection after stop"),
+            })
+        };
+        let run = run_with_retries(module_path!(), "Fake", "1", &stop, tx, connect);
+        let mut run = Box::pin(run);
+        assert!(poll!(&mut run).is_pending());
+        assert_eq!(rx.sender_strong_count(), 1);
+        run.await.unwrap();
+
+        assert_eq!(attempts, [0, 5, 10].map(Duration::from_secs));
+        assert_eq!(started.elapsed(), Duration::from_secs(15));
+        assert!(rx.is_closed());
     }
 }

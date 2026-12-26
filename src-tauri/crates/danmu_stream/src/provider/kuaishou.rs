@@ -89,49 +89,15 @@ impl DanmuProvider for KuaishouDanmu {
         &self,
         tx: mpsc::UnboundedSender<DanmuMessageType>,
     ) -> Result<(), DanmuStreamError> {
-        let mut retry_count = 0;
-        const RETRY_DELAY: Duration = Duration::from_secs(5);
-        info!(
-            "Kuaishou WebSocket connection started, room_id: {}",
-            self.room_id
-        );
-
-        loop {
-            if *self.stop.read().await {
-                info!(
-                    "Kuaishou WebSocket connection stopped, room_id: {}",
-                    self.room_id
-                );
-                break;
-            }
-
-            match self.connect_and_handle(tx.clone()).await {
-                Ok(_) => {
-                    info!(
-                        "Kuaishou WebSocket connection closed normally, room_id: {}",
-                        self.room_id
-                    );
-                    retry_count = 0;
-                }
-                Err(e) => {
-                    error!(
-                        "Kuaishou WebSocket connection error, room_id: {}, error: {}",
-                        self.room_id, e
-                    );
-                    retry_count += 1;
-                }
-            }
-
-            info!(
-                "Retrying connection in {} seconds... (Attempt {}), room_id: {}",
-                RETRY_DELAY.as_secs(),
-                retry_count,
-                self.room_id
-            );
-            sleep(RETRY_DELAY).await;
-        }
-
-        Ok(())
+        super::run_with_retries(
+            module_path!(),
+            "Kuaishou",
+            &self.room_id,
+            &self.stop,
+            tx,
+            |tx| self.connect_and_handle(tx),
+        )
+        .await
     }
 
     async fn stop(&self) -> Result<(), DanmuStreamError> {
