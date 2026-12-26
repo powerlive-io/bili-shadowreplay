@@ -803,11 +803,15 @@
 
   // ---- Editing and history -------------------------------------------------
 
+  // Interactive asset edits check doc.destroyed after each await, even for
+  // cached results. While live, most edits use the latest timeline.
+
   /** A material with its length, which old materials learn when first used. */
   async function loadMaterial(materialId: number) {
     let info = materials.get(materialId);
     if (!info || info.duration) return info;
     const video = await invoke<VideoItem>("get_video", { id: materialId });
+    if (doc.destroyed) return;
     info = { ...info, duration: video.duration || video.length };
     materials = new Map(materials).set(materialId, info);
     return info;
@@ -815,14 +819,15 @@
 
   async function addMaterial(materialId: number, index = timeline.clips.length) {
     const info = await loadMaterial(materialId);
-    if (!info) return;
+    if (doc.destroyed || !info) return;
     // Bring along subtitles already recognized for the material.
     let srt = "";
     try {
       srt = await invoke<string>("get_video_subtitle", { id: materialId });
     } catch (error) {
-      console.warn("Failed to load material subtitles:", error);
+      if (!doc.destroyed) console.warn("Failed to load material subtitles:", error);
     }
+    if (doc.destroyed) return;
     // Insert into the timeline as it is after the wait, which other edits may have changed.
     const at = Math.min(index, timeline.clips.length);
     let next = insertClips(timeline, [{ material_id: materialId, start: 0, end: info.duration }], at, frameRate);
@@ -1034,9 +1039,10 @@
     try {
       aspect = await loadStickerAspect(sticker.src);
     } catch {
-      alert("贴纸加载失败，可能已被删除");
+      if (!doc.destroyed) alert("贴纸加载失败，可能已被删除");
       return;
     }
+    if (doc.destroyed) return;
     stickerUrls = new Map(stickerUrls).set(sticker.ref, sticker.src);
     const start = overlayStart();
     const element = newSticker(elementsAt(start), ELEMENT_MIDDLE, sticker.ref, aspect, size);
@@ -1067,6 +1073,7 @@
       video.muted = true;
       video.onloadedmetadata = () => {
         const aspect = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
+        if (doc.destroyed) return done(aspect);
         setAspect(materialId, aspect);
         if (video.videoWidth > 0 && video.videoHeight > 0) {
           sourceDimensions = new Map(sourceDimensions).set(materialId, { width: video.videoWidth, height: video.videoHeight });
@@ -1132,9 +1139,10 @@
     // Decided on the main track as it is after each wait, which other edits may have changed.
     const onMain = () => !timeline.clips.length || at >= mainLength;
     const info = await loadMaterial(materialId);
-    if (!info) return;
+    if (doc.destroyed || !info) return;
     if (onMain()) return addMaterial(materialId);
     const aspect = await probeAspect(materialId, info.url);
+    if (doc.destroyed) return;
     if (onMain()) return addMaterial(materialId);
     const element = filledElement(aspect);
     insertOverlay({ kind: "video", material_id: materialId, source_start: 0, volume: 1, element }, at, info.duration);
@@ -1144,8 +1152,9 @@
   async function addVideoOverlay(materialId: number, start: number, target: OverlayTarget) {
     if (!canAddOverlay()) return;
     const info = await loadMaterial(materialId);
-    if (!info) return;
+    if (doc.destroyed || !info) return;
     const aspect = await probeAspect(materialId, info.url);
+    if (doc.destroyed) return;
     const sx = outputDimensions.width / ELEMENT_SPACE.width;
     const sy = outputDimensions.height / ELEMENT_SPACE.height;
     const scale = Math.min(sx, sy);
@@ -1185,6 +1194,7 @@
     const url = materials.get(item.material_id)?.url;
     // Its real ratio, which a video not shown since opening has not reported.
     const aspect = url ? await probeAspect(item.material_id, url) : (aspects.get(item.material_id) ?? 16 / 9);
+    if (doc.destroyed) return;
     updateOverlay(withElement(filledElement(videoWindow(item, aspect).aspect)), item.id);
     doc.settleOverlayEdit();
   }
@@ -1343,7 +1353,7 @@
       content = { kind: "file", audio_id: source.id, source_start: 0, volume: 1 };
     } else {
       const info = await loadMaterial(source.id);
-      if (!info) return;
+      if (doc.destroyed || !info) return;
       length = info.duration;
       content = { kind: "material", material_id: source.id, source_start: 0, volume: 1 };
     }
