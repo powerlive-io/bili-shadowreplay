@@ -414,26 +414,12 @@ impl<S: AudioSink> RangeOutput<S> {
             )?);
             self.format = Some(format);
         }
-        // Own/copy unspecified layouts before submitting, just as the CLI
-        // guesses their channel layout before configuring its input filter.
-        self.format
-            .as_ref()
-            .unwrap()
-            .adopt_unspecified_layout(frame)
-            .map_err(|error| native_error("复制音频声道失败", error))?;
-        let mut input = self
-            .graph
-            .as_mut()
-            .unwrap()
-            .get("in")
-            .ok_or("音频滤镜输入不存在")?;
-        let result = unsafe {
-            ffi::av_buffersrc_add_frame_flags(
-                input.as_mut_ptr(),
-                frame.as_mut_ptr(),
-                ffi::AV_BUFFERSRC_FLAG_KEEP_REF as i32,
-            )
-        };
+        let result = graph::submit_frame(
+            self.graph.as_mut().unwrap(),
+            self.format.as_ref().unwrap(),
+            frame,
+            "音频滤镜输入不存在",
+        )?;
         if result < 0 && result != ffi::AVERROR_EOF {
             return Err(native_error(
                 "提交音频滤镜失败",

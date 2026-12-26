@@ -16,7 +16,7 @@ use super::{
     range::AudioClock, AudioFormat, AudioFrameQueue, AudioRange,
 };
 use crate::metadata::{open_input, run_media};
-use crate::output::NativeOutput;
+use crate::output::{encoder_tag, NativeOutput};
 
 const RATE: i32 = 48_000;
 const SAMPLE_BASE: ffi::AVRational = ffi::AVRational { num: 1, den: RATE };
@@ -283,16 +283,7 @@ impl PreviewOutput {
         stream.set_parameters(&encoder);
         stream.set_time_base((1, RATE));
         let mut metadata = self.metadata.take().unwrap_or_default();
-        let version = ffmpeg::codec::version();
-        metadata.set(
-            "encoder",
-            &format!(
-                "Lavc{}.{}.{} flac",
-                version >> 16,
-                (version >> 8) & 255,
-                version & 255
-            ),
-        );
+        metadata.set("encoder", &encoder_tag("flac"));
         stream.set_metadata(metadata);
         self.muxer
             .output
@@ -343,24 +334,12 @@ impl PreviewOutput {
             self.graph = Some(make_graph(frame, &format, &filters)?);
             self.format = Some(format);
         }
-        self.format
-            .as_ref()
-            .unwrap()
-            .adopt_unspecified_layout(frame)
-            .map_err(|error| native_error("复制音频声道失败", error))?;
-        let mut source = self
-            .graph
-            .as_mut()
-            .unwrap()
-            .get("in")
-            .ok_or("FLAC 滤镜输入不存在")?;
-        let result = unsafe {
-            ffi::av_buffersrc_add_frame_flags(
-                source.as_mut_ptr(),
-                frame.as_mut_ptr(),
-                ffi::AV_BUFFERSRC_FLAG_KEEP_REF as i32,
-            )
-        };
+        let result = graph::submit_frame(
+            self.graph.as_mut().unwrap(),
+            self.format.as_ref().unwrap(),
+            frame,
+            "FLAC 滤镜输入不存在",
+        )?;
         if result == ffi::AVERROR_EOF {
             self.complete = true;
         } else if result < 0 {

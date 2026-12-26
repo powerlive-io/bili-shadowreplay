@@ -8,7 +8,7 @@ use super::{
 use crate::{
     audio::{audio_stream, copy_chapters, input_metadata, remux::AudioPacketClock},
     metadata::run_media,
-    output::NativeOutput,
+    output::{encoder_tag, NativeOutput},
     video_frame::video_stream,
 };
 use ffmpeg_next::{self as ffmpeg, codec, ffi, format, media, Packet, Rational};
@@ -1012,15 +1012,6 @@ fn encoded_totals(routes: &[Route]) -> (u64, u64) {
         }
     }
     (video_frames, audio_samples)
-}
-pub(super) fn encoder_tag(name: &str) -> String {
-    let version = codec::version();
-    format!(
-        "Lavc{}.{}.{} {name}",
-        version >> 16,
-        (version >> 8) & 255,
-        version & 255
-    )
 }
 
 fn route_selector(route: &StreamRoute) -> Result<StreamSelector, String> {

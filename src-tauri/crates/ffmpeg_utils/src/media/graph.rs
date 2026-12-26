@@ -16,7 +16,7 @@ use crate::profiling as perf;
 use crate::{
     audio::{copy_chapters, input_metadata, remux::AudioPacketClock, FinalFlacFrame},
     metadata::run_media,
-    output::NativeOutput,
+    output::{encoder_tag, NativeOutput},
 };
 use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, media, Packet, Rational};
 use std::{
@@ -406,7 +406,7 @@ impl Job {
                 StreamSource::Filter { label } => {
                     let mode = match &route.mode {
                         StreamMode::Video(o) => {
-                            metadata.set("encoder", &execute::encoder_tag(&o.encoder));
+                            metadata.set("encoder", &encoder_tag(&o.encoder));
                             Mode::Video(Box::new(
                                 VideoEncoderStage::new(
                                     o.clone(),
@@ -421,7 +421,7 @@ impl Job {
                             ))
                         }
                         StreamMode::Audio(o) => {
-                            metadata.set("encoder", &execute::encoder_tag(&o.encoder));
+                            metadata.set("encoder", &encoder_tag(&o.encoder));
                             Mode::Audio(Box::new(AudioEncoderStage::new(
                                 o.clone(),
                                 limits,
@@ -483,7 +483,7 @@ impl Job {
                             if parameters.medium() != media::Type::Audio {
                                 return Err("音频路由选择了非音频流".into());
                             }
-                            metadata.set("encoder", &execute::encoder_tag(&o.encoder));
+                            metadata.set("encoder", &encoder_tag(&o.encoder));
                             Mode::FileAudio(Box::new(AudioStage::new(
                                 parameters,
                                 source,
@@ -498,7 +498,7 @@ impl Job {
                             if parameters.medium() != media::Type::Video {
                                 return Err("视频路由选择了非视频流".into());
                             }
-                            metadata.set("encoder", &execute::encoder_tag(&o.encoder));
+                            metadata.set("encoder", &encoder_tag(&o.encoder));
                             let rotation = stream
                                 .side_data()
                                 .find(|s| {
