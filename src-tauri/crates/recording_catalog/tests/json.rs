@@ -6,7 +6,7 @@ use recording_catalog::{
         MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions,
         PutOptions, PutPayload, PutResult,
     },
-    CatalogLocation, CatalogRecord, ImportDigest, ImportPlan,
+    CatalogEntry, CatalogLocation, CatalogRecord, ImportDigest, ImportPlan,
 };
 use std::{
     fmt, io,
@@ -23,6 +23,7 @@ struct JsonOnlyStore {
     // Fail one selected write, either before or after it reaches storage.
     failure: Mutex<Option<(String, bool)>>,
     paused_read: Mutex<Option<(String, tokio::sync::oneshot::Receiver<()>)>>,
+    pause_reached: tokio::sync::Notify,
     record_reads: AtomicUsize,
     listings: AtomicUsize,
 }
@@ -88,6 +89,7 @@ impl ObjectStore for JsonOnlyStore {
             }
         };
         if let Some((_, release)) = pause {
+            self.pause_reached.notify_one();
             release.await.unwrap();
         }
         self.inner.get_opts(path, opts).await
@@ -348,6 +350,43 @@ async fn remote_open_reports_active_rows_before_the_last_json_read_finishes() {
     unblock.send(()).unwrap();
     let writer = open.await.unwrap().unwrap();
     assert_eq!(writer.list(None, 10).await.unwrap().entries.len(), 2);
+}
+
+#[tokio::test]
+async fn put_finishes_after_caller_cancellation_during_verification() {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let store = Arc::new(JsonOnlyStore::default());
+        let location = CatalogLocation::object_store(store.clone());
+        let writer = location.open_writer(true).await.unwrap();
+        let row = record();
+        let path = format!(".bsr/records/{}/recording.json", row.recording_id);
+        let (release, wait) = tokio::sync::oneshot::channel();
+        *store.paused_read.lock().unwrap() = Some((path, wait));
+
+        // Drop the caller's put future while the writer is blocked on readback.
+        tokio::select! {
+            _ = store.pause_reached.notified() => {}
+            result = writer.put(row.clone(), None) => panic!("put finished before release: {result:?}"),
+        }
+        release.send(()).unwrap();
+
+        let memory = writer.scan().await.unwrap();
+        assert_eq!(
+            memory.entries(),
+            &[CatalogEntry {
+                revision: 1,
+                record: row,
+            }]
+        );
+        writer.close().await.unwrap();
+        assert!(writer.put(record(), None).await.is_err());
+
+        let persisted = location.open_reader().await.unwrap().scan().await.unwrap();
+        assert_eq!(persisted.entries(), memory.entries());
+        assert_eq!(persisted.revision(), memory.revision());
+    })
+    .await
+    .expect("timed out waiting for put verification or completion");
 }
 
 #[tokio::test]
