@@ -6,7 +6,7 @@ use crate::config::RecordingBackendConfig;
 use recording_storage::{
     local_transfer_root, ObjectTransfer, ObjectTransferManifest, RecordingStore,
 };
-use std::{collections::HashMap, path::PathBuf};
+use std::path::PathBuf;
 
 struct Endpoint {
     store: RecordingStore,
@@ -197,52 +197,13 @@ impl ArchiveStorage {
         let operation: io::Result<()> = async {
             let (gate, route) = self.object_route(source, target).await?;
             let journals = self.reconcile_transfer_journals().await?;
-            let mut work = BTreeMap::new();
-            for (platform, room, live) in self
+            let records = self
                 .db
                 .storage_transfer_recordings(source)
                 .await
-                .map_err(database_error)?
-            {
-                work.insert(
-                    format!("{platform}/{room}/{live}"),
-                    (platform, room, live, None),
-                );
-            }
-            for journal in journals {
-                if journal.source_id == source && journal.target_id == target {
-                    if journal.mode != "object" {
-                        return Err(io::Error::other("转移日志模式与存储后端不匹配"));
-                    }
-                    work.insert(
-                        journal.key(),
-                        (
-                            journal.platform.clone(),
-                            journal.room_id.clone(),
-                            journal.live_id.clone(),
-                            Some(journal),
-                        ),
-                    );
-                } else if work.contains_key(&journal.key()) {
-                    return Err(io::Error::other(format!(
-                        "{} 有另一项未完成的转移",
-                        journal.key()
-                    )));
-                }
-            }
-            let estimates: HashMap<_, _> = self
-                .db
-                .storage_transfer_estimates(source, target)
-                .await
-                .map_err(database_error)?
-                .into_iter()
-                .map(|record| {
-                    (
-                        format!("{}/{}/{}", record.platform, record.room_id, record.live_id),
-                        u64::try_from(record.size).unwrap_or(0),
-                    )
-                })
-                .collect();
+                .map_err(database_error)?;
+            let work = transfer_work(source, target, records, journals, WorkKind::Object)?;
+            let estimates = self.transfer_estimated_sizes(source, target).await?;
             let mut guards = Vec::new();
             for (platform, room, live, _) in work.values() {
                 guards.push(self.try_lock_recording_for_transfer(platform, room, live)?);
@@ -471,6 +432,64 @@ mod tests {
             phase: "copying".into(),
             mode: mode.into(),
         }
+    }
+
+    fn source_record(live: &str) -> (String, String, String) {
+        ("bilibili".into(), "123".into(), live.into())
+    }
+
+    #[test]
+    fn transfer_work_orders_keys_and_keeps_journal_only_cleanup() {
+        let records = vec![source_record("retry"), source_record("fresh")];
+        let mut cleanup = object_journal("done", "object");
+        cleanup.phase = "cleanup".into();
+        let mut unrelated = object_journal("other", "copy");
+        unrelated.target_id = "elsewhere".into();
+        let journals = vec![object_journal("retry", "object"), unrelated, cleanup];
+        let work = transfer_work("a", "b", records, journals, WorkKind::Object).unwrap();
+        let keys: Vec<_> = work.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "bilibili/123/done",
+                "bilibili/123/fresh",
+                "bilibili/123/retry"
+            ]
+        );
+        assert!(work["bilibili/123/retry"].3.is_some());
+        assert!(work["bilibili/123/fresh"].3.is_none());
+    }
+
+    #[test]
+    fn transfer_work_collects_local_conflicts_but_stops_at_first_object_error() {
+        let records = || vec![source_record("first"), source_record("second")];
+        let conflict = |live| TransferJournal {
+            target_id: "other".into(),
+            ..object_journal(live, "copy")
+        };
+        let wrong_mode = object_journal("wrong-mode", "rename");
+        let mut journals = vec![conflict("first"), conflict("second"), wrong_mode];
+        let mut blockers = Vec::new();
+        let local = WorkKind::Local(&mut blockers);
+        transfer_work("a", "b", records(), journals.clone(), local).unwrap();
+        assert_eq!(
+            blockers,
+            [
+                "bilibili/123/first 有另一项未完成的转移，请先重试 a → other",
+                "bilibili/123/second 有另一项未完成的转移，请先重试 a → other",
+            ]
+        );
+        let object_error = |journals| {
+            transfer_work("a", "b", records(), journals, WorkKind::Object)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            object_error(journals.clone()),
+            "bilibili/123/first 有另一项未完成的转移"
+        );
+        journals.reverse();
+        assert_eq!(object_error(journals), "转移日志模式与存储后端不匹配");
     }
 
     #[tokio::test]
@@ -711,6 +730,7 @@ mod tests {
     #[ignore = "requires RustFS and S3_TEST_* test credentials"]
     async fn rustfs_storage_transfer_all_directions() {
         use recording_storage::StorageBackend;
+        use std::collections::HashMap;
         let (dir, storage, pool, reporter) = fixture().await;
         let before = storage.configuration().await.unwrap();
         let mut config = before.clone();

@@ -51,6 +51,57 @@ struct Plan {
     lease: Arc<Lease>,
 }
 
+type TransferWork = BTreeMap<String, (String, String, String, Option<TransferJournal>)>;
+
+enum WorkKind<'a> {
+    Local(&'a mut Vec<String>),
+    Object,
+}
+
+/// Merge in journal order for error precedence, then lock and execute in key order.
+/// A matching cleanup journal can outlive its source binding.
+fn transfer_work(
+    source: &str,
+    target: &str,
+    records: Vec<(String, String, String)>,
+    journals: Vec<TransferJournal>,
+    mut kind: WorkKind<'_>,
+) -> io::Result<TransferWork> {
+    let mut work = BTreeMap::new();
+    for (platform, room_id, live_id) in records {
+        let key = format!("{platform}/{room_id}/{live_id}");
+        work.insert(key, (platform, room_id, live_id, None));
+    }
+    for journal in journals {
+        let key = journal.key();
+        if journal.source_id == source && journal.target_id == target {
+            if matches!(kind, WorkKind::Object) && journal.mode != "object" {
+                return Err(io::Error::other("转移日志模式与存储后端不匹配"));
+            }
+            work.insert(
+                key,
+                (
+                    journal.platform.clone(),
+                    journal.room_id.clone(),
+                    journal.live_id.clone(),
+                    Some(journal),
+                ),
+            );
+        } else if work.contains_key(&key) {
+            match &mut kind {
+                WorkKind::Local(blockers) => blockers.push(format!(
+                    "{key} 有另一项未完成的转移，请先重试 {} → {}",
+                    journal.source_id, journal.target_id
+                )),
+                WorkKind::Object => {
+                    return Err(io::Error::other(format!("{key} 有另一项未完成的转移")));
+                }
+            }
+        }
+    }
+    Ok(work)
+}
+
 #[derive(Clone)]
 enum TransferPlan {
     Copy(TransferManifest),
@@ -454,6 +505,26 @@ impl ArchiveStorage {
         Ok(())
     }
 
+    async fn transfer_estimated_sizes(
+        &self,
+        source: &str,
+        target: &str,
+    ) -> io::Result<BTreeMap<String, u64>> {
+        Ok(self
+            .db
+            .storage_transfer_estimates(source, target)
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|record| {
+                (
+                    format!("{}/{}/{}", record.platform, record.room_id, record.live_id),
+                    u64::try_from(record.size).unwrap_or(0),
+                )
+            })
+            .collect())
+    }
+
     async fn plan_transfer(
         &self,
         source: &str,
@@ -475,45 +546,10 @@ impl ArchiveStorage {
             .storage_transfer_recordings(source)
             .await
             .map_err(database_error)?;
-        let estimated_sizes: BTreeMap<_, _> = self
-            .db
-            .storage_transfer_estimates(source, target)
-            .await
-            .map_err(database_error)?
-            .into_iter()
-            .map(|record| {
-                (
-                    format!("{}/{}/{}", record.platform, record.room_id, record.live_id),
-                    u64::try_from(record.size).unwrap_or(0),
-                )
-            })
-            .collect();
-        let mut work = BTreeMap::new();
+        let estimated_sizes = self.transfer_estimated_sizes(source, target).await?;
         let mut blockers = Vec::new();
-        for (platform, room_id, live_id) in records {
-            let key = format!("{platform}/{room_id}/{live_id}");
-            work.insert(key, (platform, room_id, live_id, None));
-        }
-        for journal in journals {
-            if journal.source_id == source && journal.target_id == target {
-                work.insert(
-                    journal.key(),
-                    (
-                        journal.platform.clone(),
-                        journal.room_id.clone(),
-                        journal.live_id.clone(),
-                        Some(journal),
-                    ),
-                );
-            } else if work.contains_key(&journal.key()) {
-                blockers.push(format!(
-                    "{} 有另一项未完成的转移，请先重试 {} → {}",
-                    journal.key(),
-                    journal.source_id,
-                    journal.target_id
-                ));
-            }
-        }
+        let kind = WorkKind::Local(&mut blockers);
+        let work = transfer_work(source, target, records, journals, kind)?;
         let mut guards = Vec::new();
         for (platform, room, live, _) in work.values() {
             match self.try_lock_recording_for_transfer(platform, room, live) {
