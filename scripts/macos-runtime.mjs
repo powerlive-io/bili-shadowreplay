@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { assertMacosDeployment } from "./macos-deployment.mjs";
+import { assertMacosFileDeployment, exportsMetalObjects, matchesMacosArchitecture } from "./macos-deployment.mjs";
 
 export const MOLTENVK = {
   version: "1.4.2",
@@ -135,12 +135,11 @@ export function ffmpegEnvironment(env = process.env) {
 }
 
 function validateLibrary(file) {
-  const architectures = run("lipo", ["-archs", file]).split(/\s+/);
   const required = process.arch === "arm64" ? "arm64" : "x86_64";
-  if (!architectures.includes(required)) throw new Error(`MoltenVK is missing the ${required} architecture: ${file}`);
+  if (!matchesMacosArchitecture(run, file, required)) throw new Error(`MoltenVK is missing the ${required} architecture: ${file}`);
   const config = JSON.parse(fs.readFileSync(new URL("../src-tauri/tauri.macos.conf.json", import.meta.url), "utf8"));
-  assertMacosDeployment(run("otool", ["-l", file]), config.bundle.macOS.minimumSystemVersion, file);
-  if (!run("nm", ["-gU", file]).includes("_vkExportMetalObjectsEXT")) {
+  assertMacosFileDeployment(run, file, config.bundle.macOS.minimumSystemVersion);
+  if (!exportsMetalObjects(run, file)) {
     throw new Error(`MoltenVK must export VK_EXT_metal_objects: ${file}`);
   }
 }

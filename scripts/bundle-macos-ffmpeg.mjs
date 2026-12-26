@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { cargoAppPaths } from "./cargo-app-paths.mjs";
 import { prepareMacosBundleSigning } from "./macos-bundle-signing.mjs";
-import { assertMacosDeployment } from "./macos-deployment.mjs";
+import { assertMacosFileDeployment, exportsMetalObjects, matchesMacosArchitecture } from "./macos-deployment.mjs";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const nativeRoot = path.join(repository, "src-tauri");
@@ -42,7 +42,7 @@ function signHpatchz(executable, identity, minimum) {
   const helper = path.join(directory, "signed/hpatchz");
   fs.mkdirSync(path.dirname(helper), { recursive: true });
   run("lipo", [path.join(directory, "hpatchz"), "-thin", run("lipo", ["-archs", executable]), "-output", helper]);
-  assertMacosDeployment(run("otool", ["-l", helper]), minimum, helper);
+  assertMacosFileDeployment(run, helper, minimum);
   run("codesign", ["--force", "--sign", identity, "--options", "runtime", "--timestamp", helper]);
 }
 
@@ -72,7 +72,7 @@ function verify(application) {
   if (bundleHpatchz) verifyHpatchz(application, executable);
   const files = [executable, ...fs.readdirSync(directory).filter((name) => name.endsWith(".dylib")).map((name) => path.join(directory, name))];
   for (const file of files) {
-    assertMacosDeployment(run("otool", ["-l", file]), minimum, file);
+    assertMacosFileDeployment(run, file, minimum);
     for (const dependency of dependencies(file)) {
       if (systemLibrary(dependency)) continue;
       const location = dependency.startsWith("@loader_path/")
@@ -104,11 +104,11 @@ if (process.argv[2] === "--verify") {
   if (binaryFlag < 0 && existing.length > 1) throw new Error("Both native and explicit-target executables exist; set RUST_TARGET to the --target used for this build");
   const executable = binaryFlag >= 0 ? path.resolve(process.argv[binaryFlag + 1]) : existing[0];
   if (!executable || !fs.existsSync(executable)) throw new Error(`Application executable not found: ${candidates.join(", ")}`);
-  const assertArchitecture = (file) => {
-    if (requestedArch && !run("lipo", ["-archs", file]).split(/\s+/).includes(requestedArch)) throw new Error(`Wrong architecture in ${file}; expected ${requestedArch}`);
-  };
-  assertArchitecture(executable);
-  assertMacosDeployment(run("otool", ["-l", executable]), minimum, executable);
+  function validateBinary(file) {
+    if (!matchesMacosArchitecture(run, file, requestedArch)) throw new Error(`Wrong architecture in ${file}; expected ${requestedArch}`);
+    assertMacosFileDeployment(run, file, minimum);
+  }
+  validateBinary(executable);
   const destination = runtimeFlag >= 0 ? path.resolve(process.argv[runtimeFlag + 1]) : path.resolve(nativeRoot, config.bundle.macOS.files.Frameworks);
   const temporary = fs.mkdtempSync(destination + ".");
   const libraries = new Map();
@@ -142,8 +142,7 @@ if (process.argv[2] === "--verify") {
       if (names.has(name) && names.get(name) !== source) throw new Error(`Conflicting library basename: ${name}`);
       links.push({ dependency, name });
       if (!libraries.has(source)) {
-        assertArchitecture(source);
-        assertMacosDeployment(run("otool", ["-l", source]), minimum, source);
+        validateBinary(source);
         names.set(name, source);
         libraries.set(source, null);
         libraries.set(source, { name, links: collect(source) });
@@ -164,9 +163,8 @@ if (process.argv[2] === "--verify") {
     const molten = moltenCandidates.find((candidate) => fs.existsSync(candidate));
     if (!molten) throw new Error("MoltenVK runtime missing: install molten-vk or set BSR_MOLTENVK_LIBRARY");
     const moltenSource = fs.realpathSync(molten);
-    assertArchitecture(moltenSource);
-    assertMacosDeployment(run("otool", ["-l", moltenSource]), minimum, moltenSource);
-    if (!run("nm", ["-gU", moltenSource]).includes("_vkExportMetalObjectsEXT")) throw new Error("MoltenVK must export VK_EXT_metal_objects");
+    validateBinary(moltenSource);
+    if (!exportsMetalObjects(run, moltenSource)) throw new Error("MoltenVK must export VK_EXT_metal_objects");
     if (names.has("libvulkan.dylib")) throw new Error("Executable already links a competing Vulkan loader");
     libraries.set(moltenSource, { name: "libvulkan.dylib", links: collect(moltenSource) });
     const entitlements = path.join(temporary, "Entitlements.plist");
