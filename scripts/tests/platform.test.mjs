@@ -33,6 +33,46 @@ test("unknown platform labels cannot resolve inherited object properties", async
   }
 });
 
+test("room and account dialogs keep their platform order and full Bilibili label", async () => {
+  const { roomPlatformOptions, accountPlatformOptions } = await loadModule();
+  const tabs = options => Array.from(options, ({ id, label }) => [id, label]);
+  assert.deepEqual(tabs(roomPlatformOptions), [
+    ["bilibili", "哔哩哔哩"], ["douyin", "抖音"], ["douyu", "斗鱼"],
+    ["huya", "虎牙"], ["kuaishou", "快手"], ["tiktok", "TikTok"],
+    ["twitch", "Twitch"], ["youtube", "YouTube"], ["rtmp", "RTMP 推流"],
+  ]);
+  assert.deepEqual(tabs(accountPlatformOptions), [
+    ["bilibili", "哔哩哔哩"], ["douyin", "抖音"], ["huya", "虎牙"],
+    ["kuaishou", "快手"], ["tiktok", "TikTok"],
+  ]);
+});
+
+test("room images and account avatars keep distinct platform support and fallbacks", async () => {
+  const { defaultRoomImages, defaultAccountAvatar } = await loadModule();
+  for (const [id, avatar, cover, account] of [
+    ["bilibili", "bilibili_avatar.png", "bilibili.png", "bilibili_avatar.png"],
+    ["douyin", "douyin.png", "douyin.png", "douyin.png"],
+    ["douyu", "douyu.svg", "douyu.svg", "bilibili_avatar.png"],
+    ["huya", "huya_avatar.png", "huya.png", "huya_avatar.png"],
+    ["kuaishou", "kuaishou.svg", "kuaishou.svg", "kuaishou.svg"],
+    ["tiktok", "tiktok.png", "tiktok.png", "tiktok.png"],
+    ["twitch", "twitch.svg", "twitch.svg", "bilibili_avatar.png"],
+    ["youtube", "youtube.svg", "youtube.svg", "youtube.svg"],
+    ["rtmp", "rtmp.svg", "rtmp.svg", "bilibili_avatar.png"],
+  ]) {
+    const room = defaultRoomImages(id);
+    assert.equal(room.avatar, `/imgs/${avatar}`, id);
+    assert.equal(room.cover, `/imgs/${cover}`, id);
+    assert.equal(defaultAccountAvatar(id), `/imgs/${account}`, id);
+  }
+  for (const id of ["unknown", "Douyin", "", "constructor", "__proto__"]) {
+    const room = defaultRoomImages(id);
+    assert.equal(room.avatar, "/imgs/huya_avatar.png", id);
+    assert.equal(room.cover, "/imgs/huya.png", id);
+    assert.equal(defaultAccountAvatar(id), "/imgs/bilibili_avatar.png", id);
+  }
+});
+
 test("room deep links distinguish dialog prefill from page navigation", async () => {
   const { parseRoomDeepLink } = await loadModule();
   for (const [target, platform, canNavigate] of [

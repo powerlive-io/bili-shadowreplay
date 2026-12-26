@@ -5,6 +5,8 @@ import vm from "node:vm";
 import ts from "typescript";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
+import { recordingStorage } from "./recording-storage-fixture.mjs";
+import { loadLibModule } from "./ts-module-fixture.mjs";
 
 const plain = value => JSON.parse(JSON.stringify(value));
 const config = () => ({
@@ -17,11 +19,9 @@ const config = () => ({
 const transpile = source => ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 }).outputText;
-const helperSource = await readFile(new URL("../../src/lib/recording-storage.ts", import.meta.url), "utf8");
-const helper = new vm.SourceTextModule(transpile(helperSource));
-await helper.link(() => { throw new Error("Unexpected runtime dependency"); });
-await helper.evaluate();
-const { storageBackend, storageBackendEntries, storageBackendSupported, storageBackendLocation } = helper.namespace;
+
+const { storageBackend, storageBackendEntries, storageBackendSupported, storageBackendLocation } = recordingStorage;
+const { parseRoomInput } = await loadLibModule("platform");
 
 async function handlers(path, state, { mount = false } = {}) {
   const source = await readFile(new URL(`../../src/${path}`, import.meta.url), "utf8");
@@ -632,7 +632,7 @@ async function addRoomFixture() {
   const state = await handlers("page/Room.svelte", {
     creatingRoom: false, storageLoading: false, addStorage: config(),
     storageError: "", addStorageId: "archive", addError: "", addModal: true, addRoom: "123",
-    storageBackend, storageBackendSupported, URL, URLSearchParams,
+    storageBackend, storageBackendSupported, parseRoomInput,
     invoke: async (command, args) => { requests.push({ command, args: plain(args) }); return {}; },
   });
   return { state, requests };
@@ -657,6 +657,36 @@ test("add recorder extracts the last room path segment, not a trailing slash or 
       args: { platform, roomId: expected, extra: platform === "rtmp" ? '{"name":"OBS"}' : "", storageBackendId: "archive" },
     }, input);
   }
+});
+
+test("room input parsing preserves platform-specific input and URL rules", () => {
+  for (const [platform, input, roomId, extra = ""] of [
+    ["douyu", "bsr://live.douyu.com/?from=home&rid=00123#live", "00123"],
+    ["douyu", "https://www.douyu.com/channel/?rid=12x", "channel"],
+    ["bilibili", "http://example.org/room/123?rid=456", "123"],
+    ["tiktok", "https://www.tiktok.com/@name/live?ref=home", "@name"],
+    ["tiktok", "bsr://live.tiktok.com/@name/live", "@name"],
+    ["tiktok", "http://www.tiktok.com/@name/live", "http://www.tiktok.com/@name/live"],
+    ["twitch", " @streamer ", "streamer"],
+    ["twitch", "https://www.twitch.tv/streamer/videos?ref=home", "streamer"],
+    ["twitch", "bsr://m.twitch.tv/streamer/videos", "streamer"],
+    ["twitch", "http://twitch.tv/streamer", "http://twitch.tv/streamer"],
+    ["youtube", " bsr://youtu.be/abcdefghijk?t=30#live ", "https://youtu.be/abcdefghijk?t=30#live"],
+    ["rtmp", "  OBS?test#1  ", "", '{"name":"OBS?test#1"}'],
+  ]) {
+    assert.deepEqual(parseRoomInput(platform, input), { roomId, extra }, input);
+  }
+});
+
+test("add recorder validates storage before reporting an empty parsed room ID", async () => {
+  const { state, requests } = await addRoomFixture();
+  state.addStorageId = "missing";
+  state.addNewRecorder("@", "twitch");
+  assert.match(state.addError, /录制存储/);
+  state.addStorageId = null;
+  state.addNewRecorder("@", "twitch");
+  assert.match(state.addError, /直播间 ID/);
+  assert.equal(requests.length, 0);
 });
 
 test("a missing room ID leaves the add dialog open without invoking the backend", async () => {
