@@ -9,6 +9,77 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hls/fixtures/live.flv")
 }
 
+#[test]
+fn disabled_recording_skips_validation_then_source_agent_and_headers_fail_in_order() {
+    let record = |enabled, source: &str, agent: &str| {
+        record_sync(
+            source,
+            Destination::Files(Path::new("playlist.m3u8"), Path::new("%d.ts")),
+            HlsRecordingOptions {
+                user_agent: Some(agent.into()),
+                http_headers: vec![("X-Test".into(), "bad\0value".into())],
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(enabled)),
+            Arc::new(AtomicBool::new(false)),
+        )
+    };
+    assert_eq!(record(false, "\0", "\0"), Ok(()));
+    assert_eq!(record(true, "\0", "\0").unwrap_err(), "录制地址包含 NUL");
+    assert_eq!(
+        record(true, "live", "\0").unwrap_err(),
+        "User-Agent 包含 NUL"
+    );
+    assert_eq!(
+        record(true, "live", "test").unwrap_err(),
+        "HTTP 请求头包含 NUL"
+    );
+}
+
+#[test]
+fn input_dictionary_preserves_header_order_and_caps_timeout_in_microseconds() {
+    let dict = input_dictionary("live", options(Some(Duration::from_millis(150)))).unwrap();
+    assert_eq!(dict.get("rw_timeout"), Some("150000"));
+
+    let mut options = options(Some(Duration::MAX));
+    options.ipv4_only = true;
+    options.http_headers.push(("X-Second".into(), "2".into()));
+    let dict = input_dictionary("live", options).unwrap();
+    assert_eq!(dict.get("local_addr"), Some("0.0.0.0"));
+    assert_eq!(dict.get("rw_timeout"), Some(i64::MAX.to_string().as_str()));
+    assert_eq!(
+        dict.get("headers"),
+        Some("X-Record-Test: included\r\nX-Second: 2\r\n")
+    );
+}
+
+#[test]
+fn video_route_copies_metadata_and_rebases_before_rescaling_to_the_mux_time_base() {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut input = crate::metadata::open_input(&fixture(), cancelled.clone()).unwrap();
+    let video = select_video(&input).unwrap();
+    let mut metadata = Dictionary::new();
+    metadata.set("title", "camera");
+    input.stream_mut(video).unwrap().set_metadata(metadata);
+    let stream = input.stream(video).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let playlist = directory.path().join("playlist.m3u8");
+    let mut mux = NativeOutput::new(&playlist, "hls", cancelled).unwrap();
+    let mut route = Route::add_stream(&stream, &mut mux.output, 1_500_000).unwrap();
+    let mut target = mux.output.stream_mut(0).unwrap();
+    assert_eq!(target.metadata().get("title"), Some("camera"));
+    assert_eq!(target.time_base(), Rational(1, 1000));
+    // The muxer can replace the requested time base when writing the header.
+    target.set_time_base((1, 90_000));
+    let mut packet = Packet::empty();
+    packet.set_dts(Some(1520));
+    packet.set_pts(Some(1560));
+    route
+        .prepare_packet(&mut packet, &mut InputClock::default(), &mux.output, 0)
+        .unwrap();
+    assert_eq!((packet.dts(), packet.pts()), (Some(1800), Some(5400)));
+}
+
 fn playlist(directory: &Path) -> (String, Vec<PathBuf>, Vec<f64>) {
     let text = fs::read_to_string(directory.join("playlist.m3u8")).unwrap();
     let segments = text
