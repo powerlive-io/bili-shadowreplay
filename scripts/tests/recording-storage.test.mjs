@@ -393,6 +393,7 @@ test("adding a local backend uses the server path and never overwrites an existi
   assert.equal(state.newRoot, "");
   assert.equal(state.showAdd, false);
   assert.deepEqual(requests[0].args.expected, config(), "add preserves the CAS snapshot");
+  assert.equal(requests[0].args.credentials, undefined);
 });
 
 test("unknown and unsupported defaults cannot silently fall back to local", async () => {
@@ -406,6 +407,47 @@ test("unknown and unsupported defaults cannot silently fall back to local", asyn
   assert.equal(requests.length, 0);
 });
 
+test("add and rotation buttons follow the credential rules; duplicate IDs are rejected only on submit", async () => {
+  const source = await readFile(new URL("../../src/lib/components/RecordingStorageSettings.svelte", import.meta.url), "utf8");
+  const [addDisabled, rotateDisabled] = Array.from(
+    source.matchAll(/<button type="submit"[^>]*disabled=\{([^}]+)\}/g), match => new vm.Script(match[1]),
+  );
+  const { state, requests } = await settingsFixture();
+  function check(type, disabled) {
+    state.newType = type;
+    state.backend = { type };
+    assert.equal(addDisabled.runInContext(state), disabled, `add ${type}`);
+    assert.equal(rotateDisabled.runInContext(state), disabled, `rotate ${type}`);
+  }
+
+  state.newId = " local ";
+  state.webdavEndpoint = "https://cloud.example/dav/";
+  state.webdavUsername = " ";
+  state.webdavPassword = "   ";
+  check("webdav", true);
+  state.webdavUsername = " user ";
+  check("webdav", false);
+  await state.save(true);
+  assert.match(state.error, /未使用/);
+  assert.deepEqual(requests, []);
+  state.webdavPassword = "";
+  check("webdav", true);
+
+  state.newId = "remote";
+  state.s3Bucket = "recordings";
+  state.s3AccessKeyId = " ";
+  state.s3SecretAccessKey = " secret ";
+  check("s3", true);
+  state.s3AccessKeyId = " key ";
+  check("s3", false);
+  state.s3SecretAccessKey = "   ";
+  check("s3", true);
+  state.s3SecretAccessKey = " secret ";
+  state.s3Region = " ";
+  assert.equal(addDisabled.runInContext(state), true);
+  assert.equal(rotateDisabled.runInContext(state), false);
+});
+
 test("S3 settings submit write-only credentials separately from the public configuration", async () => {
   const { state, requests } = await settingsFixture();
   state.newType = "s3";
@@ -413,9 +455,12 @@ test("S3 settings submit write-only credentials separately from the public confi
   state.s3Endpoint = " http://127.0.0.1:9000 ";
   state.s3Bucket = "recordings";
   state.s3Prefix = "app";
-  state.s3AccessKeyId = "test-access";
-  state.s3SecretAccessKey = "test-secret";
-  state.s3SessionToken = "test-token";
+  state.s3AccessKeyId = " test-access ";
+  state.s3SessionToken = " test-token ";
+  state.s3SecretAccessKey = "   ";
+  await state.save(true);
+  assert.deepEqual(requests, []);
+  state.s3SecretAccessKey = " test-secret ";
   await state.save(true);
   const definition = requests[0].args.storage.backends.rustfs;
   assert.deepEqual(definition, {
@@ -425,7 +470,7 @@ test("S3 settings submit write-only credentials separately from the public confi
     },
   });
   assert.deepEqual(requests[0].args.credentials, {
-    rustfs: { access_key_id: "test-access", secret_access_key: "test-secret", session_token: "test-token" },
+    rustfs: { access_key_id: "test-access", secret_access_key: " test-secret ", session_token: " test-token " },
   });
   assert.equal(state.s3AccessKeyId, "");
   assert.equal(state.s3SecretAccessKey, "");
@@ -446,15 +491,16 @@ test("S3 credential edits require complete input and preserve the CAS snapshot w
   const { state, requests } = await settingsFixture();
   const before = plain(state.storage);
   state.editCredentials("remote");
+  state.s3AccessKeyId = " updated-id ";
+  state.s3SecretAccessKey = "   ";
   await state.saveCredentials();
   assert.equal(requests.length, 0);
-  state.s3AccessKeyId = "updated-id";
-  state.s3SecretAccessKey = "updated-secret";
+  state.s3SecretAccessKey = " updated-secret ";
   await state.saveCredentials();
   assert.deepEqual(requests[0].args.storage, before);
   assert.deepEqual(requests[0].args.expected, before);
   assert.deepEqual(requests[0].args.credentials, {
-    remote: { access_key_id: "updated-id", secret_access_key: "updated-secret", session_token: "" },
+    remote: { access_key_id: "updated-id", secret_access_key: " updated-secret ", session_token: "" },
   });
   assert.equal(state.editingCredentials, null);
   assert.equal(state.s3SecretAccessKey, "");
@@ -828,10 +874,10 @@ test("WebDAV settings keep credentials separate, preserve passwords and support 
   assert.equal(storageBackendSupported(state.storage.backends.dav), true);
   assert.equal(storageBackendLocation(state.storage.backends.dav), "https://cloud.example/dav/recordings");
   state.editCredentials("dav");
-  state.webdavUsername = "rotated";
-  state.webdavPassword = "new-password";
+  state.webdavUsername = " rotated ";
+  state.webdavPassword = "   ";
   await state.saveCredentials();
-  assert.deepEqual(requests[1].args.credentials, { dav: { username: "rotated", password: "new-password" } });
+  assert.deepEqual(requests[1].args.credentials, { dav: { username: "rotated", password: "   " } });
   assert.equal(state.editingCredentials, null);
   assert.equal(state.webdavPassword, "");
   assert.match(state.saved, /WebDAV/);

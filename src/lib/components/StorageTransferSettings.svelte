@@ -63,11 +63,12 @@
   const selectionKey = $derived(JSON.stringify([sourceId, targetId, storage, disabled]));
   const selectionError = $derived(transferSelectionError(storage, sourceId, targetId));
   const currentPlan = $derived(planKey === selectionKey ? plan : null);
-  const canStart = $derived(!disabled && !busy && !scanning && !!currentPlan?.can_transfer &&
-    currentPlan.blockers.length === 0 && currentPlan.recording_count + currentPlan.cleanup_count > 0 && confirmed);
+  const planUnblocked = $derived(!!currentPlan?.can_transfer && currentPlan.blockers.length === 0);
+  const planEntryCount = $derived(currentPlan ? currentPlan.recording_count + currentPlan.cleanup_count : 0);
+  const canStart = $derived(!disabled && !busy && !scanning && planUnblocked && planEntryCount > 0 && confirmed);
   const activeTransfers = $derived(tasks.filter(task => isActiveTaskStatus(task.status)));
   const activeTransfer = $derived(activeTransfers.length > 0);
-  const step = $derived(currentPlan?.can_transfer && currentPlan.blockers.length === 0 ? 3 : scanning || currentPlan ? 2 : 1);
+  const step = $derived(planUnblocked ? 3 : scanning || currentPlan ? 2 : 1);
   // Completed transfers live in the task center; failures stay inline until dismissed.
   const shownTasks = $derived(activeTransfer
     ? activeTransfers
@@ -131,6 +132,10 @@
     }
   }
 
+  function planMatchesPair(plan: StorageTransferPlan, source: string, target: string): boolean {
+    return plan.source_backend_id === source && plan.target_backend_id === target;
+  }
+
   async function scan() {
     if (disabled || busy || scanning || starting || disposed) return;
     invalidatePlan();
@@ -145,7 +150,7 @@
         sourceBackendId: source, targetBackendId: target,
       });
       if (disposed || request !== scanRequest || key !== selectionKey) return;
-      if (result.source_backend_id !== source || result.target_backend_id !== target) {
+      if (!planMatchesPair(result, source, target)) {
         error = "检查结果与所选存储不一致，请重新检查。";
         return;
       }
@@ -162,7 +167,7 @@
 
   async function start() {
     if (starting || disposed || !canStart || selectionError || !currentPlan ||
-        currentPlan.source_backend_id !== sourceId || currentPlan.target_backend_id !== targetId) return;
+        !planMatchesPair(currentPlan, sourceId, targetId)) return;
     const source = sourceId;
     const target = targetId;
     starting = true;
@@ -324,14 +329,14 @@
             <div><dt class="text-fg-muted">预计所需空间</dt><dd class="mt-1 font-medium tabular-nums">{transferBytes(currentPlan.required_bytes)}</dd></div>
             <div><dt class="text-fg-muted">目标可用空间</dt><dd class="mt-1 font-medium tabular-nums">{currentPlan.available_bytes === null ? "未知（S3 不提供容量查询）" : transferBytes(currentPlan.available_bytes)}</dd></div>
           </dl>
-          {#if !currentPlan.can_transfer || currentPlan.blockers.length}
+          {#if !planUnblocked}
             <div class="rounded-[8px] bg-warning-soft p-3 text-[12px] text-warning-fg">
               <p class="font-medium">暂不能转移，请处理后重新检查</p>
               <ul class="mt-1.5 list-inside list-disc space-y-1">
                 {#each currentPlan.blockers as blocker}<li class="whitespace-pre-wrap break-words">{blocker}</li>{/each}
               </ul>
             </div>
-          {:else if currentPlan.recording_count + currentPlan.cleanup_count === 0}
+          {:else if planEntryCount === 0}
             <p class="text-[12px] text-fg-muted">没有需要转移或清理的录播。</p>
           {:else}
             {#if currentPlan.available_bytes === null}
