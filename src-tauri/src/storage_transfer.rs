@@ -676,6 +676,55 @@ impl ArchiveStorage {
         })
     }
 
+    async fn publish_cross_device_copy(
+        &self,
+        transfer: &Arc<LocalTransfer>,
+        lease: &Arc<Lease>,
+        barrier: &Arc<OwnedRwLockWriteGuard<()>>,
+        journal: &mut TransferJournal,
+        manifest: &mut TransferPlan,
+        estimated: u64,
+    ) -> io::Result<()> {
+        let key = journal.key();
+        let available = self.copy_capacity(transfer, &key)?;
+        if estimated > available {
+            return Err(io::Error::other(format!(
+                "跨文件系统复制预计空间不足：需要 {estimated} 字节，可用 {available} 字节；请重试转移"
+            )));
+        }
+        let inspect_transfer = transfer.clone();
+        let inspect_key = key.clone();
+        let rename_manifest = manifest.clone();
+        let token = journal.token.clone();
+        let copy = blocking((lease.clone(), barrier.clone()), move || {
+            rename_manifest.check(&inspect_transfer, &inspect_key, &token)?;
+            let copy = TransferPlan::Copy(inspect_transfer.inspect(&inspect_key)?);
+            rename_manifest.check(&inspect_transfer, &inspect_key, &token)?;
+            copy.check(&inspect_transfer, &inspect_key, &token)?;
+            Ok(copy)
+        })
+        .await?;
+
+        // Persist the replacement manifest before any payload write so restart
+        // never interprets a partial copy as a rename.
+        let serialized = copy.serialized()?;
+        self.db
+            .fallback_storage_transfer(journal, &serialized)
+            .await
+            .map_err(database_error)?;
+        journal.mode = "copy".into();
+        journal.manifest = serialized;
+        *manifest = copy;
+
+        let transfer = transfer.clone();
+        let token = journal.token.clone();
+        let copy = manifest.clone();
+        blocking((lease.clone(), barrier.clone()), move || {
+            copy.publish(&transfer, &key, &token)
+        })
+        .await
+    }
+
     pub async fn execute_storage_transfer(
         &self,
         source: &str,
@@ -762,40 +811,15 @@ impl ArchiveStorage {
                     .await;
                     match published {
                         Err(error) if journal.mode == "rename" && is_cross_device_error(&error) => {
-                            // Root volume is only a prediction: a nested mount
-                            // can cross devices. No other rename failure permits
-                            // copying. Persist the replacement manifest BEFORE
-                            // any payload write, so restart never reinterprets it.
-                            let available = self.copy_capacity(&plan.transfer, &key)?;
-                            if estimated > available {
-                                return Err(io::Error::other(format!(
-                                    "跨文件系统复制预计空间不足：需要 {estimated} 字节，可用 {available} 字节；请重试转移"
-                                )));
-                            }
-                            let transfer = plan.transfer.clone();
-                            let fallback_key = key.clone();
-                            let rename_manifest = manifest.clone();
-                            let token = journal.token.clone();
-                            let copy = blocking((plan.lease.clone(), barrier.clone()), move || {
-                                rename_manifest.check(&transfer, &fallback_key, &token)?;
-                                let copy = TransferPlan::Copy(transfer.inspect(&fallback_key)?);
-                                rename_manifest.check(&transfer, &fallback_key, &token)?;
-                                copy.check(&transfer, &fallback_key, &token)?;
-                                Ok(copy)
-                            }).await?;
-                            let serialized = copy.serialized()?;
-                            self.db.fallback_storage_transfer(&journal, &serialized)
-                                .await.map_err(database_error)?;
-                            journal.mode = "copy".into();
-                            journal.manifest = serialized;
-                            manifest = copy;
-                            let transfer = plan.transfer.clone();
-                            let copy_key = key.clone();
-                            let token = journal.token.clone();
-                            let copy = manifest.clone();
-                            blocking((plan.lease.clone(), barrier.clone()), move || {
-                                copy.publish(&transfer, &copy_key, &token)
-                            }).await?;
+                            // A nested mount can cross devices despite the root prediction.
+                            self.publish_cross_device_copy(
+                                &plan.transfer,
+                                &plan.lease,
+                                &barrier,
+                                &mut journal,
+                                &mut manifest,
+                                estimated,
+                            ).await?;
                         }
                         Err(error) => return Err(io::Error::new(error.kind(),
                             format!("转移未完成，请使用原来源和目标重试：{error}"))),
@@ -1408,12 +1432,47 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    const CROSS_DEVICE_ERROR: i32 = 18; // EXDEV on supported Linux/macOS targets
+    #[cfg(windows)]
+    const CROSS_DEVICE_ERROR: i32 = 17;
+
+    #[tokio::test]
+    async fn failed_copy_fallback_persistence_does_not_publish_payload() {
+        let (dir, storage, pool, reporter) = fixture().await;
+        enable_rename(&storage);
+        add(&storage, &pool, dir.path(), "live").await;
+        *storage.transfer_rename_error.lock().unwrap() = Some(CROSS_DEVICE_ERROR);
+        sqlx::raw_sql(
+            "CREATE TRIGGER reject_fallback BEFORE UPDATE OF mode ON recording_storage_transfers \
+             WHEN OLD.mode = 'rename' AND NEW.mode = 'copy' \
+             BEGIN SELECT RAISE(ABORT, 'injected fallback failure'); END;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let result = execute(&storage, &reporter).await;
+        assert!(
+            result
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("injected fallback failure")),
+            "{result:?}"
+        );
+        assert!(dir.path().join("a/bilibili/123/live/1.ts").exists());
+        assert!(!dir.path().join("b/bilibili/123/live").exists());
+        let journals = storage.db.storage_transfer_journals().await.unwrap();
+        assert_eq!(journals[0].phase, "copying");
+        assert!(matches!(
+            TransferPlan::from_journal(&journals[0]).unwrap(),
+            TransferPlan::Rename(_)
+        ));
+    }
+
     #[tokio::test]
     async fn only_cross_device_errors_persist_copy_fallback_and_recheck_capacity() {
-        #[cfg(unix)]
-        let cross_device = 18; // EXDEV on supported Linux/macOS targets
-        #[cfg(windows)]
-        let cross_device = 17;
+        let cross_device = CROSS_DEVICE_ERROR;
         for (code, available) in [
             (cross_device, 0),
             (cross_device, 20), // DB estimate fits even though actual files exceed it.

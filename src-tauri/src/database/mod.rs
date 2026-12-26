@@ -89,6 +89,16 @@ pub(crate) async fn memory_pool() -> SqlitePool {
 }
 
 impl Database {
+    /// Each startup path clears the gate only after its catalogs are ready.
+    pub(crate) async fn recover_on_startup(&self) -> Result<(), DatabaseError> {
+        self.catalog_startup_blocked
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.migrate_account_credentials().await?;
+        self.finish_pending_tasks().await?;
+        self.fail_interrupted_uploads().await?;
+        self.finish_pending_record_summaries().await
+    }
+
     /// The desktop accepts commands while legacy scans/cutover are running.
     /// Keep user changes from starting a producer or changing its source then.
     pub fn ensure_catalog_startup_complete(&self) -> Result<(), DatabaseError> {
@@ -126,5 +136,47 @@ impl Database {
             catalog_startup_error: std::sync::RwLock::new(None),
             startup_preview: Default::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    async fn database() -> Database {
+        Database::new(
+            memory_pool().await,
+            credentials::CredentialCipher::new(&[0; 32]).unwrap(),
+            EventBus::new(),
+        )
+    }
+
+    #[tokio::test]
+    async fn interrupted_summary_and_task_fail_without_unblocking_catalogs() {
+        let db = database().await;
+        let task = db.generate_task("summary", "", "{}").await.unwrap();
+        db.start_record_summary("bilibili", "1", "2", &task.id, false)
+            .await
+            .unwrap();
+
+        db.recover_on_startup().await.unwrap();
+
+        assert!(db.ensure_catalog_startup_complete().is_err());
+        assert_eq!(db.get_task(&task.id).await.unwrap().status, "failed");
+        let summary = db.get_record_summary("bilibili", "1", "2").await.unwrap();
+        assert_eq!(summary.unwrap().status, "failed");
+    }
+
+    #[tokio::test]
+    async fn recovery_propagates_errors_and_keeps_catalogs_blocked() {
+        let db = database().await;
+        db.ensure_catalog_startup_complete().unwrap();
+        db.pool.close().await;
+
+        assert!(matches!(
+            db.recover_on_startup().await,
+            Err(DatabaseError::DB(sqlx::Error::PoolClosed))
+        ));
+        assert!(db.ensure_catalog_startup_complete().is_err());
     }
 }
