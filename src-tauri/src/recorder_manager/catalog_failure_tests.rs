@@ -1,4 +1,5 @@
 use super::*;
+use recorder::platforms::bilibili::BiliRecorder;
 use recorder::traits::RecorderBasicTrait;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;

@@ -90,7 +90,6 @@ use axum::{
     extract::{DefaultBodyLimit, Json, Multipart, Path},
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, post},
     Router,
 };
 use recorder::{
@@ -104,9 +103,11 @@ use recorder::{
     RecorderInfo,
 };
 use serde::{Deserialize, Serialize};
-use tower_http::{limit::RequestBodyLimitLayer, services::ServeDir};
+use tower_http::services::ServeDir;
 
 use super::access::ApiAccess;
+
+mod api_routes;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3141,24 +3142,6 @@ const MAX_BODY_SIZE: usize = 10 * 1024 * 1024 * 1024;
 const MAX_UPLOAD_GIB: usize = 100;
 const MAX_UPLOAD_BODY_SIZE: usize = MAX_UPLOAD_GIB * 1024 * 1024 * 1024;
 
-fn upload_routes(readonly: bool) -> Router<State> {
-    let mut routes = Router::new().route("/api/upload_file", post(handler_upload_file));
-    if !readonly {
-        routes = routes
-            .route("/api/upload_files", post(handler_upload_files))
-            .route(
-                "/api/upload_and_import_files",
-                post(handler_upload_and_import_files),
-            );
-    }
-    // These handlers stream files to disk. Replace the general extractor limit
-    // only here, rejecting oversized Content-Length before staging any bytes
-    // and still enforcing the total request limit on chunked uploads.
-    routes
-        .layer(DefaultBodyLimit::disable())
-        .layer(RequestBodyLimitLayer::new(MAX_UPLOAD_BODY_SIZE))
-}
-
 async fn api_router(state: State, access: ApiAccess) -> Router {
     // In headless/Docker mode, serve cache and output from the same port (3000) so they are
     // reachable when only one port is exposed. These routes must be registered before "/".
@@ -3172,340 +3155,17 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
             ),
         )
         // Serve static files from dist directory
-        .nest_service("/", ServeDir::new("./dist"))
-        // Account commands
-        .route(
-            "/api/preview_storage_transfer",
-            post(handler_preview_storage_transfer),
-        )
-        .route("/api/get_accounts", post(handler_get_accounts))
-        .route("/api/get_account_count", post(handler_get_account_count));
+        .nest_service("/", ServeDir::new("./dist"));
+
+    // Every route available in both server modes.
+    app = app.merge(api_routes::readonly_routes());
 
     // Only add add/remove routes if not in readonly mode
     if !state.readonly {
-        app = app
-            .route("/api/update_mcp_server", post(handler_update_mcp_server))
-            .route("/api/set_storage_config", post(handler_set_storage_config))
-            .route(
-                "/api/start_storage_transfer",
-                post(handler_start_storage_transfer),
-            )
-            .route(
-                "/api/set_recorder_storage",
-                post(handler_set_recorder_storage),
-            )
-            .route(
-                "/api/set_recorder_audio_only",
-                post(handler_set_recorder_audio_only),
-            )
-            // Sends the operator's logs, so viewers of a readonly server cannot.
-            .route("/api/submit_feedback", post(handler_submit_feedback))
-            .route("/api/get_qr", post(handler_get_qr))
-            .route("/api/get_qr_status", post(handler_get_qr_status))
-            .route("/api/add_account", post(handler_add_account))
-            .route("/api/remove_account", post(handler_remove_account))
-            .route(
-                "/api/update_whisper_model",
-                post(handler_update_whisper_model),
-            )
-            .route(
-                "/api/update_subtitle_setting",
-                post(handler_update_subtitle_setting),
-            )
-            .route(
-                "/api/update_clip_name_format",
-                post(handler_update_clip_name_format),
-            )
-            .route("/api/add_recorder", post(handler_add_recorder))
-            .route("/api/get_rtmp_ingest", post(handler_get_rtmp_ingest))
-            .route("/api/remove_recorder", post(handler_remove_recorder))
-            .route("/api/delete_archive", post(handler_delete_archive))
-            .route("/api/delete_archives", post(handler_delete_archives))
-            .route("/api/send_danmaku", post(handler_send_danmaku))
-            .route("/api/set_enable", post(handler_set_enable))
-            .route("/api/upload_procedure", post(handler_upload_procedure))
-            .route("/api/cancel", post(handler_cancel))
-            .route("/api/delete_video", post(handler_delete_video))
-            .route(
-                "/api/generate_video_subtitle",
-                post(handler_generate_video_subtitle),
-            )
-            .route(
-                "/api/generate_archive_subtitle",
-                post(handler_generate_archive_subtitle),
-            )
-            .route("/api/update_video_cover", post(handler_update_video_cover))
-            .route("/api/update_video_note", post(handler_update_video_note))
-            .route(
-                "/api/encode_video_subtitle",
-                post(handler_encode_video_subtitle),
-            )
-            .route(
-                "/api/import_external_video",
-                post(handler_import_external_video),
-            )
-            .route(
-                "/api/generate_whole_clip",
-                post(handler_generate_whole_clip),
-            )
-            .route("/api/update_notify", post(handler_update_notify))
-            .route(
-                "/api/update_status_check_interval",
-                post(handler_update_status_check_interval),
-            )
-            .route(
-                "/api/update_stream_ipv4_only",
-                post(handler_update_stream_ipv4_only),
-            )
-            .route(
-                "/api/update_whisper_prompt",
-                post(handler_update_whisper_prompt),
-            )
-            .route(
-                "/api/update_subtitle_generator_type",
-                post(handler_update_subtitle_generator_type),
-            )
-            .route(
-                "/api/update_transcribe_credentials",
-                post(handler_update_transcribe_credentials),
-            )
-            .route(
-                "/api/update_powerlive_hotwords",
-                post(handler_update_powerlive_hotwords),
-            )
-            .route(
-                "/api/update_powerlive_sentence_max_length",
-                post(handler_update_powerlive_sentence_max_length),
-            )
-            .route(
-                "/api/update_openai_api_endpoint",
-                post(handler_update_openai_api_endpoint),
-            )
-            .route(
-                "/api/update_openai_api_key",
-                post(handler_update_openai_api_key),
-            )
-            .route(
-                "/api/update_auto_generate",
-                post(handler_update_auto_generate),
-            )
-            .route(
-                "/api/update_whisper_language",
-                post(handler_update_whisper_language),
-            )
-            .route("/api/update_webhook_url", post(handler_update_webhook_url))
-            .route(
-                "/api/update_danmu_ass_options",
-                post(handler_update_danmu_ass_options),
-            )
-            .route("/api/update_llm_config", post(handler_update_llm_config))
-            .route(
-                "/api/generate_archive_summary",
-                post(handler_generate_archive_summary),
-            )
-            .route(
-                "/api/delete_archive_summary",
-                post(handler_delete_archive_summary),
-            )
-            .route(
-                "/api/batch_import_external_videos",
-                post(handler_batch_import_external_videos),
-            )
-            .route(
-                "/api/get_import_progress",
-                post(handler_get_import_progress),
-            )
-            .route("/api/create_project", post(handler_create_project))
-            .route(
-                "/api/update_project_info",
-                post(handler_update_project_info),
-            )
-            .route(
-                "/api/update_project_timeline",
-                post(handler_update_project_timeline),
-            )
-            .route(
-                "/api/update_project_output_settings",
-                post(handler_update_project_output_settings),
-            )
-            .route(
-                "/api/update_upload_render_settings",
-                post(handler_update_upload_render_settings),
-            )
-            .route("/api/delete_project", post(handler_delete_project))
-            .route("/api/export_project", post(handler_export_project))
-            .route("/api/create_upload", post(handler_create_upload))
-            .route("/api/preview_upload", post(handler_preview_upload))
-            .route(
-                "/api/get_upload_archives",
-                post(handler_get_upload_archives),
-            )
-            .route("/api/get_upload_seasons", post(handler_get_upload_seasons))
-            .route("/api/save_upload_draft", post(handler_save_upload_draft))
-            .route(
-                "/api/design_upload_cover",
-                post(handler_design_upload_cover),
-            )
-            .route("/api/update_upload", post(handler_update_upload))
-            .route(
-                "/api/update_upload_cover",
-                post(handler_update_upload_cover),
-            )
-            // Same route the web invoker derives for the cover suggestion.
-            .route(
-                "/api/suggest_upload_cover",
-                post(handler_suggest_upload_cover),
-            )
-            .route(
-                "/api/update_upload_danmu",
-                post(handler_update_upload_danmu),
-            )
-            .route("/api/delete_upload", post(handler_delete_upload))
-            .route(
-                "/api/delete_recording_screenshot",
-                post(handler_delete_recording_screenshot),
-            )
-            .route(
-                "/api/save_recording_screenshot",
-                post(handler_save_recording_screenshot)
-                    .layer(DefaultBodyLimit::max(97 * 1024 * 1024)),
-            )
-            .route("/api/add_cover_sticker", post(handler_add_cover_sticker))
-            .route("/api/import_audio_file", post(handler_import_audio_file))
-            .route("/api/rename_audio_file", post(handler_rename_audio_file))
-            .route("/api/delete_audio_file", post(handler_delete_audio_file))
-            .route(
-                "/api/delete_cover_sticker",
-                post(handler_delete_cover_sticker),
-            )
-            .route("/api/post_upload", post(handler_post_upload))
-            // Brings the operator's window to the settings, so viewers cannot.
-            .route("/api/request_settings", post(handler_request_settings))
-            .route("/api/generate_materials", post(handler_generate_materials));
+        app = app.merge(api_routes::writable_routes());
     } else {
         log::info!("Running in readonly mode, some api routes are disabled");
     }
-
-    app = app
-        // Config commands
-        .route("/api/get_config", post(handler_get_config))
-        .route(
-            "/api/get_powerlive_status",
-            post(handler_get_powerlive_status),
-        )
-        .route(
-            "/api/get_storage_initialization_status",
-            post(handler_get_storage_initialization_status),
-        )
-        .route(
-            "/api/get_storage_catalog_status",
-            post(handler_get_storage_catalog_status),
-        )
-        // A readonly server opens a catalog reader; sync refreshes only its
-        // local index, never imports metadata or cleans up storage objects.
-        .route(
-            "/api/sync_storage_catalog",
-            post(handler_sync_storage_catalog),
-        )
-        .route(
-            "/api/get_mcp_server_status",
-            post(handler_get_mcp_server_status),
-        )
-        .route("/api/get_llm_config", post(handler_get_llm_config))
-        .route("/api/get_static_port", post(handler_get_static_port))
-        // Message commands
-        .route("/api/get_messages", post(handler_get_messages))
-        .route("/api/read_message", post(handler_read_message))
-        .route("/api/delete_message", post(handler_delete_message))
-        // Recorder commands
-        .route("/api/get_recorder_list", post(handler_get_recorder_list))
-        .route("/api/get_room_info", post(handler_get_room_info))
-        .route(
-            "/api/get_recorder_status",
-            post(handler_get_recorder_status),
-        )
-        .route("/api/get_archives", post(handler_get_archives))
-        .route("/api/get_archive", post(handler_get_archive))
-        .route(
-            "/api/get_archives_by_parent_id",
-            post(handler_get_archives_by_parent_id),
-        )
-        .route(
-            "/api/get_archive_disk_usage",
-            post(handler_get_archive_disk_usage),
-        )
-        .route(
-            "/api/get_archive_subtitle",
-            post(handler_get_archive_subtitle),
-        )
-        .route(
-            "/api/get_archive_summary",
-            post(handler_get_archive_summary),
-        )
-        .route(
-            "/api/get_archive_summary_statuses",
-            post(handler_get_archive_summary_statuses),
-        )
-        .route("/api/get_danmu_record", post(handler_get_danmu_record))
-        .route("/api/get_total_length", post(handler_get_total_length))
-        .route(
-            "/api/get_today_record_count",
-            post(handler_get_today_record_count),
-        )
-        .route("/api/get_recent_record", post(handler_get_recent_record))
-        // Video commands
-        .route("/api/clip_range", post(handler_clip_range))
-        .route("/api/get_video", post(handler_get_video))
-        .route("/api/get_videos", post(handler_get_videos))
-        .route("/api/get_video_cover", post(handler_get_video_cover))
-        .route("/api/get_all_videos", post(handler_get_all_videos))
-        .route("/api/get_projects", post(handler_get_projects))
-        .route("/api/get_media_list_item", post(handler_media_list_item))
-        .route("/api/get_project", post(handler_get_project))
-        .route("/api/get_uploads", post(handler_get_uploads))
-        .route("/api/get_upload", post(handler_get_upload))
-        .route("/api/get_cover_stickers", post(handler_get_cover_stickers))
-        .route(
-            "/api/list_recording_screenshots",
-            post(handler_list_recording_screenshots),
-        )
-        .route("/api/get_material_usage", post(handler_get_material_usage))
-        .route("/api/get_material_peaks", post(handler_get_material_peaks))
-        .route("/api/get_audio_files", post(handler_get_audio_files))
-        .route("/api/get_audio_usage", post(handler_get_audio_usage))
-        .route("/api/get_audio_peaks", post(handler_get_audio_peaks))
-        .route(
-            "/api/get_project_frame_rate",
-            post(handler_get_project_frame_rate),
-        )
-        .route("/api/get_material_danmu", post(handler_get_material_danmu))
-        .route("/api/get_video_typelist", post(handler_get_video_typelist))
-        .route("/api/get_video_subtitle", post(handler_get_video_subtitle))
-        .route(
-            "/api/render_generated_subtitle_preview",
-            post(handler_render_generated_subtitle_preview),
-        )
-        .route(
-            "/api/get_subtitle_font_families",
-            post(handler_get_subtitle_font_families),
-        )
-        .route("/api/get_file_size", post(handler_get_file_size))
-        .route("/api/delete_task", post(handler_delete_task))
-        .route("/api/get_tasks", post(handler_get_tasks))
-        .route("/api/export_danmu", post(handler_export_danmu))
-        // Utils commands
-        .route("/api/get_disk_info", post(handler_get_disk_info))
-        .route("/api/console_log", post(handler_console_log))
-        .route("/api/list_folder", post(handler_list_folder))
-        .merge(upload_routes(state.readonly))
-        .route("/api/agent_chat", post(handler_agent_chat))
-        .route("/api/agent_chat_stream", post(handler_agent_chat_stream))
-        .route("/api/interrupt_agent", post(handler_interrupt_agent))
-        // Compatibility for unresolved cards in saved conversations.
-        .route("/api/confirm_agent_tool", post(handler_confirm_agent_tool))
-        .route("/api/get_agent_archive", post(handler_agent_archive))
-        .route("/api/image/:video_id", get(handler_image_base64))
-        .route("/hls/*uri", get(handler_hls));
 
     let websocket_layer = websocket::create_websocket_server(state.clone()).await;
 
@@ -3568,7 +3228,8 @@ mod headless_http_tests {
         let state = crate::state::test_state(dir.path()).await;
         // Scale down the outer limit so the actual body crosses it without
         // having to write a multi-GiB fixture in CI.
-        let api = upload_routes(false)
+        let api = api_routes::readonly_multipart_routes()
+            .merge(api_routes::writable_multipart_routes())
             .layer(DefaultBodyLimit::max(1))
             .with_state(state.clone());
         for path in [
@@ -4180,5 +3841,57 @@ mod headless_http_tests {
             response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
             "https://web.example"
         );
+    }
+
+    #[tokio::test]
+    async fn readonly_mode_only_hides_writable_routes() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = crate::state::test_state(directory.path()).await;
+        // One representative route per route group. Every path is POST-only, so
+        // GET proves the route is mounted (405) rather than absent (the static
+        // file service answers 404).
+        let cases = [
+            ("/api/get_accounts", true),
+            ("/api/preview_storage_transfer", true),
+            ("/api/get_messages", true),
+            ("/api/get_recorder_list", true),
+            ("/api/get_videos", true),
+            ("/api/get_projects", true),
+            ("/api/get_uploads", true),
+            ("/api/export_danmu", true),
+            ("/api/list_folder", true),
+            ("/api/agent_chat", true),
+            ("/api/upload_file", true),
+            ("/api/update_mcp_server", false),
+            ("/api/set_storage_config", false),
+            ("/api/submit_feedback", false),
+            ("/api/request_settings", false),
+            ("/api/add_account", false),
+            ("/api/update_llm_config", false),
+            ("/api/add_recorder", false),
+            ("/api/delete_video", false),
+            ("/api/create_project", false),
+            ("/api/create_upload", false),
+            ("/api/import_audio_file", false),
+            ("/api/save_recording_screenshot", false),
+            ("/api/upload_files", false),
+        ];
+        for readonly in [true, false] {
+            state.readonly = readonly;
+            let api = api_router(state.clone(), ApiAccess::for_test(&[])).await;
+            for (path, always_available) in cases {
+                let response = api
+                    .clone()
+                    .oneshot(request(Method::GET, path, "localhost:3000", None))
+                    .await
+                    .unwrap();
+                let expected = if always_available || !readonly {
+                    StatusCode::METHOD_NOT_ALLOWED
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                assert_eq!(response.status(), expected, "readonly={readonly}: {path}");
+            }
+        }
     }
 }
