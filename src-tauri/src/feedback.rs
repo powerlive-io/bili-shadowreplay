@@ -3,6 +3,7 @@
 //! A submission is frozen into a draft the first time it is sent: its id, log
 //! snapshot and environment stay fixed, so retrying the same text after a
 //! failure resends the same feedback instead of filing a new one.
+use crate::image_signature::ImageFormat;
 use crate::state::State;
 use crate::state_type;
 use chrono::{DateTime, Utc};
@@ -394,12 +395,10 @@ fn decode_screenshot(data_url: &str) -> Result<Screenshot, String> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err("截图不能超过 5 MB".into());
     }
-    let (file_name, mime) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        ("screenshot.png", "image/png")
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        ("screenshot.jpg", "image/jpeg")
-    } else {
-        return Err("截图只支持 PNG 或 JPEG 格式".into());
+    let (file_name, mime) = match ImageFormat::detect(&bytes) {
+        Some(ImageFormat::Png) => ("screenshot.png", "image/png"),
+        Some(ImageFormat::Jpeg) => ("screenshot.jpg", "image/jpeg"),
+        _ => return Err("截图只支持 PNG 或 JPEG 格式".into()),
     };
     Ok(Screenshot {
         bytes,
@@ -678,6 +677,7 @@ mod tests {
             "screenshot.jpg"
         );
         assert!(decode_screenshot(&url(b"GIF89a")).is_err());
+        assert!(decode_screenshot(&url(b"RIFF1234WEBP")).is_err());
     }
 
     #[test]

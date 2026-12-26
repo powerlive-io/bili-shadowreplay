@@ -13,7 +13,7 @@ use std::path::{Component, Path};
 use tauri::Manager;
 
 use super::{jobs, workflow};
-use crate::{agent, handlers, state::State};
+use crate::{agent, handlers, image_signature::ImageFormat, state::State};
 
 mod preview;
 pub(crate) use preview::PreviewSlot;
@@ -886,18 +886,16 @@ async fn video_cover_result(output_dir: &Path, id: i64, cover: &str) -> Result<V
     }
     // Cover updates write to a .jpg filename even when the supplied data URL
     // contains another image format. Determine the MIME type from the bytes.
-    let mime_type = if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        "image/jpeg"
-    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "image/gif"
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        "image/webp"
-    } else {
-        return Err(format!(
-            "Unsupported video cover image format for video {id}"
-        ));
+    let mime_type = match ImageFormat::detect(&bytes) {
+        Some(ImageFormat::Jpeg) => "image/jpeg",
+        Some(ImageFormat::Png) => "image/png",
+        Some(ImageFormat::Gif) => "image/gif",
+        Some(ImageFormat::WebP) => "image/webp",
+        None => {
+            return Err(format!(
+                "Unsupported video cover image format for video {id}"
+            ))
+        }
     };
     Ok(json!({
         "response": { "id": id, "cover": if inline { None } else { Some(cover) } },

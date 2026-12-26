@@ -17,6 +17,7 @@ mod ffmpeg;
 mod handlers;
 #[cfg(feature = "headless")]
 mod http_server;
+mod image_signature;
 #[cfg(any(feature = "gui", test))]
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod legacy_dirs;

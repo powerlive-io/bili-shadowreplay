@@ -32,6 +32,7 @@ use crate::handlers::video::{
     ass_primary_font_name, auto_subtitle_material, create_material, ensure_material_duration,
     notify_materials_created, run_queued, validate_ass_document,
 };
+use crate::image_signature::has_png_signature;
 use crate::material::Peaks;
 use crate::progress::progress_reporter::{ProgressReporter, ProgressReporterTrait};
 use crate::project::{
@@ -107,7 +108,6 @@ pub struct OverlayImage {
 
 /// Largest picture accepted for one overlay; a whole 1920×1080 frame is far less.
 const MAX_OVERLAY_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// An overlay's picture decoded, with its top left on the picture.
 struct DecodedOverlayImage {
@@ -123,7 +123,7 @@ fn decode_overlay_images(
     let mut decoded = HashMap::new();
     for image in images {
         let bytes = decode_data_url(&image.image)?;
-        if !bytes.starts_with(PNG_SIGNATURE) || bytes.len() > MAX_OVERLAY_IMAGE_BYTES {
+        if !has_png_signature(&bytes) || bytes.len() > MAX_OVERLAY_IMAGE_BYTES {
             return Err("文字或贴纸的画面无效".to_string());
         }
         if !(image.x.is_finite() && image.y.is_finite()) {

@@ -15,6 +15,7 @@ use crate::{
         audio, config, migrate, project, recorder as rooms, screenshot, sticker, summary, upload,
         video,
     },
+    image_signature::has_png_signature,
     project::RenderSettings,
     state::State,
     subtitle_generator::powerlive::{MAX_HOTWORDS, SENTENCE_MAX_LENGTH_RANGE},
@@ -750,7 +751,7 @@ pub(in crate::mcp) async fn get_recording_screenshot(
         .read_bounded(&name, MAX_IMAGE_BYTES)
         .await
         .map_err(|_| "Cannot read screenshot (8 MiB maximum)")?;
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if !has_png_signature(&bytes) {
         return Err("Screenshot is not a PNG".into());
     }
     Ok(json!({
