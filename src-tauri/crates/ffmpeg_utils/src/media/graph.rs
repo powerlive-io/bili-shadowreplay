@@ -57,7 +57,7 @@ pub(super) async fn run(
     let mut completed = run_media(move |cancelled| {
         let _session = sources.profiler.as_ref().map(|profile| profile.start());
         crate::profiling::measure("worker", || {
-            validate(&plan, &sources)?;
+            validation::graph(&plan, &sources)?;
             let job = crate::profiling::measure("setup", || {
                 Job::new(plan, sources, progress, cancelled)
             })?;
@@ -86,238 +86,6 @@ pub(super) async fn run(
     }
     completed.progress.emit(MediaStage::Completed, true);
     Ok(completed.result)
-}
-fn input_source(route: &StreamRoute) -> Option<(usize, StreamSelector)> {
-    match route.source {
-        StreamSource::Input { input, selector } => Some((input, selector)),
-        _ => None,
-    }
-}
-fn validate(plan: &MediaPlan, sources: &MediaBindings) -> Result<(), String> {
-    if matches!(plan.progress_total, MediaProgressTotal::Known(value) if !value.is_finite() || value < 0.0)
-    {
-        return Err("媒体进度总时长无效".into());
-    }
-    crate::metadata::initialize()?;
-    if plan.inputs.is_empty() || plan.outputs.is_empty() || plan.routes.is_empty() {
-        return Err("媒体计划必须包含输入、输出和路由".into());
-    }
-    let mut paths = BTreeSet::new();
-    for output in &plan.outputs {
-        if !paths.insert(output.path.clone()) {
-            return Err("多个媒体输出不能使用同一路径".into());
-        }
-        execute::format_name(output)?;
-        util::options(&output.options)?;
-        for t in [output.seek, output.duration].into_iter().flatten() {
-            util::time(t)?;
-        }
-        for input in &plan.inputs {
-            if let MediaSource::File(path) = &input.source {
-                if *path == output.path
-                    || path
-                        .canonicalize()
-                        .ok()
-                        .zip(output.path.canonicalize().ok())
-                        .is_some_and(|(a, b)| a == b)
-                {
-                    return Err("媒体输出不能覆盖输入".into());
-                }
-            }
-        }
-    }
-    for input in &plan.inputs {
-        util::options(&input.options)?;
-        util::options(&input.decoder_options)?;
-        if let Some(s) = input.seek {
-            util::time(s.seconds)?;
-        }
-        if let Some(t) = input.duration {
-            util::time(t)?;
-        }
-        if input
-            .decoder_threads
-            .is_some_and(|t| t == 0 || t > i32::MAX as usize)
-        {
-            return Err("解码线程数无效".into());
-        }
-        if !matches!(input.source, MediaSource::File(_))
-            && (input.seek.is_some()
-                || input.copy_timestamps
-                || input.format.is_some()
-                || !input.options.is_empty()
-                || !input.decoder_options.is_empty()
-                || input.decoder_threads.is_some())
-        {
-            return Err("生成/原始帧输入不支持文件定位或解码选项".into());
-        }
-        match &input.source {
-            MediaSource::GeneratedVideo(s) => {
-                if s.color.is_empty()
-                    || s.color
-                        .bytes()
-                        .any(|c| matches!(c, 0 | b':' | b'\'' | b'[' | b']' | b';'))
-                    || s.width == 0
-                    || s.height == 0
-                    || s.width > i32::MAX as u32
-                    || s.height > i32::MAX as u32
-                    || s.frame_rate_num == 0
-                    || s.frame_rate_den == 0
-                    || s.frame_rate_num > i32::MAX as u32
-                    || s.frame_rate_den > i32::MAX as u32
-                {
-                    return Err("生成视频参数无效".into());
-                }
-            }
-            MediaSource::GeneratedAudio(s) => {
-                if s.sample_rate == 0
-                    || s.sample_rate > i32::MAX as u32
-                    || s.channel_layout.is_empty()
-                    || s.channel_layout
-                        .bytes()
-                        .any(|c| matches!(c, 0 | b':' | b'\'' | b'[' | b']' | b';'))
-                {
-                    return Err("生成音频参数无效".into());
-                }
-            }
-            MediaSource::RawVideo(s) => {
-                s.validate()?;
-            }
-            MediaSource::File(_) | MediaSource::GainEnvelope(_) => (),
-        }
-    }
-    let mut bound = BTreeSet::new();
-    for (i, s) in &sources.raw_video {
-        if !bound.insert(*i) {
-            return Err("原始视频输入重复绑定".into());
-        }
-        match plan.inputs.get(*i).map(|s| &s.source) {
-            Some(MediaSource::RawVideo(spec)) if *spec == s.spec() => (),
-            _ => return Err("原始视频绑定与声明不一致".into()),
-        }
-    }
-    for (i, s) in plan.inputs.iter().enumerate() {
-        if matches!(s.source, MediaSource::RawVideo(_)) && !bound.contains(&i) {
-            return Err(format!("原始视频输入{i}没有绑定生产者"));
-        }
-    }
-    let mut processed = BTreeSet::new();
-    for (index, _) in &sources.video_processors {
-        if !processed.insert(*index) {
-            return Err("视频帧处理器重复绑定".into());
-        }
-        if !matches!(
-            plan.routes.get(*index),
-            Some(StreamRoute {
-                source: StreamSource::Filter { .. },
-                mode: StreamMode::Video(VideoEncodeOptions {
-                    frame_processor: true,
-                    ..
-                }),
-                ..
-            })
-        ) {
-            return Err("视频帧处理器必须绑定已声明处理器的滤镜视频路由".into());
-        }
-    }
-    for (index, route) in plan.routes.iter().enumerate() {
-        if route.output >= plan.outputs.len() {
-            return Err("媒体路由引用了不存在的输出".into());
-        }
-        if input_source(route).is_some_and(|(i, _)| i >= plan.inputs.len()) {
-            return Err("媒体路由引用了不存在的输入".into());
-        }
-        match &route.mode {
-            StreamMode::Video(o) => {
-                execute::validate_video(o)?;
-                if o.frame_processor && !processed.contains(&index) {
-                    return Err("视频帧处理器缺少绑定".into());
-                }
-                if o.frame_processor && o.hardware_device.is_some() {
-                    return Err("视频帧处理器自行管理硬件设备，不能再指定图设备".into());
-                }
-            }
-            StreamMode::Audio(o) => {
-                let c = ffmpeg::encoder::find_by_name(&o.encoder)
-                    .ok_or_else(|| format!("找不到音频编码器 {}", o.encoder))?;
-                if c.medium() != media::Type::Audio {
-                    return Err("音频路由必须使用音频编码器".into());
-                }
-                util::validate_options(c, &o.options)?;
-                if o.bit_rate.is_some_and(|v| v > i64::MAX as u64)
-                    || o.sample_rate.is_some_and(|v| v == 0 || v > i32::MAX as u32)
-                {
-                    return Err("音频编码参数超出范围".into());
-                }
-            }
-            StreamMode::Subtitle(_) => {
-                return Err("多输入媒体计划尚不支持字幕路由；请显式使用单输入字幕编码计划".into())
-            }
-            StreamMode::Copy => (),
-        }
-    }
-    if let Some(g) = &plan.filter_graph {
-        if g.spec.trim().is_empty() || g.spec.as_bytes().contains(&0) {
-            return Err("复杂滤镜图不能为空或包含NUL".into());
-        }
-        let mut names = BTreeSet::new();
-        for b in &g.inputs {
-            if matches!(b.selector, StreamSelector::AllAudio) {
-                return Err("滤镜输入只能绑定单一音轨；AllAudio仅用于直接流映射".into());
-            }
-            label(&b.label)?;
-            if !names.insert(b.label.clone()) || b.input >= plan.inputs.len() {
-                return Err("滤镜图输入标签重复或输入索引无效".into());
-            }
-        }
-        let mut outs = BTreeSet::new();
-        for b in &g.outputs {
-            label(&b.label)?;
-            if !outs.insert(b.label.clone()) {
-                return Err("滤镜图输出标签重复".into());
-            }
-        }
-        for out in &g.outputs {
-            let routes = plan
-                .routes
-                .iter()
-                .filter(|r| matches!(&r.source,StreamSource::Filter{label} if *label==out.label))
-                .collect::<Vec<_>>();
-            if routes.len() != 1 {
-                return Err(format!(
-                    "滤镜图输出{}必须且只能映射一次；多路输出请在图内使用split/asplit",
-                    out.label
-                ));
-            }
-            if !matches!(
-                (&routes[0].mode, out.kind),
-                (StreamMode::Video(_), MediaKind::Video) | (StreamMode::Audio(_), MediaKind::Audio)
-            ) {
-                return Err("滤镜输出类型必须匹配视频/音频编码路由".into());
-            }
-        }
-        for r in &plan.routes {
-            if let StreamSource::Filter { label } = &r.source {
-                if !outs.contains(label) {
-                    return Err(format!("滤镜路由引用了未声明的输出{label}"));
-                }
-            }
-        }
-    } else if plan
-        .routes
-        .iter()
-        .any(|r| matches!(r.source, StreamSource::Filter { .. }))
-    {
-        return Err("滤镜输出路由缺少滤镜图".into());
-    }
-    Ok(())
-}
-fn label(value: &str) -> Result<(), String> {
-    if value.is_empty() || value.bytes().any(|v| matches!(v, 0 | b'[' | b']' | b';')) {
-        Err("滤镜标签无效".into())
-    } else {
-        Ok(())
-    }
 }
 
 struct FileInput {
@@ -538,20 +306,12 @@ impl Output {
             .time_base();
         packet.set_stream(stream);
         packet.set_position(-1);
-        if self.flags & ffi::AVFMT_NOTIMESTAMPS == 0 {
-            if let (Some(dts), Some(last)) = (packet.dts(), self.last[stream]) {
-                let minimum = last
-                    .checked_add(i64::from(self.flags & ffi::AVFMT_TS_NONSTRICT == 0))
-                    .ok_or("媒体DTS溢出")?;
-                if dts < minimum {
-                    if packet.pts().is_some_and(|p| p >= dts) {
-                        packet.set_pts(Some(packet.pts().unwrap().max(minimum)));
-                    }
-                    packet.set_dts(Some(minimum));
-                }
-            }
-        }
-        self.last[stream] = packet.dts();
+        crate::output::repair_packet_dts(
+            &mut packet,
+            self.flags,
+            &mut self.last[stream],
+            "媒体DTS溢出",
+        )?;
         progress.packet(&packet, base);
         perf::measure("mux_write", || {
             packet.write_interleaved(&mut self.native.output)

@@ -345,22 +345,12 @@ fn record_sync(
         }
         packet.set_stream(route.output_index);
         packet.set_position(-1);
-        // Like fftools and MediaPlan's muxer, repair live timestamp jitter in
-        // the final output time base. Keep independent clocks for each stream.
-        if mux_flags & ffi::AVFMT_NOTIMESTAMPS == 0 {
-            if let (Some(dts), Some(last)) = (packet.dts(), route.last_dts) {
-                let minimum = last
-                    .checked_add(i64::from(mux_flags & ffi::AVFMT_TS_NONSTRICT == 0))
-                    .ok_or("录制 DTS 溢出")?;
-                if dts < minimum {
-                    if let Some(pts) = packet.pts().filter(|pts| *pts >= dts) {
-                        packet.set_pts(Some(pts.max(minimum)));
-                    }
-                    packet.set_dts(Some(minimum));
-                }
-            }
-        }
-        route.last_dts = packet.dts();
+        crate::output::repair_packet_dts(
+            &mut packet,
+            mux_flags,
+            &mut route.last_dts,
+            "录制 DTS 溢出",
+        )?;
         output.write_packet(&packet)?;
     };
     if cancelled.load(Ordering::Acquire) {

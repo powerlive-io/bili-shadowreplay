@@ -15,6 +15,7 @@ mod raw_video;
 mod subtitle;
 mod transport;
 mod util;
+mod validation;
 mod video;
 mod video_clock;
 mod video_encoder;

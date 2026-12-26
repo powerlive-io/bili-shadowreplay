@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-use ffmpeg_next::{self as ffmpeg, ffi, format};
+use ffmpeg_next::{self as ffmpeg, ffi, format, Packet};
 
 use crate::path_str;
 
@@ -99,4 +99,73 @@ impl NativeOutput {
 
 fn native_error(context: &str, error: ffmpeg::Error) -> String {
     format!("{context}: {error}")
+}
+
+/// Repair jitter in the final output time base, tracking one stream at a time.
+pub(crate) fn repair_packet_dts(
+    packet: &mut Packet,
+    mux_flags: i32,
+    last_dts: &mut Option<i64>,
+    overflow: &str,
+) -> Result<(), String> {
+    if mux_flags & ffi::AVFMT_NOTIMESTAMPS == 0 {
+        if let (Some(dts), Some(last)) = (packet.dts(), *last_dts) {
+            let minimum = last
+                .checked_add(i64::from(mux_flags & ffi::AVFMT_TS_NONSTRICT == 0))
+                .ok_or(overflow)?;
+            if dts < minimum {
+                if let Some(pts) = packet.pts().filter(|pts| *pts >= dts) {
+                    packet.set_pts(Some(pts.max(minimum)));
+                }
+                packet.set_dts(Some(minimum));
+            }
+        }
+    }
+    *last_dts = packet.dts();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mux_dts_respects_strictness_and_original_pts_order() {
+        for (flags, dts, pts, expected_dts, expected_pts) in [
+            (0, 10, Some(10), 11, Some(11)),
+            (0, 9, Some(8), 11, Some(8)),
+            (0, 9, Some(12), 11, Some(12)),
+            (0, 9, None, 11, None),
+            (ffi::AVFMT_TS_NONSTRICT, 10, Some(10), 10, Some(10)),
+            (ffi::AVFMT_TS_NONSTRICT, 9, Some(9), 10, Some(10)),
+            (ffi::AVFMT_NOTIMESTAMPS, 9, Some(9), 9, Some(9)),
+        ] {
+            let mut last = Some(10);
+            let mut packet = Packet::empty();
+            packet.set_dts(Some(dts));
+            packet.set_pts(pts);
+            repair_packet_dts(&mut packet, flags, &mut last, "overflow").unwrap();
+            assert_eq!(packet.dts(), Some(expected_dts));
+            assert_eq!(packet.pts(), expected_pts);
+            assert_eq!(last, packet.dts());
+        }
+    }
+
+    #[test]
+    fn missing_dts_resets_history_and_overflow_leaves_it_intact() {
+        let mut last = Some(i64::MAX);
+        let mut packet = Packet::empty();
+        packet.set_dts(Some(1));
+        let error = repair_packet_dts(&mut packet, 0, &mut last, "录制 DTS 溢出").unwrap_err();
+        assert_eq!(error, "录制 DTS 溢出");
+        assert_eq!(packet.dts(), Some(1));
+        assert_eq!(last, Some(i64::MAX));
+
+        packet.set_dts(None);
+        repair_packet_dts(&mut packet, 0, &mut last, "overflow").unwrap();
+        assert_eq!(last, None);
+        packet.set_dts(Some(1));
+        repair_packet_dts(&mut packet, 0, &mut last, "overflow").unwrap();
+        assert_eq!(last, Some(1));
+    }
 }

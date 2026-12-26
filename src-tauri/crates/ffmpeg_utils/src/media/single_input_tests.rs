@@ -339,6 +339,61 @@ async fn native_software_probe_and_small_video_encode_work_without_cli() {
     assert_clean(directory.path());
 }
 
+#[test]
+fn validation_preserves_path_alias_and_progress_error_priority() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("input.mp4");
+    fs::write(&input, b"original").unwrap();
+    fs::create_dir(directory.path().join("sub")).unwrap();
+    let alias = directory.path().join("sub/../input.mp4");
+    let mut request = plan(&input, &alias, StreamMode::Copy, StreamMode::Copy);
+    let sources = MediaBindings::default();
+
+    request.progress_total = MediaProgressTotal::Known(f64::NAN);
+    assert_eq!(
+        validation::single_input(&request).unwrap_err(),
+        "媒体输出不能覆盖输入"
+    );
+    assert_eq!(
+        validation::graph(&request, &sources).unwrap_err(),
+        "媒体进度总时长无效"
+    );
+    request.progress_total = MediaProgressTotal::Known(0.0);
+    assert_eq!(
+        validation::graph(&request, &sources).unwrap_err(),
+        "媒体输出不能覆盖输入"
+    );
+}
+
+#[test]
+fn validation_reports_the_same_audio_errors_before_filter_graph_errors() {
+    for (encoder, expected) in [
+        ("no_such_codec", "找不到音频编码器 no_such_codec"),
+        ("aac", "音频编码参数超出范围"),
+    ] {
+        let mut request = plan(
+            Path::new("input.mp4"),
+            Path::new("output.mp4"),
+            StreamMode::Copy,
+            StreamMode::Audio(AudioEncodeOptions {
+                encoder: encoder.into(),
+                sample_rate: Some(0),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(validation::single_input(&request).unwrap_err(), expected);
+        request.filter_graph = Some(FilterGraphPlan {
+            spec: String::new(),
+            inputs: vec![],
+            outputs: vec![],
+        });
+        assert_eq!(
+            validation::graph(&request, &MediaBindings::default()).unwrap_err(),
+            expected
+        );
+    }
+}
+
 #[tokio::test]
 async fn invalid_native_plans_and_unavailable_hardware_preserve_output_without_cli() {
     let directory = tempfile::tempdir().unwrap();

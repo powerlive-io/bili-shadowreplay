@@ -26,7 +26,7 @@ pub(super) async fn run(
     progress: Option<MediaProgressCallback>,
 ) -> Result<MediaJobResult, String> {
     let mut completed = run_media(move |cancelled| {
-        validate(&plan)?;
+        validation::single_input(&plan)?;
         execute(plan, progress, cancelled)
     })
     .await?;
@@ -39,119 +39,11 @@ pub(super) async fn run(
 }
 pub(super) async fn probe(options: VideoEncodeOptions) -> Result<(), String> {
     run_media(move |cancelled| {
-        validate_video(&options)?;
+        validation::video_encoder(&options)?;
         crate::metadata::initialize()?;
         VideoStage::probe(options, cancelled)
     })
     .await
-}
-
-pub(super) fn validate_video(options: &VideoEncodeOptions) -> Result<(), String> {
-    let codec = ffmpeg::encoder::find_by_name(&options.encoder)
-        .ok_or_else(|| format!("找不到视频编码器 {}", options.encoder))?;
-    if codec.medium() != media::Type::Video {
-        return Err("视频路由必须使用视频编码器".into());
-    }
-    util::validate_options(codec, &options.options)?;
-    if options.tag.as_ref().is_some_and(|tag| tag.len() != 4) {
-        return Err("视频编码标签必须为4字节".into());
-    }
-    if options.buffer_size.is_some_and(|v| v > i32::MAX as u64)
-        || options.gop.is_some_and(|v| v > i32::MAX as u32)
-        || options.threads.is_some_and(|v| v > i32::MAX as usize)
-        || options.bit_rate.is_some_and(|v| v > i64::MAX as u64)
-        || options.max_rate.is_some_and(|v| v > i64::MAX as u64)
-    {
-        return Err("视频编码参数超出范围".into());
-    }
-    if let FrameRatePolicy::Constant { num, den } = options.frame_rate {
-        if num == 0 || den == 0 || num > i32::MAX as u32 || den > i32::MAX as u32 {
-            return Err("视频帧率无效".into());
-        }
-    }
-    if let Some(device) = &options.hardware_device {
-        if device.kind.is_empty()
-            || device.kind.as_bytes().contains(&0)
-            || device
-                .device
-                .as_ref()
-                .is_some_and(|d| d.as_bytes().contains(&0))
-        {
-            return Err("硬件设备配置无效".into());
-        }
-    }
-    Ok(())
-}
-fn validate(plan: &MediaPlan) -> Result<(), String> {
-    if plan.inputs.len() != 1 || plan.outputs.len() != 1 {
-        return Err("当前执行器仅支持一个输入和一个输出".into());
-    }
-    if plan.routes.is_empty() {
-        return Err("媒体计划必须至少指定一个流路由".into());
-    }
-    let input = &plan.inputs[0];
-    let output = &plan.outputs[0];
-    util::options(&input.options)?;
-    util::options(&input.decoder_options)?;
-    if input.file_path()? == output.path
-        || input
-            .file_path()?
-            .canonicalize()
-            .ok()
-            .zip(output.path.canonicalize().ok())
-            .is_some_and(|(a, b)| a == b)
-    {
-        return Err("媒体输出不能覆盖输入".into());
-    }
-    if let Some(seek) = input.seek {
-        util::time(seek.seconds)?;
-    }
-    for value in [input.duration, output.seek, output.duration]
-        .into_iter()
-        .flatten()
-    {
-        util::time(value)?;
-    }
-    util::options(&output.options)?;
-    if matches!(plan.progress_total, MediaProgressTotal::Known(value) if !value.is_finite() || value < 0.0)
-    {
-        return Err("媒体进度总时长无效".into());
-    }
-    crate::metadata::initialize()?;
-    for route in &plan.routes {
-        if !matches!(route.source, StreamSource::Input { input: 0, .. }) || route.output != 0 {
-            return Err("媒体路由引用了不存在的输入或输出".into());
-        }
-        match &route.mode {
-            StreamMode::Copy => (),
-            StreamMode::Video(options) => validate_video(options)?,
-            StreamMode::Audio(options) => {
-                let codec = ffmpeg::encoder::find_by_name(&options.encoder)
-                    .ok_or_else(|| format!("找不到音频编码器 {}", options.encoder))?;
-                if codec.medium() != media::Type::Audio {
-                    return Err("音频路由必须使用音频编码器".into());
-                }
-                util::validate_options(codec, &options.options)?;
-                if options.bit_rate.is_some_and(|v| v > i64::MAX as u64)
-                    || options
-                        .sample_rate
-                        .is_some_and(|v| v == 0 || v > i32::MAX as u32)
-                {
-                    return Err("音频编码参数超出范围".into());
-                }
-            }
-            StreamMode::Subtitle(options) => {
-                if let Some(name) = &options.encoder {
-                    let codec = ffmpeg::encoder::find_by_name(name)
-                        .ok_or_else(|| format!("找不到字幕编码器 {name}"))?;
-                    if codec.medium() != media::Type::Subtitle {
-                        return Err("字幕路由必须使用字幕编码器".into());
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 struct Completed {
@@ -665,20 +557,12 @@ impl Mux {
             .time_base();
         packet.set_stream(output);
         packet.set_position(-1);
-        if self.flags & ffi::AVFMT_NOTIMESTAMPS == 0 {
-            if let (Some(dts), Some(last)) = (packet.dts(), self.last_dts[output]) {
-                let minimum = last
-                    .checked_add(i64::from(self.flags & ffi::AVFMT_TS_NONSTRICT == 0))
-                    .ok_or("媒体DTS溢出")?;
-                if dts < minimum {
-                    if packet.pts().is_some_and(|pts| pts >= dts) {
-                        packet.set_pts(Some(packet.pts().unwrap().max(minimum)));
-                    }
-                    packet.set_dts(Some(minimum));
-                }
-            }
-        }
-        self.last_dts[output] = packet.dts();
+        crate::output::repair_packet_dts(
+            &mut packet,
+            self.flags,
+            &mut self.last_dts[output],
+            "媒体DTS溢出",
+        )?;
         progress.packet(&packet, output_base);
         packet
             .write_interleaved(&mut self.native.output)
