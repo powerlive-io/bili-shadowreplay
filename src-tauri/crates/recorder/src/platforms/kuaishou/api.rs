@@ -444,6 +444,26 @@ fn find_image_url(value: &Value, keys: &[&str]) -> Option<String> {
     }
 }
 
+fn state_cover_url(state: &Value, json_str: &str) -> Option<String> {
+    if let Some(url) = find_image_url(state, &["cover", "coverUrl", "poster", "image"]) {
+        return Some(url);
+    }
+
+    for pattern in [
+        r#""poster"\s*:\s*"([^"]+)""#,
+        r#""coverUrl"\s*:\s*"([^"]+)""#,
+        r#""cover"\s*:\s*"([^"]+)""#,
+    ] {
+        if let Some(cap) = Regex::new(pattern)
+            .ok()
+            .and_then(|re| re.captures(json_str))
+        {
+            return decode_json_string(&cap[1]);
+        }
+    }
+    None
+}
+
 fn quality_rank(label: &str) -> i64 {
     let lower = label.to_ascii_lowercase();
     if lower.contains("4k") || lower.contains("2160") || lower.contains("uhd") {
@@ -526,8 +546,55 @@ fn stream_format(url: &str, declared: Option<Format>) -> Option<Format> {
 
 struct LivePage {
     json_str: String,
+    state: Option<Value>,
     live_data: LiveStreamResponse,
     streams: Vec<StreamInfo>,
+}
+
+impl LivePage {
+    fn room_images(
+        &self,
+        html_cover: Option<String>,
+        html_avatar: Option<String>,
+    ) -> (String, String) {
+        // Typed fields belong to the active room; image fallbacks search the full state.
+        let avatar = self
+            .live_data
+            .author
+            .as_ref()
+            .and_then(|author| author.head_url.as_deref())
+            .map(normalize_image_url)
+            .filter(|url| !url.is_empty())
+            .or_else(|| {
+                find_image_url(
+                    self.state.as_ref()?,
+                    &[
+                        "headurl",
+                        "headUrl",
+                        "avatar",
+                        "avatarUrl",
+                        "portrait",
+                        "profilePic",
+                        "avatarThumb",
+                    ],
+                )
+            });
+
+        let cover = self
+            .live_data
+            .live_stream
+            .as_ref()
+            .and_then(|stream| stream.cover_url.as_deref())
+            .map(normalize_image_url)
+            .filter(|url| !url.is_empty())
+            .or_else(|| state_cover_url(self.state.as_ref()?, &self.json_str))
+            .or_else(|| avatar.clone());
+
+        // Only the pre-HTML avatar can stand in for a missing cover.
+        let cover = cover.filter(|url| !url.is_empty()).or(html_cover);
+        let avatar = avatar.filter(|url| !url.is_empty()).or(html_avatar);
+        (cover.unwrap_or_default(), avatar.unwrap_or_default())
+    }
 }
 
 // Room status and stream discovery must agree, including on pages with only
@@ -605,6 +672,7 @@ fn parse_live_page(html: &str) -> Result<LivePage, RecorderError> {
     streams.retain(|stream| seen.insert(stream.url.clone()));
     Ok(LivePage {
         json_str,
+        state,
         live_data,
         streams,
     })
@@ -625,13 +693,11 @@ pub async fn get_room_info(
     url: &str,
 ) -> Result<RoomInfo, RecorderError> {
     let html_str = fetch_web_html(client, account, url).await?;
-    let LivePage {
-        json_str,
-        live_data,
-        streams,
-    } = parse_live_page(&html_str)?;
+    let page = parse_live_page(&html_str)?;
     let (html_title, html_cover, html_avatar) = extract_metadata_from_html(&html_str);
+    let (final_cover, final_avatar) = page.room_images(html_cover, html_avatar);
 
+    let live_data = page.live_data;
     let live_stream = live_data.live_stream.unwrap_or_default();
     let author = live_data.author.unwrap_or_default();
     let author_name = if author.name.is_empty() {
@@ -650,66 +716,6 @@ pub async fn get_room_info(
     } else {
         account.id.clone()
     };
-    let author_avatar = author
-        .head_url
-        .clone()
-        .map(|url| normalize_image_url(&url))
-        .filter(|url| !url.is_empty())
-        .or_else(|| {
-            if let Ok(value) = serde_json::from_str::<Value>(&json_str) {
-                find_image_url(
-                    &value,
-                    &[
-                        "headurl",
-                        "headUrl",
-                        "avatar",
-                        "avatarUrl",
-                        "portrait",
-                        "profilePic",
-                        "avatarThumb",
-                    ],
-                )
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default();
-
-    let cover_url = live_stream
-        .cover_url
-        .clone()
-        .map(|url| normalize_image_url(&url))
-        .filter(|url| !url.is_empty());
-
-    let room_cover_url = if let Some(url) = cover_url {
-        url
-    } else {
-        // Try finding cover recursively, BUT explicitly exclude avatar-like keys first
-        if let Ok(value) = serde_json::from_str::<Value>(&json_str) {
-            find_image_url(&value, &["cover", "coverUrl", "poster", "image"])
-                .or_else(|| {
-                    // Try regex fallback for poster/cover patterns in HTML
-                    let patterns = [
-                        r#""poster"\s*:\s*"([^"]+)""#,
-                        r#""coverUrl"\s*:\s*"([^"]+)""#,
-                        r#""cover"\s*:\s*"([^"]+)""#,
-                    ];
-                    for pattern in patterns {
-                        if let Ok(re) = Regex::new(pattern) {
-                            if let Some(cap) = re.captures(&json_str) {
-                                if let Some(m) = cap.get(1) {
-                                    return decode_json_string(m.as_str());
-                                }
-                            }
-                        }
-                    }
-                    None
-                })
-                .unwrap_or_else(|| author_avatar.clone())
-        } else {
-            author_avatar.clone()
-        }
-    };
 
     let final_title = live_stream
         .caption
@@ -719,20 +725,8 @@ pub async fn get_room_info(
         .or(html_title)
         .unwrap_or_else(|| format!("{}'s live", author_name));
 
-    let final_cover = if room_cover_url.is_empty() {
-        html_cover.unwrap_or_default()
-    } else {
-        room_cover_url
-    };
-
-    let final_avatar = if author_avatar.is_empty() {
-        html_avatar.unwrap_or_default()
-    } else {
-        author_avatar
-    };
-
     Ok(RoomInfo {
-        live_status: !streams.is_empty(),
+        live_status: !page.streams.is_empty(),
         room_title: final_title,
         room_cover_url: final_cover,
         user_id: author_id,
@@ -1115,6 +1109,54 @@ mod tests {
         let (_, cover, avatar) = extract_metadata_from_html(html);
         assert_eq!(avatar.as_deref(), Some("https://cdn/a"));
         assert_eq!(cover.as_deref(), Some(r"bad\q\//&x=1"));
+    }
+
+    fn room_images(state: &str) -> (String, String) {
+        let html = format!(
+            r#""poster":"//html/cover","headUrl":"//html/avatar","hlsPlayUrl":"https://cdn.test/live.m3u8"
+            <script>window.__INITIAL_STATE__={state};</script>"#
+        );
+        let (_, cover, avatar) = extract_metadata_from_html(&html);
+        parse_live_page(&html).unwrap().room_images(cover, avatar)
+    }
+
+    #[test]
+    fn active_room_images_take_precedence_over_full_state_fallbacks() {
+        let state = r#"{"cover":{"url":"//state/cover"},"portrait":["//state/avatar"],
+            "liveroom":{"activeIndex":1,"playList":[
+                {"liveStream":{"coverUrl":"//other"},"author":{}},
+                {"liveStream":{"coverUrl":" //active/cover "},"author":{"headUrl":"//active/avatar"}}
+            ]}}"#;
+        assert_eq!(
+            room_images(state),
+            (
+                "https://active/cover".into(),
+                "https://active/avatar".into()
+            )
+        );
+        let blank = state
+            .replace("//active/cover", "")
+            .replace("//active/avatar", "");
+        assert_eq!(
+            room_images(&blank),
+            ("https://state/cover".into(), "https://state/avatar".into())
+        );
+    }
+
+    #[test]
+    fn cover_fallback_distinguishes_missing_empty_and_malformed_state() {
+        // The duplicate key hides the original poster from the parsed object only.
+        let raw = r#"{"poster":"//raw","poster":null,"headUrl":"//author"}"#;
+        assert_eq!(room_images(raw).0, "//raw");
+        assert_eq!(room_images(r#"{"headUrl":"//author"}"#).0, "https://author");
+        assert_eq!(
+            room_images(r#"{"cover":" ","headUrl":"//author"}"#).0,
+            "https://html/cover"
+        );
+        assert_eq!(
+            room_images(r#"{"poster":"//raw",broken}"#),
+            ("https://html/cover".into(), "https://html/avatar".into())
+        );
     }
 
     #[test]

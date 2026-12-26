@@ -24,6 +24,8 @@ pub const DEFAULT_CDN: &str = "";
 pub const DEFAULT_RATE: u64 = 0;
 pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:154.0) Gecko/20100101 Firefox/154.0";
+const ROOM_API_NAME: &str = "RoomApi";
+const ENCRYPTION_API_NAME: &str = "getEncryption";
 const KEY_FALLBACK_TTL_SECS: u64 = 24 * 60 * 60;
 const STREAM_SELECTION_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const MOBILE_ROOM_BASE: &str = "https://m.douyu.com";
@@ -304,38 +306,18 @@ pub async fn get_room_info(
     account: &Account,
     room_id: u64,
 ) -> Result<DouyuRoomInfo, DouyuApiError> {
-    let endpoint = "RoomApi";
     let url = format!("{ROOM_API_BASE}/{room_id}");
     let request = client
         .get(url)
-        .headers(request_headers(account, room_id, endpoint)?);
-    let (status, body) = send_text(request, endpoint).await?;
+        .headers(request_headers(account, room_id, ROOM_API_NAME)?);
+    let (status, body) = send_text(request, ROOM_API_NAME).await?;
+    parse_room_info(status, &body)
+}
 
-    if !status.is_success() {
-        if is_auth_failure(status, &body) {
-            return Err(DouyuApiError::Authentication {
-                detail: format!("RoomApi HTTP {status}"),
-            });
-        }
-        return Err(DouyuApiError::Http { endpoint, status });
-    }
-
-    let response =
-        response::parse_room_response(&body).map_err(|error| DouyuApiError::InvalidResponse {
-            endpoint,
-            detail: error.to_string(),
-        })?;
-    if response.error != 0 {
-        return Err(classify_api_response(
-            endpoint,
-            response.error,
-            &response.msg,
-        ));
-    }
-
-    response.data.ok_or_else(|| DouyuApiError::InvalidResponse {
-        endpoint,
-        detail: "RoomApi returned no room data".to_string(),
+fn parse_room_info(status: StatusCode, body: &str) -> Result<DouyuRoomInfo, DouyuApiError> {
+    parse_api_data(ROOM_API_NAME, status, body, "room", |body| {
+        let response = response::parse_room_response(body)?;
+        Ok((response.error, response.msg, response.data))
     })
 }
 
@@ -353,45 +335,56 @@ async fn get_encryption_key(
         }
     }
 
-    let endpoint = "getEncryption";
     let request = client
         .get(encryption_endpoint)
         .query(&[("did", DEFAULT_DID)])
-        .headers(request_headers(account, room_id, endpoint)?);
-    let (status, body) = send_text(request, endpoint).await?;
+        .headers(request_headers(account, room_id, ENCRYPTION_API_NAME)?);
+    let (status, body) = send_text(request, ENCRYPTION_API_NAME).await?;
+    let data = parse_encryption_key(status, &body)?;
+    let cached = CachedEncryptionKey::new(data, DEFAULT_USER_AGENT.to_string());
+    *cache.write().await = Some(cached.clone());
+    Ok(cached)
+}
 
+fn parse_encryption_key(
+    status: StatusCode,
+    body: &str,
+) -> Result<DouyuEncryptionData, DouyuApiError> {
+    parse_api_data(ENCRYPTION_API_NAME, status, body, "key", |body| {
+        let response = response::parse_encryption_response(body)?;
+        Ok((response.error, response.msg, response.data))
+    })
+}
+
+fn parse_api_data<T>(
+    endpoint: &'static str,
+    status: StatusCode,
+    body: &str,
+    data_name: &str,
+    parse: impl FnOnce(&str) -> serde_json::Result<(i32, String, Option<T>)>,
+) -> Result<T, DouyuApiError> {
+    // Unlike play requests, a successful HTTP response is classified by its envelope only.
     if !status.is_success() {
-        if is_auth_failure(status, &body) {
+        if is_auth_failure(status, body) {
             return Err(DouyuApiError::Authentication {
-                detail: format!("getEncryption HTTP {status}"),
+                detail: format!("{endpoint} HTTP {status}"),
             });
         }
         return Err(DouyuApiError::Http { endpoint, status });
     }
 
-    let response = response::parse_encryption_response(&body).map_err(|error| {
-        DouyuApiError::InvalidResponse {
-            endpoint,
-            detail: error.to_string(),
-        }
+    let (code, message, data) = parse(body).map_err(|error| DouyuApiError::InvalidResponse {
+        endpoint,
+        detail: error.to_string(),
     })?;
-    if response.error != 0 {
-        return Err(classify_api_response(
-            endpoint,
-            response.error,
-            &response.msg,
-        ));
+    if code != 0 {
+        return Err(classify_api_response(endpoint, code, &message));
     }
 
-    let data = response
-        .data
-        .ok_or_else(|| DouyuApiError::InvalidResponse {
-            endpoint,
-            detail: "getEncryption returned no key data".to_string(),
-        })?;
-    let cached = CachedEncryptionKey::new(data, DEFAULT_USER_AGENT.to_string());
-    *cache.write().await = Some(cached.clone());
-    Ok(cached)
+    data.ok_or_else(|| DouyuApiError::InvalidResponse {
+        endpoint,
+        detail: format!("{endpoint} returned no {data_name} data"),
+    })
 }
 
 /// Sign one H5 request with the key returned by `getEncryption`.
@@ -855,6 +848,70 @@ mod tests {
         r#"{"error":0,"data":{"rand_str":"rand","enc_time":1,"expire_at":2000000000,"key":"key","is_special":false,"enc_data":"encoded"}}"#
     }
 
+    #[test]
+    fn room_and_key_http_failures_are_classified_before_parsing() {
+        assert!(matches!(
+            parse_room_info(StatusCode::FORBIDDEN, ""),
+            Err(DouyuApiError::Authentication { detail }) if detail == "RoomApi HTTP 403 Forbidden"
+        ));
+        assert!(matches!(
+            parse_encryption_key(StatusCode::BAD_GATEWAY, "invalid token"),
+            Err(DouyuApiError::Authentication { detail }) if detail == "getEncryption HTTP 502 Bad Gateway"
+        ));
+        assert!(matches!(
+            parse_room_info(StatusCode::BAD_GATEWAY, "offline"),
+            Err(DouyuApiError::Http {
+                endpoint: "RoomApi",
+                status: StatusCode::BAD_GATEWAY
+            })
+        ));
+    }
+
+    #[test]
+    fn room_and_key_api_errors_take_precedence_over_missing_data() {
+        assert!(matches!(
+            parse_room_info(StatusCode::OK, r#"{"error":-5,"msg":"invalid token","data":""}"#),
+            Err(DouyuApiError::Offline { detail }) if detail == "RoomApi error -5: invalid token"
+        ));
+        assert!(matches!(
+            parse_encryption_key(StatusCode::OK, r#"{"error":-7,"msg":"鉴权失败"}"#),
+            Err(DouyuApiError::Authentication { detail }) if detail == "getEncryption error -7: 鉴权失败"
+        ));
+        assert!(matches!(
+            parse_encryption_key(StatusCode::OK, r#"{"error":-9,"msg":"busy"}"#),
+            Err(DouyuApiError::Api { endpoint: "getEncryption", code: -9, message }) if message == "busy"
+        ));
+    }
+
+    #[test]
+    fn room_and_key_invalid_responses_keep_endpoint_diagnostics() {
+        assert!(matches!(
+            parse_room_info(StatusCode::OK, r#"{"data":null}"#),
+            Err(DouyuApiError::InvalidResponse { endpoint: "RoomApi", detail })
+                if detail == "RoomApi returned no room data"
+        ));
+        assert!(matches!(
+            parse_encryption_key(StatusCode::OK, r#"{"data":""}"#),
+            Err(DouyuApiError::InvalidResponse { endpoint: "getEncryption", detail })
+                if detail == "getEncryption returned no key data"
+        ));
+        let body = "invalid token";
+        assert!(matches!(
+            parse_encryption_key(StatusCode::OK, body),
+            Err(DouyuApiError::InvalidResponse { endpoint: "getEncryption", detail })
+                if detail == response::parse_encryption_response(body).unwrap_err().to_string()
+        ));
+    }
+
+    #[test]
+    fn successful_room_data_can_contain_authentication_text() {
+        let body = r#"{"error":0,"data":{"room_name":"Forbidden"}}"#;
+        assert_eq!(
+            parse_room_info(StatusCode::OK, body).unwrap().room_name,
+            "Forbidden"
+        );
+    }
+
     fn successful_play_body() -> &'static str {
         r#"{"error":0,"msg":"ok","data":{"room_id":123,"rtmp_url":"https://cdn.example/live","rtmp_live":"stream.flv?token=abc"}}"#
     }
@@ -937,6 +994,12 @@ mod tests {
         assert_eq!(encryption_requests, 2);
         assert_eq!(form_value(play_requests[0], "tt"), "100");
         assert_eq!(form_value(play_requests[1], "tt"), "101");
+    }
+
+    #[tokio::test]
+    async fn play_retries_plain_authentication_text_on_http_success() {
+        let (url, _) = mock_play_retry("invalid token").await;
+        assert_eq!(url, "https://cdn.example/live/stream.flv?token=abc");
     }
 
     #[tokio::test]
