@@ -11,6 +11,8 @@ node_modules
 dist
 build
 target
+test-results
+playwright-report
 *.log
 
 # Version control

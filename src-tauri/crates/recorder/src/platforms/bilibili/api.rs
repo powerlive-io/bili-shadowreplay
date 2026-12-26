@@ -12,6 +12,7 @@ use crate::utils::user_agent_generator;
 use crate::UserInfo as RecorderUserInfo;
 use async_trait::async_trait;
 use chrono::TimeZone;
+use danmu_stream::bilibili_origin;
 use pct_str::PctString;
 use pct_str::URIReserved;
 use rand::seq::IndexedRandom;
@@ -468,7 +469,8 @@ pub async fn get_user_info(
     let headers = account_headers(&account.cookies)?;
     let resp = client
         .get(format!(
-            "https://api.bilibili.com/x/space/wbi/acc/info?{params}"
+            "{}/x/space/wbi/acc/info?{params}",
+            bilibili_origin("https://api.bilibili.com")
         ))
         .headers(headers)
         .send()
@@ -569,7 +571,13 @@ pub async fn get_room_info(
     account: &Account,
     room_id: &str,
 ) -> Result<RoomInfo, RecorderError> {
-    get_room_info_with_base(client, account, room_id, "https://api.live.bilibili.com").await
+    get_room_info_with_base(
+        client,
+        account,
+        room_id,
+        bilibili_origin("https://api.live.bilibili.com"),
+    )
+    .await
 }
 
 /// Same as [`get_room_info`], but targets `api_base` (used by wiremock integration tests).
@@ -733,7 +741,7 @@ pub(super) async fn get_stream_info_with_clients(
         format,
         codec,
         qn,
-        "https://api.live.bilibili.com",
+        bilibili_origin("https://api.live.bilibili.com"),
     )
     .await?;
     // The wiremock adapter test calls `get_stream_info_with_base` directly so
@@ -1032,7 +1040,10 @@ pub async fn get_sign(client: &Client, mut parameters: Value) -> Result<String, 
         22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
     ];
     let nav_info: Value = client
-        .get("https://api.bilibili.com/x/web-interface/nav")
+        .get(format!(
+            "{}/x/web-interface/nav",
+            bilibili_origin("https://api.bilibili.com")
+        ))
         .headers(generate_user_agent_header())
         .send()
         .await?
@@ -1136,6 +1147,20 @@ fn check_upos_response(body: &Value, require_ack: bool) -> Result<(), RecorderEr
     Ok(())
 }
 
+fn member_origin() -> &'static str {
+    bilibili_origin("https://member.bilibili.com")
+}
+
+fn upos_url(preupload: &PreuploadResponse) -> String {
+    let path = preupload.upos_uri.replace("upos:/", "");
+    let origin = format!("https:{}", preupload.endpoint);
+    format!(
+        "{}/{}",
+        bilibili_origin(&origin),
+        path.trim_start_matches('/')
+    )
+}
+
 async fn preupload_video(
     client: &Client,
     account: &Account,
@@ -1148,7 +1173,7 @@ async fn preupload_video(
         .ok_or_else(|| RecorderError::InvalidValue)?;
     let response = upload_json(
         client
-            .get("https://member.bilibili.com/preupload")
+            .get(format!("{}/preupload", member_origin()))
             .query(&[("name", file_name), ("r", "upos"), ("profile", "ugcfx/bup")])
             .headers(headers),
     )
@@ -1163,9 +1188,8 @@ async fn post_video_meta(
     file_size: u64,
 ) -> Result<PostVideoMetaResponse, RecorderError> {
     let url = format!(
-        "https:{}{}?uploads=&output=json&profile=ugcfx/bup&filesize={}&partsize={}&biz_id={}",
-        preupload_response.endpoint,
-        preupload_response.upos_uri.replace("upos:/", ""),
+        "{}?uploads=&output=json&profile=ugcfx/bup&filesize={}&partsize={}&biz_id={}",
+        upos_url(preupload_response),
         file_size,
         preupload_response.chunk_size,
         preupload_response.biz_id
@@ -1211,18 +1235,17 @@ async fn upload_video(
 
         while retry_count < max_retries && !success {
             let url = format!(
-                    "https:{}{}?partNumber={}&uploadId={}&chunk={}&chunks={}&size={}&start={}&end={}&total={}",
-                    params.preupload_response.endpoint,
-                    params.preupload_response.upos_uri.replace("upos:/", ""),
-                    chunk + 1,
-                    params.post_video_meta_response.upload_id,
-                    chunk,
-                    total_chunks,
-                    read_total,
-                    offset,
-                    offset + read_total as u64,
-                    file_size
-                );
+                "{}?partNumber={}&uploadId={}&chunk={}&chunks={}&size={}&start={}&end={}&total={}",
+                upos_url(params.preupload_response),
+                chunk + 1,
+                params.post_video_meta_response.upload_id,
+                chunk,
+                total_chunks,
+                read_total,
+                offset,
+                offset + read_total as u64,
+                file_size
+            );
 
             match client
                 .put(&url)
@@ -1294,9 +1317,8 @@ async fn end_upload(
     }
     let preupload_response = params.preupload_response;
     let url = format!(
-        "https:{}{}?output=json&name={}&profile=ugcfx/bup&uploadId={}&biz_id={}",
-        preupload_response.endpoint,
-        preupload_response.upos_uri.replace("upos:/", ""),
+        "{}?output=json&name={}&profile=ugcfx/bup&uploadId={}&biz_id={}",
+        upos_url(preupload_response),
         preupload_response.upos_uri,
         params.post_video_meta_response.upload_id,
         preupload_response.biz_id
@@ -1408,7 +1430,8 @@ pub async fn upload_cover(
     cover: &str,
 ) -> Result<String, RecorderError> {
     let url = format!(
-        "https://member.bilibili.com/x/vu/web/cover/up?ts={}&csrf={}",
+        "{}/x/vu/web/cover/up?ts={}&csrf={}",
+        member_origin(),
         chrono::Local::now().timestamp_millis(),
         account.csrf
     );
@@ -1459,7 +1482,7 @@ pub async fn get_video_typelist(
     client: &Client,
     account: &Account,
 ) -> Result<Vec<response::Typelist>, RecorderError> {
-    let url = "https://member.bilibili.com/x/vupre/web/archive/pre?lang=cn";
+    let url = format!("{}/x/vupre/web/archive/pre?lang=cn", member_origin());
     let headers = account_headers(&account.cookies)?;
     let resp: GeneralResponse = client
         .get(url)

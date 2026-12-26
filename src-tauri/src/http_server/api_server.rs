@@ -3207,7 +3207,13 @@ async fn api_router(state: State, access: ApiAccess) -> Router {
 }
 
 pub async fn start_api_server(state: State, access: ApiAccess) {
-    let addr = access.address();
+    // Let the OS allocate a private port per Playwright test. Never attach
+    // test clients to an existing BSR instance on the normal headless port.
+    let addr = if cfg!(feature = "e2e") {
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0))
+    } else {
+        access.address()
+    };
     let router = api_router(state, access).await;
     if !addr.ip().is_loopback() {
         log::warn!("Headless API has no built-in authentication; restrict access to this listener");
@@ -3216,7 +3222,8 @@ pub async fn start_api_server(state: State, access: ApiAccess) {
 
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => {
-            log::info!("API server listening on http://{}", addr);
+            let bound = listener.local_addr().unwrap_or(addr);
+            log::info!("API server listening on http://{}", bound);
             listener
         }
         Err(e) => {

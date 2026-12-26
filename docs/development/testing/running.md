@@ -51,10 +51,31 @@ yarn test:updater
 yarn test:subtitle
 
 # Svelte 与 TypeScript 静态检查，不是运行时测试
-yarn check
+yarn run check
 ```
 
 这些测试通过 Node 测试运行器执行；部分平台专属用例会在其他系统上跳过。
+
+## Playwright 端到端测试
+
+按上文准备可直接用 Cargo 编译 headless 的环境，并安装 Google Chrome（需要 H.264/AAC 解码）、`ffmpeg` 和 `ffprobe`。测试视频依赖 FFmpeg 的 `libx264`、AAC 编码器和 `drawtext` 滤镜；Playwright 录屏还需要自己的 FFmpeg：
+
+```bash
+yarn playwright install ffmpeg
+yarn tsc -p e2e
+yarn test:e2e
+
+# 单独运行一条链路，显示浏览器
+yarn test:e2e e2e/live.spec.ts --headed
+```
+
+`yarn test:e2e` 会构建网页和 `--no-default-features --features e2e` 的 Rust 程序。每个用例独立启动 headless 进程和本机回环平台服务，使用 `test-results/` 下的配置、SQLite、录制目录和输出目录。无需启动已有 BSR、填写 Cookie 或连接真实直播间。`e2e` 是专用测试构建，不要用它部署服务。
+
+- 直播用例复用 recorder 的 B 站 JSON 样本，模拟开播、滚动 HLS 和二进制弹幕。断流用例主动断开播放列表连接，检查重新取流和录制文件增长。重启会停止进程，再从同一数据目录启动。
+- 编辑用例从 12 秒 MP4 保留第 2 至 8 秒。下载后核对音视频时长、画面时间码和字幕出现区间，并逐秒比较闪光和音频脉冲的时间差。
+- 投稿用例由本机接口核对分片和稿件参数，确认任务进行中后，分别返回成功和拒绝。不会向 B 站投稿。
+
+失败时运行 `yarn playwright show-report` 查看操作轨迹、截图、录屏和后端日志，也可以用 `yarn playwright show-trace <trace.zip 路径>` 打开单条轨迹。再次运行前请另存需要保留的 `test-results/` 和 `playwright-report/`。
 
 ## Rust 单元与集成测试
 

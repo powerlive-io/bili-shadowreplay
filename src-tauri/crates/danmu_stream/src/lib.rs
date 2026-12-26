@@ -2,6 +2,33 @@ pub mod danmu_stream;
 mod http_client;
 pub mod provider;
 
+/// Shared by the Bilibili recorder, danmu and submission clients. Only the
+/// E2E build reads the port, and it cannot fall back to a production origin.
+pub fn bilibili_origin(production: &str) -> &str {
+    #[cfg(feature = "e2e")]
+    {
+        use std::sync::LazyLock;
+
+        static ORIGINS: LazyLock<(String, String)> = LazyLock::new(|| {
+            let port: u16 = std::env::var("BSR_E2E_PORT")
+                .expect("missing E2E platform port")
+                .parse()
+                .expect("invalid E2E platform port");
+            (
+                format!("http://127.0.0.1:{port}"),
+                format!("ws://127.0.0.1:{port}"),
+            )
+        });
+        if production.starts_with("wss:") {
+            &ORIGINS.1
+        } else {
+            &ORIGINS.0
+        }
+    }
+    #[cfg(not(feature = "e2e"))]
+    production
+}
+
 /// Initialize V8 on the common parent thread before starting runtimes that
 /// sign Douyin room or WebSocket requests. V8's protected platform requires
 /// this on hosts with thread-isolated memory (e.g. Linux with pkeys).

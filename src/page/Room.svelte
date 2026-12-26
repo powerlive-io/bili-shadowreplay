@@ -526,6 +526,7 @@
                 {#if room.recording}
                   <button
                     class="ui-btn ui-btn-ghost ui-btn-icon"
+                    aria-label={`预览正在录制的直播间 ${room.room_info.room_id}`}
                     onclick={() => {
                       invoke("open_live", {
                         platform: room.room_info.platform,

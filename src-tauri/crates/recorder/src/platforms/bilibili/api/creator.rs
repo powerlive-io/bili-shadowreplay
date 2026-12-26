@@ -29,7 +29,7 @@ impl<'a> Creator<'a> {
         Self {
             client,
             account,
-            host: "https://member.bilibili.com",
+            host: super::member_origin(),
         }
     }
 

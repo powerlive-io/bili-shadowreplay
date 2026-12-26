@@ -114,6 +114,7 @@ plist = "1.7"
 custom-protocol = ["tauri/custom-protocol"]
 cuda = ["whisper-cpp-rs/cuda"]
 headless = []
+e2e = ["headless", "danmu_stream/e2e"]
 default = ["gui", "credential-encryption"]
 credential-encryption = ["dep:keyring"]
 gui = [

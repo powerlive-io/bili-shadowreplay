@@ -907,7 +907,10 @@ async fn cover_data_url(path: &Path) -> Result<String, String> {
 }
 
 pub(super) fn upload_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    #[cfg(feature = "e2e")]
+    let builder = builder.no_proxy();
+    builder
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .timeout(std::time::Duration::from_secs(90))
@@ -1203,6 +1206,9 @@ pub async fn get_video_typelist(
     state: state_type!(),
 ) -> Result<Vec<bilibili::response::Typelist>, String> {
     let account = state.db.get_account_by_platform("bilibili").await?;
+    #[cfg(feature = "e2e")]
+    let client = upload_client()?;
+    #[cfg(not(feature = "e2e"))]
     let client = reqwest::Client::new();
     match bilibili::api::get_video_typelist(&client, &account.to_account()).await {
         Ok(typelist) => Ok(typelist),

@@ -21,6 +21,7 @@ use tokio::{
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::{
+    bilibili_origin,
     http_client::ApiClient,
     provider::{DanmuMessageType, DanmuProvider},
     DanmuStreamError,
@@ -100,7 +101,7 @@ impl BiliDanmu {
         log::debug!("ws_hosts: {:?}", ws_hosts);
         // try to connect to ws_hsots, once success, send the token to the tx
         for i in ws_hosts {
-            let host = format!("wss://{}/sub", i.host);
+            let host = format!("{}/sub", bilibili_origin(&format!("wss://{}", i.host)));
             match connect_async(&host).await {
                 Ok((c, _)) => {
                     conn = Some(c);
@@ -227,8 +228,8 @@ impl BiliDanmu {
             .client
             .get(
                 &format!(
-                    "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo?{}",
-                    params
+                    "{}/xlive/web-room/v1/index/getDanmuInfo?{params}",
+                    bilibili_origin("https://api.live.bilibili.com")
                 ),
                 None,
             )
@@ -253,8 +254,8 @@ impl BiliDanmu {
             .client
             .get(
                 &format!(
-                    "https://api.live.bilibili.com/room/v1/Room/room_init?{}",
-                    params
+                    "{}/room/v1/Room/room_init?{params}",
+                    bilibili_origin("https://api.live.bilibili.com")
                 ),
                 None,
             )
@@ -288,7 +289,13 @@ impl BiliDanmu {
     async fn get_wbi_key(&self) -> Result<String, DanmuStreamError> {
         let nav_info: serde_json::Value = self
             .client
-            .get("https://api.bilibili.com/x/web-interface/nav", None)
+            .get(
+                &format!(
+                    "{}/x/web-interface/nav",
+                    bilibili_origin("https://api.bilibili.com")
+                ),
+                None,
+            )
             .await?
             .json()
             .await?;

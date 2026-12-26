@@ -36,6 +36,8 @@ src-tauri/windows-runtime/licenses/HDiffPatch.txt
 # test files
 src-tauri/tests/audio/*.srt
 .fixture-refresh/
+/test-results/
+/playwright-report/
 
 .env
 
