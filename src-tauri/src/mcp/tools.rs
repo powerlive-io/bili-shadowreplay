@@ -452,14 +452,14 @@ pub(crate) async fn confirm_call(state: &State, name: &str, args: Value) -> Resu
             return Err("Read-only mode cannot transcribe project materials".into());
         }
         let batch = handlers::project::approved_batch(state, args).await?;
-        let record = jobs::TaskRecord {
+        let record = jobs::TaskRecord::Mcp {
             task_type: handlers::project::TRANSCRIBE_BATCH,
             metadata: batch.metadata(),
         };
         let background = state.clone();
         let task = jobs::new_task_id();
         let id = task.clone();
-        return jobs::start(state, task, record.task_type, Some(record), async move {
+        return jobs::start(state, task, record, async move {
             batch.run(&background, &id).await
         })
         .await;
@@ -1170,15 +1170,10 @@ pub(crate) async fn call_with_preview(
         }
         Action::GenerateVideoSubtitle => {
             let id: i64 = argument(&args, "id")?;
-            let task_id = jobs::new_task_id();
-            let background = state.clone();
-            let event_id = task_id.clone();
-            jobs::start(
+            jobs::start_handler(
                 state,
-                task_id,
                 "generate_video_subtitle",
-                None,
-                async move {
+                |background, event_id| async move {
                     handlers::video::generate_video_subtitle(
                         command_state!(background),
                         event_id,
@@ -1208,10 +1203,7 @@ pub(crate) async fn call_with_preview(
         Action::ClipRange => {
             let params = clip_range_params(&args)?;
             let danmu_cache = caller.danmu_cache();
-            let task_id = jobs::new_task_id();
-            let background = state.clone();
-            let event_id = task_id.clone();
-            jobs::start(state, task_id, "clip_range", None, async move {
+            jobs::start_handler(state, "clip_range", |background, event_id| async move {
                 let video = handlers::video::clip_range_with_cache(
                     &background,
                     event_id,
@@ -1233,10 +1225,7 @@ pub(crate) async fn call_with_preview(
                     && creates_rough_cut(name, &args),
                 danmu_cache: caller.danmu_cache(),
             };
-            let task_id = jobs::new_task_id();
-            let background = state.clone();
-            let event_id = task_id.clone();
-            jobs::start(state, task_id, "generate_materials", None, async move {
+            jobs::start_handler(state, "generate_materials", |background, event_id| async move {
                 let generated = handlers::project::generate_materials_with_options(
                     &background,
                     event_id,
@@ -1255,7 +1244,7 @@ pub(crate) async fn call_with_preview(
             let platform: String = argument(&args, "platform")?;
             let room_id: String = argument(&args, "room_id")?;
             let live_id: String = argument(&args, "live_id")?;
-            let record = jobs::TaskRecord {
+            let record = jobs::TaskRecord::Mcp {
                 task_type: "generate_archive_subtitle",
                 metadata: json!({ "platform": platform, "room_id": room_id, "live_id": live_id }),
             };
@@ -1267,25 +1256,19 @@ pub(crate) async fn call_with_preview(
                 &id,
             )
             .await?;
-            jobs::start(
-                state,
-                id,
-                "generate_archive_subtitle",
-                Some(record),
-                async move {
-                    background
-                        .recorder_manager
-                        .generate_archive_subtitle_with_progress(
-                            platform.parse()?,
-                            &room_id,
-                            &live_id,
-                            Some(reporter),
-                        )
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    Ok(json!({ "platform": platform, "room_id": room_id, "live_id": live_id }))
-                },
-            )
+            jobs::start(state, id, record, async move {
+                background
+                    .recorder_manager
+                    .generate_archive_subtitle_with_progress(
+                        platform.parse()?,
+                        &room_id,
+                        &live_id,
+                        Some(reporter),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(json!({ "platform": platform, "room_id": room_id, "live_id": live_id }))
+            })
             .await
         }
         Action::GetTask => {

@@ -168,6 +168,71 @@ async fn recorder_lookup_keeps_the_model_tool_future_small() {
 }
 
 #[tokio::test]
+async fn room_record_tools_return_the_same_newest_first_page_under_distinct_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = crate::state::test_state(dir.path()).await;
+    for (platform, room, live) in [
+        (PlatformType::BiliBili, "123", "1000"),
+        (PlatformType::BiliBili, "123", "2000"),
+        (PlatformType::BiliBili, "123", "3000"),
+        (PlatformType::BiliBili, "123", "4000"),
+        (PlatformType::Douyin, "123", "5000"),
+        (PlatformType::BiliBili, "456", "6000"),
+    ] {
+        state
+            .db
+            .add_record(platform, "session", live, room, "title", None)
+            .await
+            .unwrap();
+    }
+
+    let args = json!({"platform":"bilibili", "room_id":"123", "offset":1, "limit":2});
+    for (action, field) in [
+        ("get_archives", "archives"),
+        ("get_recent_record", "records"),
+    ] {
+        let result = execute_bsr_read_tool(&state, action, args.clone())
+            .await
+            .unwrap();
+        assert_eq!(result.as_object().unwrap().len(), 1);
+        let rows = result[field].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["live_id"], "3000");
+        assert_eq!(rows[1]["live_id"], "2000");
+    }
+
+    let all = execute_bsr_read_tool(
+        &state,
+        "get_recent_record_all",
+        json!({"offset":0, "limit":10}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(all["records"].as_array().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn room_record_tools_require_room_identity_and_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = crate::state::test_state(dir.path()).await;
+    for action in ["get_archives", "get_recent_record"] {
+        for (key, kind) in [
+            ("platform", "string"),
+            ("room_id", "string"),
+            ("offset", "integer"),
+            ("limit", "integer"),
+        ] {
+            let mut args = json!({"platform":"bilibili", "room_id":"123", "offset":0, "limit":2});
+            args.as_object_mut().unwrap().remove(key);
+            let error = execute_bsr_read_tool(&state, action, args)
+                .await
+                .unwrap_err();
+            assert_eq!(error, format!("Missing {kind} argument: {key}"), "{action}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn named_tools_validate_arguments_and_run_reads_without_approval() {
     let dir = tempfile::tempdir().unwrap();
     let state = crate::state::test_state(dir.path()).await;
@@ -1438,6 +1503,25 @@ async fn short_recording() -> (tempfile::TempDir, State) {
     ).await.unwrap();
 
     (dir, state)
+}
+
+#[tokio::test]
+async fn danmu_search_returns_only_the_first_matching_keyword_per_message() {
+    let (_dir, state) = short_recording().await;
+    let result = execute_bsr_read_tool(
+        &state,
+        "search_danmu_keywords",
+        json!({
+            "platform":"bilibili", "room_id":"123", "live_id":"100000",
+            "keywords":["absent", "oo", "good"], "context_seconds":1
+        }),
+    )
+    .await
+    .unwrap();
+    let matches = result["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["content"], "good");
+    assert_eq!(matches[0]["keyword"], "oo");
 }
 
 #[tokio::test]
