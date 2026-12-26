@@ -39,3 +39,15 @@ export function assertMacosDeployment(loadCommands, minimum, file) {
     }
   }
 }
+
+export function matchesMacosArchitecture(run, file, arch) {
+  return !arch || run("lipo", ["-archs", file]).split(/\s+/).includes(arch);
+}
+
+export function assertMacosFileDeployment(run, file, minimum) {
+  assertMacosDeployment(run("otool", ["-l", file]), minimum, file);
+}
+
+export function exportsMetalObjects(run, file) {
+  return run("nm", ["-gU", file]).includes("_vkExportMetalObjectsEXT");
+}
