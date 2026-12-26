@@ -128,42 +128,61 @@ test("the edit trace distinguishes dialogue timing and constrained zoom from exa
     { op: "add", from_edit: { index: 0, edge: "start", delay_frames: 6 }, duration_frames: 80,
       item: { kind: "audio", audio_id: 4, duck_db: 10 } },
   ] } }, true);
-  assert.match(edit.changes[0].label, /慢了一步.*弹入.*对白结束后.*延迟 4 帧/);
-  assert.match(edit.changes[1].label, /保护画面.*最多 1.2 倍.*起始帧 50/);
-  assert.match(edit.changes[2].label, /对白时降低 10 dB.*跟随第 1 项开始.*延迟 6 帧/);
+  assert.deepEqual(edit.changes, [
+    { label: "添加文字 · 「慢了一步」 · 弹入 · 对白结束后 · 延迟 4 帧 · 时长 60 帧", target: undefined },
+    { label: "添加局部放大 · 保护画面 · 最多 1.2 倍 · 起始帧 50 · 时长 25 帧", target: undefined },
+    { label: "添加音频 · 对白时降低 10 dB · 跟随第 1 项开始 · 延迟 6 帧 · 时长 80 帧", target: undefined },
+  ]);
 });
 
 test("script-only projects show a scene list without treating the canvas as recorded footage", async () => {
   const { projectActivity } = await loadActivity();
   const saved = projectActivity({ executed: true, name: "create_project", writeReceipt: { project_id: 8 },
-    args: { material_ids: [], story: { scenes: [{ title: "看得越远，\n看见的就越早。", seconds: 4 }] } } }, false);
+    args: { material_ids: [], story: { scenes: [
+      { title: "看得越远，\n看见的就越早。", seconds: 4, group: {}, continue_motion: true, audio: { audio_id: 3 } },
+      null, ...Array(11).fill({ seconds: 0 }),
+    ] } } }, false);
   assert.equal(saved.projectId, 8);
   assert.equal(saved.operation, "制作图文视频");
-  assert.match(saved.changes[0].label, /第 1 幕.*看得越远.*4 秒/);
+  assert.equal(saved.changes.length, 12);
+  assert.deepEqual(saved.changes[0], { label: "第 1 幕 · 看得越远， 看见的就越早。 · 4 秒 · 组件组 · 延续动画 · 音频 #3" });
+  assert.deepEqual(saved.changes[1], { label: "第 2 幕 · undefined 秒" });
+  assert.deepEqual(saved.changes[11], { label: "第 12 幕 · 0 秒" });
 });
 
 test("cutaway summary distinguishes original frame references from a new graphic project", async () => {
   const { projectActivity } = await loadActivity();
   const draft = projectActivity({ executed: true, name: "edit_project_composition",
-    args: { id: 7, explain: { from_frame: 60, frame_ref: 0, scenes: [{ title: "转向", seconds: 3 }] } } },
+    args: { id: 7, edits: [{ op: "remove" }], subtitle_style: {},
+      explain: { from_frame: 60, frame_ref: 0, scenes: [{ title: "转向", seconds: 3 }] } } },
     false, { editedIds: ["still", "background", "title"], timeline: "draft" });
   assert.equal(draft.projectId, 7);
   assert.equal(draft.operation, "叠加全屏图解");
   assert.equal(draft.phase, "preview");
-  assert.match(draft.changes[0].label, /60 帧起.*定格第 0 帧.*保留原声与字幕/);
-  assert.match(draft.changes[1].label, /转向.*3 秒/);
-  assert.equal(draft.changes[1].target, undefined);
+  assert.deepEqual(draft.changes, [
+    { label: "第 60 帧起 · 定格第 0 帧 · 保留原声与字幕" },
+    { label: "第 1 幕 · 转向 · 3 秒" },
+  ]);
 });
 
 test("template summary leaves edit targets bound to their original indices", async () => {
   const { projectActivity } = await loadActivity();
-  const edits = [{ op: "add", from_frame: 0, duration_frames: 60,
-    item: { kind: "text", graphic_role: "title", text: "听声辨路" } }];
+  const edits = [
+    { op: "add", from_frame: 0, duration_frames: 60,
+      item: { kind: "text", graphic_role: "title", tracking: 0, text: "听声辨路", animation: "reveal" } },
+    { op: "remove", item: { kind: "shape", shape: "ellipse" } },
+    { op: "update", item: { kind: "motion", preset: "orbit", motion: { group: {}, seconds: 2 } } },
+  ];
   const draft = projectActivity({ executed: true, name: "edit_project_composition",
-    args: { id: 7, graphic_template: "live", edits } }, false, { editedIds: ["title-id"] });
-  assert.equal(draft.changes[0].label, "全片版式 · 直播角标");
-  assert.match(draft.changes[1].label, /主标题.*听声辨路/);
-  assert.equal(draft.changes[1].target, "title-id");
+    args: { id: 7, graphic_template: "live", edits, subtitle_style: {} } }, false,
+    { editedIds: ["title-id", "deleted", "orbit-id"] });
+  assert.deepEqual(draft.changes, [
+    { label: "全片版式 · 直播角标" },
+    { label: "添加文字 · 主标题 · 字距 0 em · 「听声辨路」 · 从左揭示 · 起始帧 0 · 时长 60 帧", target: "title-id" },
+    { label: "移除图形 · 椭圆", target: undefined },
+    { label: "调整动态组件 · 卫星环绕 · 组件组 · 演示 2 秒", target: "orbit-id" },
+    { label: "调整工程字幕样式" },
+  ]);
 });
 
 test("motion summaries distinguish held frames, replay and emphasis from dialogue", async () => {
@@ -175,12 +194,49 @@ test("motion summaries distinguish held frames, replay and emphasis from dialogu
     { kind: "callout", preset: "circle", keyframes: [{ frame: 0 }, { frame: 10, dx: 20 }] },
   ].map(item => ({ op: "add", item }));
   const draft = projectActivity({ executed: true, name: "edit_project_composition", args: { id: 7, edits } }, true);
-  assert.match(draft.changes[0].label, /信息卡.*即时回放.*注意落点/);
-  assert.match(draft.changes[1].label, /静音定格/);
-  assert.match(draft.changes[2].label, /0.5 倍静音回放/);
-  assert.match(draft.changes[3].label, /强调「落点」/);
-  assert.match(draft.changes[4].label, /2 个关键帧/);
-  assert.doesNotMatch(draft.changes[4].label, /弹入/);
+  assert.deepEqual(draft.changes.map(change => change.label), [
+    "添加文字 · 信息卡 · 「即时回放」 · 说明「注意落点」",
+    "添加画中画 · 静音定格",
+    "添加画中画 · 0.5 倍静音回放",
+    "添加字幕 · 强调「落点」",
+    "添加局部强调 · 手绘圈 · 2 个关键帧",
+  ]);
+});
+
+test("layer details precede media settings and timing, including resets and zero frames", async () => {
+  const { projectActivity } = await loadActivity();
+  const edits = [
+    { item: { kind: "transition", preset: "flash", frame_ref: 0, emphasis: null, animation: "none" } },
+    { item: { kind: "callout", preset: "arrow", position: { x: 0, y: 1 }, card: { detail: "" }, keyframes: [] } },
+    { item: { kind: "clip", scale: 2, ease_in_frames: 5, ease_out_frames: 6, index: 0, source_start_frame: 0,
+      volume: 0.456, duck_db: 0, fade_in_frames: 0, fade_out_frames: 9 },
+      from_frame: 0, from_subtitle: { edge: "start", delay_frames: 2 },
+      from_edit: { index: 1, edge: "end", delay_frames: 3 }, duration_frames: 0 },
+  ];
+  const draft = projectActivity({ executed: true, name: "edit_project_composition", args: { id: 7, edits } }, true);
+  assert.deepEqual(draft.changes.map(change => change.label), [
+    "调整切点转场 · 定格主轨第 0 帧 · 闪白 · 取消强调 · 取消动效",
+    "调整局部强调 · 指示箭头 · 目标 (0, 1) · 移除说明 · 清除关键帧 · 弹入",
+    "调整主轨片段 · 2 倍 · 推近 5 帧 · 拉回 6 帧 · 移至第 1 段 · 素材入点 0 帧 · 音量 46% · 关闭对白避让 · 淡入 0 帧 · 淡出 9 帧" +
+      " · 起始帧 0 · 对白开始时 · 延迟 2 帧 · 跟随第 2 项结束 · 延迟 3 帧 · 时长 0 帧",
+  ]);
+});
+
+test("invalid scenes fall back to edits without filtering missing items or shifting targets", async () => {
+  const { projectActivity } = await loadActivity();
+  const call = { executed: true, name: "edit_project_composition", writeReceipt: { edited_ids: ["a", 4, "c"] } };
+  const args = { id: 7, explain: { scenes: "invalid" }, graphic_template: "constructor", edits: [
+    null,
+    { op: "unknown", item: { kind: "unknown", shape: "constructor", animation: "unknown" },
+      from_edit: { index: 1.5, delay_frames: 4 } },
+    { op: "add", item: { kind: "callout", preset: "unknown", position: { x: "0", y: 1 }, keyframes: "bad" } },
+  ] };
+  assert.deepEqual(projectActivity({ ...call, args }, false).changes, [
+    { label: "调整时间轴元素", target: "a" },
+    { label: "调整时间轴元素 · 延迟 4 帧", target: undefined },
+    { label: "添加局部强调", target: "c" },
+  ]);
+  assert.deepEqual(projectActivity({ ...call, args: { ...args, edits: "invalid" } }, false).changes, []);
 });
 
 test("callout previews name the editable sticker and distinguish default pop from a still", async () => {

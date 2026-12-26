@@ -943,6 +943,8 @@ fn patch_typography(
     Ok(())
 }
 
+const OVERLAY_KIND_MISMATCH: &str = "Overlay kind does not match the existing item";
+
 fn patch_overlay(
     overlay: &mut Overlay,
     patch: Item,
@@ -961,96 +963,90 @@ fn patch_overlay(
     if !new && overlay.is_motion() != matches!(patch, Item::Motion { .. }) {
         return Err("Update motion: components only as kind=motion".into());
     }
-    match (&mut overlay.content, patch) {
-        (
-            OverlayContent::Sticker { element },
-            Item::Motion {
-                preset,
-                position,
-                dock,
-                size,
-                motion,
-            },
-        ) => {
-            if new && (preset.is_none() || motion.is_none()) {
-                return Err("A motion component requires preset and motion".into());
-            }
-            if let Some(preset) = preset {
-                element["src"] = json!(format!("motion:{preset}"));
-                element["aspect"] = json!(if preset == "counter" { 4 } else { 1 });
-            }
-            if let Some(spec) = motion {
-                element["motion"] = json!(spec);
-            }
-            if let Some(p) = position {
-                if dock.is_some() && (p.x.is_some() || p.y.is_some()) {
-                    return Err("Use dock or position.x/y, not both".into());
-                }
-                p.place(element)?;
-            }
-            if new || size.is_some() {
-                element["size"] = json!(size.unwrap_or(680));
-            }
+    match &mut overlay.content {
+        OverlayContent::Text { element } => {
+            patch_text(element, patch, overlay.graphic_role.as_deref(), new)
         }
-        (
-            OverlayContent::Sticker { element },
-            Item::Shape {
-                shape,
-                position,
-                width,
-                height,
-                fill,
-                radius,
-                ..
-            },
-        ) => {
-            let (w, h) = if new {
-                let kind = shape.ok_or("A shape needs shape: rect, ellipse or line")?;
-                let (w, h, radius) = match kind {
-                    ShapeKind::Rect => (360., 200., 0),
-                    ShapeKind::Ellipse => (240., 240., 0),
-                    ShapeKind::Line => (480., 8., 4),
-                };
-                element["shape"] = json!({"fill":"#85E3FF","radius":radius});
-                (w, h)
-            } else {
-                let size = element["size"].as_f64().ok_or("Missing shape size")?;
-                let aspect = element["aspect"].as_f64().ok_or("Missing shape aspect")?;
-                if !element["shape"].is_object() || aspect <= 0. {
-                    return Err("Invalid shape sticker".into());
-                }
-                (size * aspect.min(1.), size / aspect.max(1.))
-            };
-            if let Some(kind) = shape {
-                element["src"] = json!(kind.src());
+        OverlayContent::Video(video) => patch_video(video, patch, overlay.duration, fps, new),
+        OverlayContent::Sticker { element } => match patch {
+            Item::Shape { .. } => {
+                patch_shape(element, patch, new)?;
+                overlay.validate_shape()
             }
-            if let Some(position) = position {
-                position.place(element)?;
+            Item::Spotlight { .. } | Item::Backdrop { .. } | Item::Transition { .. } => {
+                patch_frame_effect(element, patch, new)?;
+                overlay.frame_effect()?;
+                Ok(())
             }
-            // Preserve both stored numbers on a style-only or motion-only edit.
-            if new || width.is_some() || height.is_some() {
-                let w = width.map_or(Ok(w), |v| bounded(v, 2., 1600., "width"))?;
-                let h = height.map_or(Ok(h), |v| bounded(v, 2., 1600., "height"))?;
-                element["size"] = json!(w.max(h));
-                element["aspect"] = json!(w / h);
-            }
-            if let Some(fill) = fill {
-                element["shape"]["fill"] = json!(fill);
-            }
-            if let Some(radius) = radius {
-                element["shape"]["radius"] = json!(bounded(radius, 0., 800., "radius")?);
-            }
-            overlay.validate_shape()?;
+            _ => patch_sticker(element, patch, sources, new),
+        },
+    }
+}
+
+fn set_sticker_dimensions(element: &mut Value, width: f64, height: f64) {
+    element["size"] = json!(width.max(height));
+    element["aspect"] = json!(width / height);
+}
+
+fn patch_shape(element: &mut Value, patch: Item, new: bool) -> Result<(), String> {
+    let Item::Shape {
+        shape,
+        position,
+        width,
+        height,
+        fill,
+        radius,
+        ..
+    } = patch
+    else {
+        return Err(OVERLAY_KIND_MISMATCH.into());
+    };
+    let (w, h) = if new {
+        let kind = shape.ok_or("A shape needs shape: rect, ellipse or line")?;
+        let (w, h, radius) = match kind {
+            ShapeKind::Rect => (360., 200., 0),
+            ShapeKind::Ellipse => (240., 240., 0),
+            ShapeKind::Line => (480., 8., 4),
+        };
+        element["shape"] = json!({"fill":"#85E3FF","radius":radius});
+        (w, h)
+    } else {
+        let size = element["size"].as_f64().ok_or("Missing shape size")?;
+        let aspect = element["aspect"].as_f64().ok_or("Missing shape aspect")?;
+        if !element["shape"].is_object() || aspect <= 0. {
+            return Err("Invalid shape sticker".into());
         }
-        (
-            OverlayContent::Sticker { element },
-            Item::Spotlight {
-                position,
-                width,
-                height,
-                opacity,
-            },
-        ) if new || element["src"] == "effect:spotlight" => {
+        (size * aspect.min(1.), size / aspect.max(1.))
+    };
+    if let Some(kind) = shape {
+        element["src"] = json!(kind.src());
+    }
+    if let Some(position) = position {
+        position.place(element)?;
+    }
+    // Preserve both stored numbers on a style-only or motion-only edit.
+    if new || width.is_some() || height.is_some() {
+        let w = width.map_or(Ok(w), |v| bounded(v, 2., 1600., "width"))?;
+        let h = height.map_or(Ok(h), |v| bounded(v, 2., 1600., "height"))?;
+        set_sticker_dimensions(element, w, h);
+    }
+    if let Some(fill) = fill {
+        element["shape"]["fill"] = json!(fill);
+    }
+    if let Some(radius) = radius {
+        element["shape"]["radius"] = json!(bounded(radius, 0., 800., "radius")?);
+    }
+    Ok(())
+}
+
+fn patch_frame_effect(element: &mut Value, patch: Item, new: bool) -> Result<(), String> {
+    match patch {
+        Item::Spotlight {
+            position,
+            width,
+            height,
+            opacity,
+        } if new || element["src"] == "effect:spotlight" => {
             if new {
                 if position.is_none() {
                     return Err("A spotlight needs position.x and position.y".into());
@@ -1077,13 +1073,9 @@ fn patch_overlay(
                 .as_f64()
                 .filter(|&h| h > 0.)
                 .ok_or("Invalid spotlight height")?;
-            element["size"] = json!(w.max(h));
-            element["aspect"] = json!(w / h);
-            overlay.frame_effect()?;
+            set_sticker_dimensions(element, w, h);
         }
-        (OverlayContent::Sticker { element }, Item::Backdrop { fill, opacity })
-            if new || element["src"] == "effect:backdrop" =>
-        {
+        Item::Backdrop { fill, opacity } if new || element["src"] == "effect:backdrop" => {
             if new {
                 *element = super::explain::backdrop(
                     element["id"].as_u64().ok_or("Missing backdrop id")? as u32,
@@ -1100,9 +1092,8 @@ fn patch_overlay(
             if let Some(alpha) = opacity {
                 element["effect"]["opacity"] = json!(alpha);
             }
-            overlay.frame_effect()?;
         }
-        (OverlayContent::Sticker { element }, Item::Transition { preset })
+        Item::Transition { preset }
             if new
                 || matches!(
                     element["src"].as_str(),
@@ -1120,89 +1111,138 @@ fn patch_overlay(
                 element["size"] = json!(1920);
                 element["aspect"] = json!(1920. / 1080.);
             }
-            overlay.frame_effect()?;
         }
-        (
-            OverlayContent::Text { element },
-            Item::Text {
-                text,
-                tracking,
-                emphasis,
-                card,
-                position,
-                font_size,
-                bold,
-                style,
-                ..
-            },
-        ) if element.is_object() => {
-            if let Some(position) = position {
-                position.place(element)?;
+        _ => return Err(OVERLAY_KIND_MISMATCH.into()),
+    }
+    Ok(())
+}
+
+fn patch_text(
+    element: &mut Value,
+    patch: Item,
+    role: Option<&str>,
+    new: bool,
+) -> Result<(), String> {
+    if !element.is_object() {
+        return Err(OVERLAY_KIND_MISMATCH.into());
+    }
+    let Item::Text {
+        text,
+        tracking,
+        emphasis,
+        card,
+        position,
+        font_size,
+        bold,
+        style,
+        ..
+    } = patch
+    else {
+        return Err(OVERLAY_KIND_MISMATCH.into());
+    };
+    if let Some(position) = position {
+        position.place(element)?;
+    }
+    if let Some(text) = text {
+        plain(&text)?;
+        element["content"] = json!(text);
+    }
+    if let Some(size) = font_size {
+        bounded(f64::from(size), 12.0, 800.0, "font_size")?;
+        element["fontSize"] = json!(size);
+    }
+    if let Some(bold) = bold {
+        element["bold"] = json!(bold);
+    }
+    graphics::patch_card(element, role, card)?;
+    patch_typography(element, tracking, emphasis)?;
+    if role.is_some() {
+        // The template pass checks text limits and sets the complete
+        // appearance after all operations, including role changes.
+        return Ok(());
+    }
+    if element["card"].is_object() {
+        if style.is_some() {
+            return Err("Reapply a card template to change its palette, or choose a plain text role before setting style".into());
+        }
+        let content = element["content"].as_str().unwrap_or_default();
+        if content.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
+            || content.chars().count() > 9
+            || element["fontSize"].as_f64().unwrap_or_default() > 240.
+        {
+            return Err(
+                "Use one card title of at most 9 characters and font_size up to 240".into(),
+            );
+        }
+        return Ok(());
+    }
+    if new || style.is_some() {
+        graphics::apply_text_style(element, style.as_deref().unwrap_or("white"))?;
+    }
+    validate_text_bounds(element)
+}
+
+fn validate_text_bounds(element: &Value) -> Result<(), String> {
+    // The CSS font is measured by the client. Bound the line box
+    // conservatively here; export rejects images over 4096x4096.
+    let text = element["content"].as_str().ok_or("Missing text")?;
+    let size = element["fontSize"].as_f64().ok_or("Missing font size")?;
+    let width = text
+        .split('\n')
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0) as f64;
+    let height = text.split('\n').count() as f64 * 1.25;
+    let tracking = element["tracking"].as_f64().unwrap_or_default();
+    if (width * (1. + tracking) + 0.7).hypot(height + 0.3) * size + size * 0.6 > 4096.0 {
+        return Err(
+            "Text may exceed the editor's 4096px overlay; reduce font_size or wrap lines".into(),
+        );
+    }
+    Ok(())
+}
+
+fn patch_sticker(
+    element: &mut Value,
+    patch: Item,
+    sources: &Sources,
+    new: bool,
+) -> Result<(), String> {
+    match patch {
+        Item::Motion {
+            preset,
+            position,
+            dock,
+            size,
+            motion,
+        } => {
+            if new && (preset.is_none() || motion.is_none()) {
+                return Err("A motion component requires preset and motion".into());
             }
-            if let Some(text) = text {
-                plain(&text)?;
-                element["content"] = json!(text);
+            if let Some(preset) = preset {
+                element["src"] = json!(format!("motion:{preset}"));
+                element["aspect"] = json!(if preset == "counter" { 4 } else { 1 });
             }
-            if let Some(size) = font_size {
-                bounded(f64::from(size), 12.0, 800.0, "font_size")?;
-                element["fontSize"] = json!(size);
+            if let Some(spec) = motion {
+                element["motion"] = json!(spec);
             }
-            if let Some(bold) = bold {
-                element["bold"] = json!(bold);
-            }
-            graphics::patch_card(element, overlay.graphic_role.as_deref(), card)?;
-            patch_typography(element, tracking, emphasis)?;
-            if overlay.graphic_role.is_some() {
-                // The template pass checks text limits and sets the complete
-                // appearance after all operations, including role changes.
-                return Ok(());
-            }
-            if element["card"].is_object() {
-                if style.is_some() {
-                    return Err("Reapply a card template to change its palette, or choose a plain text role before setting style".into());
+            if let Some(p) = position {
+                if dock.is_some() && (p.x.is_some() || p.y.is_some()) {
+                    return Err("Use dock or position.x/y, not both".into());
                 }
-                let content = element["content"].as_str().unwrap_or_default();
-                if content.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
-                    || content.chars().count() > 9
-                    || element["fontSize"].as_f64().unwrap_or_default() > 240.
-                {
-                    return Err(
-                        "Use one card title of at most 9 characters and font_size up to 240".into(),
-                    );
-                }
-                return Ok(());
+                p.place(element)?;
             }
-            if new || style.is_some() {
-                graphics::apply_text_style(element, style.as_deref().unwrap_or("white"))?;
-            }
-            // The CSS font is measured by the client. Bound the line box
-            // conservatively here; export rejects images over 4096x4096.
-            let text = element["content"].as_str().ok_or("Missing text")?;
-            let size = element["fontSize"].as_f64().ok_or("Missing font size")?;
-            let width = text
-                .split('\n')
-                .map(|line| line.chars().count())
-                .max()
-                .unwrap_or(0) as f64;
-            let height = text.split('\n').count() as f64 * 1.25;
-            let tracking = element["tracking"].as_f64().unwrap_or_default();
-            if (width * (1. + tracking) + 0.7).hypot(height + 0.3) * size + size * 0.6 > 4096.0 {
-                return Err(
-                    "Text may exceed the editor's 4096px overlay; reduce font_size or wrap lines"
-                        .into(),
-                );
+            if new || size.is_some() {
+                element["size"] = json!(size.unwrap_or(680));
             }
         }
-        (
-            OverlayContent::Sticker { element },
-            Item::Callout {
-                preset,
-                position,
-                size,
-                flip,
-                ..
-            },
-        ) if new => {
+        Item::Callout {
+            preset,
+            position,
+            size,
+            flip,
+            ..
+        } if new => {
             if !CALLOUTS.contains(&preset) {
                 return Err("Unknown callout preset".into());
             }
@@ -1221,16 +1261,13 @@ fn patch_overlay(
             element["aspect"] = json!(1.0);
             element["flip"] = json!(flip.unwrap_or(false));
         }
-        (
-            OverlayContent::Sticker { element },
-            Item::Sticker {
-                sticker_id,
-                position,
-                size,
-                flip,
-                ..
-            },
-        ) if element.is_object() => {
+        Item::Sticker {
+            sticker_id,
+            position,
+            size,
+            flip,
+            ..
+        } if element.is_object() => {
             if let Some(position) = position {
                 position.place(element)?;
             }
@@ -1247,64 +1284,73 @@ fn patch_overlay(
                 element["flip"] = json!(flip);
             }
         }
-        (
-            OverlayContent::Video(video),
-            Item::Video {
-                frame_ref,
-                material_id,
-                source_start_frame,
-                playback_rate,
-                crop,
-                position,
-                width,
-                volume: gain,
-                opacity,
-            },
-        ) => {
-            if !new && frame_ref.is_some() {
-                return Err("frame_ref is add-only. Update the resulting video by id.".into());
-            }
-            if let Some(id) = material_id {
-                if id <= 0 {
-                    return Err("Expected a positive material_id".into());
-                }
-                video.material_id = id;
-            }
-            if let Some(frame) = source_start_frame {
-                video.source_start = f64::from(frame) / fps;
-            }
-            if let Some(rate) = playback_rate {
-                video.playback_rate = Some(rate);
-                video.volume = 0.;
-            }
-            if let Some(crop) = crop {
-                if video.playback_rate.is_none() {
-                    return Err("crop requires playback_rate".into());
-                }
-                video.crop = (crop.fractions() != (1., 1.)).then_some(crop);
-            }
-            if let Some(gain) = gain {
-                video.volume = volume(gain)?;
-            }
-            video.validate_replay(overlay.duration, f64::INFINITY)?;
-            if let Some(opacity) = opacity {
-                video.opacity = bounded(opacity, 0.0, 1.0, "opacity")?;
-            }
-            let element = &mut video.element;
-            if let Some(width) = width {
-                element.width = bounded(width, 16.0, 7680.0, "width")?;
-            }
-            if video.playback_rate.is_some() {
-                bounded(element.width, 16., zoom::MAX_WIDTH, "replay width")?;
-            }
-            if let Some(p) = position {
-                p.validate()?;
-                element.x = p.x.unwrap_or(element.x);
-                element.y = p.y.unwrap_or(element.y);
-                element.rotation = p.rotation.unwrap_or(element.rotation);
-            }
+        _ => return Err(OVERLAY_KIND_MISMATCH.into()),
+    }
+    Ok(())
+}
+
+fn patch_video(
+    video: &mut VideoOverlay,
+    patch: Item,
+    duration: f64,
+    fps: f64,
+    new: bool,
+) -> Result<(), String> {
+    let Item::Video {
+        frame_ref,
+        material_id,
+        source_start_frame,
+        playback_rate,
+        crop,
+        position,
+        width,
+        volume: gain,
+        opacity,
+    } = patch
+    else {
+        return Err(OVERLAY_KIND_MISMATCH.into());
+    };
+    if !new && frame_ref.is_some() {
+        return Err("frame_ref is add-only. Update the resulting video by id.".into());
+    }
+    if let Some(id) = material_id {
+        if id <= 0 {
+            return Err("Expected a positive material_id".into());
         }
-        _ => return Err("Overlay kind does not match the existing item".into()),
+        video.material_id = id;
+    }
+    if let Some(frame) = source_start_frame {
+        video.source_start = f64::from(frame) / fps;
+    }
+    if let Some(rate) = playback_rate {
+        video.playback_rate = Some(rate);
+        video.volume = 0.;
+    }
+    if let Some(crop) = crop {
+        if video.playback_rate.is_none() {
+            return Err("crop requires playback_rate".into());
+        }
+        video.crop = (crop.fractions() != (1., 1.)).then_some(crop);
+    }
+    if let Some(gain) = gain {
+        video.volume = volume(gain)?;
+    }
+    video.validate_replay(duration, f64::INFINITY)?;
+    if let Some(opacity) = opacity {
+        video.opacity = bounded(opacity, 0.0, 1.0, "opacity")?;
+    }
+    let element = &mut video.element;
+    if let Some(width) = width {
+        element.width = bounded(width, 16.0, 7680.0, "width")?;
+    }
+    if video.playback_rate.is_some() {
+        bounded(element.width, 16., zoom::MAX_WIDTH, "replay width")?;
+    }
+    if let Some(p) = position {
+        p.validate()?;
+        element.x = p.x.unwrap_or(element.x);
+        element.y = p.y.unwrap_or(element.y);
+        element.rotation = p.rotation.unwrap_or(element.rotation);
     }
     Ok(())
 }

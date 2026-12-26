@@ -42,88 +42,119 @@ const roles = new Map([
   ["sticker", "装饰贴纸"], ["free", "自由排版"], ["card", "信息卡"],
 ]);
 
+const shapes = new Map([["rect", "矩形"], ["ellipse", "椭圆"], ["line", "线条"]]);
+const motionPresets = new Map([
+  ["flight", "月地光路"], ["orbit", "卫星环绕"], ["prism", "棱镜分光"], ["counter", "计数器"],
+]);
+const transitions = new Map([["fade-to-black", "淡黑"], ["flash", "闪白"]]);
+const animations = new Map([["pop", "弹入"], ["rise", "上浮"], ["reveal", "从左揭示"]]);
+
+function storyChanges(args: ToolCall["args"]): ProjectChange[] | undefined {
+  const story = (args.explain ?? args.story) as Record<string, unknown>;
+  if (!Array.isArray(story?.scenes)) return;
+  const changes = story.scenes.slice(0, 12).map((scene, i) => ({
+    label: [
+      `第 ${i + 1} 幕`, String(scene?.title ?? "").replace(/\n/g, " "), `${scene?.seconds} 秒`,
+      scene?.group && "组件组", scene?.continue_motion && "延续动画", scene?.audio && `音频 #${scene.audio.audio_id}`,
+    ].filter(Boolean).join(" · "),
+  }));
+  if (args.explain) changes.unshift({
+    label: [
+      `第 ${story.from_frame} 帧起`, Number.isInteger(story.frame_ref) && `定格第 ${story.frame_ref} 帧`, "保留原声与字幕",
+    ].filter(Boolean).join(" · "),
+  });
+  return changes;
+}
+
+function graphicDetails(item: Record<string, any>) {
+  const callout = item.kind === "callout";
+  const { preset, motion, position, text, card } = item;
+  return [
+    roles.get(item.graphic_role),
+    shapes.get(item.shape),
+    motionPresets.get(preset),
+    (preset === "group" || motion?.group) && "组件组",
+    typeof item.tracking === "number" && `字距 ${item.tracking} em`,
+    typeof motion?.seconds === "number" && `演示 ${motion.seconds} 秒`,
+    callout && callouts.find(entry => entry.preset === preset)?.name,
+    callout && Number.isFinite(position?.x) && Number.isFinite(position?.y) && `目标 (${position.x}, ${position.y})`,
+    typeof text === "string" && `「${text}」`,
+    typeof card?.detail === "string" && (card.detail ? `说明「${card.detail}」` : "移除说明"),
+  ];
+}
+
+function motionDetails(item: Record<string, any>) {
+  const { keyframes, playback_rate, emphasis, scale } = item;
+  const callout = item.kind === "callout";
+  const animation = keyframes?.length ? undefined : item.animation ?? (callout ? "pop" : undefined);
+  return [
+    Array.isArray(keyframes) && (keyframes.length ? `${keyframes.length} 个关键帧` : "清除关键帧"),
+    typeof playback_rate === "number" && (playback_rate === 0 ? "静音定格" : `${playback_rate} 倍静音回放`),
+    Number.isInteger(item.frame_ref) && `定格主轨第 ${item.frame_ref} 帧`,
+    transitions.get(item.preset),
+    typeof emphasis?.phrase === "string" && `强调「${emphasis.phrase}」`,
+    emphasis === null && "取消强调",
+    animation === "none" ? (callout ? "静止" : "取消动效") : animations.get(animation),
+    typeof scale === "number" && (item.keep_visible ? `保护画面 · 最多 ${scale} 倍` : `${scale} 倍`),
+    item.ease_in_frames > 0 && `推近 ${item.ease_in_frames} 帧`,
+    item.ease_out_frames > 0 && `拉回 ${item.ease_out_frames} 帧`,
+  ];
+}
+
+function mediaDetails(item: Record<string, unknown>) {
+  return [
+    typeof item.index === "number" && `移至第 ${item.index + 1} 段`,
+    typeof item.source_start_frame === "number" && `素材入点 ${item.source_start_frame} 帧`,
+    typeof item.volume === "number" && `音量 ${Math.round(item.volume * 100)}%`,
+    typeof item.duck_db === "number" && (item.duck_db > 0 ? `对白时降低 ${item.duck_db} dB` : "关闭对白避让"),
+    typeof item.fade_in_frames === "number" && `淡入 ${item.fade_in_frames} 帧`,
+    typeof item.fade_out_frames === "number" && `淡出 ${item.fade_out_frames} 帧`,
+  ];
+}
+
+function timingDetails(edit: Record<string, any>) {
+  const subtitle = edit?.from_subtitle;
+  const previous = edit?.from_edit;
+  return [
+    typeof edit?.from_frame === "number" && `起始帧 ${edit.from_frame}`,
+    subtitle?.edge === "start" && "对白开始时",
+    subtitle?.edge === "end" && "对白结束后",
+    subtitle?.delay_frames > 0 && `延迟 ${subtitle.delay_frames} 帧`,
+    Number.isInteger(previous?.index) && `跟随第 ${previous.index + 1} 项${previous.edge === "end" ? "结束" : "开始"}`,
+    previous?.delay_frames > 0 && `延迟 ${previous.delay_frames} 帧`,
+    typeof edit?.duration_frames === "number" && `时长 ${edit.duration_frames} 帧`,
+  ];
+}
+
+function compositionChanges(args: ToolCall["args"], ids: unknown): ProjectChange[] {
+  const edits = Array.isArray(args.edits) ? args.edits : [];
+  const changes: ProjectChange[] = edits.map((edit, index) => {
+    const item = edit?.item ?? {};
+    const action = edit?.op === "add" ? "添加" : edit?.op === "remove" ? "移除" : "调整";
+    const kind = kinds.get(item.kind) ?? "时间轴元素";
+    const id = Array.isArray(ids) ? ids[index] : undefined;
+    return {
+      label: [
+        action + kind, ...graphicDetails(item), ...motionDetails(item), ...mediaDetails(item), ...timingDetails(edit),
+      ].filter(Boolean).join(" · "),
+      target: edit?.op !== "remove" && typeof id === "string" ? id : undefined,
+    };
+  });
+  if (typeof args.graphic_template === "string" && Object.prototype.hasOwnProperty.call(templates, args.graphic_template)) {
+    const template = templates[args.graphic_template as keyof typeof templates];
+    changes.unshift({ label: `全片版式 · ${template.label}` });
+  }
+  if (args.subtitle_style) changes.push({ label: "调整工程字幕样式" });
+  return changes;
+}
+
 function changesFor(call: ToolCall, ids: unknown): ProjectChange[] {
   const { args, name } = call;
   if ((name === "create_project" && args.story) || (name === "edit_project_composition" && args.explain)) {
-    const story = (args.explain ?? args.story) as { from_frame?: number; frame_ref?: number; scenes?: { title?: string; seconds?: number; continue_motion?: boolean; group?: unknown; audio?: { audio_id?: number } }[] };
-    if (Array.isArray(story.scenes)) {
-      const changes = story.scenes.slice(0, 12).map((scene, i) => ({
-        label: [`第 ${i + 1} 幕`, String(scene?.title ?? "").replace(/\n/g, " "), `${scene?.seconds} 秒`,
-          scene?.group && "组件组", scene?.continue_motion && "延续动画", scene?.audio && `音频 #${scene.audio.audio_id}`].filter(Boolean).join(" · "),
-      }));
-      if (args.explain) changes.unshift({
-        label: [`第 ${story.from_frame} 帧起`, Number.isInteger(story.frame_ref) && `定格第 ${story.frame_ref} 帧`, "保留原声与字幕"].filter(Boolean).join(" · "),
-      });
-      return changes;
-    }
+    const story = storyChanges(args);
+    if (story) return story;
   }
-  if (name === "edit_project_composition") {
-    const edits = Array.isArray(args.edits) ? args.edits : [];
-    const changes: ProjectChange[] = edits.map((edit, index) => {
-      const item = edit?.item;
-      const action = edit?.op === "add" ? "添加" : edit?.op === "remove" ? "移除" : "调整";
-      const kind = kinds.get(item?.kind) ?? "时间轴元素";
-      const callout = item?.kind === "callout";
-      const animation = item?.keyframes?.length ? undefined : item?.animation ?? (callout ? "pop" : undefined);
-      const details = [
-        roles.get(item?.graphic_role),
-        item?.shape === "rect" && "矩形",
-        item?.shape === "ellipse" && "椭圆",
-        item?.shape === "line" && "线条",
-        item?.preset === "flight" && "月地光路",
-        item?.preset === "orbit" && "卫星环绕",
-        item?.preset === "prism" && "棱镜分光",
-        item?.preset === "counter" && "计数器",
-        (item?.preset === "group" || item?.motion?.group) && "组件组",
-        typeof item?.tracking === "number" && `字距 ${item.tracking} em`,
-        typeof item?.motion?.seconds === "number" && `演示 ${item.motion.seconds} 秒`,
-        callout && callouts.find(({ preset }) => preset === item.preset)?.name,
-        callout && Number.isFinite(item.position?.x) && Number.isFinite(item.position?.y) &&
-          `目标 (${item.position.x}, ${item.position.y})`,
-        typeof item?.text === "string" && `「${item.text}」`,
-        typeof item?.card?.detail === "string" && (item.card.detail ? `说明「${item.card.detail}」` : "移除说明"),
-        Array.isArray(item?.keyframes) && (item.keyframes.length ? `${item.keyframes.length} 个关键帧` : "清除关键帧"),
-        typeof item?.playback_rate === "number" && (item.playback_rate === 0 ? "静音定格" : `${item.playback_rate} 倍静音回放`),
-        Number.isInteger(item?.frame_ref) && `定格主轨第 ${item.frame_ref} 帧`,
-        item?.preset === "fade-to-black" && "淡黑",
-        item?.preset === "flash" && "闪白",
-        typeof item?.emphasis?.phrase === "string" && `强调「${item.emphasis.phrase}」`,
-        item?.emphasis === null && "取消强调",
-        animation === "pop" && "弹入",
-        animation === "rise" && "上浮",
-        animation === "reveal" && "从左揭示",
-        animation === "none" && (callout ? "静止" : "取消动效"),
-        typeof item?.scale === "number" && (item.keep_visible ? `保护画面 · 最多 ${item.scale} 倍` : `${item.scale} 倍`),
-        item?.ease_in_frames > 0 && `推近 ${item.ease_in_frames} 帧`,
-        item?.ease_out_frames > 0 && `拉回 ${item.ease_out_frames} 帧`,
-        typeof item?.index === "number" && `移至第 ${item.index + 1} 段`,
-        typeof item?.source_start_frame === "number" && `素材入点 ${item.source_start_frame} 帧`,
-        typeof item?.volume === "number" && `音量 ${Math.round(item.volume * 100)}%`,
-        typeof item?.duck_db === "number" && (item.duck_db > 0 ? `对白时降低 ${item.duck_db} dB` : "关闭对白避让"),
-        typeof item?.fade_in_frames === "number" && `淡入 ${item.fade_in_frames} 帧`,
-        typeof item?.fade_out_frames === "number" && `淡出 ${item.fade_out_frames} 帧`,
-        typeof edit?.from_frame === "number" && `起始帧 ${edit.from_frame}`,
-        edit?.from_subtitle?.edge === "start" && "对白开始时",
-        edit?.from_subtitle?.edge === "end" && "对白结束后",
-        edit?.from_subtitle?.delay_frames > 0 && `延迟 ${edit.from_subtitle.delay_frames} 帧`,
-        Number.isInteger(edit?.from_edit?.index) &&
-          `跟随第 ${edit.from_edit.index + 1} 项${edit.from_edit.edge === "end" ? "结束" : "开始"}`,
-        edit?.from_edit?.delay_frames > 0 && `延迟 ${edit.from_edit.delay_frames} 帧`,
-        typeof edit?.duration_frames === "number" && `时长 ${edit.duration_frames} 帧`,
-      ].filter(Boolean);
-      const id = Array.isArray(ids) ? ids[index] : undefined;
-      return {
-        label: [action + kind, ...details].join(" · "),
-        target: edit?.op !== "remove" && typeof id === "string" ? id : undefined,
-      };
-    });
-    if (typeof args.graphic_template === "string" && Object.prototype.hasOwnProperty.call(templates, args.graphic_template)) {
-      const template = templates[args.graphic_template as keyof typeof templates];
-      changes.unshift({ label: `全片版式 · ${template.label}` });
-    }
-    if (args.subtitle_style) changes.push({ label: "调整工程字幕样式" });
-    return changes;
-  }
+  if (name === "edit_project_composition") return compositionChanges(args, ids);
   if (name === "generate_materials") {
     const source = args.clip_range_params;
     const ranges = source && typeof source === "object" && "ranges" in source && Array.isArray(source.ranges)
