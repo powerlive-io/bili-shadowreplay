@@ -7,6 +7,17 @@ use crate::audio::{AudioClock, AudioFormat};
 use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, Packet, Rational};
 use std::sync::{atomic::AtomicBool, Arc};
 
+pub(super) fn buffer_args(frame: &frame::Audio) -> Result<(AudioFormat, String), String> {
+    let input = AudioFormat::from_frame(frame)?;
+    let layout = layout_name(&input.layout)?;
+    let args = format!(
+        "time_base=1/{0}:sample_rate={0}:sample_fmt={1}:channel_layout={layout}",
+        frame.rate(),
+        frame.format().name()
+    );
+    Ok((input, args))
+}
+
 pub(super) struct AudioStage {
     decoder: codec::decoder::Audio,
     encoding: AudioEncoderStage,
@@ -87,8 +98,7 @@ impl AudioStage {
     }
 
     fn configure(&mut self, frame: &frame::Audio) -> Result<(), String> {
-        let input = AudioFormat::from_frame(frame)?;
-        let layout = layout_name(&input.layout)?;
+        let (input, args) = buffer_args(frame)?;
         let mut graph = filter::Graph::new();
         unsafe {
             (*graph.as_mut_ptr()).nb_threads = 1;
@@ -97,11 +107,7 @@ impl AudioStage {
             .add(
                 &filter::find("abuffer").ok_or("缺少 abuffer 滤镜")?,
                 "in",
-                &format!(
-                    "time_base=1/{0}:sample_rate={0}:sample_fmt={1}:channel_layout={layout}",
-                    frame.rate(),
-                    frame.format().name()
-                ),
+                &args,
             )
             .map_err(|e| util::error("创建音频滤镜输入失败", e))?;
         graph
