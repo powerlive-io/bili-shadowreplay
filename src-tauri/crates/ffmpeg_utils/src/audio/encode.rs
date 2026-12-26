@@ -15,7 +15,7 @@ use super::{
     range::AudioClock, AudioFormat, AudioFrameQueue,
 };
 use crate::metadata::{open_input, run_media};
-use crate::output::NativeOutput;
+use crate::output::{encoder_tag, NativeOutput};
 
 #[derive(Clone, Copy)]
 pub(super) enum EncodeProfile {
@@ -304,17 +304,7 @@ impl AudioEncoder {
         stream.set_parameters(&encoder);
         stream.set_time_base((1, format.sample_rate));
         let mut metadata = self.metadata.take().unwrap_or_default();
-        let version = ffmpeg::codec::version();
-        metadata.set(
-            "encoder",
-            &format!(
-                "Lavc{}.{}.{} {}",
-                version >> 16,
-                (version >> 8) & 255,
-                version & 255,
-                codec.name(),
-            ),
-        );
+        metadata.set("encoder", &encoder_tag(codec.name()));
         stream.set_metadata(metadata);
         let mut muxer_options = Dictionary::new();
         if matches!(self.profile, EncodeProfile::Aac256M4a) {
@@ -353,24 +343,12 @@ impl AudioEncoder {
         if self.graph.is_none() {
             self.configure(frame, format)?;
         }
-        self.format
-            .as_ref()
-            .unwrap()
-            .adopt_unspecified_layout(frame)
-            .map_err(|error| native_error("复制音频声道失败", error))?;
-        let mut source = self
-            .graph
-            .as_mut()
-            .unwrap()
-            .get("in")
-            .ok_or("音频滤镜输入不存在")?;
-        let result = unsafe {
-            ffi::av_buffersrc_add_frame_flags(
-                source.as_mut_ptr(),
-                frame.as_mut_ptr(),
-                ffi::AV_BUFFERSRC_FLAG_KEEP_REF as i32,
-            )
-        };
+        let result = graph::submit_frame(
+            self.graph.as_mut().unwrap(),
+            self.format.as_ref().unwrap(),
+            frame,
+            "音频滤镜输入不存在",
+        )?;
         if result < 0 {
             return Err(native_error(
                 "提交音频滤镜失败",

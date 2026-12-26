@@ -101,6 +101,19 @@ fn native_error(context: &str, error: ffmpeg::Error) -> String {
     format!("{context}: {error}")
 }
 
+pub(crate) fn encoder_tag(name: &str) -> String {
+    format_encoder_tag(name, ffmpeg::codec::version())
+}
+
+fn format_encoder_tag(name: &str, version: u32) -> String {
+    format!(
+        "Lavc{}.{}.{} {name}",
+        version >> 16,
+        (version >> 8) & 255,
+        version & 255
+    )
+}
+
 /// Repair jitter in the final output time base, tracking one stream at a time.
 pub(crate) fn repair_packet_dts(
     packet: &mut Packet,
@@ -128,6 +141,13 @@ pub(crate) fn repair_packet_dts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_tag_formats_packed_version_and_name() {
+        let version = (61 << 16) | (3 << 8) | 100;
+        assert_eq!(format_encoder_tag("flac", version), "Lavc61.3.100 flac");
+        assert_eq!(format_encoder_tag("aac", version), "Lavc61.3.100 aac");
+    }
 
     #[test]
     fn mux_dts_respects_strictness_and_original_pts_order() {

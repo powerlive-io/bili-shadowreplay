@@ -29,6 +29,7 @@ mod encode;
 mod graph;
 mod queue;
 pub(crate) use encode::{copy_chapters, input_metadata};
+pub(crate) use graph::describe_channel_layout;
 pub(crate) use queue::AudioFrameQueue;
 pub(crate) use range::AudioClock;
 mod import;

@@ -3,12 +3,9 @@ use super::{
     util::{self, Limits},
     AudioEncodeOptions, EncodedPacketSink,
 };
-use crate::audio::{AudioFormat, AudioFrameQueue};
+use crate::audio::{describe_channel_layout, AudioFormat, AudioFrameQueue};
 use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, Packet, Rational};
-use std::{
-    ffi::{c_char, CStr},
-    sync::{atomic::AtomicBool, Arc},
-};
+use std::sync::{atomic::AtomicBool, Arc};
 
 pub(super) struct AudioEncoderStage {
     encoder: Option<codec::encoder::audio::Encoder>,
@@ -290,22 +287,5 @@ impl AudioEncoderStage {
 }
 
 pub(super) fn layout_name(layout: &ffi::AVChannelLayout) -> Result<String, String> {
-    let mut buffer = vec![0 as c_char; 256];
-    let size =
-        unsafe { ffi::av_channel_layout_describe(layout, buffer.as_mut_ptr(), buffer.len()) };
-    if size < 0 {
-        return Err("音频布局无效".into());
-    }
-    if size as usize >= buffer.len() {
-        buffer.resize(size as usize + 1, 0);
-        let result =
-            unsafe { ffi::av_channel_layout_describe(layout, buffer.as_mut_ptr(), buffer.len()) };
-        if result < 0 {
-            return Err("音频布局无效".into());
-        }
-    }
-    unsafe { CStr::from_ptr(buffer.as_ptr()) }
-        .to_str()
-        .map(str::to_owned)
-        .map_err(|e| e.to_string())
+    describe_channel_layout(layout, "音频布局无效")
 }
