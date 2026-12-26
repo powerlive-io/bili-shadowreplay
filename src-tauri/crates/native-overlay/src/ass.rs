@@ -418,143 +418,168 @@ fn text(raw: &str, style: &Style) -> Result<(Vec<Run>, Movement), String> {
     Ok((runs, movement))
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Section {
+    #[default]
+    Start,
+    ScriptInfo,
+    Styles,
+    Events,
+}
+
+#[derive(Default)]
+struct Parser {
+    section: Section,
+    info: HashSet<String>,
+    res_x: Option<f32>,
+    res_y: Option<f32>,
+    styles: HashMap<String, Style>,
+    style_format: Option<Vec<usize>>,
+    event_format: Option<Vec<usize>>,
+    events: Vec<Event>,
+}
+
+impl Parser {
+    fn header(&mut self, line: &str) -> Result<(), String> {
+        let (expected, next) = match line.trim().to_ascii_lowercase().as_str() {
+            "[script info]" => (Section::Start, Section::ScriptInfo),
+            "[v4+ styles]" => (Section::ScriptInfo, Section::Styles),
+            "[events]" => (Section::Styles, Section::Events),
+            _ => return Err(format!("Unsupported ASS section: {line}")),
+        };
+        if self.section != expected {
+            return Err("Expected Script Info, V4+ Styles, Events in order, once each".into());
+        }
+        self.section = next;
+        Ok(())
+    }
+
+    fn metadata(&mut self, key: &str, value: &str) -> Result<(), String> {
+        if !self.info.insert(key.to_owned()) {
+            return Err(format!("Duplicate metadata: {key}"));
+        }
+        let value = value.trim();
+        match key {
+            "title" => {}
+            "scripttype" if value.eq_ignore_ascii_case("v4.00+") => {}
+            "playresx" => self.res_x = Some(positive(value)?),
+            "playresy" => self.res_y = Some(positive(value)?),
+            "wrapstyle" if integer(value)? == 0 => {}
+            "scaledborderandshadow" if value.eq_ignore_ascii_case("yes") => {}
+            "ycbcr matrix" if value.eq_ignore_ascii_case("none") => {}
+            "collisions" if value.eq_ignore_ascii_case("normal") => {}
+            // libass ignores this legacy playback-speed hint. The
+            // danmu generator emits 10; standard ASS uses 100.
+            "timer" if matches!(number(value)?, 10.0 | 100.0) => {}
+            _ => return Err(format!("Unsupported Script Info setting: {key}: {value}")),
+        }
+        Ok(())
+    }
+
+    fn dialogue(&self, value: &str, kind: crate::SourceKind) -> Result<Event, String> {
+        let fields = row(
+            value,
+            self.event_format
+                .as_deref()
+                .ok_or("Dialogue before Format")?,
+            Some(9),
+        )?;
+        if !fields[8].trim().is_empty() {
+            return Err("ASS event effects are unsupported".into());
+        }
+        let mut style = self
+            .styles
+            .get(fields[3].trim())
+            .ok_or("Unknown event style")?
+            .clone();
+        for (index, field) in fields[5..8].iter().enumerate() {
+            let value = margin(field)?;
+            if value != 0.0 {
+                style.margins[index] = value;
+            }
+        }
+        let start = timestamp(fields[1])?;
+        let end = timestamp(fields[2])?;
+        if end <= start {
+            return Err("Event end must be after start".into());
+        }
+        let (runs, movement) = text(fields[9], &style)?;
+        Ok(Event {
+            start,
+            end,
+            layer: integer(fields[0])?,
+            order: self.events.len(),
+            style,
+            runs,
+            movement,
+            res: (
+                self.res_x.ok_or("Missing PlayResX")?,
+                self.res_y.ok_or("Missing PlayResY")?,
+            ),
+            kind,
+        })
+    }
+
+    fn record(&mut self, line: &str, kind: crate::SourceKind) -> Result<(), String> {
+        let (key, value) = line.split_once(':').ok_or("Expected key: value")?;
+        let key = key.trim().to_ascii_lowercase();
+        match (self.section, key.as_str()) {
+            (Section::Start, _) => return Err("Record outside an ASS section".into()),
+            (Section::ScriptInfo, _) => return self.metadata(&key, value),
+            (Section::Styles, "format") if self.style_format.is_none() => {
+                self.style_format = Some(format(value, STYLE_FIELDS)?);
+            }
+            (Section::Styles, "style") => {
+                let fields = row(
+                    value,
+                    self.style_format.as_deref().ok_or("Style before Format")?,
+                    None,
+                )?;
+                let (name, style) = style(&fields)?;
+                if self.styles.insert(name, style).is_some() {
+                    return Err("Duplicate style name".into());
+                }
+            }
+            (Section::Styles, _) => return Err(format!("Unsupported styles record: {key}")),
+            (Section::Events, "format") if self.event_format.is_none() => {
+                self.event_format = Some(format(value, EVENT_FIELDS)?);
+            }
+            (Section::Events, "dialogue") => self.events.push(self.dialogue(value, kind)?),
+            (Section::Events, _) => return Err(format!("Unsupported events record: {key}")),
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Vec<Event>, String> {
+        // A style requires its Format; Events requires a Format but may be empty.
+        if self.styles.is_empty()
+            || self.event_format.is_none()
+            || self.res_x.is_none()
+            || self.res_y.is_none()
+            || !self.info.contains("scripttype")
+        {
+            return Err("Incomplete generated ASS document".into());
+        }
+        Ok(self.events)
+    }
+}
+
 pub(crate) fn parse(source: &str, kind: crate::SourceKind) -> Result<Vec<Event>, String> {
-    let mut section = 0;
-    let mut seen_sections = HashSet::new();
-    let mut info = HashSet::new();
-    let mut res_x = None;
-    let mut res_y = None;
-    let mut styles = HashMap::new();
-    let mut style_format = None;
-    let mut event_format = None;
-    let mut events = Vec::new();
+    let mut parser = Parser::default();
     for (line_number, raw) in source.trim_start_matches('\u{feff}').lines().enumerate() {
         // Preserve trailing event text spaces, while allowing indented headers.
         let line = raw.trim_start();
-        if line.trim().is_empty() || line.starts_with(';') {
+        if line.is_empty() || line.starts_with(';') {
             continue;
         }
-        let result: Result<(), String> = (|| {
-            if line.starts_with('[') {
-                let next = match line.trim().to_ascii_lowercase().as_str() {
-                    "[script info]" => 1,
-                    "[v4+ styles]" => 2,
-                    "[events]" => 3,
-                    _ => return Err(format!("Unsupported ASS section: {line}")),
-                };
-                if next != section + 1 || !seen_sections.insert(next) {
-                    return Err(
-                        "Expected Script Info, V4+ Styles, Events in order, once each".into(),
-                    );
-                }
-                section = next;
-                return Ok(());
-            }
-            let (key, value) = line.split_once(':').ok_or("Expected key: value")?;
-            let key = key.trim().to_ascii_lowercase();
-            match section {
-                1 => {
-                    if !info.insert(key.clone()) {
-                        return Err(format!("Duplicate metadata: {key}"));
-                    }
-                    let value = value.trim();
-                    match key.as_str() {
-                        "title" => {}
-                        "scripttype" if value.eq_ignore_ascii_case("v4.00+") => {}
-                        "playresx" => res_x = Some(positive(value)?),
-                        "playresy" => res_y = Some(positive(value)?),
-                        "wrapstyle" if integer(value)? == 0 => {}
-                        "scaledborderandshadow" if value.eq_ignore_ascii_case("yes") => {}
-                        "ycbcr matrix" if value.eq_ignore_ascii_case("none") => {}
-                        "collisions" if value.eq_ignore_ascii_case("normal") => {}
-                        // libass ignores this legacy playback-speed hint. The
-                        // danmu generator emits 10; standard ASS uses 100.
-                        "timer" if matches!(number(value)?, 10.0 | 100.0) => {}
-                        _ => {
-                            return Err(format!("Unsupported Script Info setting: {key}: {value}"))
-                        }
-                    }
-                }
-                2 => match key.as_str() {
-                    "format" if style_format.is_none() && styles.is_empty() => {
-                        style_format = Some(format(value, STYLE_FIELDS)?);
-                    }
-                    "style" => {
-                        let fields = row(
-                            value,
-                            style_format.as_deref().ok_or("Style before Format")?,
-                            None,
-                        )?;
-                        let (name, style) = style(&fields)?;
-                        if styles.insert(name, style).is_some() {
-                            return Err("Duplicate style name".into());
-                        }
-                    }
-                    _ => return Err(format!("Unsupported styles record: {key}")),
-                },
-                3 => match key.as_str() {
-                    "format" if event_format.is_none() && events.is_empty() => {
-                        event_format = Some(format(value, EVENT_FIELDS)?);
-                    }
-                    "dialogue" => {
-                        let fields = row(
-                            value,
-                            event_format.as_deref().ok_or("Dialogue before Format")?,
-                            Some(9),
-                        )?;
-                        if !fields[8].trim().is_empty() {
-                            return Err("ASS event effects are unsupported".into());
-                        }
-                        let mut style = styles
-                            .get(fields[3].trim())
-                            .ok_or("Unknown event style")?
-                            .clone();
-                        for (index, field) in fields[5..8].iter().enumerate() {
-                            let value = margin(field)?;
-                            if value != 0.0 {
-                                style.margins[index] = value;
-                            }
-                        }
-                        let start = timestamp(fields[1])?;
-                        let end = timestamp(fields[2])?;
-                        if end <= start {
-                            return Err("Event end must be after start".into());
-                        }
-                        let (runs, movement) = text(fields[9], &style)?;
-                        events.push(Event {
-                            start,
-                            end,
-                            layer: integer(fields[0])?,
-                            order: events.len(),
-                            style,
-                            runs,
-                            movement,
-                            res: (
-                                res_x.ok_or("Missing PlayResX")?,
-                                res_y.ok_or("Missing PlayResY")?,
-                            ),
-                            kind,
-                        });
-                    }
-                    _ => return Err(format!("Unsupported events record: {key}")),
-                },
-                _ => return Err("Record outside an ASS section".into()),
-            }
-            Ok(())
-        })();
+        let result = if line.starts_with('[') {
+            parser.header(line)
+        } else {
+            parser.record(line, kind)
+        };
         result.map_err(|error| format!("ASS line {}: {error}", line_number + 1))?;
     }
-    if section != 3
-        || style_format.is_none()
-        || event_format.is_none()
-        || styles.is_empty()
-        || res_x.is_none()
-        || res_y.is_none()
-        || !info.contains("scripttype")
-    {
-        return Err("Incomplete generated ASS document".into());
-    }
-    Ok(events)
+    parser.finish()
 }
 
 #[cfg(test)]
@@ -626,8 +651,47 @@ mod tests {
         assert_eq!((events[0].order, events[1].order), (0, 1));
         assert_eq!((events[0].layer, events[1].layer), (2, -1));
         assert_eq!(events[0].style.margins, [10.0, 99.0, 40.0]);
+        assert_eq!(events[1].style.margins, [10.0, 20.0, 30.0]);
         assert_eq!(events[0].movement, Some([(1280.0, 22.5), (-100.0, 22.5)]));
         assert_eq!(events[1].end, 60.0);
+    }
+
+    #[test]
+    fn reports_repeated_or_skipped_sections_at_the_header() {
+        for header in ["[SCRIPT INFO]", "[Events]"] {
+            let doc = format!("\u{feff}[Script Info]\n; comment\n\n  {header}  \n");
+            assert_eq!(
+                parse(&doc, crate::SourceKind::Subtitle).unwrap_err(),
+                "ASS line 4: Expected Script Info, V4+ Styles, Events in order, once each"
+            );
+        }
+    }
+
+    #[test]
+    fn reports_duplicate_metadata_before_validating_its_value() {
+        let doc = "[Script Info]\nPlayResX: 1920\nplayresX: invalid";
+        assert_eq!(
+            parse(doc, crate::SourceKind::Subtitle).unwrap_err(),
+            "ASS line 3: Duplicate metadata: playresx"
+        );
+    }
+
+    #[test]
+    fn validates_dialogue_text_before_layer_and_resolution() {
+        for (layer, text, error) in [
+            ("bad", "}", "Unescaped closing brace"),
+            ("bad", "ok", "Invalid decimal number: \"bad\""),
+            ("0", "ok", "Missing PlayResX"),
+        ] {
+            let doc = document(&format!(
+                "Dialogue: {layer},0:00:01.25,0:00:03.50,Default,,0,0,0,,{text}"
+            ))
+            .replace("PlayResX: 1920", "; missing resolution");
+            assert_eq!(
+                parse(&doc, crate::SourceKind::Subtitle).unwrap_err(),
+                format!("ASS line 15: {error}")
+            );
+        }
     }
 
     #[test]

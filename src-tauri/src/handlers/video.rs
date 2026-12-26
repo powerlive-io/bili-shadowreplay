@@ -1458,74 +1458,66 @@ pub async fn encode_video_subtitle(
 
 const MAX_ASS_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 
-pub(crate) fn validate_ass_document(content: &str) -> Result<(), String> {
+struct AssScan<'a> {
+    has_required_structure: bool,
+    primary_font: Option<&'a str>,
+}
+
+fn scan_ass_document(content: &str) -> Result<AssScan<'_>, String> {
     if content.len() > MAX_ASS_DOCUMENT_BYTES {
         return Err("ASS 字幕文件不能超过 8 MiB".to_string());
     }
-    if content.contains('\0') {
-        return Err("ASS 字幕文件不能包含 NUL 字符".to_string());
-    }
 
     let mut script_info = false;
-    let mut styles = false;
-    let mut events = false;
     let mut style = false;
     let mut dialogue = false;
     let mut section = "";
+    let mut font_index = None;
+    let mut primary_font = None;
     for line in content.trim_start_matches('\u{feff}').lines() {
+        if line.contains('\0') {
+            return Err("ASS 字幕文件不能包含 NUL 字符".to_string());
+        }
         let line = line.trim();
         if line.starts_with('[') && line.ends_with(']') {
             section = line;
             script_info |= section.eq_ignore_ascii_case("[Script Info]");
-            styles |= section.eq_ignore_ascii_case("[V4+ Styles]");
-            events |= section.eq_ignore_ascii_case("[Events]");
         } else if let Some((key, value)) = line.split_once(':') {
-            if section.eq_ignore_ascii_case("[V4+ Styles]") {
-                style |= key.eq_ignore_ascii_case("Style") && !value.trim().is_empty();
+            if section.eq_ignore_ascii_case("[V4+ Styles]") && primary_font.is_none() {
+                // The latest Format carries across repeated style sections.
+                if key.eq_ignore_ascii_case("Format") {
+                    font_index = value
+                        .split(',')
+                        .position(|field| field.trim().eq_ignore_ascii_case("Fontname"));
+                } else if key.eq_ignore_ascii_case("Style") && !value.trim().is_empty() {
+                    style = true;
+                    primary_font = font_index
+                        .and_then(|index| value.split(',').nth(index))
+                        .map(str::trim)
+                        .filter(|font| !font.is_empty());
+                }
             } else if section.eq_ignore_ascii_case("[Events]") {
                 dialogue |= key.eq_ignore_ascii_case("Dialogue") && !value.trim().is_empty();
             }
         }
     }
-    if !script_info || !styles || !events || !style || !dialogue {
+    Ok(AssScan {
+        has_required_structure: script_info && style && dialogue,
+        primary_font,
+    })
+}
+
+pub(super) fn ass_export_font_name(content: &str) -> Result<String, String> {
+    let scan = scan_ass_document(content)?;
+    if !scan.has_required_structure {
         return Err(
             "ASS 字幕需要包含 [Script Info]、[V4+ Styles]、[Events] 以及有效的 Style 和 Dialogue 行"
                 .to_string(),
         );
     }
-    Ok(())
-}
-
-pub(crate) fn ass_primary_font_name(content: &str) -> Result<String, String> {
-    let mut in_styles = false;
-    let mut font_index = None;
-    for line in content.trim_start_matches('\u{feff}').lines() {
-        let line = line.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            in_styles = line.eq_ignore_ascii_case("[V4+ Styles]");
-            continue;
-        }
-        if !in_styles {
-            continue;
-        }
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        if key.eq_ignore_ascii_case("Format") {
-            font_index = value
-                .split(',')
-                .position(|field| field.trim().eq_ignore_ascii_case("Fontname"));
-        } else if key.eq_ignore_ascii_case("Style") {
-            if let Some(index) = font_index {
-                if let Some(font) = value.split(',').nth(index).map(str::trim) {
-                    if !font.is_empty() {
-                        return Ok(font.to_string());
-                    }
-                }
-            }
-        }
-    }
-    Err("ASS 字幕样式需要包含 Format 定义和有效的 Fontname 字段".to_string())
+    scan.primary_font
+        .map(str::to_owned)
+        .ok_or_else(|| "ASS 字幕样式需要包含 Format 定义和有效的 Fontname 字段".to_string())
 }
 
 /// Keep a snapshot of the submitted subtitles alive until the job finishes.
@@ -2067,34 +2059,78 @@ mod subtitle_encoding_tests {
 
     #[test]
     fn ass_validation_rejects_missing_sections_empty_events_nul_and_oversized_documents() {
-        assert!(validate_ass_document(ASS).is_ok());
-        assert!(validate_ass_document(&format!("\u{feff}{ASS}")).is_ok());
+        assert!(scan_ass_document(ASS).unwrap().has_required_structure);
+        assert!(
+            scan_ass_document(&format!("\u{feff}{ASS}"))
+                .unwrap()
+                .has_required_structure
+        );
         for invalid in [
             "",
             "[Script Info]\n[V4+ Styles]\n[Events]",
             "[Script Info]\n[V4+ Styles]\nStyle: Default,Arial\n[Events]",
             "[Script Info]\n[V4+ Styles]\n[Events]\nStyle: Default,Arial\nDialogue: example",
+            "[Script Info]\n[V4+ Styles]\nStyle : Default,Arial\n[Events]\nDialogue: example",
+            " \u{feff}[Script Info]\n[V4+ Styles]\nStyle: A\n[Events]\nDialogue: example",
         ] {
-            assert!(validate_ass_document(invalid).is_err(), "{invalid}");
+            assert!(
+                !scan_ass_document(invalid).unwrap().has_required_structure,
+                "{invalid}"
+            );
         }
-        assert!(validate_ass_document(&format!("{ASS}\0")).is_err());
-        assert!(validate_ass_document(&" ".repeat(MAX_ASS_DOCUMENT_BYTES + 1)).is_err());
+        assert!(scan_ass_document(&format!("{ASS}\0")).is_err());
+        assert!(scan_ass_document(&" ".repeat(MAX_ASS_DOCUMENT_BYTES + 1)).is_err());
     }
 
     #[test]
     fn ass_font_name_uses_style_format_order_and_ignores_other_sections() {
         let standard = "[Script Info]\nFontname: Wrong\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default, Microsoft YaHei, 48\n[Events]\n";
-        assert_eq!(ass_primary_font_name(standard).unwrap(), "Microsoft YaHei");
+        assert_eq!(
+            scan_ass_document(standard).unwrap().primary_font,
+            Some("Microsoft YaHei")
+        );
         let reordered =
             "[V4+ Styles]\nFormat: Fontsize,Name,Fontname\nStyle: 48,Default,思源黑体\n";
-        assert_eq!(ass_primary_font_name(reordered).unwrap(), "思源黑体");
+        assert_eq!(
+            scan_ass_document(reordered).unwrap().primary_font,
+            Some("思源黑体")
+        );
         for invalid in [
             "[V4+ Styles]\nStyle: Default,Arial,48",
             "[V4+ Styles]\nFormat: Name,Fontsize\nStyle: Default,48",
             "[V4+ Styles]\nFormat: Name,Fontname\nStyle: Default, ",
         ] {
-            assert!(ass_primary_font_name(invalid).is_err());
+            assert_eq!(scan_ass_document(invalid).unwrap().primary_font, None);
         }
+    }
+
+    #[test]
+    fn ass_export_uses_first_valid_font_across_repeated_formats_and_sections() {
+        let ass = "\u{feff}\u{feff} [script INFO] \r\n\
+            [V4+ Styles]\nFormat: Fontname\nFormat: Name, Size\nStyle: Wrong, 12\n\
+            fOrMaT: Name, FONTNAME , Size\nStyle: Missing\nStyle: Empty, , 12\n\
+            [Events]\nFormat: Fontname\nStyle: Wrong\nDialogue: example\n\
+            [v4+ sTYLES]\n  sTyLe: Default,  思源 黑体  , 48\n\
+            Format: Fontname\nStyle: Later";
+        assert_eq!(ass_export_font_name(ass).unwrap(), "思源 黑体");
+    }
+
+    #[test]
+    fn ass_export_checks_size_before_nul_even_after_finding_a_font() {
+        let mut ass = ASS.replace("Style:", "Format: Name, Fontname\nStyle:");
+        ass.push_str(&"x".repeat(MAX_ASS_DOCUMENT_BYTES - ass.len()));
+        assert_eq!(ass_export_font_name(&ass).unwrap(), "Arial");
+        ass.pop();
+        ass.push('\0');
+        assert_eq!(
+            ass_export_font_name(&ass).unwrap_err(),
+            "ASS 字幕文件不能包含 NUL 字符"
+        );
+        ass.push('x');
+        assert_eq!(
+            ass_export_font_name(&ass).unwrap_err(),
+            "ASS 字幕文件不能超过 8 MiB"
+        );
     }
 }
 

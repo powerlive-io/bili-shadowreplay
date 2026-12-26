@@ -82,9 +82,21 @@ fn counters(stats: &RenderStats) -> [u64; 5] {
     ]
 }
 
+fn pixel_chunks(bytes: &[u8]) -> &[[u8; 4]] {
+    let (pixels, remainder) = bytes.as_chunks::<4>();
+    assert!(remainder.is_empty(), "incomplete pixel");
+    pixels
+}
+
+#[test]
+#[should_panic(expected = "incomplete pixel")]
+fn pixel_chunks_rejects_partial_pixels() {
+    pixel_chunks(&[0; 5]);
+}
+
 fn bbox(data: &[u8], w: usize) -> Option<(usize, usize, usize, usize)> {
     let mut r = (usize::MAX, usize::MAX, 0, 0);
-    for (i, p) in data.chunks_exact(4).enumerate() {
+    for (i, p) in pixel_chunks(data).iter().enumerate() {
         if p[3] > 8 {
             r.0 = r.0.min(i % w);
             r.1 = r.1.min(i / w);
@@ -143,8 +155,8 @@ fn color_emoji_raster_and_rgba_png_parity() {
     r.frame_into(1.0, &mut reused).unwrap();
     assert_eq!(reused, pixels);
     assert_eq!(r.missing_glyph_count(), 0);
-    let colored = pixels
-        .chunks_exact(4)
+    let colored = pixel_chunks(&pixels)
+        .iter()
         .filter(|p| p[3] > 200 && p[..3].iter().max().unwrap() - p[..3].iter().min().unwrap() > 50)
         .count();
     assert!(colored > 500, "missing color emoji: {colored} pixels");
@@ -172,7 +184,7 @@ fn emoji_alpha_and_missing_glyph_are_nonfatal() {
         .replace("&H00000000", "&H80000000");
     let mut r = Renderer::new(960, 540, input("😀", &style), vec![]).unwrap();
     let data = r.frame(1.0).unwrap();
-    let max = data.chunks_exact(4).map(|p| p[3]).max().unwrap();
+    let max = pixel_chunks(&data).iter().map(|p| p[3]).max().unwrap();
     assert!(
         (120..=135).contains(&max),
         "fill/outline incorrectly multiply alpha: {max}"
@@ -375,7 +387,7 @@ fn reused_frame_buffer_matches_allocating_frames_across_seeks_and_transparency()
         assert_eq!(buffer.as_ptr(), pointer);
         assert_eq!(buffer, allocating.frame(time).unwrap(), "time {time}");
         if (1.0..3.0).contains(&time) {
-            assert!(buffer.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+            assert!(pixel_chunks(&buffer).iter().any(|p| p[3] > 0 && p[3] < 255));
         } else {
             assert!(buffer.iter().all(|byte| *byte == 0));
         }
@@ -508,7 +520,10 @@ fn check_profiling(write: FrameWriter) {
 
 fn assert_premultiplied_bgra(straight: &[u8], premultiplied: &[u8]) {
     assert_eq!(straight.len(), premultiplied.len());
-    for (rgba, bgra) in straight.chunks_exact(4).zip(premultiplied.chunks_exact(4)) {
+    for (rgba, bgra) in pixel_chunks(straight)
+        .iter()
+        .zip(pixel_chunks(premultiplied))
+    {
         assert_eq!(rgba[3], bgra[3]);
         for (channel, straight_channel) in [2, 1, 0].into_iter().enumerate() {
             let expected = (u16::from(rgba[straight_channel]) * u16::from(rgba[3]) + 127) / 255;
@@ -579,13 +594,16 @@ fn premultiplied_bgra_has_explicit_channel_order_for_both_native_surface_formats
             .chunks(native.row_bytes())
             .zip(bgra.chunks(192 * 4))
         {
-            for (stored, output) in row[..192 * 4].chunks_exact(4).zip(packed.chunks_exact(4)) {
+            for (stored, output) in pixel_chunks(&row[..192 * 4])
+                .iter()
+                .zip(pixel_chunks(packed))
+            {
                 let expected = if native.color_type() == ColorType::RGBA8888 {
                     [stored[2], stored[1], stored[0], stored[3]]
                 } else {
-                    stored.try_into().unwrap()
+                    *stored
                 };
-                assert_eq!(output, expected);
+                assert_eq!(*output, expected);
             }
         }
         let rgba = r.frame(1.0).unwrap();
@@ -617,10 +635,10 @@ fn premultiplied_bgra_reuses_buffers_for_translucent_effects_images_and_seeks() 
         if (1.0..3.0).contains(&time) {
             // Isolate the subtitle region from the moving image. Red fill,
             // green outline and blue shadow must each be present and translucent.
-            let text = &buffer[400 * 960 * 4..];
+            let text = pixel_chunks(&buffer[400 * 960 * 4..]);
             for dominant in 0..3 {
                 assert!(
-                    text.chunks_exact(4).any(|p| {
+                    text.iter().any(|p| {
                         p[3] > 30
                             && p[3] < 200
                             && (0..3)
@@ -693,8 +711,8 @@ fn image_trajectory_alpha_and_end_boundary() {
     let data = r.frame(1.0).unwrap();
     let b = bbox(&data, 192).unwrap();
     assert_eq!((b.0, b.1), (48, 27));
-    assert!(data
-        .chunks_exact(4)
+    assert!(pixel_chunks(&data)
+        .iter()
         .any(|p| p[0] == 255 && (127..=128).contains(&p[3])));
     assert!(r.frame(2.0).unwrap().iter().all(|v| *v == 0));
     fs::remove_file(path).unwrap();
