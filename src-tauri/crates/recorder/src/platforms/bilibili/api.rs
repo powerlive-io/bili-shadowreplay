@@ -230,6 +230,29 @@ fn generate_user_agent_header() -> reqwest::header::HeaderMap {
     user_agent_generator::random_user_agent_headers(false)
 }
 
+fn account_headers(cookies: &str) -> Result<header::HeaderMap, RecorderError> {
+    crate::platforms::account_request_headers(cookies, false)
+        .map_err(|_| RecorderError::InvalidCookies)
+}
+
+#[cfg(test)]
+mod account_header_tests {
+    use super::*;
+
+    #[test]
+    fn account_headers_preserve_cookies_verbatim() {
+        for cookies in ["", " a=1; b=2 "] {
+            let headers = account_headers(cookies).unwrap();
+            assert_eq!(headers[header::COOKIE], cookies);
+            assert!(headers.contains_key(header::USER_AGENT));
+        }
+        assert!(matches!(
+            account_headers("a=1\r\n"),
+            Err(RecorderError::InvalidCookies)
+        ));
+    }
+}
+
 pub async fn get_qr(client: &Client) -> Result<QrInfo, RecorderError> {
     let headers = generate_user_agent_header();
     let res: serde_json::Value = client
@@ -405,13 +428,8 @@ mod qr_login_tests {
 }
 
 pub async fn logout(client: &Client, account: &Account) -> Result<(), RecorderError> {
-    let mut headers = generate_user_agent_header();
+    let headers = account_headers(&account.cookies)?;
     let url = "https://passport.bilibili.com/login/exit/v2";
-    if let Ok(cookies) = account.cookies.parse() {
-        headers.insert("cookie", cookies);
-    } else {
-        return Err(RecorderError::InvalidCookies);
-    }
     let params = [("csrf", account.csrf.clone())];
     let _ = client
         .post(url)
@@ -421,6 +439,17 @@ pub async fn logout(client: &Client, account: &Account) -> Result<(), RecorderEr
         .send()
         .await?;
     Ok(())
+}
+
+async fn read_info_json(response: reqwest::Response) -> Result<Value, RecorderError> {
+    let status = response.status();
+    if status == reqwest::StatusCode::PRECONDITION_FAILED {
+        return Err(RecorderError::SecurityControlError);
+    }
+    if !status.is_success() {
+        return Err(RecorderError::InvalidResponseStatus { status });
+    }
+    Ok(response.json().await?)
 }
 
 pub async fn get_user_info(
@@ -436,12 +465,7 @@ pub async fn get_user_info(
         "w_webid": "",
     });
     let params = get_sign(client, params).await?;
-    let mut headers = generate_user_agent_header();
-    if let Ok(cookies) = account.cookies.parse() {
-        headers.insert("cookie", cookies);
-    } else {
-        return Err(RecorderError::InvalidCookies);
-    }
+    let headers = account_headers(&account.cookies)?;
     let resp = client
         .get(format!(
             "https://api.bilibili.com/x/space/wbi/acc/info?{params}"
@@ -450,16 +474,7 @@ pub async fn get_user_info(
         .send()
         .await?;
 
-    if !resp.status().is_success() {
-        if resp.status() == reqwest::StatusCode::PRECONDITION_FAILED {
-            return Err(RecorderError::SecurityControlError);
-        }
-        return Err(RecorderError::InvalidResponseStatus {
-            status: resp.status(),
-        });
-    }
-
-    let res: serde_json::Value = resp.json().await?;
+    let res = read_info_json(resp).await?;
     parse_user_info_response(&res, user_id)
 }
 
@@ -564,12 +579,7 @@ pub async fn get_room_info_with_base(
     room_id: &str,
     api_base: &str,
 ) -> Result<RoomInfo, RecorderError> {
-    let mut headers = generate_user_agent_header();
-    if let Ok(cookies) = account.cookies.parse() {
-        headers.insert("cookie", cookies);
-    } else {
-        return Err(RecorderError::InvalidCookies);
-    }
+    let headers = account_headers(&account.cookies)?;
     let response = client
         .get(format!(
             "{api_base}/room/v1/Room/get_info?room_id={room_id}"
@@ -579,17 +589,49 @@ pub async fn get_room_info_with_base(
         .send()
         .await?;
 
-    if !response.status().is_success() {
-        if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
-            return Err(RecorderError::SecurityControlError);
-        }
-        return Err(RecorderError::InvalidResponseStatus {
-            status: response.status(),
-        });
+    let res = read_info_json(response).await?;
+    parse_room_info_response(&res)
+}
+
+#[cfg(test)]
+mod info_response_tests {
+    use super::*;
+    use reqwest::StatusCode;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    async fn error_for_non_json_body(status: StatusCode) -> RecorderError {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status.as_u16()).set_body_string("not JSON"))
+            .mount(&server)
+            .await;
+        let client = Client::builder().no_proxy().build().unwrap();
+        get_room_info_with_base(&client, &Account::default(), "1", &server.uri())
+            .await
+            .unwrap_err()
     }
 
-    let res: serde_json::Value = response.json().await?;
-    parse_room_info_response(&res)
+    #[tokio::test]
+    async fn checks_status_before_decoding_json() {
+        assert!(matches!(
+            error_for_non_json_body(StatusCode::PRECONDITION_FAILED).await,
+            RecorderError::SecurityControlError
+        ));
+        for expected in [StatusCode::FOUND, StatusCode::SERVICE_UNAVAILABLE] {
+            assert!(matches!(
+                error_for_non_json_body(expected).await,
+                RecorderError::InvalidResponseStatus { status } if status == expected
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_json_on_success_preserves_the_decode_error() {
+        assert!(matches!(
+            error_for_non_json_body(StatusCode::CREATED).await,
+            RecorderError::ClientError(error) if error.is_decode()
+        ));
+    }
 }
 
 /// Parse a Bilibili `room/v1/Room/get_info` JSON body into [`RoomInfo`].
@@ -720,12 +762,7 @@ pub async fn get_stream_info_with_base(
             codec.iter().map(|c| (c.clone() as u8).to_string()).collect::<Vec<String>>().join(","),
             qn as i64,
         );
-    let mut headers = generate_user_agent_header();
-    if let Ok(cookies) = account.cookies.parse() {
-        headers.insert("cookie", cookies);
-    } else {
-        return Err(RecorderError::InvalidCookies);
-    }
+    let headers = account_headers(&account.cookies)?;
     let response = client.get(url).headers(headers).send().await?;
     let res: serde_json::Value = response.json().await?;
     log::debug!("Get stream info response: {res}");
@@ -1104,12 +1141,7 @@ async fn preupload_video(
     account: &Account,
     video_file: &Path,
 ) -> Result<PreuploadResponse, RecorderError> {
-    let mut headers = generate_user_agent_header();
-    if let Ok(cookies) = account.cookies.parse() {
-        headers.insert("cookie", cookies);
-    } else {
-        return Err(RecorderError::InvalidCookies);
-    }
+    let headers = account_headers(&account.cookies)?;
     let file_name = video_file
         .file_name()
         .and_then(|name| name.to_str())
@@ -1380,12 +1412,7 @@ pub async fn upload_cover(
         chrono::Local::now().timestamp_millis(),
         account.csrf
     );
-    let mut headers = generate_user_agent_header();
-    if let Ok(cookies) = account.cookies.parse() {
-        headers.insert("cookie", cookies);
-    } else {
-        return Err(RecorderError::InvalidCookies);
-    }
+    let headers = account_headers(&account.cookies)?;
     let params = [("csrf", account.csrf.clone()), ("cover", cover.to_string())];
     let body = upload_json(client.post(url).headers(headers).form(&params)).await?;
     if body["code"].as_i64() != Some(0) {
@@ -1405,12 +1432,7 @@ pub async fn send_danmaku(
     message: &str,
 ) -> Result<(), RecorderError> {
     let url = "https://api.live.bilibili.com/msg/send".to_string();
-    let mut headers = generate_user_agent_header();
-    if let Ok(cookies) = account.cookies.parse() {
-        headers.insert("cookie", cookies);
-    } else {
-        return Err(RecorderError::InvalidCookies);
-    }
+    let headers = account_headers(&account.cookies)?;
     let params = [
         ("bubble", "0"),
         ("msg", message),
@@ -1438,12 +1460,7 @@ pub async fn get_video_typelist(
     account: &Account,
 ) -> Result<Vec<response::Typelist>, RecorderError> {
     let url = "https://member.bilibili.com/x/vupre/web/archive/pre?lang=cn";
-    let mut headers = generate_user_agent_header();
-    if let Ok(cookies) = account.cookies.parse() {
-        headers.insert("cookie", cookies);
-    } else {
-        return Err(RecorderError::InvalidCookies);
-    }
+    let headers = account_headers(&account.cookies)?;
     let resp: GeneralResponse = client
         .get(url)
         .headers(headers)

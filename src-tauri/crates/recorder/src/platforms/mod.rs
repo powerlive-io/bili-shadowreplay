@@ -10,7 +10,15 @@ pub mod rtmp;
 pub mod tiktok;
 pub mod twitch;
 pub mod youtube;
+use reqwest::header::{HeaderMap, InvalidHeaderValue, COOKIE};
 use std::hash::{Hash, Hasher};
+
+/// For account API requests only. Even an empty cookie is sent as a header.
+fn account_request_headers(cookies: &str, mobile: bool) -> Result<HeaderMap, InvalidHeaderValue> {
+    let mut headers = crate::utils::user_agent_generator::random_user_agent_headers(mobile);
+    headers.insert(COOKIE, cookies.parse()?);
+    Ok(headers)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlatformType {
