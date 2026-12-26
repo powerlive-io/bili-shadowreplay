@@ -15,8 +15,9 @@ use std::time::Duration;
 /// The page that issues the pull URLs expects the mobile player's Referer.
 pub const PULL_REFERER: &str = "https://m.huya.com/";
 
-fn generate_user_agent_header() -> reqwest::header::HeaderMap {
-    user_agent_generator::random_user_agent_headers(true)
+fn account_headers(cookies: &str) -> Result<reqwest::header::HeaderMap, HuyaClientError> {
+    crate::platforms::account_request_headers(cookies, true)
+        .map_err(|_| HuyaClientError::InvalidCookie)
 }
 
 /// The HTTP identity a recording attempt should pull the stream with: the
@@ -47,12 +48,7 @@ pub async fn get_user_info(
     account: &Account,
 ) -> Result<UserInfo, HuyaClientError> {
     // https://m.huya.com/video/u/2246697169
-    let mut headers = generate_user_agent_header();
-    if let Ok(cookies) = account.cookies.parse() {
-        headers.insert("cookie", cookies);
-    } else {
-        return Err(HuyaClientError::InvalidCookie);
-    }
+    let headers = account_headers(&account.cookies)?;
     let url = format!("https://m.huya.com/video/u/{}", account.id);
     let response = client.get(url).headers(headers).send().await?;
     let raw_content = response.text().await?;
@@ -98,12 +94,7 @@ pub async fn get_room_info(
     account: &Account,
     room_id: &str,
 ) -> Result<(UserInfo, RoomInfo, StreamInfo), HuyaClientError> {
-    let mut headers = generate_user_agent_header();
-    if let Ok(cookies) = account.cookies.parse() {
-        headers.insert("cookie", cookies);
-    } else {
-        return Err(HuyaClientError::InvalidCookie);
-    }
+    let mut headers = account_headers(&account.cookies)?;
     headers.insert(
         "Referer",
         reqwest::header::HeaderValue::from_static("https://m.huya.com/"),
@@ -170,6 +161,18 @@ mod tests {
     use super::*;
 
     const TEST_UA: &str = "recorder-probe-test";
+
+    #[test]
+    fn account_headers_use_mobile_ua_without_room_referer() {
+        let headers = account_headers("a=1").unwrap();
+        assert_eq!(headers["cookie"], "a=1");
+        assert!(headers["user-agent"].to_str().unwrap().contains("Mobile"));
+        assert!(!headers.contains_key("referer"));
+        assert!(matches!(
+            account_headers("a=1\n"),
+            Err(HuyaClientError::InvalidCookie)
+        ));
+    }
 
     fn short_timeout() -> Duration {
         Duration::from_millis(200)
