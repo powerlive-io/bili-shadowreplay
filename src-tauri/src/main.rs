@@ -989,12 +989,7 @@ async fn setup_server_state(args: &Args) -> Result<State, Box<dyn std::error::Er
     let credentials = CredentialCipher::load(&db_pool).await?;
     let events = EventBus::new();
     let db = Arc::new(Database::new(db_pool, credentials, events.clone()));
-    db.catalog_startup_blocked
-        .store(true, std::sync::atomic::Ordering::Release);
-    db.migrate_account_credentials().await?;
-    db.finish_pending_tasks().await?;
-    db.fail_interrupted_uploads().await?;
-    db.finish_pending_record_summaries().await?;
+    db.recover_on_startup().await?;
 
     archive_storage::ArchiveStorage::new(db.clone(), config.clone())
         .initialize()
@@ -1142,12 +1137,7 @@ async fn setup_app_state(app: &tauri::App) -> Result<Option<State>, Box<dyn std:
         credentials,
         events.clone(),
     ));
-    db.catalog_startup_blocked
-        .store(true, std::sync::atomic::Ordering::Release);
-    db.migrate_account_credentials().await?;
-    db.finish_pending_tasks().await?;
-    db.fail_interrupted_uploads().await?;
-    db.finish_pending_record_summaries().await?;
+    db.recover_on_startup().await?;
     if let Some(legacy) = &legacy {
         legacy_dirs::relocate_uploads(&db, legacy, &app_dirs).await;
     }
