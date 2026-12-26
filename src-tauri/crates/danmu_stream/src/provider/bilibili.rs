@@ -9,7 +9,7 @@ use std::{sync::Arc, time::SystemTime};
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt, TryStreamExt};
-use log::{error, info};
+use log::error;
 use pct_str::{PctString, URIReserved};
 use regex::Regex;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -63,49 +63,15 @@ impl DanmuProvider for BiliDanmu {
         &self,
         tx: mpsc::UnboundedSender<DanmuMessageType>,
     ) -> Result<(), DanmuStreamError> {
-        let mut retry_count = 0;
-        const RETRY_DELAY: Duration = Duration::from_secs(5);
-        info!(
-            "Bilibili WebSocket connection started, room_id: {}",
-            self.room_id
-        );
-
-        loop {
-            if *self.stop.read().await {
-                info!(
-                    "Bilibili WebSocket connection stopped, room_id: {}",
-                    self.room_id
-                );
-                break;
-            }
-
-            match self.connect_and_handle(tx.clone()).await {
-                Ok(_) => {
-                    info!(
-                        "Bilibili WebSocket connection closed normally, room_id: {}",
-                        self.room_id
-                    );
-                    retry_count = 0;
-                }
-                Err(e) => {
-                    error!(
-                        "Bilibili WebSocket connection error, room_id: {}, error: {}",
-                        self.room_id, e
-                    );
-                    retry_count += 1;
-                }
-            }
-
-            info!(
-                "Retrying connection in {} seconds... (Attempt {}), room_id: {}",
-                RETRY_DELAY.as_secs(),
-                retry_count,
-                self.room_id
-            );
-            tokio::time::sleep(RETRY_DELAY).await;
-        }
-
-        Ok(())
+        super::run_with_retries(
+            module_path!(),
+            "Bilibili",
+            &self.room_id,
+            &self.stop,
+            tx,
+            |tx| self.connect_and_handle(tx),
+        )
+        .await
     }
 
     async fn stop(&self) -> Result<(), DanmuStreamError> {

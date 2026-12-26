@@ -3,6 +3,7 @@ use crate::core::stream_info::{
     CdnNode, Codec, Format, PlatformStreamInfo, Quality, StreamVariant,
 };
 use crate::errors::RecorderError;
+use crate::platforms::page_json::{self, get_string_field, SlashFallback};
 use crate::platforms::PlatformType;
 use crate::{account::Account, utils::user_agent_generator};
 use regex::Regex;
@@ -35,19 +36,7 @@ pub fn is_rate_limited_error(error: &RecorderError) -> bool {
 }
 
 fn decode_json_string(raw: &str) -> Option<String> {
-    serde_json::from_str::<String>(&format!("\"{raw}\""))
-        .ok()
-        .or_else(|| {
-            let decoded = raw
-                .replace("\\u002F", "/")
-                .replace("\\u0026", "&")
-                .replace("\\u003D", "=");
-            if decoded == raw {
-                None
-            } else {
-                Some(decoded)
-            }
-        })
+    page_json::decode_json_string(raw, SlashFallback::UnicodeOnly)
 }
 
 fn hls_play_urls(html: &str) -> impl Iterator<Item = String> + '_ {
@@ -803,19 +792,6 @@ pub async fn get_qr(client: &Client) -> Result<QrInfo, RecorderError> {
     })
 }
 
-fn get_string_field(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
-    for key in keys {
-        if let Some(value) = map.get(*key) {
-            match value {
-                Value::String(value) if !value.is_empty() => return Some(value.clone()),
-                Value::Number(value) => return Some(value.to_string()),
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
 fn user_info_from_map(map: &Map<String, Value>) -> Option<crate::UserInfo> {
     let user_id = get_string_field(map, &["user_id", "userId", "userIdStr", "uid"]);
     let user_name = get_string_field(map, &["user_name", "userName", "nickname", "nickName"]);
@@ -1132,6 +1108,14 @@ impl PlatformStreamInfo for StreamInfo {
 mod tests {
     use super::*;
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn malformed_image_urls_only_recover_unicode_escapes() {
+        let html = r#""headUrl":"bad\q\/","avatar":"https:\/\/cdn\/a","cover":"bad\q\/\u002F\u0026x\u003D1""#;
+        let (_, cover, avatar) = extract_metadata_from_html(html);
+        assert_eq!(avatar.as_deref(), Some("https://cdn/a"));
+        assert_eq!(cover.as_deref(), Some(r"bad\q\//&x=1"));
+    }
 
     #[test]
     fn hls_survives_missing_broken_or_incomplete_initial_state() {

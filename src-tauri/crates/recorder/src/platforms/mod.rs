@@ -5,6 +5,7 @@ pub mod douyu;
 pub mod fallback;
 pub mod huya;
 pub mod kuaishou;
+mod page_json;
 pub mod rtmp;
 pub mod tiktok;
 pub mod twitch;

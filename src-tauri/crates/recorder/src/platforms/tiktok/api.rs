@@ -5,6 +5,7 @@ use crate::core::stream_info::{
 };
 use crate::errors::RecorderError;
 use crate::platforms::fallback::{probe_candidates, Candidate, PullUrl};
+use crate::platforms::page_json::{self, get_string_field, SlashFallback};
 use crate::platforms::PlatformType;
 use crate::utils::user_agent_generator;
 use regex::Regex;
@@ -99,20 +100,7 @@ fn extract_state_value(script_id: &str, html_str: &str) -> Option<Value> {
 }
 
 fn decode_json_string(raw: &str) -> Option<String> {
-    serde_json::from_str::<String>(&format!("\"{raw}\""))
-        .ok()
-        .or_else(|| {
-            let decoded = raw
-                .replace("\\u002F", "/")
-                .replace("\\/", "/")
-                .replace("\\u0026", "&")
-                .replace("\\u003D", "=");
-            if decoded == raw {
-                None
-            } else {
-                Some(decoded)
-            }
-        })
+    page_json::decode_json_string(raw, SlashFallback::UnicodeAndEscaped)
 }
 
 fn extract_m3u8_from_html(html_str: &str) -> Option<String> {
@@ -154,19 +142,6 @@ fn find_m3u8_in_value(value: &Value) -> Option<String> {
         }
         _ => None,
     }
-}
-
-fn get_string_field(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
-    for key in keys {
-        if let Some(value) = map.get(*key) {
-            match value {
-                Value::String(value) if !value.is_empty() => return Some(value.clone()),
-                Value::Number(value) => return Some(value.to_string()),
-                _ => {}
-            }
-        }
-    }
-    None
 }
 
 fn parse_stream_data_value(raw: &str) -> Option<Value> {
@@ -1006,6 +981,15 @@ mod tests {
     use super::*;
     use reqwest::header::USER_AGENT;
     use serde_json::json;
+
+    #[test]
+    fn playlist_slash_recovery_only_runs_after_json_decoding_fails() {
+        assert_eq!(decode_json_string(r"\\u002F").as_deref(), Some(r"\u002F"));
+        let raw = r"https:\/\/cdn\\u002Flive.m3u8?bad=\q";
+        let url = r"https://cdn/live.m3u8?bad=\q";
+        assert_eq!(extract_m3u8_from_html(raw).as_deref(), Some(url));
+        assert_eq!(extract_m3u8_from_html(url).as_deref(), Some(url));
+    }
 
     fn state_with_streams(data: Value) -> Value {
         let stream_data = json!({ "data": data }).to_string();
