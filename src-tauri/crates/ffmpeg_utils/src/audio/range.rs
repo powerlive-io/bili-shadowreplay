@@ -3,7 +3,7 @@
 //! accepted frame, and an encoder cutoff based on each output frame's PTS.
 
 use std::{
-    ffi::{c_char, CStr, CString},
+    ffi::CString,
     ops::ControlFlow,
     path::Path,
     sync::{atomic::AtomicBool, Arc},
@@ -12,7 +12,7 @@ use std::{
 use ffmpeg_next::{self as ffmpeg, ffi, filter, frame, Packet};
 
 use super::{
-    again, audio_stream, check_cancelled, decode_frames, native_error, open_audio_decoder,
+    again, audio_stream, check_cancelled, decode_frames, graph, native_error, open_audio_decoder,
     AudioDecodeOptions, AudioDecodeResult, AudioFormat, AudioSink,
 };
 use crate::metadata::{open_input, open_local_input, run_media};
@@ -516,49 +516,12 @@ fn make_graph(
     output_mode: Output,
     samples: u64,
 ) -> Result<filter::Graph, String> {
-    let mut description = vec![0 as c_char; 256];
-    let length = unsafe {
-        ffi::av_channel_layout_describe(&format.layout, description.as_mut_ptr(), description.len())
-    };
-    if length < 0 {
-        return Err("无法描述音频声道布局".into());
-    }
-    if length as usize >= description.len() {
-        description.resize(length as usize + 1, 0);
-        let result = unsafe {
-            ffi::av_channel_layout_describe(
-                &format.layout,
-                description.as_mut_ptr(),
-                description.len(),
-            )
-        };
-        if result < 0 {
-            return Err("无法描述音频声道布局".into());
-        }
-    }
-    let layout = unsafe { CStr::from_ptr(description.as_ptr()) }
-        .to_str()
-        .map_err(|error| error.to_string())?;
-    let mut graph = filter::Graph::new();
-    unsafe {
-        (*graph.as_mut_ptr()).nb_threads = 1;
-    }
-    let input = filter::find("abuffer").ok_or("FFmpeg 缺少 abuffer 滤镜")?;
-    let output = filter::find("abuffersink").ok_or("FFmpeg 缺少 abuffersink 滤镜")?;
-    graph
-        .add(
-            &input,
-            "in",
-            &format!(
-                "time_base=1/{0}:sample_rate={0}:sample_fmt={1}:channel_layout={layout}",
-                frame.rate(),
-                frame.format().name()
-            ),
-        )
-        .map_err(|error| native_error("创建音频滤镜输入失败", error))?;
-    graph
-        .add(&output, "out", "")
-        .map_err(|error| native_error("创建音频滤镜输出失败", error))?;
+    let graph = graph::with_buffers(
+        frame,
+        format,
+        "创建音频滤镜输入失败",
+        "创建音频滤镜输出失败",
+    )?;
     // ffmpeg_filter.c inserts input accurate-seek trim before format
     // negotiation, and output duration trim after format negotiation. Duration
     // is parsed as integer microseconds to retain CLI sub-sample rounding.
@@ -578,13 +541,5 @@ fn make_graph(
     if duration != i64::MAX {
         spec.push_str(&format!(",atrim=durationi={duration}us"));
     }
-    graph
-        .output("in", 0)
-        .and_then(|parser| parser.input("out", 0))
-        .and_then(|parser| parser.parse(&spec))
-        .map_err(|error| native_error("创建音频范围滤镜失败", error))?;
-    graph
-        .validate()
-        .map_err(|error| native_error("配置音频范围滤镜失败", error))?;
-    Ok(graph)
+    graph::configure(graph, &spec, "创建音频范围滤镜失败", "配置音频范围滤镜失败")
 }

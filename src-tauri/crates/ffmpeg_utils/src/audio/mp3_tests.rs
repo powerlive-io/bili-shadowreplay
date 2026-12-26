@@ -170,41 +170,10 @@ async fn mp3_matches_cli_compressed_sources_and_automatic_default_track() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("source.wav");
     pcm_wav(&input, 44_100, 2, 44_113);
-    for (extension, codec) in [("m4a", "aac"), ("mp3", "libmp3lame"), ("flv", "aac")] {
-        let source = directory.path().join(format!("source.{extension}"));
-        cli(&["-i", input.to_str().unwrap(), "-c:a", codec], &source);
+    for (extension, source) in compressed_sources(&input) {
         assert_cli(&source, directory.path(), extension).await;
     }
-    let mono = directory.path().join("mono.wav");
-    pcm_wav(&mono, 32_000, 1, 32_017);
-    let tracks = directory.path().join("tracks.mka");
-    cli(
-        &[
-            "-i",
-            input.to_str().unwrap(),
-            "-i",
-            mono.to_str().unwrap(),
-            "-map",
-            "0:a",
-            "-map",
-            "1:a",
-            "-c:a",
-            "flac",
-            "-disposition:a:0",
-            "0",
-            "-disposition:a:1",
-            "default",
-            "-metadata",
-            "title=MP3 export",
-            "-metadata",
-            "artist=Recorder",
-            "-metadata:s:a:1",
-            "language=jpn",
-            "-metadata:s:a:1",
-            "title=Selected mono",
-        ],
-        &tracks,
-    );
+    let tracks = default_mono_track(&input, &["title=MP3 export", "artist=Recorder"]);
     assert_cli(&tracks, directory.path(), "default mono track").await;
 }
 
@@ -216,47 +185,11 @@ async fn mp3_matches_cli_delayed_audio_timestamp_gaps_and_recorded_fmp4() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("source.wav");
     pcm_wav(&input, 48_000, 2, 96_017);
-    let delayed = directory.path().join("delayed.mp4");
-    cli(
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "color=size=16x16:rate=10:duration=3",
-            "-itsoffset",
-            "1",
-            "-i",
-            input.to_str().unwrap(),
-            "-map",
-            "0:v",
-            "-map",
-            "1:a",
-            "-c:v",
-            "mpeg4",
-            "-c:a",
-            "aac",
-        ],
-        &delayed,
-    );
+    let delayed = delayed_aac(&input);
     assert_cli(&delayed, directory.path(), "delayed AAC").await;
-    let gap = directory.path().join("gap.m4a");
-    cli(
-        &[
-            "-i",
-            input.to_str().unwrap(),
-            "-af",
-            "asetpts=PTS+gte(T\\,1)/TB",
-            "-c:a",
-            "aac",
-        ],
-        &gap,
-    );
+    let gap = aac_with_timestamp_gap(&input);
     assert_cli(&gap, directory.path(), "timestamp gap").await;
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/video");
-    let mut data = fs::read(fixtures.join("init.m4s")).unwrap();
-    data.extend(fs::read(fixtures.join("segment.m4s")).unwrap());
-    let recorded = directory.path().join("recorded.mp4");
-    fs::write(&recorded, data).unwrap();
+    let recorded = recorded_fmp4(directory.path());
     assert_cli(&recorded, directory.path(), "recorded fMP4").await;
 }
 
@@ -269,30 +202,7 @@ async fn mp3_matches_cli_planar_reblocking_across_aac_format_changes() {
     let input = directory.path().join("source.wav");
     pcm_wav(&input, 48_000, 2, 48_000);
     for formats in [[(48_000, 1), (44_100, 2)], [(44_100, 2), (48_000, 1)]] {
-        let mut data = Vec::new();
-        for (rate, channels) in formats {
-            let part = directory.path().join("part.aac");
-            cli(
-                &[
-                    "-i",
-                    input.to_str().unwrap(),
-                    "-t",
-                    "0.35",
-                    "-ar",
-                    &rate.to_string(),
-                    "-ac",
-                    &channels.to_string(),
-                    "-c:a",
-                    "aac",
-                    "-f",
-                    "adts",
-                ],
-                &part,
-            );
-            data.extend(fs::read(&part).unwrap());
-        }
-        let changing = directory.path().join("changing.aac");
-        fs::write(&changing, data).unwrap();
+        let changing = changing_adts(&input, formats);
         assert_cli(
             &changing,
             directory.path(),

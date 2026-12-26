@@ -1,5 +1,5 @@
 //! Native demuxer selection and per-input options for structured media jobs.
-use super::{util, MediaInput};
+use super::{util, InputSeek, MediaInput};
 use ffmpeg_next::{self as ffmpeg, ffi, format, Dictionary};
 use std::{
     ffi::CString,
@@ -69,6 +69,74 @@ pub(super) fn open(
     }
     let raw = std::mem::replace(&mut context.0, ptr::null_mut());
     Ok(unsafe { format::context::Input::wrap_with_interrupt(raw, interrupt.guard) })
+}
+
+fn seek_target(origin: i64, seek: Option<InputSeek>) -> Result<i64, String> {
+    let origin = if origin == ffi::AV_NOPTS_VALUE {
+        0
+    } else {
+        origin
+    };
+    let start = seek
+        .map(|s| util::time(s.seconds))
+        .transpose()?
+        .unwrap_or(0);
+    origin
+        .checked_add(start)
+        .ok_or_else(|| "媒体定位时间溢出".into())
+}
+
+/// Return the requested timestamp, not the earlier demuxer position used for preroll.
+pub(super) fn seek(input: &mut format::context::Input, source: &MediaInput) -> Result<i64, String> {
+    let target = seek_target(unsafe { (*input.as_ptr()).start_time }, source.seek)?;
+    if source.seek.is_none() {
+        return Ok(target);
+    }
+    let preroll = unsafe { (*input.format().as_ptr()).flags & ffi::AVFMT_SEEK_TO_PTS == 0 }
+        && input
+            .streams()
+            .any(|s| unsafe { (*s.parameters().as_ptr()).video_delay > 0 });
+    let position = if preroll {
+        target
+            .checked_sub(3 * i64::from(ffi::AV_TIME_BASE) / 23)
+            .ok_or("媒体定位时间溢出")?
+    } else {
+        target
+    };
+    let _seek_result = input.seek(position, ..position);
+    Ok(target)
+}
+
+pub(super) fn timestamp_offset(source: &MediaInput, seek_target: i64) -> Result<i64, String> {
+    if source.copy_timestamps {
+        Ok(0)
+    } else {
+        seek_target
+            .checked_neg()
+            .ok_or_else(|| "媒体时间戳溢出".into())
+    }
+}
+
+// Callers parse input duration and output start in their own error-priority order.
+pub(super) fn limits(
+    source: &MediaInput,
+    seek_target: i64,
+    input_duration_us: Option<i64>,
+    output_start_us: Option<i64>,
+    output_duration_seconds: Option<f64>,
+) -> Result<util::Limits, String> {
+    let start = if source.copy_timestamps {
+        seek_target
+    } else {
+        0
+    };
+    Ok(util::Limits {
+        input_start: source.seek.filter(|s| s.accurate).map(|_| start),
+        input_duration: input_duration_us,
+        output_start: output_start_us.unwrap_or(0),
+        output_seek: output_start_us.is_some(),
+        output_duration: output_duration_seconds.map(util::time).transpose()?,
+    })
 }
 
 /// Expand an explicit map-all selector after opening the real inputs, without
@@ -163,4 +231,50 @@ pub(super) fn progress_total(
         })
         .collect::<Option<Vec<_>>>()
         .and_then(|v| v.into_iter().max_by(f64::total_cmp)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_is_relative_to_the_input_origin() {
+        let seek = Some(InputSeek {
+            seconds: 0.25,
+            accurate: true,
+        });
+        assert_eq!(seek_target(ffi::AV_NOPTS_VALUE, seek).unwrap(), 250_000);
+        assert_eq!(seek_target(-100_000, seek).unwrap(), 150_000);
+        assert_eq!(seek_target(-100_000, None).unwrap(), -100_000);
+        assert_eq!(seek_target(i64::MAX, seek).unwrap_err(), "媒体定位时间溢出");
+    }
+
+    #[test]
+    fn input_seek_and_each_output_trim_use_their_own_clocks() {
+        let mut source = MediaInput::file("input");
+        source.seek = Some(InputSeek {
+            seconds: 1.0,
+            accurate: true,
+        });
+        let target = 1_500_000;
+        assert_eq!(timestamp_offset(&source, target).unwrap(), -target);
+        let rebased = limits(&source, target, None, None, None).unwrap();
+        assert_eq!(rebased.input_start, Some(0));
+
+        source.copy_timestamps = true;
+        assert_eq!(timestamp_offset(&source, target).unwrap(), 0);
+        let duration = Some(900_000);
+        let first = limits(&source, target, duration, Some(0), Some(0.5)).unwrap();
+        let second = limits(&source, target, duration, None, None).unwrap();
+        assert_eq!(first.input_start, Some(target));
+        assert_eq!(first.input_duration, duration);
+        assert!(first.output_seek);
+        assert_eq!(first.output_duration, Some(500_000));
+        assert!(!second.output_seek);
+        assert_eq!(second.output_duration, None);
+
+        source.seek.as_mut().unwrap().accurate = false;
+        let fast = limits(&source, target, None, None, None).unwrap();
+        assert_eq!(fast.input_start, None);
+    }
 }

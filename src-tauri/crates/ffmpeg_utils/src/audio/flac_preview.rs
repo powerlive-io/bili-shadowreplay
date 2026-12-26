@@ -2,7 +2,7 @@
 //! reproduce the editor's AAC-grid trim before resetting and resampling it.
 
 use std::{
-    ffi::{c_char, CStr, CString},
+    ffi::CString,
     ops::ControlFlow,
     path::Path,
     sync::{atomic::AtomicBool, Arc},
@@ -12,7 +12,7 @@ use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, media, Dict
 use tempfile::NamedTempFile;
 
 use super::{
-    again, check_cancelled, decode_frames, input_metadata, native_error, open_audio_decoder,
+    again, check_cancelled, decode_frames, graph, input_metadata, native_error, open_audio_decoder,
     range::AudioClock, AudioFormat, AudioFrameQueue, AudioRange,
 };
 use crate::metadata::{open_input, run_media};
@@ -525,58 +525,16 @@ fn make_graph(
     format: &AudioFormat,
     filters: &str,
 ) -> Result<filter::Graph, String> {
-    let mut description = vec![0 as c_char; 256];
-    let length = unsafe {
-        ffi::av_channel_layout_describe(&format.layout, description.as_mut_ptr(), description.len())
-    };
-    if length < 0 {
-        return Err("无法描述音频声道布局".into());
-    }
-    if length as usize >= description.len() {
-        description.resize(length as usize + 1, 0);
-        let result = unsafe {
-            ffi::av_channel_layout_describe(
-                &format.layout,
-                description.as_mut_ptr(),
-                description.len(),
-            )
-        };
-        if result < 0 {
-            return Err("无法描述音频声道布局".into());
-        }
-    }
-    let layout = unsafe { CStr::from_ptr(description.as_ptr()) }
-        .to_str()
-        .map_err(|error| error.to_string())?;
-    let mut graph = filter::Graph::new();
-    unsafe {
-        (*graph.as_mut_ptr()).nb_threads = 1;
-    }
-    graph
-        .add(
-            &filter::find("abuffer").ok_or("FFmpeg 缺少 abuffer 滤镜")?,
-            "in",
-            &format!(
-                "time_base=1/{0}:sample_rate={0}:sample_fmt={1}:channel_layout={layout}",
-                frame.rate(),
-                frame.format().name()
-            ),
-        )
-        .map_err(|error| native_error("创建 FLAC 滤镜输入失败", error))?;
-    graph
-        .add(
-            &filter::find("abuffersink").ok_or("FFmpeg 缺少 abuffersink 滤镜")?,
-            "out",
-            "",
-        )
-        .map_err(|error| native_error("创建 FLAC 滤镜输出失败", error))?;
-    graph
-        .output("in", 0)
-        .and_then(|parser| parser.input("out", 0))
-        .and_then(|parser| parser.parse(filters))
-        .map_err(|error| native_error("创建 FLAC 预览滤镜失败", error))?;
-    graph
-        .validate()
-        .map_err(|error| native_error("配置 FLAC 预览滤镜失败", error))?;
-    Ok(graph)
+    let graph = graph::with_buffers(
+        frame,
+        format,
+        "创建 FLAC 滤镜输入失败",
+        "创建 FLAC 滤镜输出失败",
+    )?;
+    graph::configure(
+        graph,
+        filters,
+        "创建 FLAC 预览滤镜失败",
+        "配置 FLAC 预览滤镜失败",
+    )
 }

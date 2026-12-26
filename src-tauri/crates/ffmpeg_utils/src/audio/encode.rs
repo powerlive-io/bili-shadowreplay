@@ -2,7 +2,6 @@
 //! decoder clocks and output guards are common to the fixed business profiles.
 
 use std::{
-    ffi::{c_char, CStr},
     ops::ControlFlow,
     path::Path,
     sync::{atomic::AtomicBool, Arc},
@@ -12,7 +11,7 @@ use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, Dictionary,
 use tempfile::NamedTempFile;
 
 use super::{
-    again, audio_stream, check_cancelled, decode_frames, native_error, open_audio_decoder,
+    again, audio_stream, check_cancelled, decode_frames, graph, native_error, open_audio_decoder,
     range::AudioClock, AudioFormat, AudioFrameQueue,
 };
 use crate::metadata::{open_input, run_media};
@@ -574,32 +573,15 @@ fn make_graph(
     locked: Option<&AudioFormat>,
     timeline_start: Option<i64>,
 ) -> Result<filter::Graph, String> {
-    let layout = describe_layout(&format.layout)?;
-    let mut graph = filter::Graph::new();
-    unsafe {
-        (*graph.as_mut_ptr()).nb_threads = 1;
-    }
-    graph
-        .add(
-            &filter::find("abuffer").ok_or("FFmpeg 缺少 abuffer 滤镜")?,
-            "in",
-            &format!(
-                "time_base=1/{0}:sample_rate={0}:sample_fmt={1}:channel_layout={layout}",
-                frame.rate(),
-                frame.format().name()
-            ),
-        )
-        .map_err(|error| native_error("创建音频滤镜输入失败", error))?;
-    graph
-        .add(
-            &filter::find("abuffersink").ok_or("FFmpeg 缺少 abuffersink 滤镜")?,
-            "out",
-            "",
-        )
-        .map_err(|error| native_error("创建音频滤镜输出失败", error))?;
+    let graph = graph::with_buffers(
+        frame,
+        format,
+        "创建音频滤镜输入失败",
+        "创建音频滤镜输出失败",
+    )?;
     let spec = if let Some(locked) = locked {
         let format = format::Sample::from(locked.sample_format);
-        let layout = describe_layout(&locked.layout)?;
+        let layout = graph::describe_layout(&locked.layout)?;
         format!(
             "aformat=sample_fmts={}:sample_rates={}:channel_layouts={layout}",
             format.name(),
@@ -650,38 +632,7 @@ fn make_graph(
         Some(start) => format!("{},{spec}", super::timeline_resample(None, Some(start))),
         None => spec,
     };
-    graph
-        .output("in", 0)
-        .and_then(|parser| parser.input("out", 0))
-        .and_then(|parser| parser.parse(&spec))
-        .map_err(|error| native_error("创建音频滤镜失败", error))?;
-    graph
-        .validate()
-        .map_err(|error| native_error("配置音频滤镜失败", error))?;
-    Ok(graph)
-}
-
-fn describe_layout(layout: &ffi::AVChannelLayout) -> Result<String, String> {
-    let mut description = vec![0 as c_char; 256];
-    let length = unsafe {
-        ffi::av_channel_layout_describe(layout, description.as_mut_ptr(), description.len())
-    };
-    if length < 0 {
-        return Err("无法描述音频声道布局".into());
-    }
-    if length as usize >= description.len() {
-        description.resize(length as usize + 1, 0);
-        let result = unsafe {
-            ffi::av_channel_layout_describe(layout, description.as_mut_ptr(), description.len())
-        };
-        if result < 0 {
-            return Err("无法描述音频声道布局".into());
-        }
-    }
-    let layout = unsafe { CStr::from_ptr(description.as_ptr()) }
-        .to_str()
-        .map_err(|error| error.to_string())?;
-    Ok(layout.to_string())
+    graph::configure(graph, &spec, "创建音频滤镜失败", "配置音频滤镜失败")
 }
 
 pub(crate) fn copy_chapters(

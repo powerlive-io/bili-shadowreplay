@@ -220,52 +220,18 @@ impl Timing {
         target: &MediaOutput,
         cancelled: &AtomicBool,
     ) -> Result<Self, String> {
-        let origin = unsafe { (*input.as_ptr()).start_time };
-        let origin = if origin == ffi::AV_NOPTS_VALUE {
-            0
-        } else {
-            origin
-        };
-        let start = source
-            .seek
-            .map(|s| util::time(s.seconds))
-            .transpose()?
-            .unwrap_or(0);
-        let seek_target = origin.checked_add(start).ok_or("媒体定位时间溢出")?;
-        if source.seek.is_some() {
-            let preroll = unsafe { (*input.format().as_ptr()).flags & ffi::AVFMT_SEEK_TO_PTS == 0 }
-                && input
-                    .streams()
-                    .any(|s| unsafe { (*s.parameters().as_ptr()).video_delay > 0 });
-            let seek = if preroll {
-                seek_target
-                    .checked_sub(3 * i64::from(ffi::AV_TIME_BASE) / 23)
-                    .ok_or("媒体定位时间溢出")?
-            } else {
-                seek_target
-            };
-            let _seek_result = input.seek(seek, ..seek);
-        }
+        let seek_target = super::input::seek(input, source)?;
         util::check(cancelled)?;
-        let offset_us = if source.copy_timestamps {
-            0
-        } else {
-            seek_target.checked_neg().ok_or("媒体时间戳溢出")?
-        };
-        let output_start = target.seek.map(util::time).transpose()?.unwrap_or(0);
-        let limits = Limits {
-            input_start: source.seek.filter(|s| s.accurate).map(|_| {
-                if source.copy_timestamps {
-                    seek_target
-                } else {
-                    0
-                }
-            }),
-            input_duration: source.duration.map(util::time).transpose()?,
+        let offset_us = super::input::timestamp_offset(source, seek_target)?;
+        let output_start = target.seek.map(util::time).transpose()?;
+        let input_duration = source.duration.map(util::time).transpose()?;
+        let limits = super::input::limits(
+            source,
+            seek_target,
+            input_duration,
             output_start,
-            output_seek: target.seek.is_some(),
-            output_duration: target.duration.map(util::time).transpose()?,
-        };
+            target.duration,
+        )?;
         Ok(Self {
             seek_target,
             offset_us,
