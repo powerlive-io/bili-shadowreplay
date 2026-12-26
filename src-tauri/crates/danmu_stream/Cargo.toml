@@ -16,6 +16,9 @@ path = "examples/bilibili.rs"
 name = "douyin"
 path = "examples/douyin.rs"
 
+[features]
+e2e = []
+
 [dependencies]
 base64 = { workspace = true }
 tokio = { version = "1", features = ["full"] }

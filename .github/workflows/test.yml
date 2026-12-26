@@ -166,3 +166,25 @@ jobs:
           cargo test --package bili-shadowreplay --no-default-features --features headless headless_cover_design_round_trip --locked
         env:
           RUST_BACKTRACE: 1
+
+      # Reuse this job's native SDK, Skia build and Cargo targets. The runner's
+      # Google Chrome can decode H.264/AAC; Playwright needs its own video helper.
+      - uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+          cache: yarn
+      - name: Run headless Playwright tests
+        run: |
+          yarn install --frozen-lockfile
+          yarn tsc -p e2e
+          yarn playwright install ffmpeg
+          yarn test:e2e
+
+      - name: Save Playwright report with failure traces, screenshots and video
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: headless-playwright-report
+          path: playwright-report/
+          if-no-files-found: ignore
+          retention-days: 7

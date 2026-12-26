@@ -17,6 +17,7 @@ description: "GitHub Actions 的测试职责、跳过边界和文档发布前检
 | Linux FFmpeg 运行库 | 使用发布 SDK 与私有运行库布局，执行 `scripts/test-linux-ffmpeg-runtime.sh` |
 | 录制目录 | `recording_catalog` 包测试及所有目标的 Clippy 检查 |
 | Rust 测试 | 工作区库测试、recorder 测试，以及应用层录制目录与存储迁移测试 |
+| Headless 端到端测试 | 复用 Rust 测试任务中的原生依赖，运行 `yarn tsc -p e2e` 和 `yarn test:e2e` |
 
 Rust 测试任务会检出子模块，准备固定 FFmpeg SDK、系统依赖和 sherpa-onnx，配置 Rust 与编译缓存，然后执行：
 
@@ -30,6 +31,8 @@ cargo test --package bili-shadowreplay --no-default-features --features headless
 ```
 
 工作区库测试不包含应用二进制目标中的用例，因此 CI 会单独运行目录迁移和存储迁移测试。
+
+Playwright 用例失败时，下载 `headless-playwright-report` 产物并解压，用 `yarn playwright show-report <报告目录>` 查看失败步骤、轨迹、截图、录屏和 headless 日志。报告保留 7 天。
 
 ### Lint 与提交前检查
 
