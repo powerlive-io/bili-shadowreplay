@@ -25,10 +25,11 @@ test("editing new overlay text replaces the audio selection; clearing another tr
     "select", "selectAudio", "selectOverlay", "startEditing",
   ]);
   const state = {
-    selection: null, selectedOverlay: null, editingOverlayId: null, overlayEditTimer: null, overlayEditBefore: null,
+    selection: null, selectedOverlay: null, editingOverlayId: null,
     timeline: {}, player: null, editContent: "", editSelectAll: false,
     finishEditing() {}, findOverlay: () => ({ kind: "text", element: { content: "text" } }),
     placeOverlays: () => [],
+    doc: { startOverlayTextEdit() {}, timeline: {} },
   };
   vm.runInContext(code, vm.createContext(state));
   state.selectAudio("sound");

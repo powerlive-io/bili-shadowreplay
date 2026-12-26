@@ -6,6 +6,7 @@ import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { JSDOM } from "jsdom";
 import ts from "typescript";
 import { build } from "vite";
+import { loadProjectEditorDocument } from "./svelte-module-fixture.mjs";
 
 // Exercise the bundled panel and its actual shared presets, including callout references.
 const entry = "virtual:project-graphics";
@@ -687,7 +688,7 @@ test("the editor commits a whole switch once, blocks a colliding insert, and unl
   const script = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
   const parsed = ts.createSourceFile("editor.ts", script, ts.ScriptTarget.Latest, true);
   const names = [
-    "applyLayout", "changeAnimation", "addText", "commit", "undo", "sameTimeline", "overlayStart",
+    "applyLayout", "changeAnimation", "addText", "overlayStart",
     "startEditing", "finishEditing", "withEditedText", "typeOverlayText", "dragOverlay", "insertOverlay", "addEffect",
     "adjustBackdrop", "updateOverlay",
   ];
@@ -695,15 +696,56 @@ test("the editor commits a whole switch once, blocks a colliding insert, and unl
     .map(node => node.getText(parsed)).join("\n");
   const alerts = [];
   const original = applyGraphicTemplate(base(text("x", "heading"), sticker), "story");
+  const { ProjectDocument, sameTimeline, control } = await loadProjectEditorDocument();
+  control.set_title = async () => {};
   const state = vm.createContext({
-    ...api, timeline: original, selectedOverlayId: "x", frameRate: 30, overlayEditBefore: null,
-    undoStack: [], redoStack: [], HISTORY_LIMIT: 100, OVERLAY_DURATION: 3, time: 0, mainLength: 15,
-    get graphicTemplate() { return this.timeline.graphic_template; },
-    get selectedOverlay() { return findOverlay(this.timeline, this.selectedOverlayId); },
-    editingOverlayId: null, overlayEditTimer: null, stage: null, player: null, editContent: "", editRole: undefined,
-    editSelectAll: false, selectOverlay: id => state.selectedOverlayId = id,
-    settleOverlayEdit() {}, loadMaterialData() {}, scheduleSave() {}, editInRun(next) { state.timeline = next; },
-    canAddOverlay: () => true, elementsAt: () => [], alert: message => alerts.push(message),
+    ...api, sameTimeline, OVERLAY_DURATION: 3, frameRate: 30, time: 0, mainLength: 15,
+    get selectedOverlayId() { return this.selected; },
+    set selectedOverlayId(value) { this.selected = value; },
+    selected: "x",
+    get graphicTemplate() { return doc.timeline.graphic_template; },
+    get selectedOverlay() { return findOverlay(doc.timeline, this.selected); },
+    editingOverlayId: null, stage: null, player: null, editContent: "", editRole: undefined,
+    editSelectAll: false, selectOverlay: id => state.selected = id,
+    canAddOverlay: () => true, elementsAt: () => [],
+    alert: message => alerts.push(message),
+    loadMaterialData() {},
+  });
+  const doc = new ProjectDocument({
+    getProjectId: () => 1,
+    isPreview: () => true,
+    confirm: async () => true,
+    alert: (message) => alerts.push(message),
+    getFrameRate: () => 30,
+    requestFrameRate: () => {},
+    loadMaterialData() {},
+    hasTextDraft: () => false,
+    onRemoteReplaced() {},
+    finishOverlayEditing: () => state.finishEditing(),
+    getResolutionSaving: () => null,
+  });
+  doc.timeline = original;
+  doc.syncedTimeline = JSON.stringify(original);
+  doc.title = doc.titleBase = doc.latestTitle = "Clip";
+  Object.defineProperties(state, {
+    doc: { value: doc, writable: true, configurable: true },
+    timeline: {
+      get() { return doc.timeline; },
+      set(next) { doc.timeline = next; },
+    },
+    undoStack: { get() { return doc.undoStack; } },
+    overlayEditBefore: {
+      get() { return doc.overlayEditBefore; },
+      set(next) { doc.overlayEditBefore = next; },
+    },
+  });
+  const bindDoc = (name) => doc[name].bind(doc);
+  Object.assign(state, {
+    commit: bindDoc("commit"),
+    undo: bindDoc("undo"),
+    editInRun: bindDoc("editInRun"),
+    settleOverlayEdit: bindDoc("settleOverlayEdit"),
+    scheduleSave: bindDoc("scheduleSave"),
   });
   vm.runInContext(ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, state);
   state.applyLayout("punch");

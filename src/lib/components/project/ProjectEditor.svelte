@@ -34,9 +34,8 @@
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { trapFocus } from "../../focus-trap";
   import RenderSettingsFields from "../RenderSettingsFields.svelte";
-  import { save } from "@tauri-apps/plugin-dialog";
   import type { CloseRequestedEvent } from "@tauri-apps/api/window";
-  import { get_preview_audio_url, get_static_url, invoke, log, set_title, TAURI_ENV } from "../../invoker";
+  import { get_preview_audio_url, get_static_url, invoke, TAURI_ENV } from "../../invoker";
   import {
     clamp,
     ELEMENT_MIDDLE,
@@ -62,11 +61,9 @@
     type RecorderList,
     type AudioFile,
     type AudioItem,
-    type ExportStarted,
     type GraphicRole,
     type GraphicTemplate,
     type GraphicTextRole,
-    type OverlayImage,
     type OverlayItem,
     type ProjectItem,
     type ProjectTimeline,
@@ -104,8 +101,6 @@
     isTransition,
     mainDuration,
     markPreview,
-    mergeRemoteTimeline,
-    mergeSavedEdits,
     moveVideoMotion,
     parseSrt,
     parseTimeline,
@@ -122,7 +117,6 @@
     settleTracks,
     shiftOverlay,
     slideKeyframes,
-    snapClips,
     splitAudio,
     splitClip,
     splitOverlay,
@@ -132,7 +126,6 @@
     videoWindow,
     updateSubtitleText,
     visibleSubtitles,
-    withOverlayFrom,
     MIN_OVERLAY_DURATION,
     MIN_SUBTITLE_DURATION,
     moveSubtitle,
@@ -142,12 +135,14 @@
     type PreviewMarks,
   } from "../../project-timeline";
   import { createProjectMaterialData } from "../../project-material-data";
+  import { ProjectDocument, sameTimeline } from "./project-editor-document.svelte";
+  import { ProjectExport } from "./project-editor-export.svelte";
   import { ProjectPlayer, type PlayerSegment } from "../../project-player";
   import { PreviewAudio, SAMPLE_RATE, type Voice } from "../../preview-audio";
   import { shownRows } from "../../virtual-list";
   import { buildSubtitleAss, loadSubtitleStyle } from "../../subtitle-ass";
   import { formatTimecode } from "../../time-format";
-  import type { RecordItem, TaskRow } from "../../db";
+  import type { RecordItem } from "../../db";
   import { platformLabel } from "../../platform";
   import {
     buildSubtitleContext,
@@ -162,7 +157,6 @@
   import { mergeMaterialSubtitles, recognizeMaterialSubtitles } from "../../project-subtitle-generation";
   import { createStateRefresh, watchStateChanges } from "../../state-refresh";
   import { announceTask, openTaskCenter, settleTask } from "../../stores/tasks";
-  import { isActiveTaskStatus } from "../../task-progress";
   import NativeSubtitlePreview from "../NativeSubtitlePreview.svelte";
   import { calloutName, stickerRefUrl } from "../cover/custom-stickers";
   import ElementToolbar from "../cover/ElementToolbar.svelte";
@@ -204,12 +198,8 @@
 
   let { projectId, preview }: Props = $props();
 
-  const HISTORY_LIMIT = 100;
-  const SAVE_DELAY_MS = 800;
   /** How long a text or sticker lasts when added. */
   const OVERLAY_DURATION = 3;
-  /** A run of overlay changes, like dragging a color, closer than this is one undo step. */
-  const OVERLAY_EDIT_DELAY_MS = 400;
   const PANELS = [
     { id: "materials", label: "素材", icon: Film },
     { id: "audio", label: "音频", icon: Music },
@@ -217,18 +207,7 @@
     { id: "sticker", label: "贴纸", icon: Smile },
   ] as const;
 
-  let project: ProjectItem | null = $state(null);
-  let destroyed = false;
   let loadError = $state("");
-  let title = $state("");
-  // The title this draft was edited from, not necessarily the latest project view.
-  let titleBase = "";
-  let latestTitle = "";
-  let titleSaving: Promise<void> | null = null;
-  let titleWrites = 0;
-  let timeline: ProjectTimeline = $state.raw(parseTimeline(""));
-  let undoStack: ProjectTimeline[] = $state.raw([]);
-  let redoStack: ProjectTimeline[] = $state.raw([]);
   let materials: Map<number, MaterialInfo> = $state.raw(new Map());
   let binMaterials: BinMaterial[] = $state.raw([]);
   const { peaks, audioPeaks, danmuTimes, load: loadMaterialData } = createProjectMaterialData(invoke);
@@ -262,9 +241,6 @@
   let editContent = "";
   // IME composition can temporarily exceed the limit even when the final text fits.
   let editRole: GraphicTextRole | undefined;
-  // The timeline before a run of overlay changes still open as one undo step.
-  let overlayEditBefore: ProjectTimeline | null = null;
-  let overlayEditTimer: ReturnType<typeof setTimeout> | null = null;
   let lastStyle: TextStyle = styleOf(TEXT_STYLES[0]);
   let lastFont = "";
   let leftPanel: "materials" | "audio" | "text" | "sticker" = $state("materials");
@@ -291,28 +267,10 @@
   let aiContextLoading = $state(false);
   /** Counts context fills, so only the latest one reports. */
   let aiContextFills = 0;
-  let exporting: string | null = $state(null);
-  let stopExportWatch: (() => void) | null = null;
   let openingUpload = $state(false);
   /** The draft open in the upload dialog. */
   let uploadDraft: UploadItem | null = $state(null);
   let uploadAccountList = $state<AccountOption[]>([]);
-  let saveState: "saved" | "pending" | "saving" | "error" = $state("saved");
-  let saveError = $state("");
-  let saveTimer: ReturnType<typeof setTimeout> | null = null;
-  let saving: Promise<void> | null = null;
-  // A clip lift may still be probing its video when the next drag starts.
-  let activeGestures = 0;
-  let gestureFinished: Promise<void> | null = null;
-  let releaseGesture: () => void;
-  // The saved timeline as last seen, to tell the backend's edits from local ones.
-  let syncedTimeline = "";
-  let showExportSettings = $state(false);
-  let preparingExport = $state(false);
-  let exportDanmu = $state(false);
-  let exportSettings = $state(defaultRenderSettings());
-  // Compare against what this dialog opened with, not a later remote refresh.
-  let exportBase = { danmu: false, renderSettings: defaultRenderSettings() };
 
   let videoA: HTMLVideoElement = $state();
   let videoB: HTMLVideoElement = $state();
@@ -323,24 +281,90 @@
   let previewContainer: HTMLElement = $state();
   let stage: ReturnType<typeof OverlayStage> | undefined = $state();
   let previewFrameWidth = $state(0);
-  let firstMaterialId = $derived(timeline.clips[0]?.material_id);
-  let pendingResolution: RenderResolution | null = $state(null);
-  let resolutionSaving: Promise<boolean> | null = null;
-  let outputResolution = $derived(pendingResolution ?? timeline.render_settings?.resolution ?? defaultRenderSettings().resolution);
-  let previewResolution = $derived(showExportSettings ? exportSettings.resolution : outputResolution);
+  let frame = 0;
+  let unlistenClose: (() => void) | null = null;
+
+  const doc = new ProjectDocument({
+    getProjectId: () => projectId,
+    isPreview: () => !!preview,
+    confirm: (message) => confirm(message),
+    alert: (message) => alert(message),
+    getFrameRate: () => frameRate,
+    requestFrameRate: () => void loadFrameRate(frameRateSource),
+    loadMaterialData: (next) => void loadMaterialData(next),
+    hasTextDraft: () => editingOverlayId !== null && (stage?.editedText() ?? editContent) !== editContent,
+    onRemoteReplaced: () => {
+      editingOverlayId = null;
+      selection = null;
+    },
+    finishOverlayEditing: () => finishEditing(),
+    getResolutionSaving: () => exporter.resolutionSaving,
+  });
+  const exporter = new ProjectExport({
+    doc,
+    alert: (message) => alert(message),
+    confirm: (message) => confirm(message),
+    pausePlayer: () => player?.pause(),
+    settleEdits: () => {
+      finishEditing();
+      doc.settleOverlayEdit();
+    },
+    renderOverlays: async (source) => {
+      try {
+        return await renderOverlayImages(source, stickerRefUrl);
+      } catch (error) {
+        if (error instanceof StickerLoadError) {
+          selectOverlay(error.overlayId);
+          const placed = overlays.find((entry) => entry.item.id === error.overlayId);
+          if (placed) seek(placed.start);
+          alert("有贴纸没有加载出来，已选中它，请删除后再导出");
+        } else {
+          alert("导出失败：" + error);
+        }
+        return null;
+      }
+    },
+    getSubtitleStyle: () => subtitleStyle,
+    getFrameRate: () => frameRate,
+    getFrameRateKey: () => frameRateSource.key,
+    adoptFrameRate: (fps, sourceKey) => {
+      if (frameRateSource.key === sourceKey) {
+        frameRate = fps;
+        resolvedRateKey = frameRateKey = sourceKey;
+      }
+    },
+    download: (url, fileName) => {
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = fileName;
+      link.click();
+    },
+  });
+  const commit = doc.commit.bind(doc);
+  const timeline = $derived(doc.timeline);
+  const beginOverlayDrag = doc.beginOverlayDrag.bind(doc);
+  const endOverlayDrag = doc.endOverlayDrag.bind(doc);
+  const timelineGesture = doc.timelineGesture.bind(doc);
+  const commitGesture = doc.commitGesture.bind(doc);
+  const settleOverlayEdit = doc.settleOverlayEdit.bind(doc);
+  const beginEdit = doc.beginEdit.bind(doc);
+  const endEdit = doc.endEdit.bind(doc);
+  const handleBeforeUnload = doc.handleBeforeUnload.bind(doc);
+  const handleCloseRequested = doc.handleCloseRequested.bind(doc);
+
+  let firstMaterialId = $derived(doc.timeline.clips[0]?.material_id);
+  let outputResolution = $derived(exporter.pendingResolution ?? doc.timeline.render_settings?.resolution ?? defaultRenderSettings().resolution);
+  let previewResolution = $derived(exporter.showSettings ? exporter.settings.resolution : outputResolution);
   let outputDimensions = $derived.by(() => {
     const source = sourceDimensions.get(firstMaterialId);
     return renderDimensions(previewResolution, source?.width ?? 1920, source?.height ?? 1080);
   });
   let previewAspect = $derived(outputDimensions.width / outputDimensions.height);
-  let frame = 0;
-  let editBefore: ProjectTimeline | null = null;
-  let unlistenClose: (() => void) | null = null;
 
-  let roomId = $derived(project?.room_id ?? "");
-  let duration = $derived(timelineDuration(timeline));
+  let roomId = $derived(doc.project?.room_id ?? "");
+  let duration = $derived(timelineDuration(doc.timeline));
   // Overlays and sounds start over the main track, and may run on past it.
-  let mainLength = $derived(mainDuration(timeline));
+  let mainLength = $derived(mainDuration(doc.timeline));
   // Past the end of the main track, while something runs on there: its
   // pictures show over black, without the last clip's last frame.
   let pastMain = $derived(time >= mainLength && duration > mainLength);
@@ -588,51 +612,6 @@
     return entry.kind === "audio" ? soundName(entry.item) : materialName(entry.item.material_id);
   }
 
-  function timelineGesture(active: boolean) {
-    if (active) {
-      if (++activeGestures === 1) gestureFinished = new Promise((resolve) => { releaseGesture = resolve; });
-    } else if (--activeGestures === 0) {
-      gestureFinished = null;
-      releaseGesture();
-    }
-  }
-
-  function hasTimelineDraft() {
-    return saveState !== "saved" || saving !== null || gestureFinished !== null ||
-      (editingOverlayId !== null && (stage?.editedText() ?? editContent) !== editContent);
-  }
-
-  /** Take a refresh or write acknowledgement. Return whether settling the
-   * resulting timeline made another edit that needs saving. */
-  function applyProjectView(view: ProjectItem, base?: ProjectTimeline): boolean {
-    project = view;
-    if (!base && view.timeline === syncedTimeline) return false;
-    const remote = parseTimeline(view.timeline);
-    // A write acknowledges exactly the snapshot we sent, not subsequent
-    // remote changes. Preserve edits made while that request was running.
-    const merged = base
-      ? mergeSavedEdits(timeline, base, remote)
-      : mergeRemoteTimeline(timeline, parseTimeline(syncedTimeline), remote, !hasTimelineDraft());
-    // A conflicting refresh must not advance the base of the next save.
-    syncedTimeline = view.timeline;
-    if (merged === remote) {
-      // History holds complete timelines. Undo must not resurrect an old cut.
-      undoStack = [];
-      redoStack = [];
-      editBefore = null;
-      overlayEditBefore = null;
-      editingOverlayId = null;
-      selection = null;
-      void loadMaterialData(remote);
-    }
-    // Settle overlaps left by deletions, but never re-trim another editor's
-    // cut to our (possibly still stale) frame rate.
-    const tracks = settleTracks(merged);
-    const settled = merged === remote ? tracks : snapClips(tracks, frameRate);
-    if (settled !== timeline) timeline = settled;
-    return settled !== merged;
-  }
-
   async function loadProject() {
     try {
       const view = await invoke<ProjectItem>("get_project", { id: projectId });
@@ -640,68 +619,34 @@
       const parsed = parseTimeline(view.timeline);
       let loaded = settleTracks(parsed);
       if (!loaded.subtitle_style) loaded = { ...loaded, subtitle_style: loadSubtitleStyle(view.room_id) };
-      timeline = loaded;
-      syncedTimeline = view.timeline;
-      project = view;
       // Overlays or sounds a material deleted meanwhile left overlapping were lifted apart.
-      if (loaded.tracks !== parsed.tracks || loaded.audio_tracks !== parsed.audio_tracks) scheduleSave();
-      title = titleBase = latestTitle = view.title;
-      await set_title(view.title || "切片");
+      const lifted = loaded.tracks !== parsed.tracks || loaded.audio_tracks !== parsed.audio_tracks;
+      const titleUpdate = doc.initialize(view, loaded);
+      if (lifted) doc.scheduleSave();
+      await titleUpdate;
       await loadMaterials();
-      void loadMaterialData(timeline);
+      void loadMaterialData(doc.timeline);
     } catch (error) {
       loadError = String(error);
     }
   }
 
-  // Keep the project current, merging the backend's edits into local ones.
-  async function refreshProject() {
-    // Do not advance the base underneath a pointer gesture. Read after commit
-    // or cancellation, and discard a read that raced the start of a drag.
-    while (saving || gestureFinished) await (saving ?? gestureFinished);
-    if (destroyed || !project) return;
-    const writes = titleWrites;
-    const readBase = syncedTimeline;
-    const view = await invoke<ProjectItem>("get_project", { id: projectId });
-    if (destroyed) return;
-    if (saving || gestureFinished || readBase !== syncedTimeline) projectRefresh.schedule();
-    else {
-      try {
-        if (applyProjectView(view)) scheduleSave();
-      } catch (error) {
-        // Keep the draft and the old base. Report a conflict even if the
-        // debounced save hasn't run yet, and still receive independent titles.
-        if (saveTimer) clearTimeout(saveTimer);
-        saveTimer = null;
-        saveState = "error";
-        saveError = String(error);
-      }
-    }
-    // Don't apply a snapshot taken before our own rename committed.
-    if (titleSaving || writes !== titleWrites) {
-      if (titleSaving) await titleSaving.catch(() => {});
-      projectRefresh.schedule();
-    } else {
-      await receiveTitle(view.title);
-    }
-  }
-  const projectRefresh = createStateRefresh(refreshProject);
   // Deleted materials leave the library, and their clips the timeline.
   const materialRefresh = createStateRefresh(loadMaterials);
 
   onMount(() => {
     if (preview) return;
     void loadProject();
-    return watchStateChanges(projectRefresh, ["projects-changed"]);
+    return watchStateChanges(doc.projectRefresh, ["projects-changed"]);
   });
 
   let snapshot = $derived(preview?.timeline);
   $effect(() => {
-    if (preview) project = preview.project;
+    if (preview) doc.project = preview.project;
   });
   $effect(() => {
     if (!snapshot) return;
-    timeline = snapshot;
+    doc.timeline = snapshot;
     void loadMaterialData(snapshot);
   });
 
@@ -752,13 +697,6 @@
     player.addEventListener("ended", stop);
   });
 
-  function handleBeforeUnload(event: BeforeUnloadEvent) {
-    // Browsers cannot wait for saveAll() before destroying the page.
-    if (!hasTimelineDraft() && title === titleBase && !titleSaving && !resolutionSaving) return;
-    event.preventDefault();
-    event.returnValue = "切片还有未保存的修改";
-  }
-
   onMount(() => {
     if (preview || TAURI_ENV) return;
     window.addEventListener("beforeunload", handleBeforeUnload);
@@ -772,46 +710,13 @@
     unlistenClose = await current.onCloseRequested(handleCloseRequested);
   });
 
-  async function handleCloseRequested(event: CloseRequestedEvent) {
-    try {
-      // Closing does not blur the current edit. Tauri destroys the window after
-      // this handler returns unless we explicitly keep it open for a retry.
-      endEdit();
-      finishEditing();
-      settleOverlayEdit();
-      if (await resolutionSaving === false) {
-        event.preventDefault(); // The resolution action already reported its error.
-        return;
-      }
-      await saveAll();
-    } catch (error) {
-      // Retrying a stale structural save can never succeed. A desktop
-      // window has no browser reload button, so allow an explicit discard
-      // without relaxing the close guard for ordinary write failures.
-      if (String(error).includes("已在其他窗口修改")) {
-        if (!await confirm("切片已在其他窗口修改。放弃本窗口未保存的修改并关闭？取消可继续保留本地草稿。")) {
-          event.preventDefault();
-          return;
-        }
-        if (saveTimer) clearTimeout(saveTimer);
-        saveTimer = null;
-        return;
-      }
-      event.preventDefault();
-      alert("保存失败，窗口未关闭。请重试：" + error);
-    }
-  }
-
   onDestroy(() => {
-    destroyed = true;
     cancelAnimationFrame(frame);
-    if (overlayEditTimer) clearTimeout(overlayEditTimer);
     player?.dispose();
     previewAudio?.dispose();
     unlistenClose?.();
-    exporting = null;
-    stopExportWatch?.();
-    if (saveTimer) autosaveTimeline();
+    exporter.dispose();
+    doc.dispose();
   });
 
   $effect(() => {
@@ -898,127 +803,6 @@
 
   // ---- Editing and history -------------------------------------------------
 
-  function scheduleSave() {
-    if (preview) return;
-    saveState = "pending";
-    if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(autosaveTimeline, SAVE_DELAY_MS);
-  }
-
-  function autosaveTimeline() {
-    void flushSave().catch((error) => log.error("Failed to save project timeline:", error));
-  }
-
-  /** Share in-flight writes and drain edits made during them. Failures remain retryable. */
-  async function flushSave() {
-    if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = null;
-    while (saving || saveState !== "saved") {
-      if (gestureFinished) {
-        await gestureFinished;
-        continue;
-      }
-      saving ??= saveTimelineSnapshot(timeline).finally(() => (saving = null));
-      await saving;
-    }
-  }
-
-  async function saveTimelineSnapshot(snapshot: ProjectTimeline) {
-    saveState = "saving";
-    try {
-      const view = await invoke<ProjectItem>("update_project_timeline", {
-        id: projectId,
-        timeline: snapshot,
-        // Preserve the stored structure, including legacy mixed overlay tracks
-        // that parseTimeline splits for editing.
-        base: JSON.parse(syncedTimeline || "{}"),
-      });
-      // Don't mistake an uncommitted preview for another edit to save.
-      while (gestureFinished) await gestureFinished;
-      const editedMeanwhile = !sameTimeline(timeline, snapshot);
-      // The backend keeps its danmaku setting and drops clips of deleted materials.
-      const unsaved = applyProjectView(view, snapshot);
-      saveState = editedMeanwhile || unsaved ? "pending" : "saved";
-    } catch (error) {
-      saveState = "error";
-      saveError = String(error);
-      throw error;
-    }
-  }
-
-  function sameTimeline(next: ProjectTimeline, before: ProjectTimeline) {
-    return next === before || JSON.stringify(next) === JSON.stringify(before);
-  }
-
-  function commitGesture(next: ProjectTimeline, before: ProjectTimeline) {
-    // Returning a handle to its origin or clamping it at the same frame can
-    // produce a new object without an edit. Don't turn that into a conflict.
-    if (sameTimeline(next, before)) {
-      timeline = before;
-      return;
-    }
-    commit(next, before);
-  }
-
-  /** Apply an edit as one undo step. */
-  function commit(next: ProjectTimeline, before: ProjectTimeline = timeline) {
-    // A run of overlay changes still open is a step of its own before this.
-    if (overlayEditBefore) settleOverlayEdit();
-    // Moving or trimming clips can bring overlays or sounds on a track
-    // together. Clips edited before the frame rate was known go on its frames.
-    next = snapClips(settleTracks(next), frameRate);
-    if (next === before) {
-      timeline = before;
-      return;
-    }
-    undoStack = [...undoStack.slice(-(HISTORY_LIMIT - 1)), before];
-    redoStack = [];
-    timeline = next;
-    scheduleSave();
-    void loadMaterialData(timeline);
-    // Asked again after it failed to load.
-    if (!frameRate) void loadFrameRate(frameRateSource);
-  }
-
-  function undo() {
-    finishEditing();
-    settleOverlayEdit();
-    const previous = undoStack[undoStack.length - 1];
-    if (!previous) return;
-    redoStack = [...redoStack, timeline];
-    undoStack = undoStack.slice(0, -1);
-    // Output settings are not edits, so history leaves them as they are. A
-    // step from before the clips were put on frames goes on them again.
-    timeline = snapClips({ ...previous, danmu: timeline.danmu, render_settings: timeline.render_settings }, frameRate);
-    scheduleSave();
-  }
-
-  function redo() {
-    finishEditing();
-    settleOverlayEdit();
-    const next = redoStack[redoStack.length - 1];
-    if (!next) return;
-    undoStack = [...undoStack, timeline];
-    redoStack = redoStack.slice(0, -1);
-    timeline = snapClips({ ...next, danmu: timeline.danmu, render_settings: timeline.render_settings }, frameRate);
-    scheduleSave();
-  }
-
-  /** Save the timeline and title before exporting or posting. */
-  async function saveAll() {
-    await Promise.all([flushSave(), saveInfo()]);
-  }
-
-  /** Begin an edit made of several updates, such as typing a subtitle. */
-  function beginEdit() {
-    editBefore ??= timeline;
-  }
-
-  function endEdit() {
-    if (editBefore) commit(timeline, editBefore);
-    editBefore = null;
-  }
-
   /** A material with its length, which old materials learn when first used. */
   async function loadMaterial(materialId: number) {
     let info = materials.get(materialId);
@@ -1098,74 +882,15 @@
     }
   }
 
-  async function receiveTitle(remote: string) {
-    latestTitle = remote;
-    if (remote === titleBase || (title !== titleBase && title !== remote)) return;
-    title = titleBase = remote;
-    await set_title(remote || "切片");
-  }
-
-  async function writeTitle(saved: string, expected: string) {
-    for (;;) {
-      const current = await invoke<string | null>("update_project_info", {
-        id: projectId, title: saved, expectedTitle: expected,
-      });
-      if (current == null || current === saved) break;
-      latestTitle = current;
-      if (title !== saved) return; // A newer draft must make its own decision.
-      if (!await confirm(`标题已被改为「${current}」。要用本地标题「${saved}」替换它吗？`)) {
-        throw new Error("未覆盖最新标题，本地草稿已保留。");
-      }
-      if (title !== saved) return;
-      expected = current; // Only overwrite the version the user just saw.
-    }
-    titleBase = latestTitle = saved;
-    await set_title(saved || "切片");
-  }
-
-  async function saveInfo() {
-    if (!project) return;
-    // Blur, close and export can coincide. Drain newer edits after the shared write.
-    while (titleSaving || title !== titleBase) {
-      if (!titleSaving) {
-        titleSaving = writeTitle(title, titleBase).finally(() => {
-          titleWrites++;
-          titleSaving = null;
-        });
-      }
-      await titleSaving;
-    }
-    // Undoing the draft may have exposed a rename we couldn't adopt while typing.
-    if (titleBase !== latestTitle) await receiveTitle(latestTitle);
-  }
-
   // ---- Overlays ------------------------------------------------------------
 
   function selectOverlay(id: string | null) {
     select("overlay", id);
   }
 
-  /** Close a run of overlay changes as one undo step. */
-  function settleOverlayEdit() {
-    if (overlayEditTimer) clearTimeout(overlayEditTimer);
-    overlayEditTimer = null;
-    const before = overlayEditBefore;
-    overlayEditBefore = null;
-    if (before) commit(timeline, before);
-  }
-
-  /** Apply an edit made in quick succession with others, as with a slider: together they make one undo step. */
-  function editInRun(next: ProjectTimeline) {
-    overlayEditBefore ??= timeline;
-    timeline = next;
-    scheduleSave();
-    if (overlayEditTimer) clearTimeout(overlayEditTimer);
-    overlayEditTimer = setTimeout(settleOverlayEdit, OVERLAY_EDIT_DELAY_MS);
-  }
-
   /** Change an overlay; changes in quick succession make one undo step. */
   function updateOverlay(update: (item: OverlayItem) => OverlayItem, id = selectedOverlayId) {
-    if (id) editInRun(editOverlay(timeline, id, update));
+    if (id) doc.editInRun(editOverlay(timeline, id, update));
   }
 
   function changeAnimation(choice: ArtworkAnimation | "slide" | ArtworkKeyframe[]) {
@@ -1197,33 +922,13 @@
     if (!sameTimeline(next, timeline)) commit(next);
   }
 
-  /** Drags on the preview: their changes make one undo step. */
-  function beginOverlayDrag() {
-    if (overlayEditTimer) settleOverlayEdit();
-    overlayEditBefore = timeline;
-    timelineGesture(true);
-  }
-
   function dragOverlay(id: string, changes: OverlayChanges, motion?: VideoOverlay["motion"]) {
     // Drag positions are absolute. Returning to the origin also restores the role.
-    const origin = overlayEditBefore && findOverlay(overlayEditBefore, id);
-    timeline = editOverlay(timeline, id, (item) => {
+    const origin = doc.overlayEditBefore && findOverlay(doc.overlayEditBefore, id);
+    doc.timeline = editOverlay(timeline, id, (item) => {
       const next = changeElement(origin ?? item, changes, graphicTemplate);
       return motion && next.kind === "video" ? { ...next, motion } : next;
     });
-  }
-
-  function endOverlayDrag(id: string, cancelled: boolean) {
-    const before = overlayEditBefore;
-    overlayEditBefore = null;
-    try {
-      if (!before || timeline === before) return;
-      const restored = withOverlayFrom(timeline, before, id);
-      if (cancelled) timeline = restored;
-      else commitGesture(timeline, restored);
-    } finally {
-      timelineGesture(false);
-    }
   }
 
   function deleteOverlay(id: string) {
@@ -1270,10 +975,7 @@
     const next = role ? applyGraphicTemplate(result.timeline, graphicTemplate, { id: result.id, role }) : result.timeline;
     if (typeof next === "string") return alert(next);
     // Added and first typed as one undo step, as on a cover.
-    if (overlayEditTimer) settleOverlayEdit();
-    overlayEditBefore = timeline;
-    timeline = next;
-    scheduleSave();
+    doc.replaceOverlayRun(next);
     startEditing(result.id, true);
   }
 
@@ -1409,7 +1111,7 @@
     const info = materials.get(material_id);
     if (!info?.url || source_start >= info.duration) return alert("当前帧没有可用的素材画面。");
     const aspect = await probeAspect(material_id, info.url);
-    if (destroyed || base !== timeline || preview) return;
+    if (doc.destroyed || base !== timeline || preview) return;
     if (!sourceDimensions.has(material_id)) return alert("读取素材画面失败，请重试。");
     const element = filledElement(aspect);
     if (element.width < 16 || element.width > 7680) return alert("素材宽高比不适合全屏定格。");
@@ -1468,7 +1170,7 @@
     if (!clip) return;
     const url = materials.get(clip.material_id)?.url;
     const aspect = url ? await probeAspect(clip.material_id, url) : (aspects.get(clip.material_id) ?? 16 / 9);
-    if (destroyed) return;
+    if (doc.destroyed) return;
     // As it is after the wait, which other edits may have changed.
     const result = clipToOverlay(timeline, clipId, at, target, filledElement(aspect), frameRate);
     if (!result) return;
@@ -1484,21 +1186,21 @@
     // Its real ratio, which a video not shown since opening has not reported.
     const aspect = url ? await probeAspect(item.material_id, url) : (aspects.get(item.material_id) ?? 16 / 9);
     updateOverlay(withElement(filledElement(videoWindow(item, aspect).aspect)), item.id);
-    settleOverlayEdit();
+    doc.settleOverlayEdit();
   }
 
   function pickStyle(style: TextStyle) {
     lastStyle = styleOf(style);
     if (selectedOverlay?.kind !== "text") return addText(style);
     updateOverlay(withElement(styleOf(style)));
-    settleOverlayEdit();
+    doc.settleOverlayEdit();
   }
 
   function pickFont(family: string) {
     lastFont = family;
     if (selectedOverlay?.kind !== "text") return addText(lastStyle, family);
     updateOverlay(withElement({ font: family }));
-    settleOverlayEdit();
+    doc.settleOverlayEdit();
   }
 
   function duplicateSelectedOverlay() {
@@ -1536,8 +1238,7 @@
     const item = findOverlay(timeline, id);
     if (item?.kind !== "text") return;
     player?.pause();
-    if (overlayEditTimer) settleOverlayEdit();
-    overlayEditBefore ??= timeline;
+    doc.startOverlayTextEdit();
     selectOverlay(id);
     editContent = item.element.content;
     editRole = item.graphic_role;
@@ -1559,8 +1260,8 @@
     editContent = content;
     const item = findOverlay(timeline, editingOverlayId);
     if (item?.kind !== "text" || item.element.content === content) return;
-    timeline = editOverlay(timeline, item.id, withEditedText(content));
-    scheduleSave();
+    doc.timeline = editOverlay(timeline, item.id, withEditedText(content));
+    doc.scheduleSave();
   }
 
   /** Apply what was typed, removing a text left empty, as one undo step with its start. */
@@ -1571,10 +1272,7 @@
     // read while the field is still there.
     const content = stage?.editedText() ?? editContent;
     editingOverlayId = null;
-    if (overlayEditTimer) clearTimeout(overlayEditTimer);
-    overlayEditTimer = null;
-    const before = overlayEditBefore ?? timeline;
-    overlayEditBefore = null;
+    const before = doc.takeOverlayRun();
     const next = content.trim()
       ? editOverlay(timeline, id, withEditedText(content))
       : removeOverlay(timeline, id);
@@ -1614,7 +1312,7 @@
 
   /** Change a sound; changes in quick succession make one undo step. */
   function updateAudio(update: (item: AudioItem) => AudioItem, id = selectedAudioId) {
-    if (id) editInRun(editAudio(timeline, id, update));
+    if (id) doc.editInRun(editAudio(timeline, id, update));
   }
 
   function withVolume(clip: TimelineClip, volume: number): TimelineClip {
@@ -1624,7 +1322,7 @@
 
   /** Change a clip's own sound; changes in quick succession make one undo step. */
   function setClipVolume(id: string, volume: number) {
-    editInRun({ ...timeline, clips: timeline.clips.map((clip) => (clip.id === id ? withVolume(clip, volume) : clip)) });
+    doc.editInRun({ ...timeline, clips: timeline.clips.map((clip) => (clip.id === id ? withVolume(clip, volume) : clip)) });
   }
 
   /**
@@ -1819,7 +1517,7 @@
         config.subtitle_generator_type === "powerlive" &&
         (await invoke<{ logged_in: boolean }>("get_powerlive_status")).logged_in;
       aiGlobalHotwords = config.powerlive_hotwords ?? [];
-      aiRoom = project?.platform && roomId ? { platform: project.platform, roomId } : undefined;
+      aiRoom = doc.project?.platform && roomId ? { platform: doc.project.platform, roomId } : undefined;
       aiRoomHotwords = aiRoom ? roomHotwords(config.powerlive_room_hotwords, aiRoom) : [];
       aiSentenceLength = config.powerlive_sentence_max_length ?? SENTENCE_MAX_LENGTH.default;
     } catch (error) {
@@ -1884,7 +1582,7 @@
       platform: label === platform ? "" : label,
       streamer: recorder?.user_info.user_name ?? "",
       liveTitles,
-      clipTitle: title,
+      clipTitle: doc.title,
     });
   }
 
@@ -1939,197 +1637,13 @@
 
   // ---- Export --------------------------------------------------------------
 
-  async function changeOutputResolution(resolution: RenderResolution) {
-    if (pendingResolution) return;
-    pendingResolution = resolution;
-    resolutionSaving = (async () => {
-      try {
-        finishEditing();
-        settleOverlayEdit();
-        await saveAll();
-        // Output options are saved separately: timeline saves deliberately keep
-        // the backend's current export/upload options.
-        await invoke("update_project_output_settings", {
-          id: projectId,
-          renderSettings: { ...(timeline.render_settings ?? defaultRenderSettings()), resolution },
-        });
-        await projectRefresh.run();
-        return true;
-      } catch (error) {
-        alert("保存分辨率失败：" + error);
-        return false;
-      } finally {
-        pendingResolution = null;
-      }
-    })();
-    await resolutionSaving;
-    resolutionSaving = null;
-  }
-
-  async function openExportSettings() {
-    if (preparingExport || exporting || pendingResolution) return;
-    player?.pause();
-    preparingExport = true;
-    try {
-      await projectRefresh.run();
-      exportDanmu = timeline.danmu;
-      exportSettings = { ...(timeline.render_settings ?? defaultRenderSettings()) };
-      exportBase = { danmu: exportDanmu, renderSettings: { ...exportSettings } };
-      showExportSettings = true;
-    } catch (error) {
-      alert("读取导出设置失败：" + error);
-    } finally {
-      preparingExport = false;
-    }
-  }
-
-  async function confirmExport() {
-    if (preparingExport || exporting) return;
-    preparingExport = true;
-    try {
-      await exportProject();
-    } catch (error) {
-      alert("导出失败：" + error);
-    } finally {
-      preparingExport = false;
-    }
-  }
-
-  /** Write the timeline to a file the user picks, or download it on the web. */
-  async function exportProject() {
-    if (exporting || !project) return;
-    if (timeline.clips.length === 0) {
-      alert("时间轴上还没有片段");
-      return;
-    }
-    const fileName = `${(title || "切片").replace(/[\\/:*?"<>|]/g, "_")}.mp4`;
-    let target: string | null = null;
-    if (TAURI_ENV) {
-      target = await save({
-        title: "导出切片",
-        defaultPath: fileName,
-        filters: [{ name: "MP4 视频", extensions: ["mp4"] }],
-      });
-      if (!target) return;
-    }
-    // The export renders the saved danmaku setting, and the subtitles below
-    // must include any the backend has added meanwhile.
-    finishEditing();
-    settleOverlayEdit();
-    await saveAll();
-    // Only persist after the file picker succeeds. Omitted options are kept
-    // atomically by the backend, including changes made while the picker was open.
-    const danmu = exportDanmu !== exportBase.danmu ? exportDanmu : null;
-    // Persist the complete encoding choice as one option.
-    const renderSettings = exportSettings.codec !== exportBase.renderSettings.codec ||
-        exportSettings.priority !== exportBase.renderSettings.priority ||
-        exportSettings.bitrate_kbps !== exportBase.renderSettings.bitrate_kbps ||
-        exportSettings.resolution !== exportBase.renderSettings.resolution
-      ? $state.snapshot(exportSettings)
-      : null;
-    if (danmu !== null || renderSettings !== null) {
-      await invoke("update_project_output_settings", { id: projectId, danmu, renderSettings });
-      exportBase = { danmu: exportDanmu, renderSettings: { ...exportSettings } };
-    }
-    await projectRefresh.run();
-    showExportSettings = false;
-    // Texts and stickers are burned as drawn here, from the timeline exported.
-    const exported = timeline;
-    const exportedBase = JSON.parse(syncedTimeline || "{}");
-    let overlayImages: OverlayImage[];
-    try {
-      overlayImages = await renderOverlayImages(exported, stickerRefUrl);
-    } catch (error) {
-      if (error instanceof StickerLoadError) {
-        selectOverlay(error.overlayId);
-        const placed = overlays.find((entry) => entry.item.id === error.overlayId);
-        if (placed) seek(placed.start);
-        alert("有贴纸没有加载出来，已选中它，请删除后再导出");
-      } else {
-        alert("导出失败：" + error);
-      }
-      return;
-    }
-    const exportedSubtitles = visibleSubtitles(exported).length > 0;
-    // On the frames of the render, also when exporting before the editor
-    // learned them.
-    let fps = frameRate;
-    if (exportedSubtitles) {
-      const source = frameRateSource;
-      try {
-        fps = await invoke<number>("get_project_frame_rate", frameRateQuery(exported));
-        // Kept for the edits after, as when the editor learns it itself.
-        if (!frameRate && frameRateSource.key === source.key) {
-          frameRate = fps;
-          resolvedRateKey = frameRateKey = source.key;
-        }
-      } catch (error) {
-        console.warn("Failed to load the project's frame rate:", error);
-      }
-    }
-    const exportedAss = buildSubtitleAss(projectCues(exported, fps), subtitleStyle);
-    const eventId = generateEventId();
-    exporting = eventId;
-    try {
-      announceTask({
-        id: eventId,
-        task_type: "export_project",
-        metadata: JSON.stringify({ project_id: projectId, title }),
-      });
-      const started = await invoke<ExportStarted>("export_project", {
-        eventId,
-        id: projectId,
-        timeline: exported,
-        subtitleAss: exportedSubtitles ? exportedAss : null,
-        overlays: overlayImages,
-        target,
-        base: exportedBase,
-      });
-      if (exporting !== eventId) return;
-      openTaskCenter(eventId);
-      // Cancellation need not emit progress-finished. Subscribe then read the
-      // persisted result, including exports that finished before invoke returned.
-      const refresh = createStateRefresh(async () => {
-        const tasks = await invoke<TaskRow[]>("get_tasks");
-        if (exporting !== eventId) return;
-        const task = tasks.find((row) => row.id === eventId);
-        if (task && isActiveTaskStatus(task.status)) return;
-        exporting = null;
-        stopExportWatch?.();
-        stopExportWatch = null;
-        if (task?.status === "success") await exportFinished(started, fileName);
-        else if (task?.status === "failed") alert(task.message || "导出失败");
-      });
-      stopExportWatch = watchStateChanges(refresh, ["tasks-changed"], 5000);
-    } catch (error) {
-      exporting = null;
-      alert("导出失败：" + error);
-    } finally {
-      settleTask(eventId);
-    }
-  }
-
-  async function exportFinished(started: ExportStarted, fileName: string) {
-    if (started.download) {
-      const a = document.createElement("a");
-      a.href = await get_static_url("cache", started.download);
-      a.download = fileName;
-      a.click();
-      return;
-    }
-    // Tauri's dialog plugin makes confirm() asynchronous.
-    if (await confirm(`导出完成：${started.path}\n\n是否在文件夹中显示？`)) {
-      void invoke("show_in_folder", { path: started.path });
-    }
-  }
-
   /** Edit this project's unposted draft, starting one if it has none. */
   async function openUpload() {
-    if (openingUpload || pendingResolution) return;
+    if (openingUpload || exporter.pendingResolution) return;
     openingUpload = true;
     try {
       // The draft takes its title and form from the saved project.
-      await saveAll();
+      await doc.saveAll();
       const [uploads, accounts] = await Promise.all([
         invoke<UploadItem[]>("get_uploads"),
         loadBilibiliAccountOptions(),
@@ -2163,10 +1677,10 @@
       showAiModal = false;
       return;
     }
-    if (showExportSettings) {
+    if (exporter.showSettings) {
       if (event.key === "Escape") {
         event.preventDefault();
-        if (!preparingExport) showExportSettings = false;
+        exporter.closeSettings();
       }
       return;
     }
@@ -2195,11 +1709,11 @@
     const command = event.ctrlKey || event.metaKey;
     if (command) {
       const handled = {
-        KeyZ: () => (event.shiftKey ? redo() : undo()),
-        KeyY: redo,
+        KeyZ: () => (event.shiftKey ? doc.redo() : doc.undo()),
+        KeyY: () => doc.redo(),
         KeyB: splitAtPlayhead,
         KeyD: duplicateSelectedOverlay,
-        KeyS: () => void saveAll().catch((error) => alert("保存失败：" + error)),
+        KeyS: () => void doc.saveAll().catch((error) => alert("保存失败：" + error)),
         Digit3: () => setSubtitleBoundary("start"),
         Digit4: () => setSubtitleBoundary("end"),
       }[event.code];
@@ -2252,31 +1766,31 @@
   <TitleBar tone="dark">
     <input
       class="title-input"
-      bind:value={title}
+      bind:value={doc.title}
       placeholder="未命名切片"
       title="切片标题"
-      onblur={() => saveInfo().catch((error) => alert("保存切片信息失败：" + error))}
+      onblur={() => doc.saveInfo().catch((error) => alert("保存切片信息失败：" + error))}
       onkeydown={(event) => {
         if (event.key === "Enter") (event.currentTarget as HTMLInputElement).blur();
       }}
     />
-    <span class="save-state" class:error={saveState === "error"}>
-      {#if pendingResolution}
+    <span class="save-state" class:error={doc.saveState === "error"}>
+      {#if exporter.pendingResolution}
         保存中…
-      {:else if saveState === "saved"}
+      {:else if doc.saveState === "saved"}
         已保存
-      {:else if saveState === "error"}
-        <span title={saveError}>保存失败</span>
-        <button type="button" onclick={autosaveTimeline}>重试</button>
+      {:else if doc.saveState === "error"}
+        <span title={doc.saveError}>保存失败</span>
+        <button type="button" onclick={() => doc.autosaveTimeline()}>重试</button>
       {:else}
         保存中…
       {/if}
     </span>
     {#snippet actions()}
-      <button class="titlebar-icon-button" title="撤销 (⌘Z)" aria-label="撤销" disabled={undoStack.length === 0} onclick={undo}>
+      <button class="titlebar-icon-button" title="撤销 (⌘Z)" aria-label="撤销" disabled={doc.undoStack.length === 0} onclick={() => doc.undo()}>
         <Undo2 class="h-4 w-4" />
       </button>
-      <button class="titlebar-icon-button" title="重做 (⇧⌘Z)" aria-label="重做" disabled={redoStack.length === 0} onclick={redo}>
+      <button class="titlebar-icon-button" title="重做 (⇧⌘Z)" aria-label="重做" disabled={doc.redoStack.length === 0} onclick={() => doc.redo()}>
         <Redo2 class="h-4 w-4" />
       </button>
       <button class="titlebar-icon-button" title="快捷键说明" aria-label="快捷键说明" onclick={() => (showShortcutHelp = true)}>
@@ -2288,7 +1802,7 @@
         type="button"
         class="titlebar-button"
         title="编辑这个切片的投稿草稿，没有未发布的草稿时新建一条投稿记录"
-        disabled={openingUpload || pendingResolution !== null || uploadDraft !== null || timeline.clips.length === 0}
+        disabled={openingUpload || exporter.pendingResolution !== null || uploadDraft !== null || timeline.clips.length === 0}
         onclick={openUpload}
       >
         <Upload class="h-3.5 w-3.5" />
@@ -2298,10 +1812,10 @@
         type="button"
         class="titlebar-button primary"
         title={TAURI_ENV ? "导出为视频文件" : "导出并下载视频文件"}
-        disabled={exporting !== null || preparingExport || pendingResolution !== null || timeline.clips.length === 0}
-        onclick={openExportSettings}
+        disabled={exporter.exporting !== null || exporter.preparing || exporter.pendingResolution !== null || timeline.clips.length === 0}
+        onclick={() => exporter.openSettings()}
       >
-        {#if exporting}
+        {#if exporter.exporting}
           <Loader2 class="h-3.5 w-3.5 animate-spin" />
           导出中
         {:else}
@@ -2501,8 +2015,8 @@
             id="project-resolution"
             class="ui-input w-auto py-1 text-[11px]"
             value={outputResolution}
-            disabled={pendingResolution !== null}
-            onchange={(event) => changeOutputResolution(event.currentTarget.value as RenderResolution)}
+            disabled={exporter.pendingResolution !== null}
+            onchange={(event) => exporter.changeOutputResolution(event.currentTarget.value as RenderResolution)}
           >
             <option value="original">使用原分辨率</option>
             {#each Object.entries(RENDER_PRESETS) as [resolution, preset]}
@@ -2557,7 +2071,7 @@
                   {/if}
                 {/snippet}
               </OverlayStage>
-              {#if timeline.clips.length === 0 && project}
+              {#if timeline.clips.length === 0 && doc.project}
                 <div class="empty-preview">
                   <Film class="h-8 w-8 text-gray-600" />
                   <span>{preview ? "主轨暂无片段" : "从左侧素材库添加素材开始剪辑"}</span>
@@ -2656,8 +2170,8 @@
                     }}
                     oninput={(event) => {
                       // One undo step per edit, but saved while typing.
-                      timeline = updateSubtitleText(timeline, entry.subtitle.id, event.currentTarget.value);
-                      scheduleSave();
+                      doc.timeline = updateSubtitleText(timeline, entry.subtitle.id, event.currentTarget.value);
+                      doc.scheduleSave();
                     }}
                     onblur={endEdit}
                     onkeydown={(event) => {
@@ -2838,7 +2352,7 @@
       onSeek={seek}
       onScrub={(active) => (scrubbing = active)}
       onGesture={timelineGesture}
-      onPreview={(next) => (timeline = next)}
+      onPreview={(next) => (doc.timeline = next)}
       onCommit={commitGesture}
       onSelectClip={selectClip}
       onSelectSubtitle={(id) => {
@@ -2867,7 +2381,7 @@
   />
 {/if}
 
-{#if showExportSettings}
+{#if exporter.showSettings}
   <div class="ui-modal-backdrop z-[1100]">
     <div use:trapFocus class="ui-modal max-h-[90vh] w-[420px] max-w-full" role="dialog" aria-modal="true" aria-labelledby="export-settings-title">
       <div class="ui-modal-header">
@@ -2875,7 +2389,7 @@
           <Download class="h-4 w-4 text-accent-fg" />
           导出设置
         </h3>
-        <button type="button" class="ui-btn ui-btn-sm ui-btn-icon ui-btn-ghost" aria-label="关闭导出设置" disabled={preparingExport} onclick={() => (showExportSettings = false)}>
+        <button type="button" class="ui-btn ui-btn-sm ui-btn-icon ui-btn-ghost" aria-label="关闭导出设置" disabled={exporter.preparing} onclick={() => exporter.closeSettings()}>
           <X class="h-4 w-4" />
         </button>
       </div>
@@ -2886,17 +2400,17 @@
             <span class="ui-hint block">将素材保存的弹幕压制到视频画面中（{visibleDanmuCount} 条）</span>
           </span>
           <span class="ui-switch mt-0.5">
-            <input type="checkbox" bind:checked={exportDanmu} disabled={preparingExport} />
+            <input type="checkbox" bind:checked={exporter.danmu} disabled={exporter.preparing} />
             <span></span>
           </span>
         </label>
-        <RenderSettingsFields bind:value={exportSettings} disabled={preparingExport} />
+        <RenderSettingsFields bind:value={exporter.settings} disabled={exporter.preparing} />
         <p class="ui-hint">这些设置也用于此切片的投稿。</p>
       </div>
       <div class="ui-modal-footer">
-        <button type="button" class="ui-btn" disabled={preparingExport} onclick={() => (showExportSettings = false)}>取消</button>
-        <button type="button" class="ui-btn ui-btn-primary" disabled={preparingExport} onclick={confirmExport}>
-          {#if preparingExport}<Loader2 class="h-3.5 w-3.5 animate-spin" />{:else}<Download class="h-3.5 w-3.5" />{/if}
+        <button type="button" class="ui-btn" disabled={exporter.preparing} onclick={() => exporter.closeSettings()}>取消</button>
+        <button type="button" class="ui-btn ui-btn-primary" disabled={exporter.preparing} onclick={() => exporter.confirm()}>
+          {#if exporter.preparing}<Loader2 class="h-3.5 w-3.5 animate-spin" />{:else}<Download class="h-3.5 w-3.5" />{/if}
           {TAURI_ENV ? "选择位置并导出" : "导出并下载"}
         </button>
       </div>

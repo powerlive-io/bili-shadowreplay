@@ -162,7 +162,8 @@ test("the AI dialog loads both dictionaries and sends their current merged value
   let announced;
   const state = {
     ...Object.fromEntries(Object.entries(helpers)),
-    project: { platform: "bilibili" }, roomId: "1", TAURI_ENV: false,
+    doc: { project: { platform: "bilibili" }, title: "" },
+    roomId: "1", TAURI_ENV: false,
     aiGlobalHotwords: [], aiRoomHotwords: [], aiRoom: undefined, aiSentenceLength: 10,
     aiOverwrite: false, aiRegenerate: false, aiContext: "", aiPowerLive: false, aiRunning: false, showAiModal: false,
     timeline: { clips: [{ id: "clip", material_id: 1, start: 0, end: 10 }], subtitles: [] },
@@ -202,7 +203,7 @@ test("the AI dialog loads both dictionaries and sends their current merged value
   assert.equal(requests[0].eventId, announced);
   assert.deepEqual(requests[0].powerlive.hotwords, ["主播甲", "共用词", "新角色", "全局词"]);
   assert.equal(state.aiRunning, false);
-  state.project = { platform: "douyu" };
+  state.doc.project = { platform: "douyu" };
   await state.openAiModal();
   assert.deepEqual([...state.aiRoomHotwords], ["主播乙"]);
   state.roomId = "";
