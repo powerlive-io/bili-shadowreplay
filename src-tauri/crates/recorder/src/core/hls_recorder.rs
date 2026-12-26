@@ -143,6 +143,13 @@ struct DownloadedSegment {
     init_size: u64,
 }
 
+/// Present once the pass publishes media, even if it adds zero bytes.
+#[derive(Default)]
+struct PlaylistProgress {
+    duration_secs: f64,
+    cached_size_bytes: u64,
+}
+
 fn is_twitch_ad_range(range: &DateRange) -> bool {
     range.id.to_ascii_lowercase().starts_with("stitched-ad-")
         || range
@@ -1288,22 +1295,18 @@ impl HlsRecorder {
     }
 
     async fn record_media_playlist(&self, playlist: MediaPlaylist) -> Result<(), RecorderError> {
-        let mut duration_delta = 0.0;
-        let mut size_delta = 0;
-        let mut updated = false;
-        let result = self
-            .update_entries_pass(playlist, &mut duration_delta, &mut size_delta, &mut updated)
-            .await;
+        let mut progress = None;
+        let result = self.update_entries_pass(playlist, &mut progress).await;
         // Segments are already in the playlist before a later download, probe,
         // or resolution change can fail the pass. RecordEnd removes an archive
         // whose database size is still zero, so publish this progress first.
-        if updated {
+        if let Some(progress) = progress {
             let _ = self
                 .event_channel
                 .send(RecorderEvent::RecordUpdate {
                     live_id: self.stream.id.clone(),
-                    duration_secs: duration_delta,
-                    cached_size_bytes: size_delta,
+                    duration_secs: progress.duration_secs,
+                    cached_size_bytes: progress.cached_size_bytes,
                 })
                 .await;
         }
@@ -1313,9 +1316,7 @@ impl HlsRecorder {
     async fn update_entries_pass(
         &self,
         media_playlist: MediaPlaylist,
-        duration_delta: &mut f64,
-        size_delta: &mut u64,
-        updated: &mut bool,
+        progress: &mut Option<PlaylistProgress>,
     ) -> Result<(), RecorderError> {
         let selected_stream = self
             .selected_stream
@@ -1368,100 +1369,8 @@ impl HlsRecorder {
                     return Err(error);
                 }
             };
-            let size = downloaded.size + downloaded.init_size;
-            let mut segment = downloaded.segment;
-            if segment.program_date_time.is_none() {
-                segment.program_date_time.replace(Utc::now().into());
-            }
-
-            let using_fmp4 = self.fmp4_init.read().await.is_some();
-
-            // check if the stream is changed
-            let probe = self.probe_segment_metadata(&segment.uri).await?;
-            let segment_metadata = &probe.metadata;
-            let duration_secs = if self.audio_capture.is_some() {
-                // Retain the source timeline used by preview and event offsets.
-                f64::from(segment.duration)
-            } else {
-                Self::segment_duration_secs(&segment, segment_metadata, using_fmp4)
-            };
-
-            // IMPORTANT: This handles bilibili ts stream segment, which might lack of SPS/PPS and need to be appended behind last segment
-            if segment_metadata.seems_corrupted() {
-                let mut playlist = self.playlist.lock().await;
-                if playlist.is_empty().await {
-                    // ignore this segment
-                    log::error!(
-                        "Segment is corrupted and has no previous segment, ignore: {}",
-                        segment.uri
-                    );
-                    continue;
-                }
-
-                let Some(last_segment) = playlist.last_segment().await else {
-                    log::error!("Playlist has no last segment, ignore: {}", segment.uri);
-                    continue;
-                };
-                let last_segment_uri = last_segment.uri.clone();
-                log::debug!(
-                    "Appending segment data behind last segment: {}",
-                    last_segment_uri
-                );
-                self.storage
-                    .append_media(&last_segment_uri, &segment.uri)
-                    .await?;
-                playlist.append_last_segment(segment.clone()).await?;
-                if let Some(previous) = self.pre_metadata.write().await.as_mut() {
-                    previous.metadata.duration += f64::from(segment.duration);
-                }
-
-                *duration_delta += duration_secs;
-                *size_delta += size;
-                // The repaired media is in the playlist even if persisting the
-                // sequence fails; that failure must not look like an empty archive.
-                *updated = true;
-                self.update_sequence(segment_sequence).await?;
-                self.trace.media_committed("hls_repaired_segment");
-                // This is garbage collection, not part of publishing the repair.
-                // A transient delete failure must not make the next attempt
-                // append the same fragment again.
-                if let Err(error) = self.storage.remove(&segment.uri).await {
-                    log::warn!("Failed to remove repaired segment {}: {error}", segment.uri);
-                }
-                self.updated_at
-                    .store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
-                continue;
-            }
-
-            if let Some(previous) = self.pre_metadata.read().await.as_ref() {
-                // Only a different resolution or codec makes the segments
-                // unplayable as one recording; their length naturally differs
-                // from segment to segment.
-                if !previous.metadata.same_stream_shape(segment_metadata) {
-                    return Err(RecorderError::ResolutionChanged {
-                        err: "Resolution changed".to_string(),
-                    });
-                }
-                // A TS encoder can restart without announcing a discontinuity.
-                // Let HLS players establish a new timestamp origin at this cut.
-                if !using_fmp4 && clock_changed(previous, &probe) {
-                    segment.discontinuity = true;
-                }
-            }
-
-            segment.duration = duration_secs as f32;
-            self.playlist.lock().await.add_segment(segment).await?;
-            *self.pre_metadata.write().await = Some(probe);
-
-            *duration_delta += duration_secs;
-            *size_delta += size;
-            // Commit the progress flag before the sequence write. A failure
-            // there leaves a playable playlist entry that RecordEnd must keep.
-            *updated = true;
-            self.update_sequence(segment_sequence).await?;
-            self.trace.media_committed("hls_segment");
-            self.updated_at
-                .store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
+            self.record_downloaded_segment(downloaded, segment_sequence, progress)
+                .await?;
         }
 
         // Source playlist may not be updated for a long time, check if it's timeout
@@ -1478,6 +1387,107 @@ impl HlsRecorder {
             });
         }
 
+        Ok(())
+    }
+
+    async fn record_downloaded_segment(
+        &self,
+        downloaded: DownloadedSegment,
+        sequence: u64,
+        progress: &mut Option<PlaylistProgress>,
+    ) -> Result<(), RecorderError> {
+        let size = downloaded.size + downloaded.init_size;
+        let mut segment = downloaded.segment;
+        if segment.program_date_time.is_none() {
+            segment.program_date_time.replace(Utc::now().into());
+        }
+
+        let using_fmp4 = self.fmp4_init.read().await.is_some();
+        let probe = self.probe_segment_metadata(&segment.uri).await?;
+        let segment_metadata = &probe.metadata;
+        let duration_secs = if self.audio_capture.is_some() {
+            // Retain the source timeline used by preview and event offsets.
+            f64::from(segment.duration)
+        } else {
+            Self::segment_duration_secs(&segment, segment_metadata, using_fmp4)
+        };
+
+        // Bilibili TS fragments without SPS/PPS need the previous segment.
+        if segment_metadata.seems_corrupted() {
+            let mut playlist = self.playlist.lock().await;
+            let Some(last_segment) = playlist.last_segment().await else {
+                log::error!(
+                    "Segment is corrupted and has no previous segment, ignore: {}",
+                    segment.uri
+                );
+                return Ok(());
+            };
+            log::debug!(
+                "Appending segment data behind last segment: {}",
+                last_segment.uri
+            );
+            self.storage
+                .append_media(&last_segment.uri, &segment.uri)
+                .await?;
+            playlist.append_last_segment(segment.clone()).await?;
+            if let Some(previous) = self.pre_metadata.write().await.as_mut() {
+                previous.metadata.duration += f64::from(segment.duration);
+            }
+
+            // Keep the playlist locked through the repair checkpoint and cleanup.
+            return self
+                .finish_segment(progress, sequence, duration_secs, size, Some(&segment.uri))
+                .await;
+        }
+
+        if let Some(previous) = self.pre_metadata.read().await.as_ref() {
+            // Only a different resolution or codec makes the segments
+            // unplayable as one recording; their length naturally differs
+            // from segment to segment.
+            if !previous.metadata.same_stream_shape(segment_metadata) {
+                return Err(RecorderError::ResolutionChanged {
+                    err: "Resolution changed".to_string(),
+                });
+            }
+            // A TS encoder can restart without announcing a discontinuity.
+            // Let HLS players establish a new timestamp origin at this cut.
+            if !using_fmp4 && clock_changed(previous, &probe) {
+                segment.discontinuity = true;
+            }
+        }
+
+        segment.duration = duration_secs as f32;
+        self.playlist.lock().await.add_segment(segment).await?;
+        *self.pre_metadata.write().await = Some(probe);
+        self.finish_segment(progress, sequence, duration_secs, size, None)
+            .await
+    }
+
+    async fn finish_segment(
+        &self,
+        progress: &mut Option<PlaylistProgress>,
+        sequence: u64,
+        duration_secs: f64,
+        size: u64,
+        repaired_fragment: Option<&str>,
+    ) -> Result<(), RecorderError> {
+        // The playlist is already playable. Count it even if the checkpoint fails.
+        let progress = progress.get_or_insert_default();
+        progress.duration_secs += duration_secs;
+        progress.cached_size_bytes += size;
+        self.update_sequence(sequence).await?;
+
+        if let Some(uri) = repaired_fragment {
+            self.trace.media_committed("hls_repaired_segment");
+            // Cleanup after the checkpoint so a failed delete cannot replay the repair.
+            if let Err(error) = self.storage.remove(uri).await {
+                log::warn!("Failed to remove repaired segment {uri}: {error}");
+            }
+        } else {
+            self.trace.media_committed("hls_segment");
+        }
+        self.updated_at
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
         Ok(())
     }
 
@@ -2235,6 +2245,84 @@ mod tests {
         assert_eq!(resumed.playlist.lock().await.playlist.segments.len(), 1);
         assert!(!workspace.exists());
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn progress_requires_a_published_playlist_but_not_a_checkpoint() {
+        let server = MockServer::start().await;
+        for (uri, fixture) in [
+            ("/valid.ts", "probe-h264.ts"),
+            ("/fragment.ts", "probe-h264-no-parameters.ts"),
+        ] {
+            Mock::given(path(uri))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(probe_fixture(fixture)))
+                .mount(&server)
+                .await;
+        }
+        let playlist = |sequence, uri: &str| MediaPlaylist {
+            media_sequence: sequence,
+            segments: vec![MediaSegment {
+                uri: uri.into(),
+                duration: 0.4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        for (blocked, uri) in [
+            (PLAYLIST_FILE_NAME, "valid.ts"),
+            (PLAYLIST_FILE_NAME, "fragment.ts"),
+            (".sequence", "valid.ts"),
+            (".sequence", "fragment.ts"),
+        ] {
+            let (recorder, directory, mut events) = native_probe_recorder(&server).await;
+            let repair = uri == "fragment.ts";
+            if repair {
+                recorder
+                    .record_media_playlist(playlist(1, "valid.ts"))
+                    .await
+                    .unwrap();
+                events.try_recv().unwrap();
+            }
+            let previous = recorder.pre_metadata.read().await.clone();
+            // A directory cannot be atomically replaced by the requested object.
+            let target = directory.path().join(blocked);
+            if target.is_file() {
+                fs::remove_file(&target).unwrap();
+            }
+            fs::create_dir(target).unwrap();
+            recorder.updated_at.store(0, Ordering::Relaxed);
+
+            assert!(matches!(
+                recorder.record_media_playlist(playlist(2, uri)).await,
+                Err(RecorderError::IoError(_))
+            ));
+            assert_eq!(*recorder.sequence.lock().await, repair.then_some(1));
+            assert_eq!(recorder.updated_at.load(Ordering::Relaxed), 0);
+            let stored = fs::metadata(directory.path().join("segment-2.ts")).unwrap();
+            if blocked == PLAYLIST_FILE_NAME {
+                assert_eq!(*recorder.pre_metadata.read().await, previous);
+                assert!(events.is_empty());
+                continue;
+            }
+
+            let bytes = recorder.storage.read(PLAYLIST_FILE_NAME).await.unwrap();
+            let (_, archive) = m3u8_rs::parse_media_playlist(&bytes).unwrap();
+            assert_eq!(archive.segments.len(), 1);
+            let expected = if repair { 0.8 } else { 0.4 };
+            assert!((archive.segments[0].duration - expected).abs() < 1e-6);
+            let RecorderEvent::RecordUpdate {
+                duration_secs,
+                cached_size_bytes,
+                ..
+            } = events.try_recv().unwrap()
+            else {
+                panic!("missing progress for published media");
+            };
+            assert!((duration_secs - 0.4).abs() < 1e-6);
+            assert_eq!(cached_size_bytes, stored.len());
+            assert!(events.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -3716,8 +3804,14 @@ high-100.ts
         let server = MockServer::start().await;
         let (recorder, work_dir) = twitch_recorder(&server, "checkpoint-failure").await;
         fs::create_dir(work_dir.join(".sequence")).unwrap();
-        assert!(recorder.update_sequence(0).await.is_err());
+        let mut progress = None;
+        assert!(recorder
+            .finish_segment(&mut progress, 0, 0.0, 0, None)
+            .await
+            .is_err());
+        assert_eq!(progress.unwrap().cached_size_bytes, 0);
         assert_eq!(*recorder.sequence.lock().await, None);
+        assert!(!recorder.trace.has_media());
         fs::remove_dir_all(work_dir).unwrap();
     }
 }
