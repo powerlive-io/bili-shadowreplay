@@ -21,15 +21,6 @@ use recorder::danmu::{DanmuEntry, DanmuStorage};
 use recorder::errors::RecorderError;
 use recorder::events::RecorderEvent;
 use recorder::events::{recorder_event_channel, RecorderEventReceiver, RecorderEventSender};
-use recorder::platforms::bilibili::BiliRecorder;
-use recorder::platforms::douyin::DouyinRecorder;
-use recorder::platforms::douyu::DouyuRecorder;
-use recorder::platforms::huya::HuyaRecorder;
-use recorder::platforms::kuaishou::KuaishouRecorder;
-use recorder::platforms::rtmp::{RtmpConfig, RtmpRecorder};
-use recorder::platforms::tiktok::TikTokRecorder;
-use recorder::platforms::twitch::TwitchRecorder;
-use recorder::platforms::youtube::YoutubeRecorder;
 use recorder::platforms::PlatformType;
 use recorder::timeline::{align_danmus_to_recording, load_skipped_ad_ranges_from_storage};
 use recorder::traits::RecorderTrait;
@@ -50,6 +41,8 @@ use tokio::sync::RwLock;
 
 mod danmu_cache;
 pub(crate) use danmu_cache::DanmuCache;
+
+mod recorder_factory;
 
 #[path = "recorder_manager/empty_recording.rs"]
 mod empty_recording;
@@ -812,19 +805,8 @@ impl RecorderManager {
                 else {
                     continue;
                 };
-                let account = self
-                    .db
-                    .get_account_by_platform(platform.clone().as_str())
-                    .await;
-                if platform != PlatformType::Huya
-                    && platform != PlatformType::Douyu
-                    && platform != PlatformType::Kuaishou
-                    && platform != PlatformType::TikTok
-                    && platform != PlatformType::Twitch
-                    && platform != PlatformType::Youtube
-                    && platform != PlatformType::Rtmp
-                    && account.is_err()
-                {
+                let account = self.db.get_account_by_platform(platform.as_str()).await;
+                if recorder_factory::requires_account(platform) && account.is_err() {
                     log::warn!("Failed to find an account for {platform:?} {room_id}");
                     continue;
                 }
@@ -901,14 +883,7 @@ impl RecorderManager {
         require_catalog: bool,
     ) -> Result<String, RecorderManagerError> {
         self.db.ensure_catalog_startup_complete()?;
-        let normalized_room_id = match platform {
-            PlatformType::Twitch => recorder::platforms::twitch::api::normalize_channel(room_id)
-                .map_err(RecorderManagerError::RecorderError)?,
-            PlatformType::Youtube => recorder::platforms::youtube::normalize_room_id(room_id)?,
-            PlatformType::Rtmp => recorder::platforms::rtmp::normalize_room_id(room_id)
-                .map_err(|error| RecorderError::ApiError { error })?,
-            _ => room_id.to_string(),
-        };
+        let normalized_room_id = recorder_factory::normalize_room_id(platform, room_id)?;
         let room_id = normalized_room_id.as_str();
         if room_id.trim().is_empty() {
             return Err(RecorderManagerError::EmptyRoomId);
@@ -929,113 +904,10 @@ impl RecorderManager {
         if let Some(id) = selection {
             self.archive_storage.selected_store(id.as_deref()).await?;
         }
-        let storage = self.archive_storage.recording_writer();
-
-        let event_tx = self.get_event_sender();
-        let (update_interval, stream_ipv4_preference) = {
-            let config = self.config.read().await;
-            (
-                config.update_interval.clone(),
-                config.stream_ipv4_preference.clone(),
-            )
-        };
-        let mut resolved_extra = extra.to_string();
-        let mut recorder_boxed: Box<dyn RecorderTrait + Send + Sync> = match platform {
-            PlatformType::Rtmp => {
-                let recorder = RtmpRecorder::new(
-                    room_id,
-                    RtmpConfig::parse(extra).map_err(|error| RecorderError::ApiError { error })?,
-                    storage,
-                    event_tx,
-                    enabled,
-                )
-                .await?;
-                resolved_extra = serde_json::to_string(recorder.config()).map_err(|error| {
-                    RecorderError::ApiError {
-                        error: error.to_string(),
-                    }
-                })?;
-                Box::new(recorder)
-            }
-            PlatformType::BiliBili => Box::new(BiliRecorder::new(
-                room_id,
-                account,
-                storage,
-                event_tx,
-                update_interval,
-                enabled,
-                self.db.clone(),
-            )?),
-            PlatformType::Douyin => Box::new(DouyinRecorder::new(
-                room_id,
-                extra,
-                account,
-                storage,
-                event_tx,
-                update_interval,
-                enabled,
-            )?),
-            PlatformType::Douyu => Box::new(DouyuRecorder::new(
-                room_id,
-                account,
-                storage,
-                event_tx,
-                update_interval,
-                enabled,
-            )?),
-            PlatformType::Huya => Box::new(HuyaRecorder::new(
-                room_id,
-                account,
-                storage,
-                event_tx,
-                update_interval,
-                enabled,
-            )?),
-            PlatformType::Kuaishou => Box::new(KuaishouRecorder::new(
-                room_id,
-                account,
-                storage,
-                event_tx,
-                update_interval,
-                enabled,
-            )?),
-            PlatformType::TikTok => Box::new(TikTokRecorder::new(
-                room_id,
-                account,
-                storage,
-                event_tx,
-                update_interval,
-                enabled,
-            )?),
-            PlatformType::Twitch => Box::new(TwitchRecorder::new(
-                room_id,
-                account,
-                storage,
-                event_tx,
-                update_interval,
-                enabled,
-            )?),
-            PlatformType::Youtube => Box::new(YoutubeRecorder::new(
-                room_id,
-                account,
-                storage,
-                event_tx,
-                update_interval,
-                enabled,
-            )?),
-            _ => {
-                return Err(RecorderManagerError::InvalidPlatformType {
-                    platform: platform.as_str().to_string(),
-                })
-            }
-        };
-        recorder_boxed.set_stream_ipv4_preference(stream_ipv4_preference);
-        let events = self.events.clone();
-        let topic = crate::events::RoomTopic::new(platform.as_str(), room_id);
-        recorder_boxed.set_preview_sink(Arc::new(move |event| {
-            events.publish_preview(&topic, &event);
-        }));
-        let recorder: Arc<dyn RecorderTrait + Send + Sync> = Arc::from(recorder_boxed);
+        let (recorder, resolved_extra) = self
+            .build_recorder(platform, room_id, account, extra, enabled)
+            .await?;
+        let recorder: Arc<dyn RecorderTrait + Send + Sync> = Arc::from(recorder);
         {
             // Check and insert under one `to_remove` guard (lock order:
             // `to_remove`, then `recorders`). `remove_recorder` marks the room
@@ -2917,6 +2789,8 @@ mod catalog_failure_tests;
 #[cfg(all(test, feature = "headless"))]
 mod archive_storage_tests {
     use super::*;
+    use recorder::platforms::douyu::DouyuRecorder;
+    use recorder::platforms::rtmp::{RtmpConfig, RtmpRecorder};
     use recording_storage::RecordingStore;
 
     pub(super) async fn manager(dir: &Path) -> RecorderManager {

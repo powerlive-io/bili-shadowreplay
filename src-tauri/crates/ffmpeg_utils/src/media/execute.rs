@@ -207,6 +207,80 @@ impl Progress {
     }
 }
 
+struct Timing {
+    seek_target: i64,
+    offset_us: i64,
+    limits: Limits,
+    copy_timestamps: bool,
+}
+impl Timing {
+    fn prepare(
+        input: &mut format::context::Input,
+        source: &MediaInput,
+        target: &MediaOutput,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, String> {
+        let origin = unsafe { (*input.as_ptr()).start_time };
+        let origin = if origin == ffi::AV_NOPTS_VALUE {
+            0
+        } else {
+            origin
+        };
+        let start = source
+            .seek
+            .map(|s| util::time(s.seconds))
+            .transpose()?
+            .unwrap_or(0);
+        let seek_target = origin.checked_add(start).ok_or("媒体定位时间溢出")?;
+        if source.seek.is_some() {
+            let preroll = unsafe { (*input.format().as_ptr()).flags & ffi::AVFMT_SEEK_TO_PTS == 0 }
+                && input
+                    .streams()
+                    .any(|s| unsafe { (*s.parameters().as_ptr()).video_delay > 0 });
+            let seek = if preroll {
+                seek_target
+                    .checked_sub(3 * i64::from(ffi::AV_TIME_BASE) / 23)
+                    .ok_or("媒体定位时间溢出")?
+            } else {
+                seek_target
+            };
+            let _seek_result = input.seek(seek, ..seek);
+        }
+        util::check(cancelled)?;
+        let offset_us = if source.copy_timestamps {
+            0
+        } else {
+            seek_target.checked_neg().ok_or("媒体时间戳溢出")?
+        };
+        let output_start = target.seek.map(util::time).transpose()?.unwrap_or(0);
+        let limits = Limits {
+            input_start: source.seek.filter(|s| s.accurate).map(|_| {
+                if source.copy_timestamps {
+                    seek_target
+                } else {
+                    0
+                }
+            }),
+            input_duration: source.duration.map(util::time).transpose()?,
+            output_start,
+            output_seek: target.seek.is_some(),
+            output_duration: target.duration.map(util::time).transpose()?,
+        };
+        Ok(Self {
+            seek_target,
+            offset_us,
+            limits,
+            copy_timestamps: source.copy_timestamps,
+        })
+    }
+    fn chapter_offset(&self) -> Result<i64, String> {
+        self.limits
+            .output_start
+            .checked_sub(self.offset_us)
+            .ok_or("媒体章节时间戳溢出".into())
+    }
+}
+
 struct CopyRoute {
     parameters: codec::Parameters,
     clock: AudioPacketClock,
@@ -263,6 +337,164 @@ impl Route {
     }
 }
 
+struct RouteBuild<'a> {
+    input: &'a format::context::Input,
+    source: &'a MediaInput,
+    limits: Limits,
+    name: &'a str,
+    flags: i32,
+    global_header: bool,
+    cancelled: Arc<AtomicBool>,
+}
+impl RouteBuild<'_> {
+    fn build(
+        &self,
+        output: &mut format::context::Output,
+        specs: &[StreamRoute],
+    ) -> Result<Vec<Route>, String> {
+        let mut routes = Vec::new();
+        for spec in specs {
+            if let Some(route) = self.route(output, spec, &routes)? {
+                routes.push(route);
+            }
+        }
+        Ok(routes)
+    }
+
+    fn route(
+        &self,
+        output: &mut format::context::Output,
+        route: &StreamRoute,
+        routes: &[Route],
+    ) -> Result<Option<Route>, String> {
+        let default_subtitle_codec = unsafe { (*output.format().as_ptr()).subtitle_codec };
+        let subtitle_encoder = match &route.mode {
+            StreamMode::Subtitle(options) => match &options.encoder {
+                Some(name) => ffmpeg::encoder::find_by_name(name),
+                None => ffmpeg::encoder::find(default_subtitle_codec.into()),
+            },
+            _ => None,
+        };
+        let force_subtitle =
+            matches!(&route.mode, StreamMode::Subtitle(options) if options.encoder.is_some());
+        let subtitle_codec =
+            subtitle_encoder.map_or(default_subtitle_codec.into(), |codec| codec.id());
+        let selector = route_selector(route)?;
+        let Some(index) = selected(self.input, selector, subtitle_codec, force_subtitle) else {
+            if route.required {
+                return Err(format!("输入0没有匹配流 {:?}", selector));
+            } else {
+                return Ok(None);
+            }
+        };
+        if routes.iter().any(|route: &Route| route.input == index) {
+            return Err("当前单输入执行器不支持重复路由同一输入流".into());
+        }
+        let stream = self.input.stream(index).ok_or("输入媒体流不存在")?;
+        let base = stream.time_base();
+        if base.numerator() <= 0 || base.denominator() <= 0 {
+            return Err("输入媒体流时基无效".into());
+        }
+        let parameters = stream.parameters();
+        let (_, mut metadata) = input_metadata(self.input, index)?;
+        let mode = match &route.mode {
+            StreamMode::Copy => RouteMode::Copy(CopyRoute {
+                medium: parameters.medium(),
+                parameters: parameters.clone(),
+                clock: AudioPacketClock::new(),
+                packet_clock: super::packet_clock::PacketClock::new(&stream),
+                started: false,
+                done: false,
+            }),
+            StreamMode::Audio(options) => {
+                if parameters.medium() != media::Type::Audio {
+                    return Err("音频路由选择了非音频流".into());
+                }
+                RouteMode::Audio(Box::new(AudioStage::new(
+                    parameters,
+                    self.source,
+                    base,
+                    options.clone(),
+                    self.limits,
+                    self.global_header,
+                    self.cancelled.clone(),
+                )?))
+            }
+            StreamMode::Video(options) => {
+                if parameters.medium() != media::Type::Video {
+                    return Err("视频路由选择了非视频流".into());
+                }
+                let rotation = stream
+                    .side_data()
+                    .find(|s| s.kind() == ffmpeg::packet::side_data::Type::DisplayMatrix)
+                    .and_then(|s| crate::video_frame::display_matrix(s.data()));
+                let rate = unsafe {
+                    ffi::av_guess_frame_rate(
+                        self.input.as_ptr().cast_mut(),
+                        stream.as_ptr().cast_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                RouteMode::Video(Box::new(VideoStage::new(
+                    parameters,
+                    self.source,
+                    base,
+                    rate.into(),
+                    stream.avg_frame_rate(),
+                    rotation,
+                    options.clone(),
+                    self.limits,
+                    self.global_header,
+                    self.flags,
+                    self.input.nb_streams() == 1 || self.source.copy_timestamps,
+                    self.name == "avi",
+                    unsafe { (*self.input.format().as_ptr()).flags & ffi::AVFMT_NOTIMESTAMPS != 0 },
+                    self.cancelled.clone(),
+                )?))
+            }
+            StreamMode::Subtitle(_) => {
+                if parameters.medium() != media::Type::Subtitle {
+                    return Err("字幕路由选择了非字幕流".into());
+                }
+                let encoder = subtitle_encoder.ok_or("输出封装器没有可用的默认字幕编码器")?;
+                metadata.set("encoder", &encoder_tag(encoder.name()));
+                RouteMode::Subtitle(Box::new(SubtitleStage::new(
+                    parameters,
+                    base,
+                    encoder,
+                    self.limits,
+                    self.global_header,
+                    self.cancelled.clone(),
+                )?))
+            }
+        };
+        if let StreamMode::Audio(options) = &route.mode {
+            metadata.set("encoder", &encoder_tag(&options.encoder));
+        }
+        if let StreamMode::Video(options) = &route.mode {
+            metadata.set("encoder", &encoder_tag(&options.encoder));
+        }
+        let mut output = output
+            .add_stream(ffmpeg::encoder::find(codec::Id::None))
+            .map_err(|e| util::error("创建输出媒体流失败", e))?;
+        let output_index = output.index();
+        if let RouteMode::Copy(copy) = &mode {
+            output.set_parameters(copy.parameters.clone());
+            unsafe {
+                (*(*output.as_mut_ptr()).codecpar).codec_tag = 0;
+            }
+        }
+        output.set_time_base(base);
+        Ok(Some(Route {
+            input: index,
+            output: output_index,
+            base,
+            mode,
+            metadata,
+        }))
+    }
+}
+
 struct Mux {
     native: NativeOutput,
     header: bool,
@@ -273,6 +505,29 @@ struct Mux {
     flags: i32,
 }
 impl Mux {
+    fn new(
+        native: NativeOutput,
+        target: &MediaOutput,
+        route_count: usize,
+        flags: i32,
+    ) -> Result<Self, String> {
+        let mut options = target.options.clone();
+        if target.faststart {
+            options
+                .entry("movflags".into())
+                .and_modify(|s| s.push_str("+faststart"))
+                .or_insert_with(|| "+faststart".into());
+        }
+        Ok(Self {
+            native,
+            header: false,
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            options: util::options(&options)?,
+            last_dts: vec![None; route_count],
+            flags,
+        })
+    }
     fn header(
         &mut self,
         routes: &mut [Route],
@@ -585,72 +840,12 @@ fn execute(
     let target = &plan.outputs[0];
     let mut input = super::input::open(source, cancelled.clone())?;
     plan.routes = super::input::expand_routes(&plan.routes, &[Some(&input)])?;
-    let origin = unsafe { (*input.as_ptr()).start_time };
-    let origin = if origin == ffi::AV_NOPTS_VALUE {
-        0
-    } else {
-        origin
-    };
-    let start = source
-        .seek
-        .map(|s| util::time(s.seconds))
-        .transpose()?
-        .unwrap_or(0);
-    let seek_target = origin.checked_add(start).ok_or("媒体定位时间溢出")?;
-    if source.seek.is_some() {
-        let preroll = unsafe { (*input.format().as_ptr()).flags & ffi::AVFMT_SEEK_TO_PTS == 0 }
-            && input
-                .streams()
-                .any(|s| unsafe { (*s.parameters().as_ptr()).video_delay > 0 });
-        let seek = if preroll {
-            seek_target
-                .checked_sub(3 * i64::from(ffi::AV_TIME_BASE) / 23)
-                .ok_or("媒体定位时间溢出")?
-        } else {
-            seek_target
-        };
-        let _seek_result = input.seek(seek, ..seek);
-    }
-    util::check(&cancelled)?;
-    let offset_us = if source.copy_timestamps {
-        0
-    } else {
-        seek_target.checked_neg().ok_or("媒体时间戳溢出")?
-    };
-    let output_start = target.seek.map(util::time).transpose()?.unwrap_or(0);
-    let limits = Limits {
-        input_start: source.seek.filter(|s| s.accurate).map(|_| {
-            if source.copy_timestamps {
-                seek_target
-            } else {
-                0
-            }
-        }),
-        input_duration: source.duration.map(util::time).transpose()?,
-        output_start,
-        output_seek: target.seek.is_some(),
-        output_duration: target.duration.map(util::time).transpose()?,
-    };
+    let timing = Timing::prepare(&mut input, source, target, &cancelled)?;
     let total = super::input::progress_total(&plan, &[Some(&input)])?;
     let mut progress = Progress::new(callback, total);
     progress.emit(MediaStage::Processing, true);
     let name = format_name(target)?;
-    let parent = target
-        .path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let suffix = target
-        .path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| format!(".{s}"))
-        .unwrap_or_else(|| ".tmp".into());
-    let temporary = tempfile::Builder::new()
-        .prefix(".media-job-")
-        .suffix(&suffix)
-        .tempfile_in(parent)
-        .map_err(|e| util::error("创建媒体临时输出失败", e))?;
+    let temporary = temporary_output(target)?;
     let mut native = NativeOutput::new(temporary.path(), &name, cancelled.clone())?;
     let flags = unsafe { (*native.output.format().as_ptr()).flags };
     let global_header = native
@@ -658,149 +853,17 @@ fn execute(
         .format()
         .flags()
         .contains(format::flag::Flags::GLOBAL_HEADER);
-    unsafe {
-        // Match fftools' default mux delay; MPEG-TS uses it to establish its
-        // initial PCR/PTS offset even for a pure stream-copy job.
-        (*native.output.as_mut_ptr()).max_delay = 700_000;
-        (*native.output.as_mut_ptr()).avoid_negative_ts = match target.negative_ts {
-            NegativeTs::Auto => ffi::AVFMT_AVOID_NEG_TS_AUTO,
-            NegativeTs::Disabled => ffi::AVFMT_AVOID_NEG_TS_DISABLED,
-            NegativeTs::MakeZero => ffi::AVFMT_AVOID_NEG_TS_MAKE_ZERO,
-        };
+    configure_output(&mut native.output, target);
+    let mut routes = RouteBuild {
+        input: &input,
+        source,
+        limits: timing.limits,
+        name: &name,
+        flags,
+        global_header,
+        cancelled: cancelled.clone(),
     }
-    let mut routes = Vec::new();
-    for route in &plan.routes {
-        let default_subtitle_codec = unsafe { (*native.output.format().as_ptr()).subtitle_codec };
-        let subtitle_encoder = match &route.mode {
-            StreamMode::Subtitle(options) => match &options.encoder {
-                Some(name) => ffmpeg::encoder::find_by_name(name),
-                None => ffmpeg::encoder::find(default_subtitle_codec.into()),
-            },
-            _ => None,
-        };
-        let force_subtitle =
-            matches!(&route.mode, StreamMode::Subtitle(options) if options.encoder.is_some());
-        let subtitle_codec =
-            subtitle_encoder.map_or(default_subtitle_codec.into(), |codec| codec.id());
-        let Some(index) = selected(
-            &input,
-            route_selector(route)?,
-            subtitle_codec,
-            force_subtitle,
-        ) else {
-            if route.required {
-                return Err(format!("输入0没有匹配流 {:?}", route_selector(route)?));
-            } else {
-                continue;
-            }
-        };
-        if routes.iter().any(|route: &Route| route.input == index) {
-            return Err("当前单输入执行器不支持重复路由同一输入流".into());
-        }
-        let stream = input.stream(index).ok_or("输入媒体流不存在")?;
-        let base = stream.time_base();
-        if base.numerator() <= 0 || base.denominator() <= 0 {
-            return Err("输入媒体流时基无效".into());
-        }
-        let parameters = stream.parameters();
-        let (_, mut metadata) = input_metadata(&input, index)?;
-        let mode = match &route.mode {
-            StreamMode::Copy => RouteMode::Copy(CopyRoute {
-                medium: parameters.medium(),
-                parameters: parameters.clone(),
-                clock: AudioPacketClock::new(),
-                packet_clock: super::packet_clock::PacketClock::new(&stream),
-                started: false,
-                done: false,
-            }),
-            StreamMode::Audio(options) => {
-                if parameters.medium() != media::Type::Audio {
-                    return Err("音频路由选择了非音频流".into());
-                }
-                RouteMode::Audio(Box::new(AudioStage::new(
-                    parameters,
-                    source,
-                    base,
-                    options.clone(),
-                    limits,
-                    global_header,
-                    cancelled.clone(),
-                )?))
-            }
-            StreamMode::Video(options) => {
-                if parameters.medium() != media::Type::Video {
-                    return Err("视频路由选择了非视频流".into());
-                }
-                let rotation = stream
-                    .side_data()
-                    .find(|s| s.kind() == ffmpeg::packet::side_data::Type::DisplayMatrix)
-                    .and_then(|s| crate::video_frame::display_matrix(s.data()));
-                let rate = unsafe {
-                    ffi::av_guess_frame_rate(
-                        input.as_ptr().cast_mut(),
-                        stream.as_ptr().cast_mut(),
-                        std::ptr::null_mut(),
-                    )
-                };
-                RouteMode::Video(Box::new(VideoStage::new(
-                    parameters,
-                    source,
-                    base,
-                    rate.into(),
-                    stream.avg_frame_rate(),
-                    rotation,
-                    options.clone(),
-                    limits,
-                    global_header,
-                    flags,
-                    input.nb_streams() == 1 || source.copy_timestamps,
-                    name == "avi",
-                    unsafe { (*input.format().as_ptr()).flags & ffi::AVFMT_NOTIMESTAMPS != 0 },
-                    cancelled.clone(),
-                )?))
-            }
-            StreamMode::Subtitle(_) => {
-                if parameters.medium() != media::Type::Subtitle {
-                    return Err("字幕路由选择了非字幕流".into());
-                }
-                let encoder = subtitle_encoder.ok_or("输出封装器没有可用的默认字幕编码器")?;
-                metadata.set("encoder", &encoder_tag(encoder.name()));
-                RouteMode::Subtitle(Box::new(SubtitleStage::new(
-                    parameters,
-                    base,
-                    encoder,
-                    limits,
-                    global_header,
-                    cancelled.clone(),
-                )?))
-            }
-        };
-        if let StreamMode::Audio(options) = &route.mode {
-            metadata.set("encoder", &encoder_tag(&options.encoder));
-        }
-        if let StreamMode::Video(options) = &route.mode {
-            metadata.set("encoder", &encoder_tag(&options.encoder));
-        }
-        let mut output = native
-            .output
-            .add_stream(ffmpeg::encoder::find(codec::Id::None))
-            .map_err(|e| util::error("创建输出媒体流失败", e))?;
-        let output_index = output.index();
-        if let RouteMode::Copy(copy) = &mode {
-            output.set_parameters(copy.parameters.clone());
-            unsafe {
-                (*(*output.as_mut_ptr()).codecpar).codec_tag = 0;
-            }
-        }
-        output.set_time_base(base);
-        routes.push(Route {
-            input: index,
-            output: output_index,
-            base,
-            mode,
-            metadata,
-        });
-    }
+    .build(&mut native.output, &plan.routes)?;
     if routes.is_empty() {
         return Err("媒体计划没有选中任何可输出的流".into());
     }
@@ -809,211 +872,23 @@ fn execute(
     }
     let (global, _) = input_metadata(&input, routes[0].input)?;
     native.output.set_metadata(global);
-    copy_chapters(
-        &input,
-        &mut native.output,
-        output_start
-            .checked_sub(offset_us)
-            .ok_or("媒体章节时间戳溢出")?,
-    )?;
-    let mut mux_options = target.options.clone();
-    if target.faststart {
-        mux_options
-            .entry("movflags".into())
-            .and_modify(|s| s.push_str("+faststart"))
-            .or_insert_with(|| "+faststart".into());
-    }
-    let mut mux = Mux {
-        native,
-        header: false,
-        pending: VecDeque::new(),
-        pending_bytes: 0,
-        options: util::options(&mux_options)?,
-        last_dts: vec![None; routes.len()],
-        flags,
-    };
+    copy_chapters(&input, &mut native.output, timing.chapter_offset()?)?;
+    let mut mux = Mux::new(native, target, routes.len(), flags)?;
     mux.header(&mut routes, &input)?;
-    let mut copied_video_start = None;
-    let mut timeline = super::transport::TransportTimeline::new(&input, source.copy_timestamps);
-    loop {
-        util::check(&cancelled)?;
-        if routes.iter().all(Route::done) {
-            break;
-        }
-        let mut packet = Packet::empty();
-        match packet.read(&mut input) {
-            Ok(()) => (),
-            Err(ffmpeg::Error::Eof) => break,
-            Err(e) => return Err(util::error("读取输入0媒体包失败", e)),
-        }
-        let Some(index) = routes.iter().position(|r| r.input == packet.stream()) else {
-            continue;
-        };
-        if routes[index].done() {
-            continue;
-        }
-        if !timeline.accept(&mut packet)? {
-            continue;
-        }
-        let original_pts = packet.pts();
-        let offset =
-            unsafe { ffi::av_rescale_q(offset_us, util::MICROS, routes[index].base.into()) };
-        if let Some(pts) = packet.pts() {
-            packet.set_pts(Some(pts.checked_add(offset).ok_or("媒体PTS溢出")?));
-        }
-        if let Some(dts) = packet.dts() {
-            packet.set_dts(Some(dts.checked_add(offset).ok_or("媒体DTS溢出")?));
-        }
-        let route_base = routes[index].base;
-        let output_index = routes[index].output;
-        let mut emit = |packet, base| {
-            mux.emit_encoded(index, output_index, packet, base, &mut progress, &cancelled)
-        };
-        let packets = match &mut routes[index].mode {
-            RouteMode::Video(stage) => {
-                stage.packet(&packet, &mut emit)?;
-                Vec::new()
-            }
-            RouteMode::Audio(stage) => {
-                stage.packet(&packet, &mut emit)?;
-                Vec::new()
-            }
-            RouteMode::Subtitle(stage) => {
-                stage.packet(&packet, &mut emit)?;
-                Vec::new()
-            }
-            RouteMode::Copy(state) => {
-                let source_stream = input.stream(packet.stream()).ok_or("输入媒体流不存在")?;
-                let parser_repeat = unsafe {
-                    let parser = ffi::av_stream_get_parser(source_stream.as_ptr().cast_mut());
-                    (!parser.is_null()).then(|| (*parser).repeat_pict)
-                };
-                let timestamp = state.packet_clock.update(
-                    &packet,
-                    route_base,
-                    &state.parameters,
-                    parser_repeat,
-                )?;
-                let mut end = limits
-                    .output_duration
-                    .map(|duration| output_start.checked_add(duration).ok_or("媒体复制范围溢出"))
-                    .transpose()?;
-                if let Some(duration) = limits.input_duration {
-                    let input_end = (if source.copy_timestamps {
-                        seek_target
-                    } else {
-                        0
-                    })
-                    .checked_add(duration)
-                    .ok_or("输入媒体复制范围溢出")?;
-                    end = Some(end.map_or(input_end, |end| end.min(input_end)));
-                }
-                if end.is_some_and(|end| timestamp >= end) {
-                    state.done = true;
-                    Vec::new()
-                } else if (!state.started && target.seek.is_some() && timestamp < output_start)
-                    || (!state.started && !packet.is_key())
-                {
-                    Vec::new()
-                } else {
-                    if state.medium == media::Type::Video && copied_video_start.is_none() {
-                        let origin = source_stream.start_time();
-                        if let Some(pts) = original_pts.filter(|_| origin != ffi::AV_NOPTS_VALUE) {
-                            copied_video_start =
-                                Some((pts as f64 - origin as f64) * f64::from(route_base));
-                        }
-                    }
-                    state.started = true;
-                    if packet.dts().is_none() {
-                        packet.set_dts(Some(unsafe {
-                            ffi::av_rescale_q(timestamp, util::MICROS, route_base.into())
-                        }));
-                    }
-                    let offset =
-                        unsafe { ffi::av_rescale_q(output_start, util::MICROS, route_base.into()) };
-                    if let Some(pts) = packet.pts() {
-                        packet.set_pts(Some(pts.checked_sub(offset).ok_or("媒体PTS溢出")?));
-                    }
-                    if let Some(dts) = packet.dts() {
-                        packet.set_dts(Some(dts.checked_sub(offset).ok_or("媒体DTS溢出")?));
-                    }
-                    vec![packet]
-                }
-            }
-        };
-        mux.submit(
-            index,
-            packets,
-            &mut routes,
-            &input,
-            &mut progress,
-            &cancelled,
-        )?;
+    let copied_video_start = Processor {
+        input: &mut input,
+        routes: &mut routes,
+        mux: &mut mux,
+        timing: &timing,
+        progress: &mut progress,
+        cancelled: &cancelled,
+        copied_video_start: None,
     }
-    for index in 0..routes.len() {
-        let output_index = routes[index].output;
-        let mut emit = |packet, base| {
-            mux.emit_encoded(index, output_index, packet, base, &mut progress, &cancelled)
-        };
-        let packets = match &mut routes[index].mode {
-            RouteMode::Copy(state) => {
-                state.done = true;
-                Vec::new()
-            }
-            RouteMode::Video(stage) => {
-                stage.finish(&mut emit)?;
-                Vec::new()
-            }
-            RouteMode::Audio(stage) => {
-                stage.finish(&mut emit)?;
-                Vec::new()
-            }
-            RouteMode::Subtitle(stage) => {
-                stage.finish(&mut emit)?;
-                Vec::new()
-            }
-        };
-        mux.submit(
-            index,
-            packets,
-            &mut routes,
-            &input,
-            &mut progress,
-            &cancelled,
-        )?;
-    }
-    if !mux.header {
-        return Err("媒体流没有提供可写出的编码参数".into());
-    }
-    progress.emit(MediaStage::Finalizing, true);
-    util::check(&cancelled)?;
-    mux.native
-        .output
-        .write_trailer()
-        .map_err(|e| util::error("写入媒体文件尾失败", e))?;
-    mux.native.close()?;
+    .run()?;
+    close_output(&mut mux, &mut progress, &cancelled)?;
     drop(mux);
     util::check(&cancelled)?;
-    let video_frames = routes
-        .iter()
-        .map(|r| {
-            if let RouteMode::Video(stage) = &r.mode {
-                stage.frames()
-            } else {
-                0
-            }
-        })
-        .sum();
-    let audio_samples = routes
-        .iter()
-        .map(|r| {
-            if let RouteMode::Audio(stage) = &r.mode {
-                stage.samples()
-            } else {
-                0
-            }
-        })
-        .sum();
+    let (video_frames, audio_samples) = encoded_totals(&routes);
     Ok(Completed {
         temporary,
         target: target.path.clone(),
@@ -1027,6 +902,266 @@ fn execute(
         progress,
         _resources: std::mem::take(&mut plan.resources),
     })
+}
+
+fn temporary_output(target: &MediaOutput) -> Result<NamedTempFile, String> {
+    let parent = target
+        .path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let suffix = target
+        .path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{s}"))
+        .unwrap_or_else(|| ".tmp".into());
+    tempfile::Builder::new()
+        .prefix(".media-job-")
+        .suffix(&suffix)
+        .tempfile_in(parent)
+        .map_err(|e| util::error("创建媒体临时输出失败", e))
+}
+
+fn configure_output(output: &mut format::context::Output, target: &MediaOutput) {
+    unsafe {
+        // Match fftools' default mux delay; MPEG-TS uses it to establish its
+        // initial PCR/PTS offset even for a pure stream-copy job.
+        (*output.as_mut_ptr()).max_delay = 700_000;
+        (*output.as_mut_ptr()).avoid_negative_ts = match target.negative_ts {
+            NegativeTs::Auto => ffi::AVFMT_AVOID_NEG_TS_AUTO,
+            NegativeTs::Disabled => ffi::AVFMT_AVOID_NEG_TS_DISABLED,
+            NegativeTs::MakeZero => ffi::AVFMT_AVOID_NEG_TS_MAKE_ZERO,
+        };
+    }
+}
+
+struct Processor<'a> {
+    input: &'a mut format::context::Input,
+    routes: &'a mut [Route],
+    mux: &'a mut Mux,
+    timing: &'a Timing,
+    progress: &'a mut Progress,
+    cancelled: &'a AtomicBool,
+    copied_video_start: Option<f64>,
+}
+impl Processor<'_> {
+    fn run(mut self) -> Result<Option<f64>, String> {
+        let mut timeline =
+            super::transport::TransportTimeline::new(self.input, self.timing.copy_timestamps);
+        loop {
+            util::check(self.cancelled)?;
+            if self.routes.iter().all(Route::done) {
+                break;
+            }
+            let mut packet = Packet::empty();
+            match packet.read(self.input) {
+                Ok(()) => (),
+                Err(ffmpeg::Error::Eof) => break,
+                Err(e) => return Err(util::error("读取输入0媒体包失败", e)),
+            }
+            let Some(index) = self.routes.iter().position(|r| r.input == packet.stream()) else {
+                continue;
+            };
+            if self.routes[index].done() {
+                continue;
+            }
+            if !timeline.accept(&mut packet)? {
+                continue;
+            }
+            let original_pts = packet.pts();
+            let offset = unsafe {
+                ffi::av_rescale_q(
+                    self.timing.offset_us,
+                    util::MICROS,
+                    self.routes[index].base.into(),
+                )
+            };
+            if let Some(pts) = packet.pts() {
+                packet.set_pts(Some(pts.checked_add(offset).ok_or("媒体PTS溢出")?));
+            }
+            if let Some(dts) = packet.dts() {
+                packet.set_dts(Some(dts.checked_add(offset).ok_or("媒体DTS溢出")?));
+            }
+            let packets = self.dispatch(index, packet, original_pts)?;
+            self.mux.submit(
+                index,
+                packets,
+                self.routes,
+                self.input,
+                self.progress,
+                self.cancelled,
+            )?;
+        }
+        self.finish()?;
+        Ok(self.copied_video_start)
+    }
+
+    fn dispatch(
+        &mut self,
+        index: usize,
+        packet: Packet,
+        original_pts: Option<i64>,
+    ) -> Result<Vec<Packet>, String> {
+        let Route {
+            output, base, mode, ..
+        } = &mut self.routes[index];
+        let (output, base) = (*output, *base);
+        let mut emit = |packet, base| {
+            self.mux
+                .emit_encoded(index, output, packet, base, self.progress, self.cancelled)
+        };
+        match mode {
+            RouteMode::Video(stage) => {
+                stage.packet(&packet, &mut emit)?;
+                Ok(Vec::new())
+            }
+            RouteMode::Audio(stage) => {
+                stage.packet(&packet, &mut emit)?;
+                Ok(Vec::new())
+            }
+            RouteMode::Subtitle(stage) => {
+                stage.packet(&packet, &mut emit)?;
+                Ok(Vec::new())
+            }
+            RouteMode::Copy(state) => state.packet(
+                self.input,
+                packet,
+                original_pts,
+                base,
+                self.timing,
+                &mut self.copied_video_start,
+            ),
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        for index in 0..self.routes.len() {
+            let output = self.routes[index].output;
+            let mut emit = |packet, base| {
+                self.mux
+                    .emit_encoded(index, output, packet, base, self.progress, self.cancelled)
+            };
+            match &mut self.routes[index].mode {
+                RouteMode::Copy(state) => state.done = true,
+                RouteMode::Video(stage) => stage.finish(&mut emit)?,
+                RouteMode::Audio(stage) => stage.finish(&mut emit)?,
+                RouteMode::Subtitle(stage) => stage.finish(&mut emit)?,
+            }
+            self.mux.submit(
+                index,
+                Vec::new(),
+                self.routes,
+                self.input,
+                self.progress,
+                self.cancelled,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl CopyRoute {
+    fn packet(
+        &mut self,
+        input: &format::context::Input,
+        mut packet: Packet,
+        original_pts: Option<i64>,
+        route_base: Rational,
+        timing: &Timing,
+        copied_video_start: &mut Option<f64>,
+    ) -> Result<Vec<Packet>, String> {
+        let source_stream = input.stream(packet.stream()).ok_or("输入媒体流不存在")?;
+        let parser_repeat = unsafe {
+            let parser = ffi::av_stream_get_parser(source_stream.as_ptr().cast_mut());
+            (!parser.is_null()).then(|| (*parser).repeat_pict)
+        };
+        let timestamp =
+            self.packet_clock
+                .update(&packet, route_base, &self.parameters, parser_repeat)?;
+        let mut end = timing
+            .limits
+            .output_duration
+            .map(|duration| {
+                timing
+                    .limits
+                    .output_start
+                    .checked_add(duration)
+                    .ok_or("媒体复制范围溢出")
+            })
+            .transpose()?;
+        if let Some(duration) = timing.limits.input_duration {
+            let input_end = (if timing.copy_timestamps {
+                timing.seek_target
+            } else {
+                0
+            })
+            .checked_add(duration)
+            .ok_or("输入媒体复制范围溢出")?;
+            end = Some(end.map_or(input_end, |end| end.min(input_end)));
+        }
+        if end.is_some_and(|end| timestamp >= end) {
+            self.done = true;
+            return Ok(Vec::new());
+        }
+        if (!self.started && timing.limits.output_seek && timestamp < timing.limits.output_start)
+            || (!self.started && !packet.is_key())
+        {
+            return Ok(Vec::new());
+        }
+        if self.medium == media::Type::Video && copied_video_start.is_none() {
+            let origin = source_stream.start_time();
+            if let Some(pts) = original_pts.filter(|_| origin != ffi::AV_NOPTS_VALUE) {
+                *copied_video_start = Some((pts as f64 - origin as f64) * f64::from(route_base));
+            }
+        }
+        self.started = true;
+        if packet.dts().is_none() {
+            packet.set_dts(Some(unsafe {
+                ffi::av_rescale_q(timestamp, util::MICROS, route_base.into())
+            }));
+        }
+        let offset = unsafe {
+            ffi::av_rescale_q(timing.limits.output_start, util::MICROS, route_base.into())
+        };
+        if let Some(pts) = packet.pts() {
+            packet.set_pts(Some(pts.checked_sub(offset).ok_or("媒体PTS溢出")?));
+        }
+        if let Some(dts) = packet.dts() {
+            packet.set_dts(Some(dts.checked_sub(offset).ok_or("媒体DTS溢出")?));
+        }
+        Ok(vec![packet])
+    }
+}
+
+fn close_output(
+    mux: &mut Mux,
+    progress: &mut Progress,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    if !mux.header {
+        return Err("媒体流没有提供可写出的编码参数".into());
+    }
+    progress.emit(MediaStage::Finalizing, true);
+    util::check(cancelled)?;
+    mux.native
+        .output
+        .write_trailer()
+        .map_err(|e| util::error("写入媒体文件尾失败", e))?;
+    mux.native.close()
+}
+
+fn encoded_totals(routes: &[Route]) -> (u64, u64) {
+    let mut video_frames = 0;
+    let mut audio_samples = 0;
+    for route in routes {
+        match &route.mode {
+            RouteMode::Video(stage) => video_frames += stage.frames(),
+            RouteMode::Audio(stage) => audio_samples += stage.samples(),
+            RouteMode::Copy(_) | RouteMode::Subtitle(_) => (),
+        }
+    }
+    (video_frames, audio_samples)
 }
 pub(super) fn encoder_tag(name: &str) -> String {
     let version = codec::version();
