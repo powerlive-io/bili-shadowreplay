@@ -448,6 +448,8 @@ fn shapes_keep_editable_geometry_and_motion_on_ordinary_sticker_tracks() {
     let edited = json!(layer);
     assert_eq!(edited["element"]["x"], 600.);
     assert_eq!(edited["element"]["rotation"], 45.);
+    assert_eq!(edited["element"]["size"], element["size"]);
+    assert_eq!(edited["element"]["aspect"], element["aspect"]);
     assert_eq!(edited["element"]["shape"]["fill"], "#abcdef");
     assert_eq!(edited["keyframes"], item["keyframes"]);
     assert_ne!(hash, c.timeline.render_hash(""));
@@ -549,6 +551,14 @@ fn plain_text_typography_is_editable_after_reopen_and_clears_on_reassignment() {
     assert!(card.get("tracking").is_none() && card.get("emphasis").is_none());
     assert!(apply(&mut c, update(json!({"kind":"text","tracking":0.1}))).is_err());
     assert!(apply(&mut c, update(json!({"kind":"text","emphasis":accent}))).is_err());
+    assert_eq!(
+        apply(
+            &mut c,
+            update(json!({"kind":"text","tracking":0.1,"style":"yellow"}))
+        )
+        .unwrap_err(),
+        "edits[0]: tracking and emphasis are only available on plain text, not cards"
+    );
 }
 
 #[test]
@@ -706,11 +716,20 @@ fn frame_effects_round_trip_on_sticker_tracks_without_touching_clips_audio_or_ro
         json!({"width":240.0,"height":300.0,"opacity":0.75})
     );
     assert_eq!(view["items"][1]["element"]["src"], "effect:flash");
-    for item in [
-        json!({"kind":"sticker","animation":"rise"}),
-        json!({"kind":"transition","preset":"flash"}),
+    for (item, error) in [
+        (
+            json!({"kind":"sticker","animation":"rise"}),
+            "Update this built-in layer as backdrop, spotlight or transition, not sticker",
+        ),
+        (
+            json!({"kind":"transition","preset":"flash"}),
+            "Overlay kind does not match the existing item",
+        ),
     ] {
-        assert!(apply(&mut c, json!([{"op":"update","id":ids[0],"item":item}])).is_err());
+        assert_eq!(
+            apply(&mut c, json!([{"op":"update","id":ids[0],"item":item}])).unwrap_err(),
+            format!("edits[0]: {error}")
+        );
     }
     apply(
         &mut c,
@@ -1830,6 +1849,32 @@ fn frame_ref_is_add_only_and_exclusive_with_explicit_replay_sources() {
         json!([{"op":"update","id":ids[0],"item":{"kind":"video","frame_ref":60}}])
     )
     .is_err());
+}
+
+#[test]
+fn video_patch_preserves_omitted_fields_and_checks_crop_before_placement() {
+    let mut c = example();
+    let ids = apply(
+        &mut c,
+        json!([{"op":"add","from_frame":0,"duration_frames":30,"item":{
+            "kind":"video","material_id":2,"source_start_frame":15,"volume":0.5,
+            "width":320,"position":{"x":700,"y":300,"rotation":15}
+        }}]),
+    )
+    .unwrap();
+    let update = |item: Value| json!([{"op":"update","id":ids[0],"item":item}]);
+    let mut expected = c.timeline.tracks[0].items[0].video().unwrap().clone();
+    expected.element.y = 420.;
+    apply(&mut c, update(json!({"kind":"video","position":{"y":420}}))).unwrap();
+    assert_eq!(c.timeline.tracks[0].items[0].video(), Some(&expected));
+
+    let invalid = json!({"kind":"video","width":0,
+        "crop":{"left":0,"top":0,"right":0.5,"bottom":1}
+    });
+    assert_eq!(
+        apply(&mut c, update(invalid)).unwrap_err(),
+        "edits[0]: crop requires playback_rate"
+    );
 }
 
 #[test]
