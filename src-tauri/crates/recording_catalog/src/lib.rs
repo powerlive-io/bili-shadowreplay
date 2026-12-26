@@ -1,6 +1,6 @@
 //! Storage-owned recording JSON. SQLite in the application is a rebuildable index.
 //! One BSR instance may write a storage at a time; no remote leases or CAS writes.
-use futures::TryStreamExt;
+use futures::{future::BoxFuture, TryStreamExt};
 use object_store::{local::LocalFileSystem, path::Path, ObjectStore, ObjectStoreExt};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -721,23 +721,35 @@ impl CatalogWriter {
             .as_ref()
             .is_none_or(|state| state.failed)
     }
-    pub async fn put(
+    // The task owns the lock through publication even if the caller stops waiting.
+    async fn mutate<T: Send + 'static>(
         &self,
-        record: CatalogRecord,
-        expected_revision: Option<u64>,
-    ) -> io::Result<CatalogEntry> {
+        operation: impl FnOnce(&mut WriterState) -> BoxFuture<'_, io::Result<T>> + Send + 'static,
+    ) -> io::Result<T> {
         let inner = self.inner.clone();
         tokio::spawn(async move {
             let mut guard = inner.state.lock().await;
             let state = guard.as_mut().ok_or_else(|| invalid("catalog is closed"))?;
             state.check()?;
-            let doc = state.prepare_put(record, expected_revision)?;
-            let entry = doc.entry.clone();
-            state.persist(doc).await?;
-            Ok(entry)
+            operation(state).await
         })
         .await
         .map_err(io::Error::other)?
+    }
+    pub async fn put(
+        &self,
+        record: CatalogRecord,
+        expected_revision: Option<u64>,
+    ) -> io::Result<CatalogEntry> {
+        self.mutate(move |state| {
+            Box::pin(async move {
+                let doc = state.prepare_put(record, expected_revision)?;
+                let entry = doc.entry.clone();
+                state.persist(doc).await?;
+                Ok(entry)
+            })
+        })
+        .await
     }
     pub async fn get(&self, id: Uuid) -> io::Result<Option<CatalogEntry>> {
         let guard = self.inner.state.lock().await;

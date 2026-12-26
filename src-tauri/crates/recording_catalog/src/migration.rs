@@ -276,55 +276,54 @@ impl CatalogWriter {
         {
             return Err(invalid("invalid import plan"));
         }
-        let inner = self.inner.clone();
-        tokio::spawn(async move {
-            let mut guard = inner.state.lock().await;
-            let state = guard.as_mut().ok_or_else(|| invalid("catalog is closed"))?;
-            state.check()?;
-            if let Some(previous) = &state.import {
-                if previous.progress.plan.import_id == plan.import_id
-                    || !checked
-                    || !previous.progress.complete
-                {
-                    return Ok(state.import_state(&plan)?.progress);
-                }
-                let path = |id| format!(".bsr/imports/{id}.json");
-                if let Some(saved) = state.location.load_import_at(&path(plan.import_id)).await? {
-                    if saved.progress.plan != plan || !saved.progress.complete {
-                        return Err(conflict("archived import snapshot changed"));
+        self.mutate(move |state| {
+            Box::pin(async move {
+                if let Some(previous) = &state.import {
+                    if previous.progress.plan.import_id == plan.import_id
+                        || !checked
+                        || !previous.progress.complete
+                    {
+                        return Ok(state.import_state(&plan)?.progress);
                     }
-                    return Ok(saved.progress);
-                }
-                let old = path(previous.progress.plan.import_id);
-                match state.location.load_import_at(&old).await? {
-                    Some(saved) if &saved != previous => {
-                        return Err(conflict("archived import receipt mismatch"))
+                    let path = |id| format!(".bsr/imports/{id}.json");
+                    if let Some(saved) =
+                        state.location.load_import_at(&path(plan.import_id)).await?
+                    {
+                        if saved.progress.plan != plan || !saved.progress.complete {
+                            return Err(conflict("archived import snapshot changed"));
+                        }
+                        return Ok(saved.progress);
                     }
-                    None => {
-                        state
-                            .location
-                            .write_verified(&old, encode_json(previous, MAX_IMPORT_BYTES)?)
-                            .await?
+                    let old = path(previous.progress.plan.import_id);
+                    match state.location.load_import_at(&old).await? {
+                        Some(saved) if &saved != previous => {
+                            return Err(conflict("archived import receipt mismatch"))
+                        }
+                        None => {
+                            state
+                                .location
+                                .write_verified(&old, encode_json(previous, MAX_IMPORT_BYTES)?)
+                                .await?
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            let progress = ImportProgress {
-                plan,
-                next_index: 0,
-                complete: false,
-                digest: ImportDigest::default(),
-            };
-            state
-                .persist_import(ImportState {
-                    progress: progress.clone(),
-                    receipts: vec![],
-                })
-                .await?;
-            Ok(progress)
+                let progress = ImportProgress {
+                    plan,
+                    next_index: 0,
+                    complete: false,
+                    digest: ImportDigest::default(),
+                };
+                state
+                    .persist_import(ImportState {
+                        progress: progress.clone(),
+                        receipts: vec![],
+                    })
+                    .await?;
+                Ok(progress)
+            })
         })
         .await
-        .map_err(io::Error::other)?
     }
     pub async fn import_record(
         &self,
@@ -360,75 +359,71 @@ impl CatalogWriter {
             return Err(invalid("invalid import index or storage"));
         }
         let digest = record_digest(&record)?;
-        let inner = self.inner.clone();
-        tokio::spawn(async move {
-            let mut guard = inner.state.lock().await;
-            let state = guard.as_mut().ok_or_else(|| invalid("catalog is closed"))?;
-            state.check()?;
-            let mut import = state.import_state(&plan)?;
-            if index < import.progress.next_index {
-                return if import.receipts[index as usize] == digest {
-                    Ok(())
-                } else {
-                    Err(conflict("legacy import record changed"))
-                };
-            }
-            if index != import.progress.next_index || import.progress.complete {
-                return Err(conflict("legacy import must proceed in order"));
-            }
-            import.progress.digest.append(&record)?;
-            import.progress.next_index += 1;
-            if import.progress.next_index == plan.count && import.progress.digest != plan.digest {
-                return Err(conflict("legacy import digest mismatch"));
-            }
-            let receipt = ImportReceipt {
-                import_id: plan.import_id,
-                index,
-                digest,
-            };
-            let already_written = state
-                .documents
-                .get(&record.recording_id)
-                .is_some_and(|doc| doc.import.as_ref() == Some(&receipt));
-            if let Some(id) = existing {
-                if state
-                    .documents
-                    .get(&id)
-                    .is_none_or(|doc| doc.entry.record.identity_key() != record.identity_key())
-                {
-                    return Err(conflict("adopted recording identity changed"));
+        self.mutate(move |state| {
+            Box::pin(async move {
+                let mut import = state.import_state(&plan)?;
+                if index < import.progress.next_index {
+                    return if import.receipts[index as usize] == digest {
+                        Ok(())
+                    } else {
+                        Err(conflict("legacy import record changed"))
+                    };
                 }
-            } else if !already_written {
-                let mut doc = state.prepare_put(record, None)?;
-                doc.import = Some(receipt);
-                state.persist(doc).await?;
-            }
-            import.receipts.push(digest);
-            state.persist_import(import).await
+                if index != import.progress.next_index || import.progress.complete {
+                    return Err(conflict("legacy import must proceed in order"));
+                }
+                import.progress.digest.append(&record)?;
+                import.progress.next_index += 1;
+                if import.progress.next_index == plan.count && import.progress.digest != plan.digest
+                {
+                    return Err(conflict("legacy import digest mismatch"));
+                }
+                let receipt = ImportReceipt {
+                    import_id: plan.import_id,
+                    index,
+                    digest,
+                };
+                let already_written = state
+                    .documents
+                    .get(&record.recording_id)
+                    .is_some_and(|doc| doc.import.as_ref() == Some(&receipt));
+                if let Some(id) = existing {
+                    if state
+                        .documents
+                        .get(&id)
+                        .is_none_or(|doc| doc.entry.record.identity_key() != record.identity_key())
+                    {
+                        return Err(conflict("adopted recording identity changed"));
+                    }
+                } else if !already_written {
+                    let mut doc = state.prepare_put(record, None)?;
+                    doc.import = Some(receipt);
+                    state.persist(doc).await?;
+                }
+                import.receipts.push(digest);
+                state.persist_import(import).await
+            })
         })
         .await
-        .map_err(io::Error::other)?
     }
     pub async fn finish_import(&self, plan: ImportPlan) -> io::Result<()> {
         if plan.storage_uuid != self.identity.storage_uuid {
             return Err(invalid("import storage mismatch"));
         }
-        let inner = self.inner.clone();
-        tokio::spawn(async move {
-            let mut guard = inner.state.lock().await;
-            let state = guard.as_mut().ok_or_else(|| invalid("catalog is closed"))?;
-            state.check()?;
-            let mut import = state.import_state(&plan)?;
-            if import.progress.next_index != plan.count || import.progress.digest != plan.digest {
-                return Err(conflict("legacy import is incomplete"));
-            }
-            if !import.progress.complete {
-                import.progress.complete = true;
-                state.persist_import(import).await?;
-            }
-            Ok(())
+        self.mutate(move |state| {
+            Box::pin(async move {
+                let mut import = state.import_state(&plan)?;
+                if import.progress.next_index != plan.count || import.progress.digest != plan.digest
+                {
+                    return Err(conflict("legacy import is incomplete"));
+                }
+                if !import.progress.complete {
+                    import.progress.complete = true;
+                    state.persist_import(import).await?;
+                }
+                Ok(())
+            })
         })
         .await
-        .map_err(io::Error::other)?
     }
 }
