@@ -476,7 +476,7 @@ impl BsrTool {
                     .ok_or_else(|| BsrToolError("Recorder not found".into()))?;
                 Ok(serde_json::to_value(info).unwrap_or(Value::Null))
             }
-            "get_archives" => {
+            "get_archives" | "get_recent_record" => {
                 let rows = state
                     .db
                     .get_room_records(
@@ -487,7 +487,12 @@ impl BsrTool {
                     )
                     .await
                     .map_err(|e| BsrToolError(e.to_string()))?;
-                Ok(json!({ "archives": rows }))
+                let field = if action == "get_archives" {
+                    "archives"
+                } else {
+                    "records"
+                };
+                Ok(json!({ (field): rows }))
             }
             "get_archive" => {
                 let row = state
@@ -500,19 +505,6 @@ impl BsrTool {
                     .await
                     .map_err(|e| BsrToolError(e.to_string()))?;
                 Ok(serde_json::to_value(row).unwrap_or(Value::Null))
-            }
-            "get_recent_record" => {
-                let rows = state
-                    .db
-                    .get_room_records(
-                        &Self::string_arg(args, "platform")?,
-                        &Self::string_arg(args, "room_id")?,
-                        Self::i64_arg(args, "offset")?,
-                        Self::i64_arg(args, "limit")?,
-                    )
-                    .await
-                    .map_err(|e| BsrToolError(e.to_string()))?;
-                Ok(json!({ "records": rows }))
             }
             "get_recent_record_all" => {
                 let rows = state
@@ -646,10 +638,23 @@ impl BsrTool {
                     .collect::<Vec<_>>();
                 let context = Self::f64_arg(args, "context_seconds")?;
                 let rows = Self::archive_danmus(state, args, cache).await?;
-                let matches = rows.iter().flat_map(|row| keywords.iter().filter(move |keyword| row.content.contains(**keyword)).take(1).map(move |keyword| {
-                    let timestamp = row.ts as f64 / 1000.0;
-                    json!({ "timestamp": timestamp, "content": row.content, "keyword": keyword, "context_start": (timestamp - context).max(0.0), "context_end": timestamp + context })
-                })).collect::<Vec<_>>();
+                let matches = rows
+                    .iter()
+                    .filter_map(|row| {
+                        let keyword = keywords
+                            .iter()
+                            .copied()
+                            .find(|keyword| row.content.contains(*keyword))?;
+                        let timestamp = row.ts as f64 / 1000.0;
+                        Some(json!({
+                            "timestamp": timestamp,
+                            "content": row.content,
+                            "keyword": keyword,
+                            "context_start": (timestamp - context).max(0.0),
+                            "context_end": timestamp + context
+                        }))
+                    })
+                    .collect::<Vec<_>>();
                 Ok(json!({ "matches": matches }))
             }
             other => Err(BsrToolError(format!("Unknown BSR action: {other}"))),
@@ -662,6 +667,14 @@ impl BsrTool {
         let integer = || json!({ "type": "integer" });
         let number = || json!({ "type": "number" });
         let boolean = || json!({ "type": "boolean" });
+        let room_records_schema = |action, description| {
+            Self::action_schema(
+                action,
+                description,
+                json!({ "platform": platform(), "room_id": string(), "offset": integer(), "limit": integer() }),
+                &["platform", "room_id", "offset", "limit"],
+            )
+        };
         let render_settings = || {
             json!({
                 "type": "object",
@@ -717,12 +730,7 @@ impl BsrTool {
                 json!({ "platform": platform(), "room_id": string() }),
                 &["platform", "room_id"],
             ),
-            Self::action_schema(
-                "get_archives",
-                "List archives for a room.",
-                json!({ "platform": platform(), "room_id": string(), "offset": integer(), "limit": integer() }),
-                &["platform", "room_id", "offset", "limit"],
-            ),
+            room_records_schema("get_archives", "List archives for a room."),
             Self::action_schema(
                 "get_archive",
                 "Get one archive.",
@@ -835,12 +843,7 @@ impl BsrTool {
                 }),
                 &["clip_range_params"],
             ),
-            Self::action_schema(
-                "get_recent_record",
-                "List recent archives for a room.",
-                json!({ "platform": platform(), "room_id": string(), "offset": integer(), "limit": integer() }),
-                &["platform", "room_id", "offset", "limit"],
-            ),
+            room_records_schema("get_recent_record", "List recent archives for a room."),
             Self::action_schema(
                 "get_recent_record_all",
                 "List recent archives from all rooms.",

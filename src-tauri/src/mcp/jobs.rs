@@ -17,32 +17,53 @@ pub(super) fn new_task_id() -> String {
     format!("mcp-{}", uuid::Uuid::new_v4())
 }
 
-/// The task row of an operation whose handler records none of its own.
-pub(super) struct TaskRecord {
-    pub task_type: &'static str,
-    pub metadata: Value,
+/// Only MCP-owned tasks need a row before the job starts.
+pub(super) enum TaskRecord {
+    Handler(&'static str),
+    Mcp {
+        task_type: &'static str,
+        metadata: Value,
+    },
+}
+
+/// The handler records its task under the event ID that clients poll.
+pub(super) fn start_handler<'a, Fut>(
+    state: &'a State,
+    task_type: &'static str,
+    handler: impl FnOnce(State, String) -> Fut,
+) -> impl Future<Output = Result<Value, String>> + 'a
+where
+    Fut: Future<Output = Result<Value, String>> + Send + 'static,
+{
+    let task_id = new_task_id();
+    let job = handler(state.clone(), task_id.clone());
+    start(state, task_id, TaskRecord::Handler(task_type), job)
 }
 
 /// Run `job`, which works under the task `task_id`, in the background.
-/// Handlers that record their task themselves get `record: None`; for the
-/// others, the task is recorded here.
 pub(super) async fn start(
     state: &State,
     task_id: String,
-    task_type: &'static str,
-    record: Option<TaskRecord>,
+    record: TaskRecord,
     job: impl Future<Output = Result<Value, String>> + Send + 'static,
 ) -> Result<Value, String> {
-    let owned = record.is_some();
-    if let Some(record) = record {
+    let (task_type, metadata) = match record {
+        TaskRecord::Handler(task_type) => (task_type, None),
+        TaskRecord::Mcp {
+            task_type,
+            metadata,
+        } => (task_type, Some(metadata)),
+    };
+    let owned = metadata.is_some();
+    if let Some(metadata) = metadata {
         state
             .db
             .add_task(&TaskRow {
                 id: task_id.clone(),
-                task_type: record.task_type.to_string(),
+                task_type: task_type.to_string(),
                 status: "processing".to_string(),
                 message: String::new(),
-                metadata: record.metadata.to_string(),
+                metadata: metadata.to_string(),
                 created_at: Utc::now().to_rfc3339(),
             })
             .await
@@ -280,21 +301,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path()).await;
         let (finish, done) = oneshot::channel();
-        let started = start(
-            &state,
-            "mcp-slow".into(),
-            "clip_range",
-            None,
-            handler(state.clone(), "mcp-slow".into(), done),
-        )
-        .await
-        .unwrap();
-        assert_eq!(started["task_id"], "mcp-slow");
+        let started = start_handler(&state, "clip_range", |state, id| handler(state, id, done))
+            .await
+            .unwrap();
+        let id = started["task_id"].as_str().unwrap();
+        assert!(id.starts_with("mcp-"));
         assert_eq!(started["status"], "pending");
-        let current = wait_for_task(&state, "mcp-slow", 0).await.unwrap();
+        let current = wait_for_task(&state, id, 0).await.unwrap();
         assert_eq!(current["task"]["status"], "pending");
         finish.send(()).unwrap();
-        let task = wait_for_task(&state, "mcp-slow", 3).await.unwrap();
+        let task = wait_for_task(&state, id, 3).await.unwrap();
         assert_eq!(task["task"]["status"], "success");
         assert_eq!(task["task"]["message"], "done");
         assert_eq!(task["task"]["metadata"]["result"]["video_id"], 7);
@@ -308,28 +324,48 @@ mod tests {
         let state = fixture(dir.path()).await;
         let (finish, done) = oneshot::channel();
         finish.send(()).unwrap();
-        let started = start(
-            &state,
-            "quick".into(),
-            "clip_range",
-            None,
-            handler(state.clone(), "quick".into(), done),
-        )
-        .await
-        .unwrap();
+        let started = start_handler(&state, "clip_range", |state, id| handler(state, id, done))
+            .await
+            .unwrap();
         assert_eq!(started["status"], "success");
         assert_eq!(started["result"]["video_id"], 7);
 
-        let error = start(&state, "early".into(), "clip_range", None, async {
-            Err::<Value, _>("素材不存在".to_string())
+        let (send_id, event_id) = oneshot::channel();
+        let error = start_handler(&state, "generate_video_subtitle", |_, id| async move {
+            send_id.send(id).unwrap();
+            Err("素材不存在".to_string())
         })
         .await
         .unwrap_err();
         assert_eq!(error, "素材不存在");
         // Recorded although the handler failed before recording its task.
-        let task = task(&state, "early").await.unwrap();
+        let task = task(&state, &event_id.await.unwrap()).await.unwrap();
+        assert_eq!(task["task"]["task_type"], "generate_video_subtitle");
         assert_eq!(task["task"]["status"], "failed");
         assert_eq!(task["task"]["message"], "素材不存在");
+    }
+
+    #[tokio::test]
+    async fn handler_errors_do_not_overwrite_the_recorded_failure_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture(dir.path()).await;
+        let error = start_handler(&state, "generate_materials", |state, id| async move {
+            let row = TaskRow::pending(&id, "generate_materials", "", "{}");
+            state.db.add_task(&row).await.unwrap();
+            state
+                .db
+                .update_task(&id, "failed", "选区无效", None)
+                .await
+                .unwrap();
+            Err("生成素材任务失败".to_string())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error, "生成素材任务失败");
+        let rows = state.db.get_tasks().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(rows[0].message, "选区无效");
     }
 
     #[tokio::test]
@@ -337,20 +373,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture(dir.path()).await;
         let (finish, done) = oneshot::channel::<Result<(), String>>();
-        let record = TaskRecord {
+        let record = TaskRecord::Mcp {
             task_type: "generate_archive_subtitle",
             metadata: json!({ "live_id": "1" }),
         };
-        let started = start(
-            &state,
-            "own".into(),
-            "generate_archive_subtitle",
-            Some(record),
-            async move {
-                done.await.unwrap()?;
-                Ok(json!({ "live_id": "1" }))
-            },
-        )
+        let started = start(&state, "own".into(), record, async move {
+            done.await.unwrap()?;
+            Ok(json!({ "live_id": "1" }))
+        })
         .await
         .unwrap();
         assert_eq!(started["status"], "processing");
