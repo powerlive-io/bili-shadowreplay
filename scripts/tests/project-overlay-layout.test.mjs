@@ -387,14 +387,20 @@ test("video drags transform both endpoints from the displayed pose throughout a 
   const motion = { from_x: 640, from_y: 270, from_width: 320, ease_in_frames: 10, ease_out_frames: 4 };
   const item = { id: "zoom", kind: "video", material_id: 1, element, motion };
   const placed = { item, start: 0, end: 1, skip: 0 };
+  const before = { tracks: [{ items: [item] }] };
   Object.assign(state, {
-    active: [placed], overlayEditBefore: { tracks: [{ items: [item] }] },
+    active: [placed],
+    doc: {
+      get overlayEditBefore() { return state.documentBefore; },
+      set timeline(next) { state.timeline = next; },
+    },
     onChange: state.dragOverlay, graphicTemplate: "live",
     changeElement: (item, changes) => ({ ...item, element: { ...item.element, ...changes } }),
   });
+  state.documentBefore = before;
   function start(mode, frame) {
     state.handlePointerUp();
-    state.timeline = state.overlayEditBefore;
+    state.timeline = state.documentBefore;
     state.time = frame / state.frameRate;
     const box = state.boxOf(placed);
     assert.equal(state.hitTest({ clientX: box.x, clientY: box.y }), placed);
