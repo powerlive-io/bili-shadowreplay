@@ -2,7 +2,7 @@
   import { onMount, tick } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
   import { invoke, TAURI_ENV } from "../invoker";
-  import type { Config, StorageConfig } from "../interface";
+  import type { Config, S3Credentials, StorageConfig, WebDavCredentials } from "../interface";
   import { storageBackend, storageBackendEntries, storageBackendSupported, storageBackendLocation } from "../recording-storage";
   import StorageTransferSettings from "./StorageTransferSettings.svelte";
   import WebDavCredentialFields from "./WebDavCredentialFields.svelte";
@@ -143,10 +143,23 @@
     clearCredentials();
   }
 
+  function remoteCredentials(type: string): WebDavCredentials | S3Credentials | null {
+    if (type === "webdav") {
+      const username = webdavUsername.trim();
+      return username && webdavPassword ? { username, password: webdavPassword } : null;
+    }
+    if (type !== "s3") return null;
+    const accessKeyId = s3AccessKeyId.trim();
+    if (!accessKeyId || !s3SecretAccessKey.trim()) return null;
+    return { access_key_id: accessKeyId, secret_access_key: s3SecretAccessKey, session_token: s3SessionToken };
+  }
+
   async function saveCredentials() {
     if (!storage || !editingCredentials || saving || browsing || transferBusy) return;
-    const isWebdav = storageBackend(storage, editingCredentials)?.type === "webdav";
-    if (isWebdav ? !webdavUsername.trim() || !webdavPassword : !s3AccessKeyId.trim() || !s3SecretAccessKey.trim()) {
+    const type = storageBackend(storage, editingCredentials)?.type ?? "s3";
+    const isWebdav = type === "webdav";
+    const credentials = remoteCredentials(type);
+    if (!credentials) {
       error = isWebdav ? "请填写 WebDAV 用户名和密码。" : "请填写 Access Key ID 和 Secret Access Key。";
       return;
     }
@@ -156,9 +169,7 @@
     try {
       storage = await invoke<StorageConfig>("set_storage_config", {
         storage, expected: storage,
-        credentials: { [editingCredentials]: isWebdav ? { username: webdavUsername.trim(), password: webdavPassword } : {
-          access_key_id: s3AccessKeyId.trim(), secret_access_key: s3SecretAccessKey, session_token: s3SessionToken,
-        } },
+        credentials: { [editingCredentials]: credentials },
       });
       cancelCredentials();
       void loadCatalogStatus();
@@ -200,26 +211,40 @@
     }
   }
 
+  function newBackendDraft() {
+    const id = newId.trim();
+    if (!id) return null;
+    if (newType === "local") {
+      const root = newRoot.trim();
+      return root ? { id, backend: { type: "local", root }, credentials: null } : null;
+    }
+    const credentials = remoteCredentials(newType);
+    if (!credentials) return null;
+    if (newType === "webdav") {
+      const endpoint = webdavEndpoint.trim();
+      if (!endpoint) return null;
+      const webdav = { endpoint, prefix: webdavPrefix.trim() };
+      return { id, backend: { type: "webdav", root: "", webdav }, credentials };
+    }
+    const bucket = s3Bucket.trim();
+    const region = s3Region.trim();
+    if (!bucket || !region) return null;
+    const s3 = { endpoint: s3Endpoint.trim(), bucket, region, prefix: s3Prefix.trim(), path_style: s3PathStyle };
+    return { id, backend: { type: "s3", root: "", s3 }, credentials };
+  }
+
   async function save(add: boolean) {
     if (!storage || loading || saving || browsing || transferBusy) return;
     error = "";
     saved = "";
-    const id = newId.trim();
-    const root = newRoot.trim();
-    if (add && (!id || storageBackend(storage, id) || (newType === "local" ? !root : newType === "webdav" ? !webdavEndpoint.trim() || !webdavUsername.trim() || !webdavPassword : !s3Bucket.trim() || !s3Region.trim() || !s3AccessKeyId.trim() || !s3SecretAccessKey.trim()))) {
+    const draft = add ? newBackendDraft() : null;
+    if (add && (!draft || storageBackend(storage, draft.id))) {
       error = "请输入未使用的存储 ID，并填写所选存储的必填配置。";
       return;
     }
     const next: StorageConfig = {
       default_backend: add ? storage.default_backend : defaultId ?? "",
-      backends: { ...storage.backends, ...(add ? { [id]: newType === "local" ? { type: "local", root } : newType === "webdav" ? {
-        type: "webdav", root: "", webdav: { endpoint: webdavEndpoint.trim(), prefix: webdavPrefix.trim() },
-      } : {
-        type: "s3", root: "", s3: {
-          endpoint: s3Endpoint.trim(), bucket: s3Bucket.trim(), region: s3Region.trim(),
-          prefix: s3Prefix.trim(), path_style: s3PathStyle,
-        },
-      } } : {}) },
+      backends: { ...storage.backends, ...(draft ? { [draft.id]: draft.backend } : {}) },
     };
     if (!storageBackendSupported(storageBackend(next, next.default_backend))) {
       error = "请选择已配置的存储作为默认存储。";
@@ -230,10 +255,7 @@
       // Compare-and-swap prevents a stale full replacement deleting another client's backend.
       storage = await invoke<StorageConfig>("set_storage_config", {
         storage: next, expected: storage,
-        ...(add && newType === "webdav" ? { credentials: { [id]: { username: webdavUsername.trim(), password: webdavPassword } } } : {}),
-        ...(add && newType === "s3" ? { credentials: { [id]: {
-          access_key_id: s3AccessKeyId.trim(), secret_access_key: s3SecretAccessKey, session_token: s3SessionToken,
-        } } } : {}),
+        ...(draft?.credentials ? { credentials: { [draft.id]: draft.credentials } } : {}),
       });
       defaultId = storage.default_backend;
       if (add) {
@@ -404,7 +426,7 @@
                 {/if}
                 <div class="flex justify-end gap-2">
                   <button type="button" class="ui-btn ui-btn-ghost" onclick={() => { showAdd = false; clearCredentials(); }}>取消</button>
-                  <button type="submit" class="ui-btn ui-btn-primary" disabled={!newId.trim() || (newType === "local" ? !newRoot.trim() : newType === "webdav" ? !webdavEndpoint.trim() || !webdavUsername.trim() || !webdavPassword : !s3Bucket.trim() || !s3Region.trim() || !s3AccessKeyId.trim() || !s3SecretAccessKey.trim())}>{saving ? "正在添加…" : "添加存储"}</button>
+                  <button type="submit" class="ui-btn ui-btn-primary" disabled={!newBackendDraft()}>{saving ? "正在添加…" : "添加存储"}</button>
                 </div>
               </fieldset>
             </form>
@@ -489,7 +511,7 @@
                             <p class="ui-hint">更新不改变已有录播的位置。如果此存储正在录制，请先停止录制再更新。</p>
                             <div class="flex justify-end gap-2">
                               <button type="button" class="ui-btn ui-btn-ghost" onclick={cancelCredentials}>取消</button>
-                              <button type="submit" class="ui-btn ui-btn-primary" disabled={backend.type === "webdav" ? !webdavUsername.trim() || !webdavPassword : !s3AccessKeyId.trim() || !s3SecretAccessKey.trim()}>{saving ? "正在保存…" : "保存凭证"}</button>
+                              <button type="submit" class="ui-btn ui-btn-primary" disabled={!remoteCredentials(backend.type)}>{saving ? "正在保存…" : "保存凭证"}</button>
                             </div>
                           </fieldset>
                         </form>

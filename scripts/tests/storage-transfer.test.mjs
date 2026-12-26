@@ -141,11 +141,20 @@ test("insufficient space, busy recordings and overlapping roots block confirmati
     assert.equal(state.canStart, false);
     await state.start();
   }
-  const { state } = fixture();
-  state.invoke = async () => plan({ blockers: ["blocked"], can_transfer: true });
-  await state.scan();
-  state.confirmed = true;
-  assert.equal(state.canStart, false, "blockers also fail closed if the flag is inconsistent");
+});
+
+test("inconsistent transfer flags and blockers keep the plan at step 2 and prevent starting", async () => {
+  for (const preview of [plan({ blockers: ["blocked"] }), plan({ can_transfer: false })]) {
+    const { state } = fixture();
+    state.invoke = async () => preview;
+    await state.scan();
+    state.confirmed = true;
+    assert.equal(state.canStart, false);
+    const body = await showTransfer({ preview, confirmed: true });
+    assert.match(currentStep(body), /检查空间/);
+    assert.match(body, /暂不能转移/);
+    assert.doesNotMatch(body, /开始转移|type="checkbox"/);
+  }
 });
 
 test("scans reject stale results, stale errors, mismatched pairs and duplicate requests", async () => {
@@ -237,6 +246,17 @@ test("a matching plan requires explicit confirmation and queues only once", asyn
   assert.equal(state.scheduled, 1);
 });
 
+test("start rechecks both plan IDs even when the selection key is current", async () => {
+  for (const field of ["source_backend_id", "target_backend_id"]) {
+    const { state, requests } = fixture();
+    await state.scan();
+    state.confirmed = true;
+    state.plan[field] = "wrong";
+    await state.start();
+    assert.equal(requests.length, 1);
+  }
+});
+
 test("empty plans cannot start even if confirmed, but cleanup-only plans can", async () => {
   for (const cleanupCount of [0, 2]) {
     const { state, requests } = fixture();
@@ -247,6 +267,7 @@ test("empty plans cannot start even if confirmed, but cleanup-only plans can", a
         : task();
     };
     await state.scan();
+    assert.equal(state.canStart, false);
     state.confirmed = true;
     assert.equal(state.canStart, cleanupCount > 0);
     await state.start();
@@ -541,6 +562,10 @@ async function showTransfer({ preview = null, rows = [], known = true, confirmed
   }).body;
 }
 
+function currentStep(body) {
+  return body.match(/<li[^>]*aria-current="step"[^>]*>([\s\S]*?)<\/li>/)?.[1];
+}
+
 test("transfer form shows three steps, bound source prefill and ordered cleanup guidance after recovery", async () => {
   const recovering = await showTransfer({ known: false });
   assert.match(recovering, /正在检查转移任务/);
@@ -552,7 +577,7 @@ test("transfer form shows three steps, bound source prefill and ordered cleanup 
   assert.match(body, /选择位置/);
   assert.match(body, /检查空间/);
   assert.match(body, /确认转移/);
-  assert.match(body, /<li[^>]*aria-current="step"[^>]*>[\s\S]*?选择位置/);
+  assert.match(currentStep(body), /选择位置/);
   assert.match(body, /<select[^>]*id="transfer-source"[\s\S]*?<option value="A"[^>]*selected/);
   const prefilled = await showTransfer({ sourceId: "B" });
   assert.match(prefilled, /<select[^>]*id="transfer-source"[\s\S]*?<option value="B"[^>]*selected/);
@@ -613,10 +638,12 @@ test("rendered plans expose space and blockers, and task failures expose partial
   assert.match(recovery, /<button(?=[^>]*>开始转移)(?![^>]*disabled)[^>]*>/,
     "the backend may permit a recovery check when the full-size estimate exceeds the remaining copy size");
   const empty = await showTransfer({ preview: plan({ recording_count: 0, cleanup_count: 0 }) });
+  assert.match(currentStep(empty), /确认转移/);
   assert.match(empty, /没有需要转移或清理的录播/);
   assert.doesNotMatch(empty, /开始转移|type="checkbox"/);
-  const cleanup = await showTransfer({ preview: plan({ recording_count: 0, cleanup_count: 2 }) });
-  assert.match(cleanup, /开始转移/);
+  const cleanup = await showTransfer({ preview: plan({ recording_count: 0, cleanup_count: 2 }), confirmed: true });
+  assert.match(currentStep(cleanup), /确认转移/);
+  assert.match(cleanup, /<button(?=[^>]*>开始转移)(?![^>]*disabled)[^>]*>/);
   assert.match(cleanup, /type="checkbox"/);
   const failedTask = task({
     status: "failed", message: "清理来源失败",
