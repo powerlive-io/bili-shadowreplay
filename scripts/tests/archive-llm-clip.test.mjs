@@ -9,7 +9,10 @@ import { loadLibModule } from "./ts-module-fixture.mjs";
 
 const llm = await loadLibModule("llm");
 const danmuOffset = await loadLibModule("danmu-offset");
-const archiveSummary = await loadLibModule("archive-summary");
+
+function loadArchiveSummary(invoke) {
+  return loadLibModule("archive-summary", [], { "./llm": llm, "./invoker": { invoke } });
+}
 
 // One macrotask tick drains every pending microtask, so the run is parked on
 // the next unresolved promise (a generateMaterials request) once this settles.
@@ -52,23 +55,15 @@ async function fixture({ commands = {}, getItem = () => null } = {}) {
       },
     },
     "../archives": { archiveKey: (a) => `${a.platform}:${a.room_id}:${a.live_id}` },
-    "../archive-summary": archiveSummary,
+    "../archive-summary": await loadArchiveSummary(async (command, args) => {
+      calls.push({ command, args });
+      const handler = commands[command];
+      if (!handler) throw new Error(`unexpected command: ${command}`);
+      return handler(args);
+    }),
     "../danmu-offset": danmuOffset,
-    "../llm": llm,
     "../recording-storage": recordingStorage,
     "../material-task": api,
-    "../invoker": {
-      invoke: (command, args) => {
-        calls.push({ command, args });
-        const handler = commands[command];
-        if (!handler) return Promise.reject(new Error(`unexpected command: ${command}`));
-        try {
-          return Promise.resolve(handler(args));
-        } catch (error) {
-          return Promise.reject(error);
-        }
-      },
-    },
   };
   const source = await readFile(new URL("../../src/lib/components/ArchiveLlmClipButton.svelte", import.meta.url), "utf8");
   const moduleScript = source.match(/<script module lang="ts">([\s\S]*?)<\/script>/)[1];
@@ -151,8 +146,8 @@ test("opening and dismissing the confirmation does not start a run", async () =>
   ]);
 });
 
-test("summary highlights preserve valid entries in order and ignore malformed ranges", () => {
-  const { parseSummaryHighlights } = archiveSummary;
+test("summary highlights preserve valid entries in order and ignore malformed ranges", async () => {
+  const { parseSummaryHighlights } = await loadArchiveSummary();
   for (const value of [null, undefined, "", "{", "null", "{}"]) {
     assert.deepEqual(parseSummaryHighlights(value), []);
   }
@@ -291,6 +286,31 @@ test("reuses an in-flight summary without resubmitting", async () => {
   assert.equal(f.state().message, "已生成 2/2 个切片");
 });
 
+test("clip polling skips missing rows, reports progress and stops on a backend failure", async () => {
+  const next = queueSummaries([
+    { status: "processing" }, null,
+    { status: "processing", stage: "queued" },
+    { status: "processing", stage: "transcribing" },
+    { status: "failed", error_message: "转写失败" },
+  ]);
+  const { ensureClipSummary, summaryStageText } = await loadArchiveSummary(async (command, args) => {
+    assert.equal(command, "get_archive_summary");
+    assert.deepEqual(args, { platform: "test", roomId: "1", liveId: "2" });
+    return next();
+  });
+  const events = [];
+  await assert.rejects(ensureClipSummary(
+    { platform: "test", room_id: "1", live_id: "2" },
+    message => events.push(message),
+    async ms => events.push(ms),
+  ), /转写失败/);
+  assert.deepEqual(events, [
+    "正在读取 Summary…", 2000, 2000, "正在生成 Summary…", 2000, "正在生成字幕…", 2000,
+  ]);
+  assert.equal(summaryStageText("queued"), "正在准备总结");
+  assert.equal(summaryStageText("transcribing"), "正在生成字幕");
+});
+
 test("re-reads instead of failing when the resubmit races a completed summary", async () => {
   const f = await fixture({
     commands: {
@@ -302,6 +322,7 @@ test("re-reads instead of failing when the resubmit races a completed summary", 
   const completion = f.handlers.generateLlmClips();
   await tick();
   assert.equal(f.commandsCalled("generate_archive_summary").length, 1);
+  assert.equal(f.commandsCalled("get_archive_summary").length, 3, "initial read, conflict check, then poll");
   await settleRequests(f, (request) => request.resolve({ id: 1 }));
   await completion;
   assert.equal(f.state().phase, "done");

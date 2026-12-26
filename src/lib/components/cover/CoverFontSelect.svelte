@@ -1,8 +1,7 @@
 <script lang="ts">
-  import { tick } from "svelte";
   import { Check, ChevronDown } from "lucide-svelte";
   import { fontFamily } from "../../cover-elements";
-  import { handleFontPickerKeydown } from "../../font-picker";
+  import { FontPicker } from "../../font-picker.svelte";
   import { chineseFontsFirst, filterFontFamilies, loadSubtitleFontFamilies, type SubtitleFontFamily } from "../../subtitle-fonts";
   import { fontAvailable } from "./render";
 
@@ -16,11 +15,8 @@
   const listId = $props.id();
   const DEFAULT: SubtitleFontFamily = { family: "", localized: "默认黑体", chinese: true };
 
+  const picker = new FontPicker(show, choose);
   let input: HTMLInputElement = $state();
-  let list: HTMLUListElement = $state();
-  let open = $state(false);
-  let query = $state("");
-  let active = $state(0);
   let families: SubtitleFontFamily[] | null = $state(null);
   let loadError = $state("");
   let loading: Promise<void> | null = null;
@@ -45,36 +41,22 @@
     })();
   }
 
-  let filtered = $derived(filterFontFamilies(families ?? [DEFAULT], query));
+  let filtered = $derived(filterFontFamilies(families ?? [DEFAULT], picker.query));
   let label = $derived(
     value ? (families?.find((font) => font.family === value)?.localized ?? value) : DEFAULT.localized,
   );
 
-  async function reveal() {
-    await tick();
-    list?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: "nearest" });
-  }
-
   function show() {
-    if (open) return;
+    if (picker.open) return;
     load();
-    query = "";
-    open = true;
-    active = Math.max(0, filtered.findIndex((font) => font.family === value));
-    reveal();
-  }
-
-  function close() {
-    open = false;
-    query = "";
+    picker.openAt(families?.findIndex((font) => font.family === value) ?? 0);
   }
 
   function choose(font: SubtitleFontFamily) {
-    close();
+    picker.close();
     input.blur();
     if (font.family !== value) onSelect(font.family);
   }
-
 </script>
 
 <div class="relative w-[150px]">
@@ -83,43 +65,27 @@
     type="text"
     role="combobox"
     aria-label="字体"
-    aria-expanded={open}
+    aria-expanded={picker.open}
     aria-controls={listId}
     aria-autocomplete="list"
-    aria-activedescendant={open && filtered[active] ? `${listId}-${active}` : undefined}
-    value={open ? query : label}
+    aria-activedescendant={picker.open && filtered[picker.active] ? `${listId}-${picker.active}` : undefined}
+    value={picker.open ? picker.query : label}
     placeholder={label}
     spellcheck="false"
     autocomplete="off"
     class="ui-input h-[26px] w-full pr-6 text-[12px]"
-    style:font-family={open ? undefined : fontFamily(value)}
+    style:font-family={picker.open ? undefined : fontFamily(value)}
     onfocus={show}
     onclick={show}
-    onblur={close}
-    oninput={(event) => {
-      query = event.currentTarget.value;
-      active = 0;
-      if (!open) show();
-    }}
-    onkeydown={(event) =>
-      handleFontPickerKeydown(event, {
-        open,
-        active,
-        filtered,
-        show,
-        close,
-        choose,
-        move(index) {
-          active = index;
-          reveal();
-        },
-      })}
+    onblur={picker.close}
+    oninput={picker.oninput}
+    onkeydown={(event) => picker.keydown(event, filtered)}
   />
   <ChevronDown class="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-fg-muted" />
 
-  {#if open}
+  {#if picker.open}
     <ul
-      bind:this={list}
+      bind:this={picker.list}
       id={listId}
       role="listbox"
       aria-label="字体"
@@ -137,10 +103,10 @@
           data-index={index}
           role="option"
           aria-selected={font.family === value}
-          class="flex cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[13px] {index === active
+          class="flex cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[13px] {index === picker.active
             ? 'bg-control-hover text-fg'
             : 'text-fg-secondary'}"
-          onmouseenter={() => (active = index)}
+          onmouseenter={() => (picker.active = index)}
           onclick={() => choose(font)}
         >
           <span class="min-w-0 flex-1 truncate" style:font-family={fontFamily(font.family)}>

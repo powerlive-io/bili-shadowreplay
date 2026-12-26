@@ -1,10 +1,18 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { archiveKey } from "../archives";
-  import { parseSummaryHighlights } from "../archive-summary";
+  import {
+    generateArchiveSummary,
+    getArchiveSummary,
+    getSummaryLlmConfig,
+    parseSummaryHighlights,
+    SUMMARY_POLL_MS,
+    summaryStageText,
+    summaryTarget,
+    type SummaryTarget,
+  } from "../archive-summary";
   import { renderSafeMarkdown } from "../safe-markdown";
   import { AlertCircle, Loader2, RefreshCw, Sparkles, X } from "lucide-svelte";
-  import { invoke } from "../invoker";
   import { llmMissingApiKey } from "../llm";
   import { archiveFilesAvailable, archiveStorageReason } from "../recording-storage";
   import { trapFocus } from "../focus-trap";
@@ -17,7 +25,6 @@
     RecordItem,
     RecordSummary,
     RecordSummaryStatus,
-    TaskRow,
   } from "../db";
   import type { LlmConfig } from "../interface";
 
@@ -39,8 +46,7 @@
   let llmConfigLoading = $state(true);
   let llmConfigError = $state(false);
 
-  type Session = { platform: string; roomId: string; liveId: string };
-  let session: Session | null = null;
+  let session: SummaryTarget | null = null;
 
   function clearPoll() {
     if (pollTimer) {
@@ -71,9 +77,9 @@
     window.dispatchEvent(new CustomEvent("navigate-settings", { detail: "llm" }));
   }
 
-  async function loadSummary(target: Session) {
+  async function loadSummary(target: SummaryTarget) {
     try {
-      const result = await invoke<RecordSummary | null>("get_archive_summary", target);
+      const result = await getArchiveSummary(target);
       if (session !== target) return;
       summary = result;
       emitStatus();
@@ -86,16 +92,16 @@
     }
   }
 
-  function schedulePoll(target: Session) {
+  function schedulePoll(target: SummaryTarget) {
     clearPoll();
     pollTimer = setTimeout(() => {
       if (session === target) void loadSummary(target);
-    }, 2000);
+    }, SUMMARY_POLL_MS);
   }
 
-  async function loadLlmConfig(target: Session) {
+  async function loadLlmConfig(target: SummaryTarget) {
     try {
-      const config = await invoke<LlmConfig>("get_llm_config");
+      const config = await getSummaryLlmConfig();
       if (session === target) llmConfig = config;
     } catch {
       // 读取失败时无法校验 API Key，保守禁止生成并提示前往设置
@@ -111,7 +117,7 @@
     actionLoading = true;
     error = "";
     try {
-      const task = await invoke<TaskRow>("generate_archive_summary", { ...target, force });
+      const task = await generateArchiveSummary(target, force);
       if (session !== target) return;
       summary = {
         ...(summary || ({} as RecordSummary)),
@@ -144,21 +150,8 @@
     });
   }
 
-  function stageText(stage: string): string {
-    switch (stage) {
-      case "extracting_audio":
-        return "正在提取完整音频";
-      case "transcribing":
-        return "正在生成字幕";
-      case "summarizing":
-        return "正在总结直播内容";
-      default:
-        return "正在准备总结";
-    }
-  }
-
   function startSession(record: RecordItem) {
-    const target = { platform: record.platform, roomId: record.room_id, liveId: record.live_id };
+    const target = summaryTarget(record);
     session = target;
     summary = null;
     loading = true;
@@ -225,7 +218,7 @@
           <div class="flex min-h-[260px] flex-col items-center justify-center gap-4 text-center">
             <Loader2 class="h-8 w-8 animate-spin text-accent-fg" />
             <div>
-              <p class="text-[13px] font-medium text-fg">{stageText(summary.stage)}</p>
+              <p class="text-[13px] font-medium text-fg">{summaryStageText(summary.stage)}</p>
               <p class="mt-1 text-[12px] text-fg-muted">任务在后台执行，关闭窗口不会中断处理。</p>
             </div>
           </div>

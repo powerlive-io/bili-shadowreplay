@@ -1,12 +1,10 @@
 <script module lang="ts">
   import { SvelteMap } from "svelte/reactivity";
   import { archiveKey } from "../archives";
-  import { parseSummaryHighlights } from "../archive-summary";
+  import { ensureClipSummary, parseSummaryHighlights } from "../archive-summary";
   import { readDanmuOffset } from "../danmu-offset";
-  import type { RecordItem, RecordSummary } from "../db";
-  import type { ClipRangeParams, LlmConfig, RenderSettings } from "../interface";
-  import { invoke } from "../invoker";
-  import { llmMissingApiKey } from "../llm";
+  import type { RecordItem } from "../db";
+  import type { ClipRangeParams, RenderSettings } from "../interface";
   import { runMaterialTask } from "../material-task";
   import { archiveFilesAvailable } from "../recording-storage";
 
@@ -58,19 +56,6 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  function llmSummaryStageText(stage: string) {
-    switch (stage) {
-      case "extracting_audio":
-        return "正在提取完整音频…";
-      case "transcribing":
-        return "正在生成字幕…";
-      case "summarizing":
-        return "正在总结直播内容…";
-      default:
-        return "正在生成 Summary…";
-    }
-  }
-
   /**
    * 一键智能切片：
    * 1. 复用 Summary 链路，没有可用 Summary 时先自动生成；
@@ -84,80 +69,11 @@
 
     acquireUnloadGuard();
     try {
-      setState({ phase: "summary", message: "正在读取 Summary…" });
-
-      let summary = await invoke<RecordSummary | null>("get_archive_summary", {
-        platform: target.platform,
-        roomId: target.room_id,
-        liveId: target.live_id,
-      });
-
-      // 没有可复用的 Summary 时，先校验 LLM 配置，再走 Summary 链路重新生成并轮询结果
-      if (!summary || summary.status !== "success") {
-        // 已有后台任务正在生成（processing）时直接轮询复用，不重新提交：
-        // 若旧任务在这期间完成，重新提交会被后端以“该录播已经生成 Summary”
-        // 拒绝，导致明明已有可用 Summary 却报切片失败。
-        if (summary?.status !== "processing") {
-          const llmConfig = await invoke<LlmConfig>("get_llm_config");
-          if (!(llmConfig.model || "").trim()) {
-            throw new Error("请先在设置中配置 Summary 使用的 LLM 模型");
-          }
-          if (llmMissingApiKey(llmConfig)) {
-            throw new Error("请先在设置中配置 LLM API Key");
-          }
-
-          setState({ phase: "summary", message: "正在生成 Summary…" });
-          try {
-            await invoke("generate_archive_summary", {
-              platform: target.platform,
-              roomId: target.room_id,
-              liveId: target.live_id,
-              force: false,
-            });
-          } catch (error) {
-            // 读取与提交之间另一入口可能刚好完成了一次 Summary，重提交会被后端
-            // 以“该录播已经生成 Summary”拒绝。重读一次：已有可用结果或任务在跑
-            // 就交给下面的轮询复用，否则按原错误报失败。
-            const reread = await invoke<RecordSummary | null>(
-              "get_archive_summary",
-              {
-                platform: target.platform,
-                roomId: target.room_id,
-                liveId: target.live_id,
-              },
-            );
-            if (!reread || reread.status === "failed") {
-              throw error;
-            }
-          }
-        }
-
-        let loaded = false;
-        for (let attempt = 0; attempt < 3600; attempt++) {
-          await delay(2000);
-          summary = await invoke<RecordSummary | null>("get_archive_summary", {
-            platform: target.platform,
-            roomId: target.room_id,
-            liveId: target.live_id,
-          });
-          if (!summary) continue;
-          if (summary.status === "success") {
-            loaded = true;
-            break;
-          }
-          if (summary.status === "failed") {
-            throw new Error(summary.error_message || "Summary 生成失败");
-          }
-          setState({
-            phase: "summary",
-            message: llmSummaryStageText(summary.stage),
-          });
-        }
-        if (!loaded) {
-          throw new Error("Summary 生成超时");
-        }
-      }
-
+      const summary = await ensureClipSummary(
+        target,
+        (message) => setState({ phase: "summary", message }),
+        delay,
+      );
       const highlights = parseSummaryHighlights(summary.highlights_json);
       if (highlights.length === 0) {
         setState({ phase: "done", message: "Summary 中没有可用的高光时间段" });

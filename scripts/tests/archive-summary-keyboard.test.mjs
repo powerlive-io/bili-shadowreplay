@@ -7,7 +7,6 @@ import { recordingStorage } from "./recording-storage-fixture.mjs";
 import { loadLibModule } from "./ts-module-fixture.mjs";
 
 const llm = await loadLibModule("llm");
-const archiveSummary = await loadLibModule("archive-summary");
 const source = await readFile(new URL("../../src/lib/components/ArchiveSummaryModal.svelte", import.meta.url), "utf8");
 const script = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const { outputText } = ts.transpileModule(`${script}
@@ -24,24 +23,23 @@ const { outputText } = ts.transpileModule(`${script}
 async function fixture(invoke = () => { throw new Error("Unexpected API request"); }) {
   let visible = true;
   let effect, cleanup;
-  const statuses = [], polls = new Set();
+  const statuses = [], polls = new Map();
   const context = vm.createContext({
     $state: value => value,
     $derived: value => value,
     $bindable: value => value,
     $effect(fn) { effect = fn; },
     $props: () => ({ showModal: true, onUpdated: status => statuses.push(status) }),
-    setTimeout(fn) { polls.add(fn); return fn; },
+    setTimeout(fn, ms) { polls.set(fn, ms); return fn; },
     clearTimeout(fn) { polls.delete(fn); },
   });
   const dependencies = {
     "../recording-storage": recordingStorage,
     "../archives": { archiveKey: record => `${record.platform}:${record.room_id}:${record.live_id}` },
-    "../archive-summary": archiveSummary,
+    "../archive-summary": await loadLibModule("archive-summary", [], { "./llm": llm, "./invoker": { invoke } }),
     "../llm": llm,
     svelte: { untrack: fn => fn() },
     "../page-visibility": { pageVisibility: () => () => visible },
-    "../invoker": { invoke },
   };
   const module = new vm.SourceTextModule(outputText, { context });
   await module.link(name => {
@@ -104,6 +102,32 @@ function keyEvent(changes = {}) {
     ...changes,
   };
 }
+
+test("forced regeneration restarts audio and a closed poll cannot follow a reopened archive", async () => {
+  const reads = [], submissions = [];
+  const f = await fixture(async (command, args) => {
+    if (command === "get_llm_config") return {};
+    if (command === "get_archive_summary") {
+      reads.push(args);
+      return { status: "success", subtitle_text: "saved" };
+    }
+    assert.equal(command, "generate_archive_summary");
+    submissions.push(args);
+    return { id: "task" };
+  });
+  f.show("A");
+  await new Promise(resolve => setImmediate(resolve));
+  await f.handlers.generate(true);
+  assert.deepEqual(submissions, [{ platform: "test", roomId: "room", liveId: "A", force: true }]);
+  assert.equal(f.handlers.snapshot().summary.stage, "extracting_audio");
+  const [[poll, ms]] = f.polls;
+  assert.equal(ms, 2000);
+  f.handlers.handleKeydown(keyEvent());
+  assert.equal(f.polls.size, 0);
+  f.show("A");
+  poll();
+  assert.equal(reads.length, 2);
+});
 
 test("a hidden summary preserves Escape for the active page's dialog", async () => {
   const f = await fixture();
