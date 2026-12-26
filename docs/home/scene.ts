@@ -39,6 +39,12 @@ interface SceneOptions {
   onDone?: () => void;
 }
 
+const DEFAULT_PER_CHAR_MS = 55;
+const DEFAULT_MOVE_MS = 650;
+const DEFAULT_SCROLL_MS = 500;
+const CLICK_HOLD_MS = 140;
+const AFTER_CLICK_MS = 120;
+
 const reducedMotion = () =>
   typeof window !== "undefined" &&
   window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -53,13 +59,14 @@ export function useScene(options: SceneOptions) {
     let total = 0;
     const script: Script = {
       wait: async (ms) => void (total += ms),
-      type: async (text, set, perChar = 55) => {
+      type: async (text, set, perChar = DEFAULT_PER_CHAR_MS) => {
         total += [...text].length * perChar;
         set(text);
       },
-      move: async (_target, ms = 650) => void (total += ms),
-      click: async (_target, ms = 650) => void (total += ms + 260),
-      scroll: async (_container, _top, ms = 500) => void (total += ms),
+      move: async (_target, ms = DEFAULT_MOVE_MS) => void (total += ms),
+      click: async (_target, ms = DEFAULT_MOVE_MS) =>
+        void (total += ms + (CLICK_HOLD_MS + AFTER_CLICK_MS)),
+      scroll: async (_container, _top, ms = DEFAULT_SCROLL_MS) => void (total += ms),
     };
     await options.run(script);
     return total;
@@ -86,7 +93,7 @@ export function useScene(options: SceneOptions) {
       new Promise<void>((resolve, reject) => {
         setTimeout(() => (id === generation ? resolve() : reject(new Cancelled())), ms);
       });
-    const move = async (target: Parameters<Script["move"]>[0], ms = 650) => {
+    const move = async (target: Parameters<Script["move"]>[0], ms = DEFAULT_MOVE_MS) => {
       check();
       if (!target) return wait(ms);
       const [x, y] = pointIn(target);
@@ -99,7 +106,7 @@ export function useScene(options: SceneOptions) {
     return {
       wait,
       move,
-      type: async (text, set, perChar = 55) => {
+      type: async (text, set, perChar = DEFAULT_PER_CHAR_MS) => {
         const chars = [...text];
         for (let i = 1; i <= chars.length; i++) {
           check();
@@ -107,14 +114,14 @@ export function useScene(options: SceneOptions) {
           await wait(perChar);
         }
       },
-      click: async (target, ms = 650) => {
+      click: async (target, ms = DEFAULT_MOVE_MS) => {
         await move(target, ms);
         pointer.down = true;
-        await wait(140);
+        await wait(CLICK_HOLD_MS);
         pointer.down = false;
-        await wait(120);
+        await wait(AFTER_CLICK_MS);
       },
-      scroll: async (container, top, ms = 500) => {
+      scroll: async (container, top, ms = DEFAULT_SCROLL_MS) => {
         check();
         container?.scrollTo({
           top: top === "end" ? container.scrollHeight : top,
