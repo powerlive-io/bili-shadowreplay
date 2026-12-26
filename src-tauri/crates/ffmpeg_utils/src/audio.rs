@@ -26,6 +26,7 @@ pub use opus::{
     encode_opus_upload_timeline,
 };
 mod encode;
+mod graph;
 mod queue;
 pub(crate) use encode::{copy_chapters, input_metadata};
 pub(crate) use queue::AudioFrameQueue;

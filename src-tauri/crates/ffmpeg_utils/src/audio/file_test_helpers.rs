@@ -1,6 +1,137 @@
-use super::*;
+use super::{
+    opus_tests::{cli, pcm_wav},
+    *,
+};
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub(super) fn compressed_sources(
+    input: &Path,
+) -> impl Iterator<Item = (&'static str, PathBuf)> + '_ {
+    [("m4a", "aac"), ("mp3", "libmp3lame"), ("flv", "aac")]
+        .into_iter()
+        .map(move |(extension, codec)| {
+            let source = input.with_extension(extension);
+            cli(&["-i", input.to_str().unwrap(), "-c:a", codec], &source);
+            (extension, source)
+        })
+}
+
+pub(super) fn recorded_fmp4(directory: &Path) -> PathBuf {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/video");
+    let mut data = fs::read(fixtures.join("init.m4s")).unwrap();
+    data.extend(fs::read(fixtures.join("segment.m4s")).unwrap());
+    let recorded = directory.join("recorded.mp4");
+    fs::write(&recorded, data).unwrap();
+    recorded
+}
+
+pub(super) fn default_mono_track(stereo: &Path, global_tags: &[&str]) -> PathBuf {
+    let mono = stereo.with_file_name("mono.wav");
+    pcm_wav(&mono, 32_000, 1, 32_017);
+    let tracks = stereo.with_file_name("tracks.mka");
+    let mut args = vec![
+        "-i",
+        stereo.to_str().unwrap(),
+        "-i",
+        mono.to_str().unwrap(),
+        "-map",
+        "0:a",
+        "-map",
+        "1:a",
+        "-c:a",
+        "flac",
+        "-disposition:a:0",
+        "0",
+        "-disposition:a:1",
+        "default",
+    ];
+    for &tag in global_tags {
+        args.extend(["-metadata", tag]);
+    }
+    args.extend([
+        "-metadata:s:a:1",
+        "language=jpn",
+        "-metadata:s:a:1",
+        "title=Selected mono",
+    ]);
+    cli(&args, &tracks);
+    tracks
+}
+
+pub(super) fn delayed_aac(input: &Path) -> PathBuf {
+    let delayed = input.with_file_name("delayed.mp4");
+    cli(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=16x16:rate=10:duration=3",
+            "-itsoffset",
+            "1",
+            "-i",
+            input.to_str().unwrap(),
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+        ],
+        &delayed,
+    );
+    delayed
+}
+
+pub(super) fn aac_with_timestamp_gap(input: &Path) -> PathBuf {
+    let gap = input.with_file_name("gap.m4a");
+    cli(
+        &[
+            "-i",
+            input.to_str().unwrap(),
+            "-af",
+            "asetpts=PTS+gte(T\\,1)/TB",
+            "-c:a",
+            "aac",
+        ],
+        &gap,
+    );
+    gap
+}
+
+pub(super) fn changing_adts(input: &Path, formats: [(u32, u16); 2]) -> PathBuf {
+    let part = input.with_file_name("part.aac");
+    let mut data = Vec::new();
+    for (rate, channels) in formats {
+        cli(
+            &[
+                "-i",
+                input.to_str().unwrap(),
+                "-t",
+                "0.35",
+                "-ar",
+                &rate.to_string(),
+                "-ac",
+                &channels.to_string(),
+                "-c:a",
+                "aac",
+                "-f",
+                "adts",
+            ],
+            &part,
+        );
+        data.extend(fs::read(&part).unwrap());
+    }
+    let changing = input.with_file_name("changing.aac");
+    fs::write(&changing, data).unwrap();
+    changing
+}
 
 pub(super) fn pcm_s16le_samples(bytes: &[u8]) -> Vec<i16> {
     let (samples, remainder) = bytes.as_chunks::<2>();

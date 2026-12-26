@@ -330,38 +330,8 @@ struct FileInput {
 impl FileInput {
     fn new(source: &MediaInput, cancelled: Arc<AtomicBool>) -> Result<Self, String> {
         let mut context = super::input::open(source, cancelled)?;
-        let origin = unsafe { (*context.as_ptr()).start_time };
-        let origin = if origin == ffi::AV_NOPTS_VALUE {
-            0
-        } else {
-            origin
-        };
-        let start = source
-            .seek
-            .map(|s| util::time(s.seconds))
-            .transpose()?
-            .unwrap_or(0);
-        let seek_target = origin.checked_add(start).ok_or("媒体定位时间溢出")?;
-        if source.seek.is_some() {
-            let preroll =
-                unsafe { (*context.format().as_ptr()).flags & ffi::AVFMT_SEEK_TO_PTS == 0 }
-                    && context
-                        .streams()
-                        .any(|s| unsafe { (*s.parameters().as_ptr()).video_delay > 0 });
-            let seek = if preroll {
-                seek_target
-                    .checked_sub(3 * i64::from(ffi::AV_TIME_BASE) / 23)
-                    .ok_or("媒体定位时间溢出")?
-            } else {
-                seek_target
-            };
-            let _seek_result = context.seek(seek, ..seek);
-        }
-        let offset = if source.copy_timestamps {
-            0
-        } else {
-            seek_target.checked_neg().ok_or("媒体时间戳溢出")?
-        };
+        let seek_target = super::input::seek(&mut context, source)?;
+        let offset = super::input::timestamp_offset(source, seek_target)?;
         Ok(Self {
             timeline: super::transport::TransportTimeline::new(&context, source.copy_timestamps),
             context,
@@ -371,19 +341,15 @@ impl FileInput {
         })
     }
     fn limits(&self, source: &MediaInput, output: &MediaOutput) -> Result<Limits, String> {
-        Ok(Limits {
-            input_start: source.seek.filter(|s| s.accurate).map(|_| {
-                if source.copy_timestamps {
-                    self.seek_target
-                } else {
-                    0
-                }
-            }),
-            input_duration: source.duration.map(util::time).transpose()?,
-            output_start: output.seek.map(util::time).transpose()?.unwrap_or(0),
-            output_seek: output.seek.is_some(),
-            output_duration: output.duration.map(util::time).transpose()?,
-        })
+        let input_duration = source.duration.map(util::time).transpose()?;
+        let output_start = output.seek.map(util::time).transpose()?;
+        super::input::limits(
+            source,
+            self.seek_target,
+            input_duration,
+            output_start,
+            output.duration,
+        )
     }
 }
 struct CopyState {

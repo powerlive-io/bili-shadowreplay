@@ -1,4 +1,11 @@
-use super::{opus_tests::*, *};
+use super::{
+    file_test_helpers::{
+        aac_with_timestamp_gap, changing_adts, compressed_sources, default_mono_track, delayed_aac,
+        recorded_fmp4,
+    },
+    opus_tests::*,
+    *,
+};
 
 use std::{fs, path::Path, process::Command};
 
@@ -213,46 +220,13 @@ async fn upload_matches_cli_aac_mp3_flv_fmp4_and_automatic_track_selection() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("source.wav");
     pcm_wav(&input, 44_100, 2, 44_113);
-    for (extension, codec) in [("m4a", "aac"), ("mp3", "libmp3lame"), ("flv", "aac")] {
-        let compressed = directory.path().join(format!("source.{extension}"));
-        cli(&["-i", input.to_str().unwrap(), "-c:a", codec], &compressed);
+    for (extension, compressed) in compressed_sources(&input) {
         assert_cli_upload(&compressed, directory.path(), extension, 2).await;
     }
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/video");
-    let mut data = fs::read(fixtures.join("init.m4s")).unwrap();
-    data.extend(fs::read(fixtures.join("segment.m4s")).unwrap());
-    let recorded = directory.path().join("recorded.mp4");
-    fs::write(&recorded, data).unwrap();
+    let recorded = recorded_fmp4(directory.path());
     assert_cli_upload(&recorded, directory.path(), "recorded fMP4", 2).await;
 
-    let mono = directory.path().join("mono.wav");
-    pcm_wav(&mono, 32_000, 1, 32_017);
-    let tracks = directory.path().join("tracks.mka");
-    cli(
-        &[
-            "-i",
-            input.to_str().unwrap(),
-            "-i",
-            mono.to_str().unwrap(),
-            "-map",
-            "0:a",
-            "-map",
-            "1:a",
-            "-c:a",
-            "flac",
-            "-disposition:a:0",
-            "0",
-            "-disposition:a:1",
-            "default",
-            "-metadata",
-            "title=Archive upload",
-            "-metadata:s:a:1",
-            "language=jpn",
-            "-metadata:s:a:1",
-            "title=Selected mono",
-        ],
-        &tracks,
-    );
+    let tracks = default_mono_track(&input, &["title=Archive upload"]);
     assert_cli_upload(
         &tracks,
         directory.path(),
@@ -270,41 +244,9 @@ async fn upload_matches_cli_delayed_audio_and_timestamp_gaps() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("source.wav");
     pcm_wav(&input, 48_000, 2, 96_017);
-    let delayed = directory.path().join("delayed.mp4");
-    cli(
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "color=size=16x16:rate=10:duration=3",
-            "-itsoffset",
-            "1",
-            "-i",
-            input.to_str().unwrap(),
-            "-map",
-            "0:v",
-            "-map",
-            "1:a",
-            "-c:v",
-            "mpeg4",
-            "-c:a",
-            "aac",
-        ],
-        &delayed,
-    );
+    let delayed = delayed_aac(&input);
     assert_cli_upload(&delayed, directory.path(), "delayed stereo", 2).await;
-    let gap = directory.path().join("gap.m4a");
-    cli(
-        &[
-            "-i",
-            input.to_str().unwrap(),
-            "-af",
-            "asetpts=PTS+gte(T\\,1)/TB",
-            "-c:a",
-            "aac",
-        ],
-        &gap,
-    );
+    let gap = aac_with_timestamp_gap(&input);
     assert_cli_upload(&gap, directory.path(), "stereo timestamp gap", 2).await;
 }
 
@@ -316,36 +258,14 @@ async fn upload_matches_cli_when_adts_rate_or_layout_changes_midstream() {
     let directory = tempfile::tempdir().unwrap();
     let input = directory.path().join("source.wav");
     pcm_wav(&input, 48_000, 2, 48_000);
-    for ((first_rate, first_channels), (second_rate, second_channels)) in [
-        ((32_000, 1), (48_000, 2)),
-        ((48_000, 2), (32_000, 1)),
-        ((48_000, 1), (48_000, 2)),
-        ((48_000, 2), (48_000, 1)),
+    for formats in [
+        [(32_000, 1), (48_000, 2)],
+        [(48_000, 2), (32_000, 1)],
+        [(48_000, 1), (48_000, 2)],
+        [(48_000, 2), (48_000, 1)],
     ] {
-        let mut data = Vec::new();
-        for (rate, channels) in [(first_rate, first_channels), (second_rate, second_channels)] {
-            let part = directory.path().join("part.aac");
-            cli(
-                &[
-                    "-i",
-                    input.to_str().unwrap(),
-                    "-t",
-                    "0.35",
-                    "-ar",
-                    &rate.to_string(),
-                    "-ac",
-                    &channels.to_string(),
-                    "-c:a",
-                    "aac",
-                    "-f",
-                    "adts",
-                ],
-                &part,
-            );
-            data.extend(fs::read(&part).unwrap());
-        }
-        let changing = directory.path().join("changing.aac");
-        fs::write(&changing, data).unwrap();
+        let changing = changing_adts(&input, formats);
+        let [(first_rate, first_channels), (second_rate, second_channels)] = formats;
         assert_cli_upload(
             &changing,
             directory.path(),
