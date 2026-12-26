@@ -751,6 +751,36 @@ async fn patch_project_output_settings(
     .await
 }
 
+/// Attempts at an edit before giving up on a timeline that keeps changing.
+const TIMELINE_EDIT_ATTEMPTS: usize = 5;
+const TIMELINE_EDIT_CONFLICT: &str = "切片正在被修改，请稍后重试";
+
+struct TimelineSnapshot {
+    id: i64,
+    // Compare against the exact stored string, not a reserialization.
+    stored_json: String,
+    timeline: Timeline,
+}
+
+impl TimelineSnapshot {
+    async fn read(db: &Database, id: i64) -> Result<Self, String> {
+        let stored_json = db.get_project(id).await?.timeline;
+        let timeline = Timeline::parse(&stored_json)?;
+        Ok(Self {
+            id,
+            stored_json,
+            timeline,
+        })
+    }
+
+    async fn save_if_unchanged(&self, db: &Database) -> Result<bool, String> {
+        let now = Local::now().to_rfc3339();
+        Ok(db
+            .replace_project_timeline(self.id, &self.stored_json, &self.timeline.to_json(), &now)
+            .await?)
+    }
+}
+
 /// Save timeline edits while preserving output settings changed independently
 /// in an export or upload dialog.
 async fn save_editor_timeline(
@@ -760,13 +790,13 @@ async fn save_editor_timeline(
     mut base: Option<Timeline>,
 ) -> Result<Timeline, String> {
     for _ in 0..TIMELINE_EDIT_ATTEMPTS {
-        let saved = db.get_project(id).await?.timeline;
-        let current = Timeline::parse(&saved)?;
+        let mut snapshot = TimelineSnapshot::read(db, id).await?;
         let mut timeline = edited.clone();
         // Legacy callers have no earlier snapshot. Pin the first read so a
         // failed compare-and-swap never rebases a stale edit onto a new cut.
-        let original = base.get_or_insert_with(|| current.clone());
-        timeline.merge_saved_edits(original, &current)?;
+        let original = base.as_ref().unwrap_or(&snapshot.timeline);
+        timeline.merge_saved_edits(original, &snapshot.timeline)?;
+        base.get_or_insert(snapshot.timeline);
         // No media probing on autosave. Export and review check the actual grid.
         timeline.validate_keyframes(crate::project::MAX_FPS)?;
         // An editor that has not heard of a deletion yet must not restore its
@@ -777,15 +807,12 @@ async fn save_editor_timeline(
         for audio_id in db.missing_project_audio_files(&timeline.audio_ids()).await {
             timeline.remove_audio(audio_id);
         }
-        let now = Local::now().to_rfc3339();
-        if db
-            .replace_project_timeline(id, &saved, &timeline.to_json(), &now)
-            .await?
-        {
-            return Ok(timeline);
+        snapshot.timeline = timeline;
+        if snapshot.save_if_unchanged(db).await? {
+            return Ok(snapshot.timeline);
         }
     }
-    Err("切片正在被修改，请稍后重试".to_string())
+    Err(TIMELINE_EDIT_CONFLICT.to_string())
 }
 
 #[cfg_attr(feature = "gui", tauri::command)]
@@ -863,9 +890,6 @@ pub(crate) async fn remove_material_from_projects(
     Ok(())
 }
 
-/// Attempts at an edit before giving up on a timeline that keeps changing.
-const TIMELINE_EDIT_ATTEMPTS: usize = 5;
-
 /// Apply `edit`, which tells whether it changed anything, to the project's
 /// saved timeline. The write only replaces the timeline it was made from, so
 /// a save from the editor in between is edited again instead of overwritten.
@@ -883,20 +907,15 @@ async fn try_edit_project_timeline(
     mut edit: impl FnMut(&mut Timeline) -> Result<bool, String>,
 ) -> Result<(), String> {
     for _ in 0..TIMELINE_EDIT_ATTEMPTS {
-        let saved = db.get_project(id).await?.timeline;
-        let mut timeline = Timeline::parse(&saved)?;
-        if !edit(&mut timeline)? {
+        let mut snapshot = TimelineSnapshot::read(db, id).await?;
+        if !edit(&mut snapshot.timeline)? {
             return Ok(());
         }
-        let now = Local::now().to_rfc3339();
-        if db
-            .replace_project_timeline(id, &saved, &timeline.to_json(), &now)
-            .await?
-        {
+        if snapshot.save_if_unchanged(db).await? {
             return Ok(());
         }
     }
-    Err("切片正在被修改，请稍后重试".to_string())
+    Err(TIMELINE_EDIT_CONFLICT.to_string())
 }
 
 #[derive(Serialize)]
@@ -2481,6 +2500,38 @@ mod tests {
             assert_eq!(stored.timeline, project.timeline);
             assert_eq!(stored.updated_at, project.updated_at);
         }
+    }
+
+    #[tokio::test]
+    async fn a_stale_timeline_snapshot_must_retry_against_the_exact_stored_json() {
+        let (db, project) = output_settings_project().await;
+        let mut stale = TimelineSnapshot::read(&db, project.id).await.unwrap();
+        stale.timeline.clips[0].volume = 0.5;
+
+        // Another writer trims the clip and stores valid but noncanonical JSON.
+        let mut trimmed = Timeline::parse(&project.timeline).unwrap();
+        trimmed.clips[0].end = 8.0;
+        let json = format!(" {}\n", trimmed.to_json());
+        assert!(db
+            .replace_project_timeline(project.id, &project.timeline, &json, "other")
+            .await
+            .unwrap());
+        assert!(!stale.save_if_unchanged(&db).await.unwrap());
+        let stored = db.get_project(project.id).await.unwrap();
+        assert_eq!(stored.timeline, json);
+        assert_eq!(stored.updated_at, "other");
+
+        edit_project_timeline(&db, project.id, |timeline| {
+            timeline.clips[0].volume = 0.5;
+            true
+        })
+        .await
+        .unwrap();
+        let stored = db.get_project(project.id).await.unwrap();
+        let timeline = Timeline::parse(&stored.timeline).unwrap();
+        assert_eq!(timeline.clips[0].end, 8.0);
+        assert_eq!(timeline.clips[0].volume, 0.5);
+        assert_ne!(stored.updated_at, "other");
     }
 
     #[tokio::test]
