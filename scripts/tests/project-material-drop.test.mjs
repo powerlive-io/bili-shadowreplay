@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import { insertClips } from "../../src/lib/project-timeline.ts";
 
 async function handlers(path, names) {
   const source = await readFile(new URL(path, import.meta.url), "utf8");
@@ -16,7 +17,9 @@ async function handlers(path, names) {
 }
 
 // Exercise the real handlers; only the surrounding UI state and I/O are mocked.
-const editorCode = await handlers("../../src/lib/components/project/ProjectEditor.svelte", ["addMaterialAtPlayhead", "addMaterialAtTime"]);
+const editorCode = await handlers("../../src/lib/components/project/ProjectEditor.svelte", [
+  "addMaterialAtPlayhead", "addMaterialAtTime", "addMaterial", "addVideoOverlay", "addSticker",
+]);
 const timelineCode = await handlers("../../src/lib/components/project/ProjectTimeline.svelte", ["dragOver", "drop"]);
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
@@ -41,20 +44,31 @@ test("editing new overlay text replaces the audio selection; clearing another tr
 });
 
 function editor() {
-  const additions = [], overlays = [];
+  const additions = [], overlays = [], selections = [];
   const state = {
+    doc: { destroyed: false },
     time: 1,
     mainLength: 20,
     timeline: { clips: [{ id: "base", start: 0, end: 20 }] },
+    frameRate: 30,
+    insertClips,
+    invoke: async () => "",
+    commit(next) {
+      state.timeline = next;
+      additions.push(next.clips.at(-1).material_id);
+    },
+    selectClip: (id) => selections.push(id),
     MIN_OVERLAY_DURATION: 0.1,
     loadMaterial: async () => ({ duration: 8, url: "material.mp4" }),
     probeAspect: async () => 16 / 9,
     filledElement: (aspect) => ({ aspect }),
-    addMaterial: async (id) => additions.push(id),
+    canAddOverlay: () => true,
+    outputDimensions: { width: 1920, height: 1080 },
+    ELEMENT_SPACE: { width: 1920, height: 1080 },
     insertOverlay: (...args) => overlays.push(plain(args)),
   };
   vm.runInContext(editorCode, vm.createContext(state));
-  return { state, additions, overlays };
+  return { state, additions, overlays, selections };
 }
 
 test("dropping on existing picture overlays at pointer time, not the playhead, without cutting the main clip", async () => {
@@ -100,6 +114,77 @@ test("a pending material drop uses the current main track after asynchronous loa
   await state.addMaterialAtTime(42, 7);
   assert.deepEqual(additions, [42]);
   assert.deepEqual(overlays, []);
+});
+
+function pauseCall(state, name) {
+  const started = Promise.withResolvers();
+  const result = Promise.withResolvers();
+  state[name] = (...args) => {
+    started.resolve(plain(args));
+    return result.promise;
+  };
+  return { started: started.promise, resolve: result.resolve, reject: result.reject };
+}
+
+for (const [track, drop] of [
+  ["main", (state) => state.addMaterialAtTime(42, 7)],
+  ["video", (state) => state.addVideoOverlay(42, 7, { track: 0 })],
+]) {
+  test(`closing the editor during a ${track} track aspect probe discards the drop`, async () => {
+    const { state, additions, overlays } = editor();
+    const probe = pauseCall(state, "probeAspect");
+    const pending = drop(state);
+    await probe.started;
+    state.doc.destroyed = true;
+    probe.resolve(16 / 9);
+    await pending;
+    assert.deepEqual(additions, []);
+    assert.deepEqual(overlays, []);
+  });
+}
+
+for (const outcome of ["resolve", "reject"]) {
+  test(`closing the editor ignores a pending sticker load (${outcome})`, async () => {
+    const { state, overlays } = editor();
+    const aspect = pauseCall(state, "loadStickerAspect");
+    const alerts = [];
+    Object.assign(state, {
+      stickerUrls: new Map(),
+      overlayStart: () => 1, elementsAt: () => [], ELEMENT_MIDDLE: {}, OVERLAY_DURATION: 3,
+      newSticker: () => ({}), calloutName: () => null, alert: (message) => alerts.push(message),
+    });
+    const pending = state.addSticker({ src: "sticker.png", ref: "sticker" });
+    await aspect.started;
+    state.doc.destroyed = true;
+    if (outcome === "resolve") aspect.resolve(1);
+    else aspect.reject(new Error("missing sticker"));
+    await pending;
+    assert.deepEqual({ overlays, alerts }, { overlays: [], alerts: [] });
+  });
+}
+
+test("closing the editor during subtitle loading prevents the append and selection", async () => {
+  const { state, additions, selections } = editor();
+  const subtitles = pauseCall(state, "invoke");
+  const pending = state.addMaterial(42);
+  assert.deepEqual(await subtitles.started, ["get_video_subtitle", { id: 42 }]);
+  state.doc.destroyed = true;
+  subtitles.resolve("");
+  await pending;
+  assert.deepEqual({ additions, selections }, { additions: [], selections: [] });
+});
+
+test("an unrelated edit during subtitle loading survives the append", async () => {
+  const { state, additions, selections } = editor();
+  const subtitles = pauseCall(state, "invoke");
+  const pending = state.addMaterial(42);
+  await subtitles.started;
+  state.timeline = { ...state.timeline, danmu: true };
+  subtitles.resolve("");
+  await pending;
+  assert.equal(state.timeline.danmu, true);
+  assert.deepEqual(additions, [42]);
+  assert.deepEqual(selections, [state.timeline.clips[1].id]);
 });
 
 function dropFixture() {
