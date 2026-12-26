@@ -112,6 +112,13 @@ enum Action {
     DeleteUpload,
 }
 
+struct ActionCapabilities {
+    readonly: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+}
+
 impl Action {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
@@ -226,7 +233,23 @@ impl Action {
         })
     }
 
-    fn readonly(self) -> bool {
+    fn capabilities(self) -> ActionCapabilities {
+        const WRITE: ActionCapabilities = ActionCapabilities {
+            readonly: false,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+        };
+        const READ_ONLY: ActionCapabilities = ActionCapabilities {
+            readonly: true,
+            idempotent: true,
+            ..WRITE
+        };
+        const DESTRUCTIVE: ActionCapabilities = ActionCapabilities {
+            destructive: true,
+            ..WRITE
+        };
+
         match self {
             Self::Read
             | Self::GetRecorderStatus
@@ -255,40 +278,79 @@ impl Action {
             | Self::GetProjectComposition
             | Self::AnalyzeMaterialRhythm
             | Self::PreviewProjectFrames
-            | Self::GetVideoTypelist
             | Self::GetUploads
             | Self::GetUpload
-            | Self::DesignUploadCover => true,
+            | Self::DesignUploadCover => READ_ONLY,
             #[cfg(feature = "gui")]
-            Self::GetVideoMetadata | Self::GetArchiveMetadata => true,
-            _ => false,
-        }
-    }
+            Self::GetVideoMetadata | Self::GetArchiveMetadata => READ_ONLY,
+            Self::GetVideoTypelist => ActionCapabilities {
+                open_world: true,
+                ..READ_ONLY
+            },
 
-    fn destructive(self) -> bool {
-        matches!(
-            self,
+            Self::PrepareSoundEffect | Self::ImportProjectSubtitles => ActionCapabilities {
+                idempotent: true,
+                ..WRITE
+            },
+            Self::AddRecorder
+            | Self::SetRecorderAudioOnly
+            | Self::SetRecorderStorage
+            | Self::GenerateWholeClip
+            | Self::UpdateAutoGenerate
+            | Self::UpdateSubtitleSetting => ActionCapabilities {
+                open_world: true,
+                ..WRITE
+            },
+            Self::UpdateVideoNote
+            | Self::RenameAudioFile
+            | Self::SaveRecordingScreenshot
+            | Self::UpdateUploadRenderSettings
+            | Self::UpdateStreamIpv4Only
+            | Self::UpdateStatusCheckInterval
+            | Self::UpdateDanmuAssOptions
+            | Self::UpdatePowerliveSentenceMaxLength
+            | Self::UpdateNotify
+            | Self::EncodeVideoSubtitle
+            | Self::ClipRange
+            | Self::CancelTask
+            | Self::GenerateMaterials
+            | Self::CreateProject
+            | Self::PrepareRoughSubtitles
+            | Self::HighlightDanmu
+            | Self::UpdateProjectInfo
+            | Self::UpdateProjectOutputSettings
+            | Self::ExportProject
+            | Self::CreateUploadDraft
+            | Self::UpdateUploadDraft
+            | Self::DesignUploadCoverAi
+            | Self::UpdateUploadDanmu => WRITE,
+            #[cfg(feature = "gui")]
+            Self::MergeVideos | Self::ExtractVideoAudio => WRITE,
+
             Self::RemoveAccount
-                | Self::RemoveRecorder
-                | Self::SetRecorderEnabled
-                | Self::GenerateArchiveSummary
-                | Self::DeleteArchiveSummary
-                | Self::DeleteAudioFile
-                | Self::DeleteRecordingScreenshot
-                | Self::UpdatePowerliveHotwords
-                | Self::DeleteArchive
-                | Self::DeleteArchives
-                | Self::DeleteBackgroundTask
-                | Self::DeleteVideo
-                | Self::GenerateVideoSubtitle
-                | Self::GenerateArchiveSubtitle
-                | Self::SetProjectClips
-                | Self::EditProjectComposition
-                | Self::CutProjectRanges
-                | Self::DeleteProject
-                | Self::ApplyUploadCover
-                | Self::DeleteUpload
-        )
+            | Self::SetRecorderEnabled
+            | Self::GenerateArchiveSummary
+            | Self::DeleteArchiveSummary
+            | Self::GenerateVideoSubtitle
+            | Self::GenerateArchiveSubtitle => ActionCapabilities {
+                open_world: true,
+                ..DESTRUCTIVE
+            },
+            Self::RemoveRecorder
+            | Self::DeleteAudioFile
+            | Self::DeleteRecordingScreenshot
+            | Self::UpdatePowerliveHotwords
+            | Self::DeleteArchive
+            | Self::DeleteArchives
+            | Self::DeleteBackgroundTask
+            | Self::DeleteVideo
+            | Self::SetProjectClips
+            | Self::EditProjectComposition
+            | Self::CutProjectRanges
+            | Self::DeleteProject
+            | Self::ApplyUploadCover
+            | Self::DeleteUpload => DESTRUCTIVE,
+        }
     }
 }
 
@@ -305,14 +367,14 @@ pub(crate) fn readonly(_state: &State) -> bool {
 
 fn resolve_action(name: &str, readonly: bool) -> Result<Action, String> {
     let action = Action::from_name(name).ok_or_else(|| format!("Unknown BSR tool: {name}"))?;
-    if readonly && !action.readonly() {
+    if readonly && !action.capabilities().readonly {
         return Err("BSR is running in read-only mode; this tool is disabled".into());
     }
     Ok(action)
 }
 
 pub(crate) fn mutates(name: &str) -> bool {
-    Action::from_name(name).is_some_and(|action| !action.readonly())
+    Action::from_name(name).is_some_and(|action| !action.capabilities().readonly)
 }
 
 /// Rig bypasses the RPC boundary. Check the same schema it advertised before
@@ -324,8 +386,7 @@ pub(crate) fn validate_agent_args(tool: &ToolDefinition, args: &Value) -> Result
 /// Keep enough information to resume an interrupted turn without replaying a
 /// mutation. Never copy whole tool inputs or outputs (images, profiles, etc.).
 pub(crate) fn write_receipt(name: &str, args: &Value, output: &Value) -> Option<Value> {
-    let action = Action::from_name(name)?;
-    if action.readonly() || output["dry_run"] == true {
+    if !mutates(name) || output["dry_run"] == true {
         return None;
     }
     let mut receipt = json!({});
@@ -454,30 +515,16 @@ pub(crate) fn agent_definitions(readonly: bool) -> impl Iterator<Item = ToolDefi
 pub(super) fn definitions(readonly: bool) -> Vec<Value> {
     catalog(readonly)
         .map(|(action, tool)| {
+            let capabilities = action.capabilities();
             json!({
                 "name": tool.name,
                 "description": tool.description,
                 "inputSchema": tool.parameters,
                 "annotations": {
-                    "readOnlyHint": action.readonly(),
-                    "destructiveHint": action.destructive(),
-                    "idempotentHint": action.readonly() || matches!(action, Action::ImportProjectSubtitles | Action::PrepareSoundEffect),
-                    "openWorldHint": matches!(
-                        action,
-                        Action::AddRecorder
-                            | Action::SetRecorderEnabled
-                            | Action::SetRecorderAudioOnly
-                            | Action::SetRecorderStorage
-                            | Action::GenerateWholeClip
-                            | Action::GenerateArchiveSummary
-                            | Action::DeleteArchiveSummary
-                            | Action::UpdateAutoGenerate
-                            | Action::UpdateSubtitleSetting
-                            | Action::RemoveAccount
-                            | Action::GenerateArchiveSubtitle
-                            | Action::GenerateVideoSubtitle
-                            | Action::GetVideoTypelist
-                    )
+                    "readOnlyHint": capabilities.readonly,
+                    "destructiveHint": capabilities.destructive,
+                    "idempotentHint": capabilities.idempotent,
+                    "openWorldHint": capabilities.open_world
                 }
             })
         })
@@ -1447,6 +1494,11 @@ mod tests {
             Some(json!({"upload_id":7}))
         );
         assert_eq!(write_receipt("get_upload", &json!({"id":7}), &draft), None);
+        let dry_run = json!({"dry_run":true});
+        assert_eq!(
+            write_receipt("edit_project_composition", &json!({}), &dry_run),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1603,6 +1655,29 @@ mod tests {
         ] {
             assert!(!names.contains(name));
             assert!(resolve_action(name, false).is_err());
+            assert!(!mutates(name));
+            assert_eq!(write_receipt(name, &json!({}), &json!({})), None);
+        }
+    }
+
+    #[test]
+    fn idempotent_tools_can_be_open_world_reads_or_local_writes() {
+        let tools = definitions(false);
+        for (name, readonly, open_world) in [
+            ("get_video_typelist", true, true),
+            ("prepare_sound_effect", false, false),
+            ("import_project_subtitles", false, false),
+        ] {
+            let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+            let hints = &tool["annotations"];
+            assert_eq!(hints["readOnlyHint"], readonly, "{name}");
+            assert_eq!(hints["destructiveHint"], false, "{name}");
+            assert_eq!(hints["idempotentHint"], true, "{name}");
+            assert_eq!(hints["openWorldHint"], open_world, "{name}");
+            assert_eq!(resolve_action(name, true).is_ok(), readonly, "{name}");
+            assert_eq!(mutates(name), !readonly, "{name}");
+            let receipt = write_receipt(name, &json!({}), &json!({}));
+            assert_eq!(receipt.is_some(), !readonly, "{name}");
         }
     }
 
