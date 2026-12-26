@@ -29,8 +29,8 @@ use crate::handlers::utils::{
     decode_cover, decode_data_url, output_disk_info, output_subdir, remove_regular_file, DiskInfo,
 };
 use crate::handlers::video::{
-    ass_primary_font_name, auto_subtitle_material, create_material, ensure_material_duration,
-    notify_materials_created, run_queued, validate_ass_document,
+    ass_export_font_name, auto_subtitle_material, create_material, ensure_material_duration,
+    notify_materials_created, run_queued,
 };
 use crate::image_signature::has_png_signature;
 use crate::material::Peaks;
@@ -1751,12 +1751,9 @@ async fn queue_export(
         return Err("切片有文字或贴纸，但没有提供它们的画面".to_string());
     }
     let subtitle_ass = subtitle_ass.filter(|_| timeline.has_visible_subtitles());
-    if let Some(ass) = &subtitle_ass {
-        validate_ass_document(ass)?;
-    }
     let font_name = subtitle_ass
         .as_deref()
-        .map(ass_primary_font_name)
+        .map(ass_export_font_name)
         .transpose()?;
     let cache = state.temp_storage.root().to_path_buf();
     let fonts = match font_name {
@@ -2931,6 +2928,60 @@ mod tests {
                 timeline.render_hash(&old_extra)
             );
         }
+    }
+
+    #[cfg(feature = "headless")]
+    #[tokio::test]
+    async fn queue_export_checks_ass_content_before_structure_and_structure_before_font() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::test_state(dir.path()).await;
+        let mut timeline = Timeline::from_materials(&[(1, 10.0)]);
+        let clip = timeline.clips[0].id.clone();
+        timeline.set_clip_subtitles(&clip, vec![(1.0, 2.0, "字幕".into())]);
+        let structure_error =
+            "ASS 字幕需要包含 [Script Info]、[V4+ Styles]、[Events] 以及有效的 Style 和 Dialogue 行";
+        for (ass, expected) in [
+            ("[Script Info]\n\0", "ASS 字幕文件不能包含 NUL 字符"),
+            (
+                "[V4+ Styles]\nStyle: A\n[Events]\nDialogue: text",
+                structure_error,
+            ),
+            (
+                "[Script Info]\n[V4+ Styles]\nStyle: \n[Events]\nDialogue: text",
+                structure_error,
+            ),
+            (
+                "[Script Info]\n[V4+ Styles]\nStyle: A\n[Events]\nDialogue: ",
+                structure_error,
+            ),
+            (
+                "[Script Info]\n[V4+ Styles]\nFormat: Fontname\nStyle: Arial\n[Events]",
+                structure_error,
+            ),
+            (
+                "[Script Info]\n[V4+ Styles]\nStyle: A\n[Events]\nDialogue: text",
+                "ASS 字幕样式需要包含 Format 定义和有效的 Fontname 字段",
+            ),
+        ] {
+            let source = ExportSource {
+                task_type: "export_project",
+                title: String::new(),
+                metadata: json!({}),
+                timeline: timeline.clone(),
+                materials: &HashMap::new(),
+                audio: &HashMap::new(),
+                subtitle_ass: Some(ass.into()),
+                overlay_images: Vec::new(),
+                danmu_options: Danmu2AssOptions::default(),
+                origin: ExportOrigin::Project(1),
+            };
+            let target = ExportTarget::User(dir.path().join("export.mp4"));
+            let error = queue_export(&state, "export", source, target)
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected, "{ass}");
+        }
+        assert!(state.db.get_tasks().await.unwrap().is_empty());
     }
 
     #[test]
