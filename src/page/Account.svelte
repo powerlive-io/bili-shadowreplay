@@ -10,7 +10,7 @@
   import { registerCommands } from "../lib/stores/commands";
   import PlatformIconTabs from "../lib/components/PlatformIconTabs.svelte";
   import PageTitlebar from "../lib/components/PageTitlebar.svelte";
-  import { platformLabel } from "../lib/platform";
+  import { accountPlatformOptions, defaultAccountAvatar, platformLabel } from "../lib/platform";
 
   let account_info: AccountInfo = $state({
     accounts: [],
@@ -22,7 +22,7 @@
     let new_account_info = (await invoke("get_accounts")) as AccountInfo;
     for (const account of new_account_info.accounts) {
       if (account.avatar === "") {
-        account.avatar = platform_avatar(account.platform);
+        account.avatar = defaultAccountAvatar(account.platform);
         continue;
       }
       if (avatar_cache.has(account.avatar)) {
@@ -31,7 +31,7 @@
       }
       const src = await platformImageSrc(account.avatar);
       if (src.startsWith("blob:")) avatar_cache.set(account.avatar, src);
-      account.avatar = src || platform_avatar(account.platform);
+      account.avatar = src || defaultAccountAvatar(account.platform);
     }
     account_info = new_account_info;
   }
@@ -149,18 +149,6 @@
     } catch (e) {
       alert("添加账号失败：" + e);
     }
-  }
-
-  function platform_avatar(platform: string) {
-    const avatarMap = {
-      bilibili: "/imgs/bilibili_avatar.png",
-      douyin: "/imgs/douyin.png",
-      huya: "/imgs/huya_avatar.png",
-      kuaishou: "/imgs/kuaishou.svg",
-      tiktok: "/imgs/tiktok.png",
-      youtube: "/imgs/youtube.svg",
-    };
-    return avatarMap[platform] || "/imgs/bilibili_avatar.png";
   }
 </script>
 
@@ -310,13 +298,7 @@
       <div class="ui-modal-body space-y-5">
         <PlatformIconTabs
           bind:value={selectedPlatform}
-          platforms={[
-            { id: "bilibili", label: "哔哩哔哩" },
-            { id: "douyin", label: "抖音" },
-            { id: "huya", label: "虎牙" },
-            { id: "kuaishou", label: "快手" },
-            { id: "tiktok", label: "TikTok" },
-          ]}
+          platforms={accountPlatformOptions}
           onchange={(id) => {
             if (id === "bilibili") {
               activeTab = "qr";

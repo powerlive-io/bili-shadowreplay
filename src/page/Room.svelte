@@ -1,6 +1,8 @@
 <script lang="ts">
   import { createStateRefresh, watchStateChanges } from "../lib/state-refresh";
-  import { liveRoomUrl, parseRoomDeepLink } from "../lib/platform";
+  import {
+    defaultRoomImages, liveRoomUrl, parseRoomDeepLink, parseRoomInput, roomPlatformOptions,
+  } from "../lib/platform";
   import { invoke, open, onOpenUrl, platformImageSrc } from "../lib/invoker";
   import { fade, scale } from "svelte/transition";
   import { Dropdown, DropdownItem } from "flowbite-svelte";
@@ -59,36 +61,6 @@
     );
   }));
 
-  function default_avatar(platform: string) {
-    const avatarMap = {
-      bilibili: "/imgs/bilibili_avatar.png",
-      douyin: "/imgs/douyin.png",
-      douyu: "/imgs/douyu.svg",
-      huya: "/imgs/huya_avatar.png",
-      kuaishou: "/imgs/kuaishou.svg",
-      tiktok: "/imgs/tiktok.png",
-      twitch: "/imgs/twitch.svg",
-      youtube: "/imgs/youtube.svg",
-      rtmp: "/imgs/rtmp.svg",
-    };
-    return avatarMap[platform] || "/imgs/huya_avatar.png";
-  }
-
-  function default_cover(platform: string) {
-    const coverMap = {
-      bilibili: "/imgs/bilibili.png",
-      douyin: "/imgs/douyin.png",
-      douyu: "/imgs/douyu.svg",
-      huya: "/imgs/huya.png",
-      kuaishou: "/imgs/kuaishou.svg",
-      tiktok: "/imgs/tiktok.png",
-      twitch: "/imgs/twitch.svg",
-      youtube: "/imgs/youtube.svg",
-      rtmp: "/imgs/rtmp.svg",
-    };
-    return coverMap[platform] || "/imgs/huya.png";
-  }
-
   const image_cache = new Map<string, string>();
   async function get_image_url(url: string, key = url) {
     if (!url) return "";
@@ -120,11 +92,12 @@
 
     // process room cover
     for (const room of new_summary.recorders) {
+      const defaults = defaultRoomImages(room.room_info.platform);
       const avatarKey = `${room.room_info.platform}:${room.user_info.user_id}`;
       room.user_info.user_avatar = (await get_image_url(room.user_info.user_avatar, avatarKey))
-        || default_avatar(room.room_info.platform);
+        || defaults.avatar;
       room.room_info.room_cover = (await get_image_url(room.room_info.room_cover))
-        || room.user_info.user_avatar || default_cover(room.room_info.platform);
+        || room.user_info.user_avatar || defaults.cover;
     }
 
     summary = new_summary;
@@ -318,7 +291,7 @@
     if (url) open(url);
   }
 
-  function addNewRecorder(room_id: string, platform: string) {
+  function addNewRecorder(input: string, platform: string) {
     if (creatingRoom || storageLoading || !addStorage || storageError) return;
     addError = "";
     const storageId = addStorageId === null ? addStorage.default_backend : addStorageId;
@@ -326,66 +299,16 @@
       addError = "请选择已配置的录制存储。不会自动改用其他存储。";
       return;
     }
-    const room_input = room_id.trim();
-    const douyu_room_id =
-      platform === "douyu"
-        ? new URLSearchParams(room_input.split("?")[1]?.split("#")[0] || "").get("rid")
-        : null;
-    room_id = platform === "youtube" ? room_input : room_input.split(/[?#]/)[0];
-    if (douyu_room_id && /^\d+$/.test(douyu_room_id)) {
-      room_id = douyu_room_id;
-    }
-    switch (platform) {
-      case "bilibili":
-      case "douyin":
-      case "douyu":
-      case "huya":
-      case "kuaishou":
-        // Only the path can supply an ID: a host alone is not a room.
-        if (room_id.includes("://")) {
-          try {
-            room_id = new URL(room_id).pathname.split("/").filter(Boolean).pop() ?? "";
-          } catch {
-            room_id = "";
-          }
-        }
-        break;
-      case "tiktok":
-        // room_id might be a link, extract the room_id from the link
-        // example: https://www.tiktok.com/@1234567890/live -> @1234567890
-        if (room_id.includes("https://") || room_id.includes("bsr://")) {
-          room_id = "@" + room_id.split("@").pop().split("/")[0];
-        }
-        break;
-      case "twitch":
-        // Twitch accepts a channel login or https://www.twitch.tv/<login>.
-        if (room_id.includes("https://") || room_id.includes("bsr://")) {
-          room_id = room_id
-            .replace(/^(?:https?:|bsr:)\/\/(?:(?:www|m)\.)?twitch\.tv\//, "")
-            .split("/")[0];
-        }
-        room_id = room_id.replace(/^@/, "");
-        break;
-      case "youtube":
-        // Keep the URL intact. The recorder resolves a channel to its current
-        // live video on each poll, while a watch URL pins one broadcast.
-        if (room_id.startsWith("bsr://")) {
-          room_id = room_id.replace("bsr://", "https://");
-        }
-        break;
-    }
-
-    // RTMP deliberately sends an empty ID for the server to generate.
-    if (platform !== "rtmp" && !room_id.trim()) {
+    const room = parseRoomInput(platform, input);
+    if (!room) {
       addError = "请输入有效的直播间 ID 或链接。";
       return;
     }
 
     creatingRoom = true;
     invoke<RecorderRow>("add_recorder", {
-      roomId: platform === "rtmp" ? "" : room_id,
-      platform: platform,
-      extra: platform === "rtmp" ? JSON.stringify({ name: room_input }) : "",
+      platform,
+      ...room,
       storageBackendId: addStorageId,
     })
       .then(() => {
@@ -692,17 +615,7 @@
       <div class="ui-modal-body space-y-4">
         <PlatformIconTabs
           bind:value={selectedPlatform}
-          platforms={[
-            { id: "bilibili", label: "哔哩哔哩" },
-            { id: "douyin", label: "抖音" },
-            { id: "douyu", label: "斗鱼" },
-            { id: "huya", label: "虎牙" },
-            { id: "kuaishou", label: "快手" },
-            { id: "tiktok", label: "TikTok" },
-            { id: "twitch", label: "Twitch" },
-            { id: "youtube", label: "YouTube" },
-            { id: "rtmp", label: "RTMP 推流" },
-          ]}
+          platforms={roomPlatformOptions}
         />
 
         <div class="space-y-1.5">

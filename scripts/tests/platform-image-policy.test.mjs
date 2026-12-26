@@ -45,9 +45,17 @@ test("platform images in every web view render directly with no-referrer", async
     room_info: { platform: "bilibili", room_id: "1", room_title: "Room", room_cover: `${cdn}/cover`, status: false },
     user_info: { user_id: "2", user_name: "Streamer", user_avatar: `${cdn}/streamer` },
   };
+  const missingImages = {
+    room_info: { ...w.room.room_info, platform: "unknown", room_cover: "" },
+    user_info: { ...w.room.user_info, user_avatar: "" },
+  };
   const responses = {
-    get_accounts: { accounts: [{ uid: "3", name: "Account", platform: "bilibili", avatar: `${cdn}/account` }] },
-    get_recorder_list: { count: 1, recorders: [w.room] },
+    get_accounts: { accounts: [
+      { uid: "3", name: "Account", platform: "bilibili", avatar: `${cdn}/account` },
+      { uid: "4", platform: "youtube", avatar: "" },
+      { uid: "5", platform: "unknown", avatar: "invalid" },
+    ] },
+    get_recorder_list: { count: 2, recorders: [w.room, missingImages] },
     get_recorder_status: { recorder: { ...w.room, room_info: { ...w.room.room_info, room_cover: `${cdn}/fresh-cover` } } },
     get_storage_initialization_status: { loading: false },
     get_archives: [], get_config: {},
@@ -68,5 +76,10 @@ test("platform images in every web view render directly with no-referrer", async
     assert.equal(img.getAttribute("referrerpolicy"), "no-referrer", `${view}: ${image}`);
     assert.equal(img.hasAttribute("crossorigin"), false, `${view}: CDN must not need CORS`);
   }
+  assert.ok(w.document.querySelector('#accounts img[src="/imgs/youtube.svg"]'));
+  assert.ok(w.document.querySelector('#accounts img[src="/imgs/bilibili_avatar.png"]'));
+  assert.ok(w.document.querySelector('#rooms img[alt="avatar"][src="/imgs/huya_avatar.png"]'));
+  // A missing cover uses the resolved avatar before the platform's dedicated cover.
+  assert.ok(w.document.querySelector('#rooms img[alt="cover"][src="/imgs/huya_avatar.png"]'));
   assert.deepEqual(unexpectedFetches, []);
 });
