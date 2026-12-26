@@ -172,13 +172,17 @@ test("whole-clip groups retain missing rows but select and submit only available
 test("saved summaries/subtitles remain readable while generation and highlight clips are blocked", async () => {
   const requests = [];
   const archive = row("missing", false);
+  const invoke = async (command) => {
+    requests.push(command);
+    return { status: "success", summary_markdown: "Saved summary", subtitle_srt: "Saved subtitle" };
+  };
   const state = await handlers("lib/components/ArchiveSummaryModal.svelte", {
+    ...await loadLibModule("archive-summary", [], {
+      "./llm": await loadLibModule("llm"), "./invoker": { invoke },
+    }),
     archive, actionLoading: false, loading: false, error: "", summary: null, pollTimer: null,
     session: { platform: archive.platform, roomId: archive.room_id, liveId: archive.live_id },
-    invoke: async (command) => {
-      requests.push(command);
-      return { status: "success", summary_markdown: "Saved summary", subtitle_srt: "Saved subtitle" };
-    },
+    invoke,
     onUpdated() {},
   });
   await state.loadSummary(state.session);

@@ -1,7 +1,6 @@
 <script lang="ts">
-  import { tick } from "svelte";
   import { Check, ChevronDown } from "lucide-svelte";
-  import { handleFontPickerKeydown } from "../font-picker";
+  import { FontPicker } from "../font-picker.svelte";
   import { chineseFontsFirst, filterFontFamilies, loadSubtitleFontFamilies, type SubtitleFontFamily } from "../subtitle-fonts";
 
   interface Props {
@@ -12,11 +11,8 @@
 
   let { value, disabled = false, onSelect }: Props = $props();
   const listId = $props.id();
+  const picker = new FontPicker(show, choose);
   let input: HTMLInputElement = $state();
-  let list: HTMLUListElement = $state();
-  let open = $state(false);
-  let query = $state("");
-  let active = $state(0);
   let families: SubtitleFontFamily[] | null = $state(null);
   let loadError = $state("");
   let position = $state({ left: 0, top: 0, width: 0, maxHeight: 0, above: false });
@@ -30,7 +26,7 @@
   $effect(load);
 
   let sorted = $derived(chineseFontsFirst(families ?? []));
-  let filtered = $derived(filterFontFamilies(sorted, query));
+  let filtered = $derived(filterFontFamilies(sorted, picker.query));
   let current = $derived.by(() => {
     const name = value.trim().toLowerCase();
     return families?.find((font) => font.family.toLowerCase() === name || font.localized?.toLowerCase() === name);
@@ -50,33 +46,19 @@
     };
   }
 
-  async function reveal() {
-    await tick();
-    list?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: "nearest" });
-  }
-
   function show() {
-    if (disabled || open) return;
-    query = "";
-    open = true;
+    if (disabled || picker.open) return;
     place();
-    active = Math.max(0, current ? sorted.indexOf(current) : 0);
-    reveal();
-  }
-
-  function close() {
-    open = false;
-    query = "";
+    picker.openAt(current ? sorted.indexOf(current) : 0);
   }
 
   function choose(font: SubtitleFontFamily) {
-    close();
+    picker.close();
     if (font.family !== value) onSelect(font.family);
   }
 
-
   $effect(() => {
-    if (!open) return;
+    if (!picker.open) return;
     window.addEventListener("resize", place);
     window.addEventListener("scroll", place, true);
     return () => {
@@ -91,11 +73,11 @@
     bind:this={input}
     type="text"
     role="combobox"
-    aria-expanded={open}
+    aria-expanded={picker.open}
     aria-controls={listId}
     aria-autocomplete="list"
-    aria-activedescendant={open && filtered[active] ? `${listId}-${active}` : undefined}
-    value={open ? query : value}
+    aria-activedescendant={picker.open && filtered[picker.active] ? `${listId}-${picker.active}` : undefined}
+    value={picker.open ? picker.query : value}
     placeholder={value}
     {disabled}
     spellcheck="false"
@@ -103,37 +85,21 @@
     class="style-input pr-16"
     onfocus={show}
     onclick={show}
-    onblur={close}
-    oninput={(event) => {
-      query = event.currentTarget.value;
-      active = 0;
-      if (!open) show();
-    }}
-    onkeydown={(event) =>
-      handleFontPickerKeydown(event, {
-        open,
-        active,
-        filtered,
-        show,
-        close,
-        choose,
-        move(index) {
-          active = index;
-          reveal();
-        },
-      })}
+    onblur={picker.close}
+    oninput={picker.oninput}
+    onkeydown={(event) => picker.keydown(event, filtered)}
   />
   <div class="pointer-events-none absolute inset-y-0 right-2 flex items-center gap-1 text-gray-500">
-    {#if families && !current && !open}
+    {#if families && !current && !picker.open}
       <span class="rounded bg-amber-500/15 px-1 text-[10px] text-amber-300" title="压制机器未安装该字体">未安装</span>
     {/if}
     <ChevronDown class="h-3.5 w-3.5" />
   </div>
 </div>
 
-{#if open}
+{#if picker.open}
   <ul
-    bind:this={list}
+    bind:this={picker.list}
     id={listId}
     role="listbox"
     aria-label="字体"
@@ -168,8 +134,8 @@
           data-index={index}
           role="option"
           aria-selected={font === current}
-          class="flex cursor-pointer items-center gap-2 px-3 py-1.5 {index === active ? 'bg-[#0A84FF]/25 text-white' : 'text-gray-200'}"
-          onmouseenter={() => (active = index)}
+          class="flex cursor-pointer items-center gap-2 px-3 py-1.5 {index === picker.active ? 'bg-[#0A84FF]/25 text-white' : 'text-gray-200'}"
+          onmouseenter={() => (picker.active = index)}
           onclick={() => choose(font)}
         >
           <span class="min-w-0 flex-1 truncate">
