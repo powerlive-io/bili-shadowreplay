@@ -12,8 +12,18 @@ use tokio::sync::RwLock;
 use crate::config::{Config, StorageConfig, DEFAULT_RECORDING_STORAGE_ID};
 use crate::database::{Database, DatabaseError};
 
-type ArchiveLocks = std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>;
-type ArchiveReaders = std::sync::Mutex<HashMap<String, std::sync::Weak<RwLock<()>>>>;
+type LockIndex<T> = std::sync::Mutex<HashMap<String, std::sync::Weak<T>>>;
+
+fn lock_for_key<T: Default>(index: &LockIndex<T>, key: impl AsRef<str> + Into<String>) -> Arc<T> {
+    let mut locks = index.lock().unwrap_or_else(|p| p.into_inner());
+    locks.retain(|_, weak| weak.strong_count() != 0);
+    if let Some(lock) = locks.get(key.as_ref()).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(T::default());
+    locks.insert(key.into(), Arc::downgrade(&lock));
+    lock
+}
 
 #[path = "storage_transfer.rs"]
 mod transfer;
@@ -30,13 +40,13 @@ pub struct ArchiveStorage {
     db: Arc<Database>,
     config: Arc<RwLock<Config>>,
     registered: RwLock<HashMap<String, RecordingStore>>,
-    mutations: ArchiveLocks,
+    mutations: LockIndex<tokio::sync::Mutex<()>>,
     initialized: tokio::sync::OnceCell<()>,
     configuration_gate: Arc<RwLock<()>>,
     active: std::sync::Mutex<HashMap<String, Vec<std::sync::Weak<RecordingLease>>>>,
     transfer_gate: Arc<tokio::sync::Mutex<()>>,
     pending_transfers: std::sync::Mutex<BTreeSet<String>>,
-    readers: ArchiveReaders,
+    readers: LockIndex<RwLock<()>>,
     catalog_started: std::sync::atomic::AtomicBool,
     catalog_readonly: std::sync::atomic::AtomicBool,
     catalog_startup_deferred: std::sync::atomic::AtomicBool,
@@ -152,13 +162,13 @@ impl ArchiveStorage {
             db,
             config,
             registered: RwLock::new(HashMap::new()),
-            mutations: ArchiveLocks::default(),
+            mutations: LockIndex::default(),
             initialized: tokio::sync::OnceCell::new(),
             configuration_gate: Arc::new(RwLock::new(())),
             active: std::sync::Mutex::new(HashMap::new()),
             transfer_gate: Arc::new(tokio::sync::Mutex::new(())),
             pending_transfers: std::sync::Mutex::new(BTreeSet::new()),
-            readers: ArchiveReaders::default(),
+            readers: LockIndex::default(),
             catalog_started: std::sync::atomic::AtomicBool::new(false),
             catalog_readonly: std::sync::atomic::AtomicBool::new(false),
             catalog_startup_deferred: std::sync::atomic::AtomicBool::new(false),
@@ -428,18 +438,7 @@ impl ArchiveStorage {
             validate_component(component)?;
         }
         let key = format!("{platform}/{room_id}/{live_id}");
-        let lock = {
-            let mut locks = self.mutations.lock().unwrap_or_else(|p| p.into_inner());
-            locks.retain(|_, weak| weak.strong_count() != 0);
-            match locks.get(&key).and_then(std::sync::Weak::upgrade) {
-                Some(lock) => lock,
-                None => {
-                    let lock = Arc::new(tokio::sync::Mutex::new(()));
-                    locks.insert(key, Arc::downgrade(&lock));
-                    lock
-                }
-            }
-        };
+        let lock = lock_for_key(&self.mutations, key);
         lock.try_lock_owned().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -449,16 +448,7 @@ impl ArchiveStorage {
     }
 
     fn reader_barrier(&self, key: &str) -> Arc<RwLock<()>> {
-        let mut readers = self.readers.lock().unwrap_or_else(|p| p.into_inner());
-        readers.retain(|_, weak| weak.strong_count() != 0);
-        match readers.get(key).and_then(std::sync::Weak::upgrade) {
-            Some(lock) => lock,
-            None => {
-                let lock = Arc::new(RwLock::new(()));
-                readers.insert(key.into(), Arc::downgrade(&lock));
-                lock
-            }
-        }
+        lock_for_key(&self.readers, key)
     }
 
     /// Register a programmatic adapter before selecting it. Registration cannot
@@ -751,6 +741,18 @@ mod tests {
     use crate::config::RecordingBackendConfig;
     use crate::database::credentials::CredentialCipher;
     use crate::events::EventBus;
+
+    #[test]
+    fn lock_index_reuses_live_locks_and_prunes_expired_keys_on_hit() {
+        let index = LockIndex::<RwLock<()>>::default();
+        let live = lock_for_key(&index, "live".to_owned());
+        let other = lock_for_key(&index, "other");
+        assert!(!Arc::ptr_eq(&live, &other));
+
+        drop(other);
+        assert!(Arc::ptr_eq(&live, &lock_for_key(&index, "live")));
+        assert!(!index.lock().unwrap().contains_key("other"));
+    }
 
     #[tokio::test]
     async fn webdav_settings_validate_credentials_round_trip_and_rotate_without_leaking_secrets() {
