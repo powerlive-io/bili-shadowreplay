@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { cargoAppPaths } from "./cargo-app-paths.mjs";
 import { prepareMacosBundleSigning } from "./macos-bundle-signing.mjs";
 import { assertMacosDeployment } from "./macos-deployment.mjs";
 
@@ -91,17 +92,7 @@ if (process.argv[2] === "--verify") {
   verify(path.resolve(process.argv[3]));
 } else {
   if (process.platform !== "darwin") throw new Error("macOS bundling requires otool, install_name_tool and codesign");
-  const profile = process.env.TAURI_ENV_DEBUG === "true" ? "debug" : "release";
-  const target = process.env.CARGO_TARGET_DIR ? path.resolve(nativeRoot, process.env.CARGO_TARGET_DIR) : path.join(nativeRoot, "target");
-  const triple = process.env.RUST_TARGET || process.env.TAURI_ENV_TARGET_TRIPLE;
-  const requestedArch = triple?.startsWith("aarch64-") ? "arm64" : triple?.startsWith("x86_64-") ? "x86_64" : null;
-  const hostArch = process.arch === "arm64" ? "arm64" : "x86_64";
-  // Tauri sets TARGET_TRIPLE even without --target, when Cargo uses target/release.
-  // CI sets RUST_TARGET explicitly; a cross-architecture target must never fall
-  // back to an unrelated native binary left by an earlier build.
-  const candidates = process.env.RUST_TARGET || (requestedArch && requestedArch !== hostArch)
-    ? [path.join(target, triple, profile, "bili-shadowreplay")]
-    : [triple && path.join(target, triple, profile, "bili-shadowreplay"), path.join(target, profile, "bili-shadowreplay")].filter(Boolean);
+  const { candidates, requestedArch } = cargoAppPaths(nativeRoot, process.env, { macosHostArch: process.arch });
   // --binary/--runtime are useful for a small native link smoke test too.
   const binaryFlag = process.argv.indexOf("--binary");
   const runtimeFlag = process.argv.indexOf("--runtime");

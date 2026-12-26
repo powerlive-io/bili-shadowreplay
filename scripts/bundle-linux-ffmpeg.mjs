@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { cargoAppPaths } from "./cargo-app-paths.mjs";
 
 const nativeRoot = fileURLToPath(new URL("../src-tauri/", import.meta.url));
 const runtimePath = "../lib/bili-shadowreplay/ffmpeg-runtime";
@@ -168,13 +169,7 @@ function main() {
     if (!args[index + 1] || args[index + 1].startsWith("--")) throw new Error(`Missing value for ${name}`);
     return path.resolve(args[index + 1]);
   };
-  const profile = process.env.TAURI_ENV_DEBUG === "true" ? "debug" : "release";
-  const target = process.env.CARGO_TARGET_DIR
-    ? path.resolve(nativeRoot, process.env.CARGO_TARGET_DIR) : path.join(nativeRoot, "target");
-  const triple = process.env.RUST_TARGET || process.env.TAURI_ENV_TARGET_TRIPLE;
-  const candidates = process.env.RUST_TARGET
-    ? [path.join(target, triple, profile, "bili-shadowreplay")]
-    : [triple && path.join(target, triple, profile, "bili-shadowreplay"), path.join(target, profile, "bili-shadowreplay")].filter(Boolean);
+  const { candidates } = cargoAppPaths(nativeRoot, process.env);
   const existing = candidates.filter((file) => fs.existsSync(file));
   const explicit = flag("--binary");
   if (!explicit && existing.length !== 1) throw new Error("Set RUST_TARGET to select exactly one application executable");
