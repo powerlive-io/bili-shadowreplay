@@ -130,7 +130,8 @@ test("whole-clip groups retain missing rows but select and submit only available
   delete rows[2].storage_available;
   const requests = [];
   const state = await handlers("lib/components/GenerateWholeClipModal.svelte", {
-    archive: rows[0], wholeClipArchives: null, selectedLiveIds: [],
+    ...await loadLibModule("whole-clip-selection", [], { "./recording-storage": recordingStorage }),
+    archive: rows[0], wholeClipArchives: null,
     loadSeq: 0, archiveLoadState: "loading", isSubmitting: false, generationError: "", outputName: "",
     encodeDanmu: false, reencode: false, showModal: true, onGenerated() {},
     get_static_url: async () => "/cover", console,
@@ -144,26 +145,26 @@ test("whole-clip groups retain missing rows but select and submit only available
   });
   await state.loadWholeClipArchives("bilibili", "room", "parent");
   assert.equal(state.wholeClipArchives.rows.length, 3);
-  assert.deepEqual(plain(state.selectedLiveIds), ["one", "three"]);
+  assert.deepEqual(plain(state.wholeClipArchives.selectedLiveIds), ["one", "three"]);
   state.selectAll();
-  assert.deepEqual(plain(state.selectedLiveIds), ["one", "three"]);
-  state.toggleArchiveSelection("two", true);
-  assert.deepEqual(plain(state.selectedLiveIds), ["one", "three"]);
-  state.selectedLiveIds = ["one", "two"];
+  assert.deepEqual(plain(state.wholeClipArchives.selectedLiveIds), ["one", "three"]);
+  state.handleSelectionChange({ currentTarget: { checked: true } }, "two");
+  assert.deepEqual(plain(state.wholeClipArchives.selectedLiveIds), ["one", "three"]);
+  state.wholeClipArchives.selectedLiveIds = ["one", "two"];
   await state.generateWholeClip();
   assert.equal(requests.length, 0);
   assert.match(state.generationError, /存储不可用/);
-  state.selectedLiveIds = ["three", "removed"];
+  state.wholeClipArchives.selectedLiveIds = ["three", "removed"];
   await state.generateWholeClip();
   assert.equal(requests.length, 0);
   state.selectAll();
   await state.generateWholeClip();
   assert.deepEqual(requests[0].args.selectedLiveIds, ["one", "three"]);
-  state.selectedLiveIds = ["three", "one"];
+  state.wholeClipArchives.selectedLiveIds = ["three", "one"];
   state.outputName = "custom.mp4";
   rows[2].storage_available = false;
   await state.loadWholeClipArchives("bilibili", "room", "parent");
-  assert.deepEqual(plain(state.selectedLiveIds), ["one"]);
+  assert.deepEqual(plain(state.wholeClipArchives.selectedLiveIds), ["one"]);
   assert.equal(state.outputName, "custom.mp4");
   assert.match(state.generationError, /部分已选片段/);
 });

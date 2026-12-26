@@ -54,7 +54,8 @@ test("background archive refreshes keep the mounted list and focused form intact
   const row = doc.querySelector('[aria-label="选择片段 1"]');
   const name = doc.querySelector('[aria-label="输出文件名"]');
   const reencode = [...doc.querySelectorAll("label")].find(el => el.textContent.trim() === "重新编码").control;
-  const submit = [...doc.querySelectorAll("button")].find(el => el.textContent.trim() === "开始合成");
+  const button = label => [...doc.querySelectorAll("button")].find(el => el.textContent.trim() === label);
+  const submit = button("开始合成");
   const secondRow = doc.querySelector('[aria-label="选择片段 2"]');
   const order = input => input.nextElementSibling.textContent.trim();
   row.click();
@@ -101,5 +102,24 @@ test("background archive refreshes keep the mounted list and focused form intact
   assert.equal(order(row), "1");
   assert.match(doc.body.textContent, /已选 1 个片段 · 总时长 00:01:00 · 总大小 1.00 KiB/);
   assert.match(doc.querySelector('[role="alert"]').textContent, /部分已选片段/);
+  assert.equal(submit.disabled, false);
+
+  request = Promise.withResolvers();
+  w.dispatchEvent(new w.Event("online"));
+  await settle();
+  button("取消全选").click();
+  request.resolve([second, w.archive]);
+  await settle();
+  assert.equal(row.checked, false, "refresh must honor changes made while the request was pending");
+  assert.equal(secondRow.disabled, false);
+  assert.equal(secondRow.checked, false, "restored storage does not reselect a clip");
+  assert.equal(doc.querySelector('[role="alert"]'), null);
+  assert.equal(submit.disabled, true);
+  button("全选").click();
+  await settle();
+  assert.equal(row.checked, true);
+  assert.equal(secondRow.checked, true);
+  assert.equal(order(row), "1");
+  assert.equal(order(secondRow), "2");
   assert.equal(submit.disabled, false);
 });

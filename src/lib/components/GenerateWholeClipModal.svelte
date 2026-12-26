@@ -3,6 +3,9 @@
   import { formatSize } from "../size-format";
   import type { RecordItem } from "../db";
   import { archiveCoverUrl, archiveFilesAvailable } from "../recording-storage";
+  import {
+    buildWholeClipSnapshot, selectAllAvailable, toggleWholeClipSelection, type WholeClipSnapshot,
+  } from "../whole-clip-selection";
   import ArchiveStorageBadge from "./ArchiveStorageBadge.svelte";
   import { fade, scale } from "svelte/transition";
   import { X, FileVideo, Info } from "lucide-svelte";
@@ -26,15 +29,12 @@
   export const platform: string = "";
 
   // Keep the last snapshot mounted during a refresh; null means this group has none yet.
-  let wholeClipArchives: {
-    rows: RecordItem[];
-    available: ReadonlyMap<string, RecordItem>;
-  } | null = $state(null);
+  let wholeClipArchives = $state<WholeClipSnapshot | null>(null);
   let archiveLoadState = $state<"loading" | "ready" | "error">("loading");
   const initialLoading = $derived(wholeClipArchives === null && archiveLoadState === "loading");
   let encodeDanmu = $state(false);
   let reencode = $state(false);
-  let selectedLiveIds: string[] = $state([]);
+  const selectedLiveIds = $derived(wholeClipArchives?.selectedLiveIds ?? []);
   const selectionOrder = $derived(new Map(selectedLiveIds.map((id, index) => [id, index + 1])));
   let outputName = $state("");
   let showSelectionHelp = $state(false);
@@ -49,7 +49,7 @@
     archiveLoadState = "loading";
     try {
       // 获取与当前archive具有相同parent_id的所有archives
-      let sameParentArchives = (await invoke("get_archives_by_parent_id", {
+      const sameParentArchives = (await invoke("get_archives_by_parent_id", {
         platform, roomId, parentId,
       })) as RecordItem[];
 
@@ -63,30 +63,12 @@
 
       if (seq !== loadSeq) return;
 
-      // 按时间排序
-      sameParentArchives.sort((a, b) => {
-        return (
-          new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
-        );
-      });
-
-      // Map iteration follows the sorted rows; manual selections keep their own order.
-      const available = new Map<string, RecordItem>();
-      for (const item of sameParentArchives) {
-        if (archiveFilesAvailable(item)) available.set(item.live_id, item);
-      }
-      generationError = "";
-      if (wholeClipArchives === null) {
-        selectedLiveIds = [...available.keys()];
-        outputName = buildDefaultOutputName();
-      } else {
-        const remaining = selectedLiveIds.filter((id) => available.has(id));
-        if (remaining.length !== selectedLiveIds.length) {
-          generationError = "部分已选片段的存储不可用或记录已不存在，已取消选择。请确认剩余片段后再合成。";
-        }
-        selectedLiveIds = remaining;
-      }
-      wholeClipArchives = { rows: sameParentArchives, available };
+      const { snapshot, selectionReduced } = buildWholeClipSnapshot(sameParentArchives, wholeClipArchives);
+      if (wholeClipArchives === null) outputName = buildDefaultOutputName();
+      generationError = selectionReduced
+        ? "部分已选片段的存储不可用或记录已不存在，已取消选择。请确认剩余片段后再合成。"
+        : "";
+      wholeClipArchives = snapshot;
       archiveLoadState = "ready";
     } catch (error) {
       console.error("Failed to load whole clip archives:", error);
@@ -98,8 +80,10 @@
   }
 
   async function generateWholeClip() {
-    if (!archive || archiveLoadState !== "ready" || isSubmitting || selectedLiveIds.length === 0) return;
-    if (!archiveFilesAvailable(archive) || selectedLiveIds.some((id) => !wholeClipArchives?.available.has(id))) {
+    if (!archive || archiveLoadState !== "ready" || isSubmitting || !wholeClipArchives) return;
+    const { selectedLiveIds, available } = wholeClipArchives;
+    if (selectedLiveIds.length === 0) return;
+    if (!archiveFilesAvailable(archive) || selectedLiveIds.some((id) => !available.has(id))) {
       generationError = "选中项包含存储不可用或已不存在的片段，请重新加载并选择可用片段。";
       return;
     }
@@ -154,27 +138,17 @@
   }
 
   function selectAll() {
-    selectedLiveIds = wholeClipArchives ? [...wholeClipArchives.available.keys()] : [];
+    if (wholeClipArchives) wholeClipArchives.selectedLiveIds = selectAllAvailable(wholeClipArchives.available);
   }
 
   function clearSelection() {
-    selectedLiveIds = [];
-  }
-
-  function toggleArchiveSelection(liveId: string, checked: boolean) {
-    if (checked) {
-      if (!wholeClipArchives?.available.has(liveId)) return;
-      if (!selectionOrder.has(liveId)) {
-        selectedLiveIds = [...selectedLiveIds, liveId];
-      }
-    } else {
-      selectedLiveIds = selectedLiveIds.filter((id) => id !== liveId);
-    }
+    if (wholeClipArchives) wholeClipArchives.selectedLiveIds = [];
   }
 
   function handleSelectionChange(event: Event, liveId: string) {
+    if (!wholeClipArchives) return;
     const target = event.currentTarget as HTMLInputElement;
-    toggleArchiveSelection(liveId, target.checked);
+    wholeClipArchives.selectedLiveIds = toggleWholeClipSelection(wholeClipArchives, liveId, target.checked);
   }
 
   function formatDuration(duration: number | string) {
@@ -199,7 +173,6 @@
     loadSeq++;
     showModal = false;
     wholeClipArchives = null;
-    selectedLiveIds = [];
     outputName = "";
     showSelectionHelp = false;
     generationError = "";
@@ -218,7 +191,6 @@
     if (!groupKey) return;
     const [currentPlatform, currentRoomId, parentId] = untrack(() => [archive!.platform, roomId, archive!.parent_id]);
     wholeClipArchives = null;
-    selectedLiveIds = [];
     archiveLoadState = "loading";
     generationError = "";
     const refresh = createStateRefresh(() => loadWholeClipArchives(currentPlatform, currentRoomId, parentId), 1000);
