@@ -6,6 +6,65 @@ const PLATFORM: PlatformType = PlatformType::BiliBili;
 const ROOM: &str = "123";
 const PARENT: &str = "session";
 
+#[test]
+fn whole_clip_custom_name_is_trimmed_and_sanitized_before_checking_the_extension() {
+    for (name, expected) in [
+        ("  录/播  ", "录播.mp4"),
+        ("  full.Mp4?  ", "full.Mp4"),
+        ("full.mkv", "full.mkv.mp4"),
+        ("///", ".mp4"),
+    ] {
+        assert_eq!(
+            whole_clip::output_filename(Some(name), PLATFORM, ROOM, PARENT, "ignored"),
+            Path::new(expected)
+        );
+    }
+}
+
+#[test]
+fn whole_clip_absent_and_blank_names_use_the_timestamp_and_sanitized_title() {
+    for name in [None, Some(" \t ")] {
+        let file = whole_clip::output_filename(name, PLATFORM, ROOM, PARENT, "直/播");
+        chrono::NaiveDateTime::parse_from_str(
+            file.to_str().unwrap(),
+            "[full][BiliBili][123][session][%Y%m%d%H%M%S]直播.mp4",
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn whole_clip_join_order_keeps_the_requested_assets_alive_once_per_id() {
+    let mut playlists = Vec::new();
+    for id in ["b", "a", "c"] {
+        let assets = LocalAssets::new().await.unwrap();
+        assets.write("playlist.m3u8", id.as_bytes()).await.unwrap();
+        playlists.push(RelatedPlaylist {
+            live_id: id.into(),
+            title: id.into(),
+            path: assets.path("playlist.m3u8").unwrap(),
+            _assets: assets,
+        });
+    }
+    let playlists = whole_clip::in_join_order(playlists, None);
+    assert_eq!(
+        playlists
+            .iter()
+            .map(|p| p.live_id.as_str())
+            .collect::<Vec<_>>(),
+        ["b", "a", "c"]
+    );
+
+    let ids = vec!["missing".into(), "c".into(), "c".into(), "b".into()];
+    let playlists = whole_clip::in_join_order(playlists, Some(ids));
+    assert_eq!(playlists.len(), 2);
+    for (playlist, id) in playlists.iter().zip(["c", "b"]) {
+        assert_eq!(playlist.live_id, id);
+        assert_eq!(std::fs::read_to_string(&playlist.path).unwrap(), id);
+    }
+    assert!(whole_clip::in_join_order(playlists, Some(vec![])).is_empty());
+}
+
 async fn archive(state: &State, live_id: &str, segment: &[u8], danmu_log: &[u8]) {
     state
         .db

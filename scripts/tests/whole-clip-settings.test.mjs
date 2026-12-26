@@ -4,13 +4,15 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { recordingStorage } from "./recording-storage-fixture.mjs";
+import { loadLibModule } from "./ts-module-fixture.mjs";
 
+const wholeClipSelection = await loadLibModule("whole-clip-selection", [], { "./recording-storage": recordingStorage });
 const source = await readFile(new URL("../../src/lib/components/GenerateWholeClipModal.svelte", import.meta.url), "utf8");
 const script = source.match(/<script lang="ts">([\s\S]*?)<\/script>/)[1];
 const output = ts.transpileModule(`${script}
   export { generateWholeClip, closeModal, loadWholeClipArchives, handleKeydown };
   export function configure(settings, danmu, ids = ["second", "first"], encode = true) {
-    renderSettings = settings; encodeDanmu = danmu; selectedLiveIds = ids; reencode = encode;
+    renderSettings = settings; encodeDanmu = danmu; wholeClipArchives.selectedLiveIds = ids; reencode = encode;
   }
   export function state() {
     return { showModal, isSubmitting, generationError, renderSettings };
@@ -37,6 +39,7 @@ async function fixture() {
   });
   const dependencies = {
     "../recording-storage": recordingStorage,
+    "../whole-clip-selection": wholeClipSelection,
     "../state-refresh": { createStateRefresh() {}, watchStateChanges() {} },
     svelte: { untrack: (fn) => fn() },
     "../page-visibility": { pageVisibility: () => () => visible },

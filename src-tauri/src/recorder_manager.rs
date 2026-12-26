@@ -47,6 +47,7 @@ mod recorder_factory;
 #[path = "recorder_manager/empty_recording.rs"]
 mod empty_recording;
 
+mod whole_clip;
 #[cfg(all(test, feature = "headless"))]
 mod whole_clip_tests;
 
@@ -2068,7 +2069,7 @@ impl RecorderManager {
             }
         })?;
 
-        let mut playlists = self
+        let playlists = self
             .get_related_playlists(
                 &platform,
                 &room_id,
@@ -2082,26 +2083,11 @@ impl RecorderManager {
             return Ok(());
         }
 
-        if let Some(selected_live_ids) = selected_live_ids {
-            let mut by_id = std::collections::HashMap::new();
-            for playlist in playlists {
-                by_id.insert(playlist.live_id.clone(), playlist);
-            }
-            let mut ordered = Vec::new();
-            for live_id in selected_live_ids {
-                if let Some(playlist) = by_id.remove(&live_id) {
-                    ordered.push(playlist);
-                }
-            }
-            playlists = ordered;
-        }
-
+        let playlists = whole_clip::in_join_order(playlists, selected_live_ids);
         let Some(first_playlist) = playlists.first() else {
             log::error!("No selected playlists found: {parent_id}");
             return Ok(());
         };
-
-        let title = first_playlist.title.clone();
 
         // Keep image metadata through concatenation; the common encoder prepares
         // each playlist's text and images together in its own temporary directory.
@@ -2124,31 +2110,13 @@ impl RecorderManager {
             vec![None; playlists.len()]
         };
 
-        let output_filename = if let Some(output_name) = output_name {
-            let trimmed = output_name.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                let mut sanitized = sanitize_filename::sanitize(trimmed);
-                if !sanitized.to_lowercase().ends_with(".mp4") {
-                    sanitized.push_str(".mp4");
-                }
-                Some(std::path::PathBuf::from(sanitized))
-            }
-        } else {
-            None
-        };
-
-        let output_filename = if let Some(output_filename) = output_filename {
-            output_filename
-        } else {
-            let timestamp = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
-            let sanitized_filename = sanitize_filename::sanitize(format!(
-                "[full][{platform:?}][{room_id}][{parent_id}][{timestamp}]{title}.mp4"
-            ));
-            std::path::PathBuf::from(sanitized_filename)
-        };
-
+        let output_filename = whole_clip::output_filename(
+            output_name.as_deref(),
+            platform,
+            &room_id,
+            &parent_id,
+            &first_playlist.title,
+        );
         let operation = crate::material::output_operation().await;
         let output_path = crate::material::unused_output_path(
             Path::new(&self.config.read().await.output).join(output_filename),

@@ -1000,6 +1000,31 @@ fn segment_writes(seconds: u64, cached: u64, extra_video_bytes: u64) -> u64 {
     (seconds * SEGMENT_BYTES_PER_SECOND + extra_video_bytes).saturating_sub(cached)
 }
 
+/// The export is staged beside its target. Segments go in the project's
+/// cache when there is one, otherwise beside the target too.
+fn export_writes(
+    target: &Path,
+    duration: f64,
+    bitrate_kbps: u32,
+    segment_cache: Option<(&Path, u64)>,
+) -> [(PathBuf, u64); 2] {
+    let beside_target = target.parent().unwrap_or(target);
+    let (segments, cached) = segment_cache.unwrap_or((beside_target, 0));
+    let seconds = duration.max(0.0).ceil() as u64;
+    let peak_kbps = u64::from(bitrate_kbps) * 5 / 4;
+    let extra_video_bytes = peak_kbps.saturating_sub(12_000) * 1000 / 8 * seconds;
+    [
+        (
+            beside_target.to_path_buf(),
+            seconds * EXPORT_BYTES_PER_SECOND + extra_video_bytes,
+        ),
+        (
+            segments.to_path_buf(),
+            segment_writes(seconds, cached, extra_video_bytes),
+        ),
+    ]
+}
+
 /// Apply the free-space reserve once per disk, including all writes to it.
 async fn check_free_space(writes: &[(PathBuf, u64)]) -> Result<(), String> {
     let mut disks: Vec<(DiskInfo, u64)> = Vec::new();
@@ -1744,29 +1769,17 @@ async fn queue_export(
     let segment_cache = origin
         .project_id()
         .map(|id| cache.join(segment_cache_dir(id)));
-    // The export beside its target, and its segments in the project's cache,
-    // or else beside the target too. Every project is encoded.
-    let target_path = target.path();
-    let beside_target = target_path.parent().unwrap_or(target_path).to_path_buf();
-    let seconds = timeline.duration().max(0.0).ceil() as u64;
-    // Higher selected bitrates also need more space for the output and segments.
-    let peak_kbps = u64::from(timeline.render_settings.bitrate_kbps) * 5 / 4;
-    let extra_video_bytes = peak_kbps.saturating_sub(12_000) * 1000 / 8 * seconds;
     // Existing segments are either reused or removed before writing replacements.
-    let cached = match &segment_cache {
-        Some(directory) => directory_size(directory).await,
-        None => 0,
+    let cached_segments = match segment_cache.as_deref() {
+        Some(directory) => Some((directory, directory_size(directory).await)),
+        None => None,
     };
-    let writes = vec![
-        (
-            beside_target.clone(),
-            seconds * EXPORT_BYTES_PER_SECOND + extra_video_bytes,
-        ),
-        (
-            segment_cache.clone().unwrap_or(beside_target),
-            segment_writes(seconds, cached, extra_video_bytes),
-        ),
-    ];
+    let writes = export_writes(
+        target.path(),
+        timeline.duration(),
+        timeline.render_settings.bitrate_kbps,
+        cached_segments,
+    );
     check_free_space(&writes).await?;
 
     let job = ExportJob {
@@ -2212,6 +2225,37 @@ mod tests {
         );
         assert_eq!(readable_size(20 * 1024 * 1024), "20 MB");
         assert_eq!(readable_size(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
+    }
+
+    #[test]
+    fn export_writes_without_a_cache_stay_beside_the_target() {
+        let target = Path::new("out/video.mp4");
+        assert_eq!(
+            export_writes(target, 0.1, 9_599, None),
+            [
+                (PathBuf::from("out"), EXPORT_BYTES_PER_SECOND),
+                (PathBuf::from("out"), SEGMENT_BYTES_PER_SECOND),
+            ]
+        );
+        let writes = export_writes(target, -1.0, 10_000, None);
+        assert_eq!(writes.map(|(_, bytes)| bytes), [0, 0]);
+    }
+
+    #[test]
+    fn export_writes_credit_cached_bytes_only_against_segments() {
+        let target = Path::new("out/video.mp4");
+        let cache = Path::new("segments");
+        let cached = 2 * SEGMENT_BYTES_PER_SECOND + 100;
+        let writes = export_writes(target, 1.1, 9_600, Some((cache, cached)));
+        assert_eq!(writes[1].1, 0);
+        // 9,601 kbps peaks at 12,001 kbps: 125 extra bytes per second.
+        assert_eq!(
+            export_writes(target, 1.1, 9_601, Some((cache, cached))),
+            [
+                (PathBuf::from("out"), 2 * EXPORT_BYTES_PER_SECOND + 250),
+                (cache.to_path_buf(), 150),
+            ]
+        );
     }
 
     #[tokio::test]
