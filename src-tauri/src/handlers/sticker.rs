@@ -7,6 +7,7 @@ use chrono::Utc;
 use serde::Serialize;
 
 use crate::handlers::utils::decode_data_url;
+use crate::image_signature::has_png_signature;
 use crate::state::State;
 use crate::state_type;
 
@@ -16,7 +17,6 @@ use tauri::State as TauriState;
 /// Directory of the stickers, relative to the output directory.
 pub(super) const STICKER_DIR: &str = "cover_stickers";
 pub(super) const MAX_STICKER_BYTES: usize = 8 * 1024 * 1024;
-const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CoverSticker {
@@ -74,7 +74,7 @@ async fn list_stickers(dir: &Path) -> Result<Vec<CoverSticker>, String> {
 
 /// Save the PNG `bytes` in `dir` as a new sticker.
 async fn save_sticker(dir: &Path, bytes: &[u8]) -> Result<CoverSticker, String> {
-    if !bytes.starts_with(PNG_SIGNATURE) {
+    if !has_png_signature(bytes) {
         return Err("贴纸必须是 PNG 图片".to_string());
     }
     if bytes.len() > MAX_STICKER_BYTES {

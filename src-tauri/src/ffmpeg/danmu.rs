@@ -28,6 +28,7 @@ use crate::{
         danmu_render_plan_for_canvas, image_height, Danmu2AssOptions, DanmuCanvas, DanmuImage,
         DanmuRenderPlan, ImageDanmu, PLAY_RES_Y,
     },
+    image_signature::ImageFormat,
     progress::progress_reporter::ProgressReporterTrait,
 };
 
@@ -111,17 +112,12 @@ fn image_client() -> Result<reqwest::Client, reqwest::Error> {
 // Restrict FFmpeg to image payloads, not playlists or other formats capable of
 // opening additional files/URLs. Do not trust the response MIME type or suffix.
 fn image_extension(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("png")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("gif")
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some("jpg")
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        Some("webp")
-    } else {
-        None
-    }
+    Some(match ImageFormat::detect(bytes)? {
+        ImageFormat::Png => "png",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::WebP => "webp",
+    })
 }
 
 /// The file the image from `url` is decoded into in a job's directory.

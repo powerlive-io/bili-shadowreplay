@@ -3,7 +3,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{handlers::utils::decode_data_url, state::State, state_type};
+use crate::{
+    handlers::utils::decode_data_url, image_signature::has_png_signature, state::State, state_type,
+};
 #[cfg(feature = "gui")]
 use tauri::State as TauriState;
 
@@ -39,7 +41,7 @@ fn store_png(output: &Path, name: &str, image: &str) -> Result<(), String> {
         return Err("截图必须是 72 MiB 以内的 PNG 图片".into());
     }
     let bytes = decode_data_url(image)?;
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if !has_png_signature(&bytes) {
         return Err("截图不是 PNG 图片".into());
     }
     let dir = ensure_gallery(output).map_err(|e| e.to_string())?;

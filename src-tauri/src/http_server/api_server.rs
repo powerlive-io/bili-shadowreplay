@@ -2476,6 +2476,26 @@ fn upload_filename(sanitized: &str) -> String {
     name
 }
 
+async fn write_upload_field(
+    field: &mut axum::extract::multipart::Field<'_>,
+    file: std::fs::File,
+) -> Result<u64, ApiError> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut file = tokio::fs::File::from_std(file);
+    let mut size = 0u64;
+    while let Some(chunk) = field.chunk().await? {
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("写入文件失败: {e}"))?;
+        size += chunk.len() as u64;
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("刷新文件缓冲区失败: {e}"))?;
+    Ok(size)
+}
+
 /// `file_field` preserves the endpoints' existing field selection: standalone
 /// uploads accept any file field, while upload-and-import accepts only `files`.
 async fn receive_batch_upload(
@@ -2536,17 +2556,7 @@ async fn receive_batch_upload(
         // this future and race TempDir's cleanup. Keep payload writes async.
         let file = std::fs::File::create_new(batch.directory.path().join(&name))
             .map_err(|e| format!("创建文件失败: {e}"))?;
-        let mut file = tokio::fs::File::from_std(file);
-        let mut size = 0u64;
-        while let Some(chunk) = field.chunk().await? {
-            tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
-                .await
-                .map_err(|e| format!("写入文件失败: {e}"))?;
-            size += chunk.len() as u64;
-        }
-        tokio::io::AsyncWriteExt::flush(&mut file)
-            .await
-            .map_err(|e| format!("刷新文件缓冲区失败: {e}"))?;
+        let size = write_upload_field(&mut field, file).await?;
         batch.files.push(UploadedFileInfo {
             file_path: name,
             original_name,
@@ -2605,6 +2615,37 @@ mod batch_upload_tests {
         let json = serde_json::to_value(&first).unwrap();
         assert_eq!(json["eventId"], first.event_id);
         assert_eq!(json["uploadedFiles"][0]["filePath"], "video.mp4");
+    }
+
+    #[tokio::test]
+    async fn single_and_batch_uploads_preserve_and_count_all_chunks() {
+        use futures::StreamExt;
+
+        let session = TempStorage::new().unwrap();
+        let request = || {
+            let chunks: [&[u8]; 3] = [
+                b"--batch\r\nContent-Disposition: form-data; name=\"file\"; filename=\"video.mp4\"\r\n\r\n",
+                b"first\x00",
+                b"\xfflast\r\n--batch--\r\n",
+            ];
+            let stream = futures::stream::iter(chunks).then(|chunk| async move {
+                // Otherwise the multipart parser can coalesce all ready frames.
+                tokio::task::yield_now().await;
+                Ok::<_, std::io::Error>(chunk)
+            });
+            multipart(Body::from_stream(stream))
+        };
+        let expected = b"first\x00\xfflast";
+        let single = receive_upload(&session, request().await).await.unwrap();
+        assert_eq!(single.file_size, expected.len() as u64);
+        assert_eq!(std::fs::read(single.file_path).unwrap(), expected);
+
+        let batch = receive_batch_upload(&session, request().await, None)
+            .await
+            .unwrap();
+        let (files, _) = batch.retain().unwrap();
+        assert_eq!(files[0].size, expected.len() as u64);
+        assert_eq!(std::fs::read(&files[0].file_path).unwrap(), expected);
     }
 
     #[tokio::test]
@@ -2926,18 +2967,7 @@ async fn receive_upload(
                     .map_err(|e| format!("创建文件失败: {}", e))?;
                 let (file, guard) = partial.into_parts();
                 staged_file = Some(guard);
-                let mut file = tokio::fs::File::from_std(file);
-
-                while let Some(chunk) = field.chunk().await? {
-                    tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
-                        .await
-                        .map_err(|e| format!("写入文件失败: {}", e))?;
-                    file_size += chunk.len() as u64;
-                }
-
-                tokio::io::AsyncWriteExt::flush(&mut file)
-                    .await
-                    .map_err(|e| format!("刷新文件缓冲区失败: {}", e))?;
+                file_size = write_upload_field(&mut field, file).await?;
             }
             "roomId" => {
                 // The room is selected at import time, not during staging.

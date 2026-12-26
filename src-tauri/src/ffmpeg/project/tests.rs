@@ -60,6 +60,18 @@ fn portrait_and_square_canvases_fit_the_entire_main_picture() {
 }
 
 #[test]
+fn overlay_dimensions_require_a_png_signature_and_ihdr() {
+    let mut header = *b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x01";
+    assert_eq!(overlay_png_dimensions(&header), Some((2, 1)));
+    assert_eq!(overlay_png_dimensions(&header[..23]), None);
+    header[12] = b'X';
+    assert_eq!(overlay_png_dimensions(&header), None);
+    header[12] = b'I';
+    header[0] = 0;
+    assert_eq!(overlay_png_dimensions(&header), None);
+}
+
+#[test]
 fn portrait_canvas_scales_overlay_coordinates() {
     let overlays = [RenderOverlay {
         start: 0.0,

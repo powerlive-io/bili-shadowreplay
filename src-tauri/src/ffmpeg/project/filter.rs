@@ -3,6 +3,7 @@ use std::fmt::Write;
 use ::native_overlay::cover::MotionElement;
 
 use crate::danmu2ass::ImageDanmu;
+use crate::image_signature::has_png_signature;
 use crate::project::{
     motion_frame, ArtworkAnimation, ArtworkEasing, ArtworkKeyframe, ArtworkMotion, TransitionFade,
     VideoMotion, MAX_VOLUME,
@@ -703,7 +704,7 @@ pub(super) fn overlay_filter_for_canvas(
 
 /// PNG's mandatory IHDR stores its unscaled raster size before image data.
 pub(crate) fn overlay_png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
-    if !png.starts_with(b"\x89PNG\r\n\x1a\n") || png.get(12..16)? != b"IHDR" {
+    if !has_png_signature(png) || png.get(12..16)? != b"IHDR" {
         return None;
     }
     let width = u32::from_be_bytes(png.get(16..20)?.try_into().ok()?);
