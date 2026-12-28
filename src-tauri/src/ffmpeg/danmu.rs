@@ -237,28 +237,15 @@ async fn prepare_images(danmus: &[DanmuEntry], directory: &Path) -> HashMap<Url,
         .await
 }
 
-#[cfg(test)]
 pub(super) fn overlay_graph(fps: f64, pipeline: hwaccel::RenderPipeline) -> String {
-    overlay_graph_for_canvas(fps, pipeline, (1920, 1080))
-}
-
-fn overlay_graph_for_canvas(
-    fps: f64,
-    pipeline: hwaccel::RenderPipeline,
-    (width, height): (u32, u32),
-) -> String {
     if pipeline.uses_gpu() {
-        return format!(
-            "[0:v]{},fps={fps}[outv]\n",
-            hwaccel::scale_pad_filter(width, height, true),
-        );
+        return format!("[0:v]fps={fps}[outv]\n");
     }
     // Change FPS before compositing, not only at the encoder, so motion is
     // actually evaluated at 60+ FPS rather than duplicating already-drawn frames.
     let mut filter = format!(
-        "[0:v]{},fps={fps},format=bgra[base];\n\
+        "[0:v]fps={fps}[base];\n\
          [base][1:v]overlay=shortest=1:format=rgb:alpha=premultiplied[composited];\n",
-        hwaccel::scale_pad_filter(width, height, false),
     );
     // Keep the premultiplied colours in RGB until they have been composited;
     // converting the transparent layer to subsampled YUV first damages edges.
@@ -435,7 +422,7 @@ async fn encode_danmu_plan<R: ProgressReporterTrait>(
         });
     }
     let (width, height) = hwaccel::output_dimensions_from_probe(&probe, settings);
-    let graph = overlay_graph_for_canvas(fps, pipeline, (width, height));
+    let graph = overlay_graph(fps, pipeline);
     let spec = OverlaySpec {
         input: native_overlay::RenderInput {
             documents: vec![native_overlay::AssSource {
@@ -459,7 +446,14 @@ async fn encode_danmu_plan<R: ProgressReporterTrait>(
     video.filter = None;
     let (num, den) = ffmpeg_utils::parse_frame_rate(fps).map_err(|error| error.to_string())?;
     video.frame_rate = FrameRatePolicy::Constant { num, den };
-    let mut media = overlay_media_plan(input, absolute_output.clone(), graph, "outv", video);
+    let mut media = overlay_media_plan(
+        input,
+        absolute_output,
+        (width, height),
+        graph,
+        "outv",
+        video,
+    );
     media.resources.extend(resource);
     run_overlay_plan(
         media,
@@ -479,13 +473,14 @@ async fn encode_danmu_plan<R: ProgressReporterTrait>(
 pub(super) fn overlay_media_plan(
     input: PathBuf,
     output: PathBuf,
+    (width, height): (u32, u32),
     graph: String,
     label: &str,
     video: ffmpeg_utils::VideoEncodeOptions,
 ) -> MediaPlan {
     let gpu_composition = video.frame_processor;
     MediaPlan {
-        inputs: vec![MediaInput::file(input)],
+        inputs: vec![MediaInput::file(input).with_overlay_canvas(width, height, gpu_composition)],
         outputs: vec![MediaOutput::file(output)],
         routes: vec![
             StreamRoute {
@@ -613,6 +608,73 @@ mod tests {
     #[tokio::test]
     async fn native_danmu_export_preserves_sixty_fps_and_copied_audio_without_cli() {
         assert_danmu_export(None).await;
+    }
+
+    #[tokio::test]
+    async fn native_danmu_export_keeps_the_timeline_across_a_resolution_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("material.mp4");
+        // Stream-copying a live recording can leave multiple H.264 sequences
+        // in one MP4 track. The second sequence starts one second into the cut.
+        let mut video = Vec::new();
+        for (color, size) in [("blue", "320x180"), ("red", "180x320")] {
+            let part = directory.path().join(format!("{color}.h264"));
+            run_ffmpeg(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color={color}:s={size}:r=30:d=1"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                ],
+                &part,
+            )
+            .await;
+            video.extend(std::fs::read(part).unwrap());
+        }
+        let joined = directory.path().join("joined.h264");
+        std::fs::write(&joined, video).unwrap();
+        run_ffmpeg(
+            &[
+                "-r",
+                "30",
+                "-i",
+                joined.to_str().unwrap(),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=2",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+            ],
+            &source,
+        )
+        .await;
+        let output = encode_video_danmu(
+            None::<&NoopReporter>,
+            &source,
+            &[entry(0, "text")],
+            &Danmu2AssOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let metadata = ffmpeg_utils::extract_video_metadata(&output).await.unwrap();
+        assert_eq!((metadata.width, metadata.height), (320, 180));
+        assert_eq!(metadata.fps, 60.0);
+        assert!((metadata.duration - 2.0).abs() < 0.02);
+        assert_eq!(metadata.audio_codec, "aac");
+        let before = rgb_frame_at_size(&output, 0.5, 320, 180).await;
+        let after = rgb_frame_at_size(&output, 1.5, 320, 180).await;
+        let center = (90 * 320 + 160) * 3;
+        assert!(before[center + 2] > 200 && after[center] > 200);
+        assert!(after[90 * 320 * 3] < 30, "portrait video should be padded");
+        assert!(after.chunks_exact(3).any(|p| p[1] > 100), "missing danmaku");
     }
 
     #[tokio::test]
@@ -1029,22 +1091,9 @@ mod tests {
     }
 
     #[test]
-    fn native_overlay_graphs_use_selected_canvas_on_cpu_and_gpu() {
-        for pipeline in [
-            hwaccel::RenderPipeline::cpu("libx264"),
-            hwaccel::RenderPipeline::gpu("h264_vulkan"),
-        ] {
-            let graph = overlay_graph_for_canvas(60.0, pipeline, (2160, 3840));
-            assert!(graph.contains("scale=2160:3840:force_original_aspect_ratio=decrease"));
-            assert!(graph.contains("pad=2160:3840:"));
-            assert!(!graph.contains("1920:1080"));
-        }
-    }
-
-    #[test]
     fn text_only_and_vaapi_graphs_have_explicit_output_formats() {
         let text = overlay_graph(60.0, hwaccel::RenderPipeline::cpu("libx264"));
-        assert!(text.contains("fps=60,format=bgra[base]"));
+        assert!(text.contains("[0:v]fps=60[base]"));
         assert!(text.contains("[base][1:v]overlay=shortest=1:format=rgb:alpha=premultiplied"));
         assert!(!text.contains("ass="));
         assert!(
@@ -1053,7 +1102,7 @@ mod tests {
         );
         assert!(text.contains("format=yuv420p[outv]"));
         let hardware = overlay_graph(120.0, hwaccel::RenderPipeline::cpu("hevc_vaapi"));
-        assert!(hardware.contains("fps=120,format=bgra[base]"));
+        assert!(hardware.contains("[0:v]fps=120[base]"));
         assert!(hardware.ends_with("format=nv12,hwupload[outv]\n"));
         for encoder in ["h264_videotoolbox", "hevc_nvenc"] {
             assert!(overlay_graph(60.0, hwaccel::RenderPipeline::cpu(encoder))
@@ -1195,6 +1244,10 @@ mod tests {
     }
 
     async fn rgb_frame(file: &Path, seconds: f64) -> Vec<u8> {
+        rgb_frame_at_size(file, seconds, 1920, 1080).await
+    }
+
+    async fn rgb_frame_at_size(file: &Path, seconds: f64, width: usize, height: usize) -> Vec<u8> {
         let result = ffmpeg_command()
             .args(["-v", "error", "-ss", &seconds.to_string(), "-i"])
             .arg(file)
@@ -1215,7 +1268,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert_eq!(result.stdout.len(), 1920 * 1080 * 3);
+        assert_eq!(result.stdout.len(), width * height * 3);
         result.stdout
     }
 

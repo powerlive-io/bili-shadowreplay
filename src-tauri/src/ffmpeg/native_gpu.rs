@@ -900,6 +900,7 @@ mod tests {
             for opacity in [0.0, 0.5, 1.0] {
                 let output = directory.path().join("composited.mp4");
                 let mut plan = moving_plan(&srgb, &output, encoder);
+                plan.inputs[0] = ffmpeg_utils::MediaInput::file(&srgb);
                 plan.inputs.push(ffmpeg_utils::MediaInput::file(&bt709));
                 let graph = plan.filter_graph.as_mut().unwrap();
                 let scale = super::super::hwaccel::GPU_SCALE_PAD_FILTER;
@@ -1160,6 +1161,7 @@ mod tests {
         let mut plan = super::super::danmu::overlay_media_plan(
             source.to_path_buf(),
             output.to_path_buf(),
+            (1920, 1080),
             super::super::danmu::overlay_graph(
                 60.0,
                 super::super::hwaccel::RenderPipeline::gpu(encoder),
@@ -1171,8 +1173,8 @@ mod tests {
         // converts the matrix/range; tag that common reference consistently.
         let graph = plan.filter_graph.as_mut().unwrap();
         graph.spec = graph.spec.replace(
-            "format=nv12[outv]",
-            "format=nv12,setparams=colorspace=bt709:range=limited:color_primaries=bt709:color_trc=bt709[outv]",
+            "[outv]",
+            ",setparams=colorspace=bt709:range=limited:color_primaries=bt709:color_trc=bt709[outv]",
         );
         plan
     }

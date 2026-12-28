@@ -48,14 +48,14 @@ pub use hls::{
 pub use image::normalize_image_to_png;
 pub use media::{
     execute_media_plan, execute_with_sources, parse_frame_rate, probe_video_encoder,
-    raw_video_channel, AudioEncodeOptions, AvOptions, ColorSource, FilterGraphPlan,
-    FrameRatePolicy, GraphInput, GraphOutput, HardwareDevice, InputSeek, MediaBindings, MediaError,
-    MediaInput, MediaJobResult, MediaKind, MediaOutput, MediaPlan, MediaProgress,
-    MediaProgressCallback, MediaProgressTotal, MediaResourceLease, MediaSource, MediaStage,
-    NegativeTs, RawVideoAlpha, RawVideoCancelHandle, RawVideoFrame, RawVideoInput, RawVideoSender,
-    RawVideoSpec, RawVideoStats, SilenceSource, StreamMode, StreamRoute, StreamSelector,
-    StreamSource, SubtitleEncodeOptions, VideoEncodeOptions, VideoFrame, VideoFrameInfo,
-    VideoFrameProcessor, VideoFrameProcessorFactory, VideoRational,
+    raw_video_channel, scale_pad_filter, AudioEncodeOptions, AvOptions, ColorSource,
+    FilterGraphPlan, FrameRatePolicy, GraphInput, GraphOutput, HardwareDevice, InputSeek,
+    MediaBindings, MediaError, MediaInput, MediaJobResult, MediaKind, MediaOutput, MediaPlan,
+    MediaProgress, MediaProgressCallback, MediaProgressTotal, MediaResourceLease, MediaSource,
+    MediaStage, NegativeTs, RawVideoAlpha, RawVideoCancelHandle, RawVideoFrame, RawVideoInput,
+    RawVideoSender, RawVideoSpec, RawVideoStats, SilenceSource, StreamMode, StreamRoute,
+    StreamSelector, StreamSource, SubtitleEncodeOptions, VideoEncodeOptions, VideoFrame,
+    VideoFrameInfo, VideoFrameProcessor, VideoFrameProcessorFactory, VideoRational,
 };
 pub use metadata::{
     extract_video_metadata, extract_video_metadata_from_bytes, extract_video_metadata_from_parts,

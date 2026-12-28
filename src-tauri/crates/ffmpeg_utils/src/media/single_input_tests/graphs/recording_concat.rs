@@ -1,5 +1,5 @@
 //! Shared-graph boundaries for recorded fragments. Changing inputs must be
-//! encoded independently before entering a stateful composition graph.
+//! normalized independently before entering a stateful composition graph.
 use super::*;
 
 fn fragment(path: &Path, size: &str, color: &str, duration: f64, start: f64, filter: &str) {
@@ -300,6 +300,56 @@ fn frame_colors(target: &Path) -> (usize, usize) {
     }
     eprintln!("decoded content: {red} red frames, {blue} blue frames");
     (red, blue)
+}
+
+#[tokio::test]
+async fn overlay_canvas_keeps_every_frame_across_repeated_format_changes() {
+    if !has_cli() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let ts = directory.path().join("assembled.ts");
+    let mp4 = directory.path().join("material.mp4");
+    let mut bytes = Vec::new();
+    for (i, (size, color, filter)) in [
+        (
+            "160x90",
+            "red",
+            "setsar=1,setparams=colorspace=bt470bg:range=limited",
+        ),
+        (
+            "160x90",
+            "red",
+            "setsar=1,setparams=colorspace=bt709:range=limited",
+        ),
+        ("90x160", "blue", "setsar=2,format=yuv444p"),
+        ("160x90", "red", "setsar=1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let part = directory.path().join(format!("{i}.ts"));
+        fragment(&part, size, color, 1.0, 30.0 + i as f64, filter);
+        bytes.extend(fs::read(part).unwrap());
+    }
+    fs::write(&ts, bytes).unwrap();
+    remux(&ts, &mp4).await;
+    // Both backends prepare their base on the CPU; no GPU is needed here.
+    for gpu in [false, true] {
+        let target = directory.path().join(format!("scaled-{gpu}.mp4"));
+        let job = graph_plan(
+            vec![MediaInput::file(&mp4).with_overlay_canvas(160, 120, gpu)],
+            vec![MediaOutput::file(&target)],
+            "[0:v]fps=60[v]",
+            vec![binding(0, true)],
+            vec![graph_route("v", 0, StreamMode::Video(video_options()))],
+            vec![output("v", true)],
+        );
+        execute_media_plan(job, None).await.unwrap();
+        assert_eq!(snapshot(&target).streams[0].size, (160, 120));
+        assert_eq!(frame_colors(&target), (180, 60));
+        assert_duration(&target, 4.0);
+    }
 }
 
 #[tokio::test]

@@ -110,16 +110,11 @@ fn subtitle_output_name(
     }
 }
 
-#[cfg(test)]
 fn native_subtitle_graph(encoder: &str) -> String {
-    native_subtitle_graph_for_canvas(encoder, (1920, 1080))
-}
-
-fn native_subtitle_graph_for_canvas(encoder: &str, (width, height): (u32, u32)) -> String {
     let output_format = hwaccel::output_format_filter(encoder);
     // FFmpeg shifts the source's common container origin, preserving relative
     // A/V delay. Never rebase only video with setpts=PTS-STARTPTS here.
-    format!("[0:v]{scale},format=bgra[base];[base][1:v]overlay=format=rgb:alpha=premultiplied:eof_action=pass:repeatlast=0:shortest=0,{output_format}[video]",scale=hwaccel::scale_pad_filter(width, height, false))
+    format!("[0:v][1:v]overlay=format=rgb:alpha=premultiplied:eof_action=pass:repeatlast=0:shortest=0,{output_format}[video]")
 }
 
 #[cfg(test)]
@@ -187,7 +182,8 @@ async fn encode_native_srt_with_resources<R: ProgressReporterTrait>(
     let mut plan = super::danmu::overlay_media_plan(
         file.to_path_buf(),
         output.to_path_buf(),
-        native_subtitle_graph_for_canvas(encoder, (width, height)),
+        (width, height),
+        native_subtitle_graph(encoder),
         "video",
         video,
     );
@@ -563,10 +559,7 @@ mod subtitle_tests {
     #[test]
     fn native_graph_preserves_source_timeline_and_ends_with_source_video() {
         let graph = native_subtitle_graph("libx264");
-        assert!(graph.starts_with(&format!(
-            "[0:v]{},format=bgra[base]",
-            hwaccel::H264_SCALE_PAD_FILTER
-        )));
+        assert!(graph.starts_with("[0:v][1:v]overlay=format=rgb"));
         assert!(graph.contains("alpha=premultiplied:eof_action=pass:repeatlast=0:shortest=0"));
         assert!(!graph.contains("setpts"));
         assert!(graph.ends_with("format=yuv420p[video]"));

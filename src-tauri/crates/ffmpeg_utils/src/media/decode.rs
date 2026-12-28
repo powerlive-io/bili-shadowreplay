@@ -119,6 +119,7 @@ pub(super) struct GraphDecoder {
     pub(super) rotation: Option<[i32; 9]>,
     pub(super) template: Option<DecodedFrame>,
     sar: VideoSar,
+    overlay: Option<video::OverlayScaler>,
     pending: VecDeque<DecodedFrame>,
     pending_bytes: usize,
     packets: VecDeque<Packet>,
@@ -155,6 +156,7 @@ impl GraphDecoder {
         }
         let mut rate = Rational(0, 1);
         let mut rotation = None;
+        let mut overlay = None;
         let decoder = match stream.parameters().medium() {
             media::Type::Audio => Decoder::Audio(
                 decoder
@@ -175,6 +177,10 @@ impl GraphDecoder {
                     .side_data()
                     .find(|s| s.kind() == ffmpeg::packet::side_data::Type::DisplayMatrix)
                     .and_then(|s| crate::video_frame::display_matrix(s.data()));
+                if let Some(filter) = &source.overlay_filter {
+                    // Rotate before fitting the canvas, not again in the shared graph.
+                    overlay = Some(video::OverlayScaler::new(filter.clone(), rotation.take()));
+                }
                 let decoder = decoder
                     .video()
                     .map_err(|e| util::error("视频图解码器错误", e))?;
@@ -197,6 +203,7 @@ impl GraphDecoder {
             rotation,
             template: None,
             sar: VideoSar::default(),
+            overlay,
             pending: VecDeque::new(),
             pending_bytes: 0,
             packets: VecDeque::new(),
@@ -344,6 +351,9 @@ impl GraphDecoder {
                     clock.set_decoder_rate(d.frame_rate().unwrap_or(Rational(0, 1)));
                     clock.normalize(f)?;
                     self.sar.normalize(f);
+                    if let Some(overlay) = &mut self.overlay {
+                        perf::measure("cpu_filter", || overlay.apply(f, self.base, self.rate))?;
+                    }
                 }
                 _ => unreachable!(),
             }

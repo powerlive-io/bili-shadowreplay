@@ -35,7 +35,11 @@ input formats or rotation transforms before submitting frames to libavfilter.
 Forwarding changed dimensions is unsafe even when scale is present: pad,
 transpose and other filters retain their startup dimensions. Output frames must
 also match the encoder's fixed format. Failures do not publish partial output.
-Callers must normalize changing inputs separately. Whole-recording exports use
+Callers must normalize changing inputs separately. For danmaku and subtitle
+burns, `with_overlay_canvas` runs rotation, scaling, padding and pixel conversion
+on each decoded frame before it reaches the graph. Only this stateless stage
+restarts on format changes; the shared FPS and overlay filters keep their
+timeline and buffered frames. Whole-recording exports use
 independent video encodes and lossless PCM audio in temporary MOV files, then
 copy video and encode a single AAC stream at the join. This avoids inserting
 per-segment AAC pre-roll. Independent encodes retain their own format-change
