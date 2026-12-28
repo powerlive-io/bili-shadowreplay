@@ -26,6 +26,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+mod normalize;
+
 struct LiveGuard(Vec<RawVideoCancelHandle>);
 impl Drop for LiveGuard {
     fn drop(&mut self) {
@@ -325,6 +327,7 @@ struct Binding {
     raw: Option<RawVideoReader>,
     gain_cursor: u64,
     template: Option<DecodedFrame>,
+    normalizer: Option<normalize::InputNormalizer>,
     rate: Rational,
     base: Rational,
     rotation: Option<[i32; 9]>,
@@ -603,6 +606,7 @@ impl Job {
                     raw: None,
                     gain_cursor: 0,
                     template: None,
+                    normalizer: None,
                     rate: Rational(0, 1),
                     base: Rational(1, ffi::AV_TIME_BASE),
                     rotation: None,
@@ -1371,30 +1375,43 @@ impl Job {
         } else {
             return Ok(false);
         };
-        if let Some(mut frame) = frame {
-            // Never rebuild a running shared graph: concat/xfade would lose
-            // their timeline and buffered frames while encoders retain theirs.
-            // Do not forward changed properties either: pad/transpose and other
-            // filters retain dimensions negotiated at startup and can access
-            // buffers out of bounds. Normalize changing inputs independently.
-            let binding = &self.bindings[index];
-            if !binding
-                .template
-                .as_ref()
-                .ok_or("共享滤镜图输入没有初始格式")?
-                .matches_format(&frame)?
-            {
+        let binding = &mut self.bindings[index];
+        let graph = self.graph.as_mut().unwrap();
+        let mut source = graph
+            .graph
+            .get(&graph.sources[index])
+            .ok_or("共享图输入不存在")?;
+        let template = binding
+            .template
+            .as_ref()
+            .ok_or("共享滤镜图输入没有初始格式")?;
+        let mut submit = |mut frame: DecodedFrame| {
+            // Even after normalization, never let pad/transpose access a buffer
+            // with dimensions different from those negotiated at startup.
+            if !template.matches_format(&frame)? {
                 return Err(format!(
                     "共享滤镜图输入{}的媒体格式发生变化，请先单独转码该输入",
                     binding.input
                 ));
             }
+            let result = unsafe {
+                ffi::av_buffersrc_add_frame_flags(
+                    source.as_mut_ptr(),
+                    frame.as_mut_ptr(),
+                    ffi::AV_BUFFERSRC_FLAG_KEEP_REF as i32,
+                )
+            };
+            if result < 0 && result != ffi::AVERROR_EOF {
+                return Err(util::error(
+                    "提交共享图输入失败",
+                    ffmpeg::Error::from(result),
+                ));
+            }
+            Ok(())
+        };
+        if let Some(mut frame) = frame {
             if let Some(rotation) = frame.rotation() {
-                let initial = binding
-                    .template
-                    .as_ref()
-                    .and_then(DecodedFrame::rotation)
-                    .or(binding.rotation);
+                let initial = template.rotation().or(binding.rotation);
                 // Rotation is an explicit filter chain configured at startup,
                 // not a property buffer/scale can renegotiate for us.
                 if crate::video_frame::rotation_filters(Some(rotation))
@@ -1411,37 +1428,31 @@ impl Job {
             if let DecodedFrame::Video(f) = &mut frame {
                 f.remove_side_data(frame::side_data::Type::DisplayMatrix);
             }
-            let graph = self.graph.as_mut().unwrap();
-            let mut source = graph
-                .graph
-                .get(&graph.sources[index])
-                .ok_or("共享图输入不存在")?;
-            let result = perf::measure("cpu_filter", || unsafe {
-                ffi::av_buffersrc_add_frame_flags(
-                    source.as_mut_ptr(),
-                    frame.as_mut_ptr(),
-                    ffi::AV_BUFFERSRC_FLAG_KEEP_REF as i32,
-                )
-            });
-            if result < 0 && result != ffi::AVERROR_EOF {
-                return Err(util::error(
-                    "提交共享图输入失败",
-                    ffmpeg::Error::from(result),
-                ));
-            }
+            perf::measure("cpu_filter", || {
+                if self.plan.normalize_graph_inputs && binding.decoder.is_some() {
+                    normalize::feed(
+                        &mut binding.normalizer,
+                        frame,
+                        template,
+                        binding.base,
+                        binding.rate,
+                        &mut submit,
+                    )
+                } else {
+                    submit(frame)
+                }
+            })?;
             return Ok(true);
         }
-        if self.bindings[index].eof {
-            let graph = self.graph.as_mut().unwrap();
-            let mut source = graph
-                .graph
-                .get(&graph.sources[index])
-                .ok_or("共享图输入不存在")?;
+        if binding.eof {
+            if let Some(mut normalizer) = binding.normalizer.take() {
+                normalizer.drain(&mut submit)?;
+            }
             source
                 .source()
                 .flush()
                 .map_err(|e| util::error("结束共享图输入失败", e))?;
-            self.bindings[index].flushed = true;
+            binding.flushed = true;
             return Ok(true);
         }
         Ok(false)

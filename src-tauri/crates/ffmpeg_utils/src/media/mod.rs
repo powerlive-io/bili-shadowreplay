@@ -35,6 +35,9 @@ pub struct MediaPlan {
     pub outputs: Vec<MediaOutput>,
     pub routes: Vec<StreamRoute>,
     pub filter_graph: Option<FilterGraphPlan>,
+    /// Adapt file streams that change format to their first decoded frame
+    /// before feeding a fixed composition. Other graphs reject such changes.
+    pub normalize_graph_inputs: bool,
     pub resources: Vec<MediaResourceLease>,
     pub progress_total: MediaProgressTotal,
 }
