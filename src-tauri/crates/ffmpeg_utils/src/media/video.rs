@@ -78,19 +78,28 @@ impl InputFormat {
 /// Scaling can round a dimension and compensate with a non-square SAR.
 /// Concat checks SAR as well as size, so normalize after scale/pad.
 pub fn scale_pad_filter(width: u32, height: u32, gpu: bool) -> String {
+    let size = format!("{width}:{height}:force_original_aspect_ratio=decrease");
+    scale_and_pad(&size, width, height, gpu)
+}
+
+fn scale_and_pad(size: &str, width: u32, height: u32, gpu: bool) -> String {
     let conversion = if gpu {
         ":out_color_matrix=bt709:out_range=tv,format=nv12"
     } else {
         ""
     };
-    format!("scale={width}:{height}:force_original_aspect_ratio=decrease{conversion},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+    format!("scale={size}{conversion},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
 }
 
 impl super::MediaInput {
     /// Normalize decoded video before it enters a shared overlay graph. Keep
     /// frame rate conversion and composition on the uninterrupted graph clock.
     pub fn with_overlay_canvas(mut self, width: u32, height: u32, gpu: bool) -> Self {
-        let mut filter = scale_pad_filter(width, height, gpu);
+        // Fit the display aspect after autorotation, not the coded dimensions.
+        // `dar` includes SAR and works on FFmpeg 6, which lacks scale's reset_sar.
+        let size =
+            format!("'clip(round({height}*dar),1,{width})':'clip(round({width}/dar),1,{height})'");
+        let mut filter = scale_and_pad(&size, width, height, gpu);
         filter.push_str(if gpu {
             ",setparams=colorspace=bt709:range=limited"
         } else {
@@ -580,5 +589,52 @@ impl VideoStage {
             return Err("硬件探测没有完成三帧编码".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MediaInput;
+
+    #[test]
+    fn overlay_fits_display_aspect_across_sar_changes() {
+        crate::metadata::initialize().unwrap();
+        for gpu in [false, true] {
+            let input = MediaInput::file("clip.mp4").with_overlay_canvas(160, 90, gpu);
+            let mut scaler = OverlayScaler::new(input.overlay_filter.unwrap(), None);
+            for (sar, width, height) in [
+                (Rational(1, 1), 160, 90),
+                (Rational(2, 1), 160, 45),
+                (Rational(1, 2), 80, 90),
+                (Rational(1, 1), 160, 90),
+            ] {
+                let mut frame = frame::Video::new(format::Pixel::YUV420P, 160, 90);
+                frame.data_mut(0).fill(235);
+                frame.data_mut(1).fill(128);
+                frame.data_mut(2).fill(128);
+                unsafe { (*frame.as_mut_ptr()).sample_aspect_ratio = sar.into() };
+                scaler
+                    .apply(&mut frame, Rational(1, 30), Rational(30, 1))
+                    .unwrap();
+                assert_eq!(frame.aspect_ratio(), Rational(1, 1));
+                assert_eq!((frame.width(), frame.height()), (160, 90));
+                // Count white pixels across the center of the padded image.
+                // NV12 padding can round the active area to a chroma boundary.
+                let step = match (gpu, frame.format()) {
+                    (true, format::Pixel::NV12) => 1,
+                    (false, format::Pixel::BGRA) => 4,
+                    other => panic!("unexpected overlay format: {other:?}"),
+                };
+                let white =
+                    |x: usize, y: usize| frame.data(0)[y * frame.stride(0) + x * step] > 200;
+                let w = (0..160).filter(|&x| white(x, 45)).count();
+                let h = (0..90).filter(|&y| white(80, y)).count();
+                assert!(
+                    w.abs_diff(width) <= 1 && h.abs_diff(height) <= 1,
+                    "gpu={gpu} SAR={sar:?}: got {w}x{h}, expected {width}x{height}"
+                );
+            }
+        }
     }
 }
