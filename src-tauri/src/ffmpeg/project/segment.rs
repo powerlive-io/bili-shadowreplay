@@ -715,6 +715,7 @@ impl Render<'_> {
         ];
         let plan = ffmpeg_utils::MediaPlan {
             inputs,
+            normalize_graph_inputs: true,
             outputs: vec![
                 ffmpeg_utils::MediaOutput::file(self.directory.join(&partial_video)),
                 ffmpeg_utils::MediaOutput::file(self.directory.join(&partial_sound)),

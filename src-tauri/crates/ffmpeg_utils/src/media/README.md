@@ -39,15 +39,25 @@ input formats or rotation transforms before submitting frames to libavfilter.
 Forwarding changed dimensions is unsafe even when scale is present: pad,
 transpose and other filters retain their startup dimensions. Output frames must
 also match the encoder's fixed format. Failures do not publish partial output.
-Callers must normalize changing inputs separately. For danmaku and subtitle
-burns, `with_overlay_canvas` runs rotation, scaling, padding and pixel conversion
-on each decoded frame before it reaches the graph. Only this stateless stage
-restarts on format changes; the shared FPS and overlay filters keep their
-timeline and buffered frames. Whole-recording exports use
-independent video encodes and lossless PCM audio in temporary MOV files, then
-copy video and encode a single AAC stream at the join. This avoids inserting
-per-segment AAC pre-roll. Independent encodes retain their own format-change
-handling without resetting a composition.
+
+For danmaku and subtitle burns, `with_overlay_canvas` rotates, scales, pads
+and converts each decoded frame directly to the selected canvas. Only this
+stateless stage restarts on format changes. Its output already matches the
+graph template, so the general normalizer passes it through without a second
+conversion. The shared FPS and overlay filters keep their timeline and frames.
+
+Project segments, danmaku overlays and filtered joins opt into
+`MediaPlan::normalize_graph_inputs`. Only when a decoded file stream changes
+format, a separate per-stream filter converts it to the first frame's format
+before the shared graph's safety check. Video is fitted and padded without
+resetting timestamps. Audio resamplers drain on each change and at EOF.
+Rotation changes reaching the shared graph still fail, and raw sources are
+never converted.
+
+Whole-recording exports use independent video encodes and lossless PCM audio
+in temporary MOV files, then copy video and encode a single AAC stream at the
+join. This avoids inserting per-segment AAC pre-roll. Independent encodes
+retain their own format-change handling without resetting a composition.
 
 The encoder stage validates AVOptions against the linked codec and rejects
 unused options. To check hardware readiness, it opens the configured encoder,

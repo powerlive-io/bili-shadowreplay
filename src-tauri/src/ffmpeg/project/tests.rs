@@ -3578,6 +3578,80 @@ async fn sounds_play_on_across_segments_where_they_are_placed() {
 }
 
 #[tokio::test]
+async fn project_segments_keep_danmaku_and_audio_across_input_format_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let part = directory.path().join("part.ts");
+    let mut recording = Vec::new();
+    // One recording switches to portrait and back. The second segment seeks
+    // into preroll, so a converter reset must not reset fps/trim or overlays.
+    for (start, color, size) in [
+        ("30", "red", "320x180"),
+        ("31", "blue", "180x320"),
+        ("32", "red", "320x180"),
+    ] {
+        run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color={color}:s={size}:r=24:d=1"),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=sample_rate=48000:duration=1",
+                "-c:v",
+                "libx264",
+                "-c:a",
+                "aac",
+                "-output_ts_offset",
+                start,
+            ],
+            &part,
+        )
+        .await;
+        recording.extend(std::fs::read(&part).unwrap());
+    }
+    std::fs::write(&part, recording).unwrap();
+    let source = directory.path().join("clip.mp4");
+    run_ffmpeg(&["-i", part.to_str().unwrap(), "-c", "copy"], &source).await;
+    let output = directory.path().join("out.mp4");
+    let main = RenderClip {
+        path: source,
+        start: 0.25,
+        duration: 2.5,
+        file_duration: 3.,
+        ..clip(true, 24.)
+    };
+    let project = ProjectRender {
+        fps: 24.,
+        overlays: vec![],
+        danmus: vec![text_danmu(100)],
+        output: &output,
+        ..job(vec![main], 0., 0.)
+    };
+    let stats = render_with_encoder(
+        &NoopReporter,
+        &project,
+        SegmentLimits {
+            seconds: 1.25,
+            parts: 16,
+        },
+        "libx264",
+    )
+    .await
+    .unwrap();
+    assert_eq!(stats.segments, 2);
+    assert_eq!(frame_greys(&output).await.len(), 60);
+    for (time, channel) in [(0.5, 0), (1., 2), (1.5, 2), (2., 0)] {
+        let rgb = area_color(&output, time, [140, 80, 40, 20]).await;
+        assert!(rgb[channel] > 180, "{time}: {rgb:?}");
+    }
+    let border = area_color(&output, 1., [0, 80, 40, 20]).await;
+    assert!(border.iter().all(|value| *value < 30), "{border:?}");
+    assert!(mean_volume(&output, 2., 0.25).await > -40.);
+}
+
+#[tokio::test]
 #[ignore = "requires FFmpeg with libx264"]
 async fn segments_cut_within_a_clip_join_without_a_seam() {
     let directory = tempfile::tempdir().unwrap();

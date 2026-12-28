@@ -7,6 +7,15 @@ use crate::audio::{describe_channel_layout, AudioFormat, AudioFrameQueue};
 use ffmpeg_next::{self as ffmpeg, codec, ffi, filter, format, frame, Packet, Rational};
 use std::sync::{atomic::AtomicBool, Arc};
 
+pub(super) fn fixed_format_filter(locked: &AudioFormat) -> Result<String, String> {
+    Ok(format!(
+        "aformat=sample_fmts={}:sample_rates={}:channel_layouts={}",
+        format::Sample::from(locked.sample_format).name(),
+        locked.sample_rate,
+        layout_name(&locked.layout)?
+    ))
+}
+
 pub(super) struct AudioEncoderStage {
     encoder: Option<codec::encoder::audio::Encoder>,
     output_format: Option<AudioFormat>,
@@ -62,12 +71,7 @@ impl AudioEncoderStage {
     }
     pub(super) fn format_filter(&self) -> Result<String, String> {
         let formats = if let Some(locked) = &self.output_format {
-            format!(
-                "aformat=sample_fmts={}:sample_rates={}:channel_layouts={}",
-                format::Sample::from(locked.sample_format).name(),
-                locked.sample_rate,
-                layout_name(&locked.layout)?
-            )
+            fixed_format_filter(locked)?
         } else {
             let formats = self
                 .codec

@@ -481,6 +481,7 @@ pub(super) fn overlay_media_plan(
     let gpu_composition = video.frame_processor;
     MediaPlan {
         inputs: vec![MediaInput::file(input).with_overlay_canvas(width, height, gpu_composition)],
+        normalize_graph_inputs: true,
         outputs: vec![MediaOutput::file(output)],
         routes: vec![
             StreamRoute {
@@ -1508,7 +1509,12 @@ mod tests {
             &options,
             None,
             None,
-            None,
+            // The clock probes below use fixed coordinates on a 1080p canvas.
+            Some(&crate::project::RenderSettings {
+                resolution: crate::project::RenderResolution::FullHd1080p,
+                codec: crate::project::VideoCodec::H264,
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();

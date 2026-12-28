@@ -661,6 +661,7 @@ async fn encode_filter_concat(
     let graph_inputs = first_stream_graph_inputs(&filter_complex, videos.len());
     let plan = ffmpeg_utils::MediaPlan {
         inputs: videos.iter().map(ffmpeg_utils::MediaInput::file).collect(),
+        normalize_graph_inputs: true,
         outputs: vec![ffmpeg_utils::MediaOutput::file(output_path)],
         filter_graph: Some(ffmpeg_utils::FilterGraphPlan {
             spec: filter_complex,

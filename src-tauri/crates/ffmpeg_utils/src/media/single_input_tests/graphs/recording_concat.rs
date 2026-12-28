@@ -1,5 +1,4 @@
-//! Shared-graph boundaries for recorded fragments. Changing inputs must be
-//! normalized independently before entering a stateful composition graph.
+//! Shared-graph boundaries for recorded fragments, with and without input normalization.
 use super::*;
 
 fn fragment(path: &Path, size: &str, color: &str, duration: f64, start: f64, filter: &str) {
@@ -201,7 +200,11 @@ async fn renewed_hls_audio_replay_matches_the_uninterrupted_recording() {
     }
 }
 
-async fn join(sources: &[std::path::PathBuf], target: &Path) -> Result<(), String> {
+async fn join(
+    sources: &[std::path::PathBuf],
+    target: &Path,
+    normalize: bool,
+) -> Result<(), String> {
     let mut filters = Vec::new();
     let mut pads = String::new();
     let mut bindings = Vec::new();
@@ -214,23 +217,22 @@ async fn join(sources: &[std::path::PathBuf], target: &Path) -> Result<(), Strin
         bindings.extend([binding(i, true), binding(i, false)]);
     }
     filters.push(format!("{pads}concat=n={}:v=1:a=1[v][a]", sources.len()));
-    execute_media_plan(
-        graph_plan(
-            sources.iter().map(MediaInput::file).collect(),
-            vec![MediaOutput::file(target)],
-            &filters.join(";"),
-            bindings,
-            vec![
-                graph_route("v", 0, StreamMode::Video(video_options())),
-                graph_route("a", 0, StreamMode::Audio(AudioEncodeOptions::default())),
-            ],
-            vec![output("v", true), output("a", false)],
-        ),
-        None,
-    )
-    .await
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+    let mut plan = graph_plan(
+        sources.iter().map(MediaInput::file).collect(),
+        vec![MediaOutput::file(target)],
+        &filters.join(";"),
+        bindings,
+        vec![
+            graph_route("v", 0, StreamMode::Video(video_options())),
+            graph_route("a", 0, StreamMode::Audio(AudioEncodeOptions::default())),
+        ],
+        vec![output("v", true), output("a", false)],
+    );
+    plan.normalize_graph_inputs = normalize;
+    execute_media_plan(plan, None)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 fn assert_duration(target: &Path, expected: f64) {
@@ -358,7 +360,7 @@ async fn seven_recordings_with_different_sizes_and_origins_keep_the_full_duratio
 }
 
 #[tokio::test]
-async fn shared_concat_rejects_repeated_format_changes_without_publishing() {
+async fn shared_concat_requires_normalization_for_repeated_format_changes() {
     assert_seven_recordings(true).await;
 }
 
@@ -418,19 +420,18 @@ async fn assert_seven_recordings(change_formats: bool) {
     let target = directory.path().join("joined.mp4");
     if change_formats {
         fs::write(&target, b"previous complete recording").unwrap();
-        let error = join(&sources, &target).await.unwrap_err();
+        let error = join(&sources, &target, false).await.unwrap_err();
         assert!(error.contains("媒体格式发生变化"), "{error}");
-        assert_eq!(fs::read(target).unwrap(), b"previous complete recording");
+        assert_eq!(fs::read(&target).unwrap(), b"previous complete recording");
         assert_clean(directory.path());
-        return;
     }
-    join(&sources, &target).await.unwrap();
+    join(&sources, &target, true).await.unwrap();
     assert_eq!(frame_colors(&target), (148, 80));
     assert_duration(&target, expected_duration);
 }
 
 #[tokio::test]
-async fn shared_concat_rejects_an_early_sar_change() {
+async fn shared_concat_requires_normalization_for_an_early_sar_change() {
     assert_fragment_change("90x160", "setsar=2", 0.1).await;
 }
 
@@ -468,7 +469,7 @@ async fn shared_concat_inherits_missing_sar_within_each_recording() {
         let remuxed = directory.path().join("source.mp4");
         remux(&source, &remuxed).await;
         let target = directory.path().join("joined.mp4");
-        join(&[remuxed], &target)
+        join(&[remuxed], &target, true)
             .await
             .unwrap_or_else(|error| panic!("SAR {head_sar} -> {body_sar}: {error}"));
         assert_eq!(frame_colors(&target), (20, 20));
@@ -478,22 +479,22 @@ async fn shared_concat_inherits_missing_sar_within_each_recording() {
 }
 
 #[tokio::test]
-async fn shared_concat_rejects_an_early_resolution_change() {
+async fn shared_concat_requires_normalization_for_an_early_resolution_change() {
     assert_fragment_change("160x90", "setsar=1", 0.1).await;
 }
 
 #[tokio::test]
-async fn shared_concat_rejects_a_late_resolution_change_without_publishing() {
+async fn shared_concat_requires_normalization_for_a_late_resolution_change() {
     assert_fragment_change("160x90", "setsar=1", 1.9).await;
 }
 
 #[tokio::test]
-async fn shared_concat_rejects_a_pixel_format_change() {
+async fn shared_concat_requires_normalization_for_a_pixel_format_change() {
     assert_fragment_change("90x160", "setsar=1,format=yuv444p", 0.1).await;
 }
 
 #[tokio::test]
-async fn shared_concat_rejects_a_color_metadata_change() {
+async fn shared_concat_requires_normalization_for_a_color_metadata_change() {
     assert_fragment_change(
         "90x160",
         "setsar=1,setparams=colorspace=bt709:range=limited",
@@ -554,20 +555,19 @@ async fn assert_fragment_change(body_size: &str, body_filter: &str, change_at: f
     let target = directory.path().join("joined.mp4");
     if body_size != "90x160" || body_filter != "setsar=1" {
         fs::write(&target, b"previous complete recording").unwrap();
-        let error = join(&sources, &target).await.unwrap_err();
+        let error = join(&sources, &target, false).await.unwrap_err();
         assert!(error.contains("媒体格式发生变化"), "{error}");
-        assert_eq!(fs::read(target).unwrap(), b"previous complete recording");
+        assert_eq!(fs::read(&target).unwrap(), b"previous complete recording");
         assert_clean(directory.path());
-        return;
     }
-    join(&sources, &target).await.unwrap();
+    join(&sources, &target, true).await.unwrap();
     let colors = frame_colors(&target);
     assert_duration(&target, 6.0);
     assert_eq!(colors, (80, 40));
 }
 
 #[tokio::test]
-async fn unsupported_audio_change_fails_without_publishing_partial_concat() {
+async fn audio_change_requires_normalization_and_drains_resampled_samples() {
     if !has_cli() {
         return;
     }
@@ -591,13 +591,14 @@ async fn unsupported_audio_change_fails_without_publishing_partial_concat() {
         fragments.push(fs::read(path).unwrap());
     }
     let changed = directory.path().join("changed.aac");
-    fs::write(&changed, fragments.concat()).unwrap();
+    // 48 -> 44.1 -> 48 -> 44.1 kHz: drain both at passthrough and at EOF.
+    fs::write(&changed, fragments.concat().repeat(2)).unwrap();
     let first = directory.path().join("48000.aac");
     let target = directory.path().join("kept.m4a");
     fs::write(&target, b"previous complete recording").unwrap();
     let error = execute_media_plan(
         graph_plan(
-            vec![MediaInput::file(first), MediaInput::file(changed)],
+            vec![MediaInput::file(first), MediaInput::file(&changed)],
             vec![MediaOutput::file(&target)],
             "[0:a][1:a]concat=n=2:v=0:a=1[a]",
             vec![binding(0, false), binding(1, false)],
@@ -616,6 +617,36 @@ async fn unsupported_audio_change_fails_without_publishing_partial_concat() {
     assert!(error.contains("媒体格式发生变化"), "{error}");
     assert_eq!(fs::read(target).unwrap(), b"previous complete recording");
     assert_clean(directory.path());
+
+    let wav = directory.path().join("normalized.wav");
+    let mut plan = graph_plan(
+        vec![MediaInput::file(changed)],
+        vec![MediaOutput::file(&wav)],
+        "[0:a]anull[a]",
+        vec![binding(0, false)],
+        vec![graph_route(
+            "a",
+            0,
+            StreamMode::Audio(AudioEncodeOptions {
+                encoder: "pcm_s16le".into(),
+                ..Default::default()
+            }),
+        )],
+        vec![output("a", false)],
+    );
+    plan.normalize_graph_inputs = true;
+    execute_media_plan(plan, None).await.unwrap();
+    // Each ADTS packet decodes to 1024 samples, including AAC priming.
+    let samples = |rate| {
+        snapshot(&directory.path().join(format!("{rate}.aac"))).streams[0]
+            .packets
+            .len()
+            * 1024
+    };
+    let expected = 2 * (samples(48000) + (samples(44100) * 48000).div_ceil(44100));
+    let audio = &snapshot(&wav).streams[0];
+    assert_eq!(audio.time_base, (1, 48000));
+    assert!(audio.duration.abs_diff(expected as i64) <= 2);
 }
 
 #[tokio::test]
@@ -720,20 +751,19 @@ async fn changed_rotation_fails_without_restarting_the_shared_graph() {
     .unwrap();
     let target = directory.path().join("kept.mp4");
     fs::write(&target, b"previous complete recording").unwrap();
-    let error = execute_media_plan(
-        graph_plan(
-            vec![MediaInput::file(source)],
-            vec![MediaOutput::file(&target)],
-            "[0:v]scale=160:120,setsar=1[v]",
-            vec![binding(0, true)],
-            vec![graph_route("v", 0, StreamMode::Video(video_options()))],
-            vec![output("v", true)],
-        ),
-        None,
-    )
-    .await
-    .unwrap_err()
-    .to_string();
+    let mut plan = graph_plan(
+        vec![MediaInput::file(source)],
+        vec![MediaOutput::file(&target)],
+        "[0:v]scale=160:120,setsar=1[v]",
+        vec![binding(0, true)],
+        vec![graph_route("v", 0, StreamMode::Video(video_options()))],
+        vec![output("v", true)],
+    );
+    plan.normalize_graph_inputs = true;
+    let error = execute_media_plan(plan, None)
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("旋转信息发生变化"), "{error}");
     assert_eq!(fs::read(target).unwrap(), b"previous complete recording");
     assert_clean(directory.path());
