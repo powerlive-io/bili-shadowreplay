@@ -72,6 +72,25 @@ fn output(label: &str, video: bool) -> GraphOutput {
 }
 
 #[tokio::test]
+async fn maximum_bgra_overlay_canvas_fits_the_decoder_queue_with_padding() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/video_frame/fixtures/seek.mp4");
+    let target = directory.path().join("overlay.mp4");
+    // The normalized frame is 64 MiB before FFmpeg alignment. Scale it back
+    // down after the decoder queue so the test only needs a small encoder.
+    let plan = graph_plan(
+        vec![MediaInput::file(input).with_overlay_canvas(4096, 4096, false)],
+        vec![MediaOutput::file(&target)],
+        "[0:v]trim=end_frame=2,scale=64:64[v]",
+        vec![binding(0, true)],
+        vec![graph_route("v", 0, StreamMode::Video(video_options()))],
+        vec![output("v", true)],
+    );
+    let result = execute_media_plan(plan, None).await.unwrap();
+    assert_eq!(result.video_frames, 2);
+}
+
+#[tokio::test]
 async fn native_concat_failure_retains_sar_diagnostic_and_previous_output() {
     let directory = tempfile::tempdir().unwrap();
     let target = directory.path().join("previous.mp4");

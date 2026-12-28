@@ -16,6 +16,12 @@ use std::{
 
 const POLL: Duration = Duration::from_millis(25);
 
+pub(super) fn valid_canvas(width: u32, height: u32) -> bool {
+    (1..=8192).contains(&width)
+        && (1..=8192).contains(&height)
+        && u64::from(width) * u64::from(height) <= 16_777_216
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawVideoAlpha {
     Straight,
@@ -63,11 +69,7 @@ impl RawVideoSpec {
     }
     pub(crate) fn validate(&self) -> Result<usize, String> {
         let pixels = u64::from(self.width) * u64::from(self.height);
-        if self.width == 0
-            || self.height == 0
-            || self.width > 8192
-            || self.height > 8192
-            || pixels > 16_777_216
+        if !valid_canvas(self.width, self.height)
             || self.frame_rate_num == 0
             || self.frame_rate_den == 0
             || self.frame_rate_num > i32::MAX as u32

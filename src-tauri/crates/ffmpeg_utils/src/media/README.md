@@ -20,7 +20,11 @@ feed the same encoder stage directly after their respective filter sinks.
 The shared scheduler decodes an input only when a buffer source requests it.
 Other streams keep their packets compressed while they wait. Compressed queues
 are limited to 64 MiB or 16384 packets, and decoded queues to 64 MiB or 1024
-frames. These limits do not cap memory allocated by codecs or filters.
+frames. An empty decoded queue can hold one normalized BGRA overlay frame
+whose backing buffer exceeds 64 MiB due to padding. The canvas dimensions
+must still satisfy the raw video limits, and no other frame can queue behind
+it until it is consumed. These limits do not cap memory allocated by codecs
+or filters.
 
 The scheduler handles input, graph, and encoder EOF separately. It closes all
 outputs before publication and checks for predictable errors before renaming
